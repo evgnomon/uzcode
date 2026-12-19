@@ -29,6 +29,20 @@ that runs on the controllers and keeps every node group
   made twice. When a group's nodes stay above 80% of their CPU or
   memory, by requests or by use (metrics-server), for 3 minutes, one
   more comes up where the group has the fewest.
+- **Gives nodes back, slowly.** A node of such a group with nothing but
+  DaemonSets on it (or pods a controller makes again elsewhere, asking
+  for under 100m CPU and 128Mi together) for the group's `idle` (30m by
+  default) is cordoned, drained through the Eviction API so
+  PodDisruptionBudgets hold, and its server and Node deleted. One per
+  group at a time, never below `min`, and nothing replaces it. A Job's
+  pod never counts as idle, so no job is moved. It never takes a node
+  holding a local volume (local-path or any PV pinned to it), the
+  group's last node where a volume of its pods is, or one from a
+  location that has fewer of the group's nodes than another. A drain
+  that isn't done in 10 minutes, or a pod that mustn't move landing on
+  the node meanwhile, is undone: the node is uncordoned and tried again
+  after another `idle`. Annotate a pod `uzcode.ai/keep-node: "true"` (or
+  cluster-autoscaler's `safe-to-evict: "false"`) and its node stays.
 - **Tidy.** A server with a group's labels that never became a node is
   deleted after 10 minutes.
 - **Says what it does.** Every decision is an Event on

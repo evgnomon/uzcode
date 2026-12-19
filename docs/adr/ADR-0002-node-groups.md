@@ -147,7 +147,8 @@ the bastion have a fixed size.
   `min`, never a node with local volumes, never the last node of a group
   in a location with bound volumes, never one that breaks the spread
   (#95). Cordon, drain (PDBs respected), then delete; a drain that doesn't
-  finish is undone and tried later.
+  finish is undone and tried later. A pod annotated
+  `uzcode.ai/keep-node: "true"` keeps its node.
 
 ### Dead nodes are fenced
 

@@ -121,6 +121,8 @@ pub fn rbac() -> Value {
             "rules": [
                 rule(&[""], &["nodes"], &["get", "list", "watch", "patch", "update", "delete"]),
                 rule(&[""], &["pods"], &["get", "list", "watch", "delete"]),
+                // Draining an idle node, as its pods' budgets allow (#95).
+                rule(&[""], &["pods/eviction"], &["create"]),
                 rule(&[""], &["persistentvolumes", "persistentvolumeclaims"], &["get", "list", "watch"]),
                 rule(&["storage.k8s.io"], &["volumeattachments", "storageclasses"], &["get", "list", "watch"]),
                 // What the nodes use, for pressure (#94).

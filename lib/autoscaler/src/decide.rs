@@ -23,9 +23,12 @@
 //! A group's size counts its live nodes and its servers that are still
 //! joining. A server with the group's labels and no Node after
 //! [`ORPHAN_AFTER`] is deleted. A group with `min` and `max` grows past
-//! `min` for pods no node takes, and for lasting pressure ([`scaleup`]).
+//! `min` for pods no node takes, and for lasting pressure ([`scaleup`]),
+//! and shrinks back, slowly, when its nodes are idle ([`scaledown`]): a
+//! node removed that way isn't dead and isn't replaced.
 
 use crate::placement::{self, Labels, Need, Place};
+use crate::scaledown;
 use crate::scaleup::{self, Size};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -150,6 +153,32 @@ pub enum Action {
         server: ServerRef,
         age: i64,
     },
+    /// Cordon an idle node, mark it [`scaledown::REMOVING_ANNOTATION`]
+    /// and evict what's left on it.
+    ScaleDown {
+        group: String,
+        node: String,
+        why: String,
+    },
+    /// Evict these pods (`namespace/name`) of a node being removed, as
+    /// their PodDisruptionBudgets allow.
+    Drain {
+        group: String,
+        node: String,
+        pods: Vec<String>,
+    },
+    /// Delete a drained node's server, then its Node: no replacement.
+    Remove {
+        group: String,
+        node: String,
+        server: Option<ServerRef>,
+    },
+    /// Give up removing a node: uncordon it and mark when.
+    Undo {
+        group: String,
+        node: String,
+        why: String,
+    },
     /// Say something on the group's events, with no change.
     Report {
         group: String,
@@ -184,6 +213,8 @@ pub struct World {
     pub usage: BTreeMap<String, Size>,
     /// The groups under pressure: since when, and how ([`pressures`]).
     pub pressure: BTreeMap<String, (i64, String)>,
+    /// Since when each node idle now has been ([`scaledown::idle_now`]).
+    pub idle_since: BTreeMap<String, i64>,
 }
 
 /// A group of ours: one whose nodes the autoscaler makes and replaces.
@@ -254,7 +285,7 @@ fn has_finalizer(node: &Value) -> bool {
 }
 
 /// Whether it's Ready, and since when its Ready condition is what it is.
-fn readiness(node: &Value) -> (bool, Option<i64>) {
+pub(crate) fn readiness(node: &Value) -> (bool, Option<i64>) {
     let ready = node["status"]["conditions"]
         .as_array()
         .into_iter()
@@ -273,7 +304,7 @@ fn readiness(node: &Value) -> (bool, Option<i64>) {
 }
 
 /// Whether a pod is one only its node runs: a DaemonSet's or a static one.
-fn node_bound(pod: &Value) -> bool {
+pub(crate) fn node_bound(pod: &Value) -> bool {
     pod["metadata"]["ownerReferences"]
         .as_array()
         .into_iter()
@@ -282,7 +313,7 @@ fn node_bound(pod: &Value) -> bool {
         || pod["metadata"]["annotations"]["kubernetes.io/config.mirror"].is_string()
 }
 
-fn finished(pod: &Value) -> bool {
+pub(crate) fn finished(pod: &Value) -> bool {
     matches!(
         pod["status"]["phase"].as_str(),
         Some("Succeeded" | "Failed")
@@ -385,19 +416,21 @@ fn death(node: &Value, group: &Group, server: &Lookup, pods: &[&Value], now: i64
 }
 
 /// A node that counts toward its group's size.
-struct Member {
-    provider: String,
-    location: String,
+pub(crate) struct Member {
+    /// Its Node's name; empty for a server not yet a node.
+    pub(crate) name: String,
+    pub(crate) provider: String,
+    pub(crate) location: String,
     /// Its labels, if it can take pods now (Ready and schedulable), or
     /// will once it joins.
-    takes_pods: Option<Labels>,
+    pub(crate) takes_pods: Option<Labels>,
     /// Still coming up: a server not yet a node, a new node not Ready, or
     /// Ready so shortly the scheduler may not have tried it yet.
-    coming_up: bool,
+    pub(crate) coming_up: bool,
     /// What the pods on it ask for.
-    used: Size,
+    pub(crate) used: Size,
     /// Since when it's Ready, if it is.
-    ready_since: Option<i64>,
+    pub(crate) ready_since: Option<i64>,
 }
 
 /// What the pods on a node ask for, the finished ones aside.
@@ -426,7 +459,7 @@ fn serving<'a>(
         .collect()
 }
 
-fn pods_by_node(pods: &[Value]) -> BTreeMap<&str, Vec<&Value>> {
+pub(crate) fn pods_by_node(pods: &[Value]) -> BTreeMap<&str, Vec<&Value>> {
     let mut on: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
     for pod in pods {
         if let Some(node) = text(pod, &["spec", "nodeName"]) {
@@ -576,6 +609,10 @@ pub fn decide(world: &World) -> Vec<Action> {
     let node_names: BTreeSet<&str> = world.nodes.iter().map(name).collect();
 
     let mut releases = Vec::new();
+    let mut removals = Vec::new();
+    // Groups with a node dying, dead or being removed: none of theirs is
+    // removed for being idle meanwhile.
+    let mut busy: BTreeSet<&str> = BTreeSet::new();
     let mut fences = Vec::new();
     let mut reports = Vec::new();
     let mut finalizers = Vec::new();
@@ -598,6 +635,7 @@ pub fn decide(world: &World) -> Vec<Action> {
         };
         let pods = pods_on.get(node_name).cloned().unwrap_or_default();
         if fenced(node) {
+            busy.insert(group_name);
             let needs: Vec<Need> = node["metadata"]["annotations"][NEEDS_ANNOTATION]
                 .as_str()
                 .and_then(|t| serde_json::from_str::<Vec<Value>>(t).ok())
@@ -630,6 +668,19 @@ pub fn decide(world: &World) -> Vec<Action> {
             }
             continue;
         }
+        if scaledown::removing(node).is_some() {
+            // Leaving on purpose, not dead: never fenced, never counted.
+            busy.insert(group_name);
+            let server = match lookup(node, &servers) {
+                Lookup::Found(s) => Some(Some(s)),
+                Lookup::Gone => Some(None),
+                Lookup::Unknown => None,
+            };
+            removals.extend(scaledown::step(
+                world, group_name, group, node, &pods, server,
+            ));
+            continue;
+        }
         if !deleting(node) && !has_finalizer(node) {
             finalizers.push(Action::Finalize {
                 node: node_name.into(),
@@ -638,6 +689,7 @@ pub fn decide(world: &World) -> Vec<Action> {
         let server = lookup(node, &servers);
         match death(node, group, &server, &pods, world.now) {
             Some(why) => {
+                busy.insert(group_name);
                 let needs = placement::needs_of(&pods, &world.pvcs, &world.pvs, &world.classes);
                 fences.push((group_name.as_str(), node, why, server, needs));
             }
@@ -663,6 +715,7 @@ pub fn decide(world: &World) -> Vec<Action> {
                 });
                 let settled = ready && since.is_none_or(|t| world.now - t >= scaleup::SETTLE);
                 members.entry(group_name).or_default().push(Member {
+                    name: node_name.into(),
                     provider: provider_of(node).unwrap_or_default().into(),
                     location: location.into(),
                     takes_pods,
@@ -687,6 +740,7 @@ pub fn decide(world: &World) -> Vec<Action> {
         // A dead node not fenced now still counts: its pods stay on it
         // until it is, so a replacement wouldn't take them.
         let unfenced = Member {
+            name: name(node).into(),
             provider: provider_of(node).unwrap_or_default().into(),
             location: label(node, REGION_LABEL).unwrap_or_default().into(),
             takes_pods: None,
@@ -795,6 +849,7 @@ pub fn decide(world: &World) -> Vec<Action> {
             match world.groups.get_key_value(group_name) {
                 Some((g, group)) if age <= ORPHAN_AFTER && managed(group) => {
                     members.entry(g).or_default().push(Member {
+                        name: String::new(),
                         provider: s.provider.clone(),
                         location: s.location.clone(),
                         takes_pods: Some(placement::labels_at(g, group, &s.provider, &s.location)),
@@ -903,6 +958,7 @@ pub fn decide(world: &World) -> Vec<Action> {
 
     // Each group at its size, where its volumes are.
     let mut creates = Vec::new();
+    let mut scale_downs = Vec::new();
     let pending: Vec<&Value> = world
         .pods
         .iter()
@@ -946,7 +1002,12 @@ pub fn decide(world: &World) -> Vec<Action> {
         if mine.len() >= wanted {
             if scaleup::scalable(group) {
                 let stuck_here = assigned.remove(group_name.as_str()).unwrap_or_default();
-                creates.extend(load(
+                let quiet = stuck_here.is_empty()
+                    && waiting.is_empty()
+                    && !world.pressure.contains_key(group_name)
+                    && !busy.contains(group_name.as_str())
+                    && !mine.iter().any(|m| m.coming_up);
+                let made = load(
                     world,
                     group_name,
                     group,
@@ -954,7 +1015,24 @@ pub fn decide(world: &World) -> Vec<Action> {
                     &stuck_here,
                     &room_of,
                     &mut reports,
-                ));
+                );
+                if made.is_empty() && quiet {
+                    // The volumes of the pods on the group's nodes.
+                    let on_group: Vec<&Value> = mine
+                        .iter()
+                        .filter_map(|m| pods_on.get(m.name.as_str()))
+                        .flatten()
+                        .copied()
+                        .filter(|p| !finished(p))
+                        .collect();
+                    let bound =
+                        placement::needs_of(&on_group, &world.pvcs, &world.pvs, &world.classes);
+                    let (pick, kept) =
+                        scaledown::choose(world, group_name, group, &mine, &bound, &pods_on);
+                    scale_downs.extend(pick);
+                    reports.extend(kept);
+                }
+                creates.extend(made);
             } else if let Some(n) = uncovered.first() {
                 reports.push(Action::Report {
                     group: group_name.clone(),
@@ -1040,8 +1118,10 @@ pub fn decide(world: &World) -> Vec<Action> {
 
     releases
         .into_iter()
+        .chain(removals)
         .chain(fence_actions)
         .chain(creates)
+        .chain(scale_downs)
         .chain(orphans)
         .chain(finalizers)
         .chain(reports)
@@ -1155,6 +1235,15 @@ mod tests {
                         .join(",")
                 ),
                 Action::DeleteOrphan { server, .. } => format!("orphan {}", server.name),
+                Action::ScaleDown { node, .. } => format!("scale-down {node}"),
+                Action::Drain { node, pods, .. } => format!("drain {node} {}", pods.join(",")),
+                Action::Remove { node, server, .. } => {
+                    format!(
+                        "remove {node}{}",
+                        if server.is_some() { " +server" } else { "" }
+                    )
+                }
+                Action::Undo { node, .. } => format!("undo {node}"),
                 Action::Report { reason, .. } => format!("report {reason}"),
             })
             .collect()
@@ -1711,5 +1800,194 @@ mod tests {
         w.pressure
             .insert("workers".into(), (0, "CPU requests at 99%".into()));
         assert_eq!(kinds(&decide(&w)), ["report NoGroupFits"]);
+    }
+
+    fn daemon(node: &str) -> Value {
+        json!({
+            "metadata": {"namespace": "kube-system", "name": format!("svclb-{node}"),
+                "ownerReferences": [{"kind": "DaemonSet", "controller": true}]},
+            "spec": {"nodeName": node, "containers": [{"resources": {"requests": {"cpu": "100m"}}}]},
+            "status": {"phase": "Running"},
+        })
+    }
+
+    /// The workers, and ci nodes (`name`, location, idle for seconds) with
+    /// only DaemonSets on them; ci's min is 1.
+    fn after_burst(ci: &[(&str, &str, i64)]) -> World {
+        let mut w = busy(0);
+        w.groups.get_mut("ci").unwrap().min = Some(1);
+        for (n, location, idle) in ci {
+            w.nodes.push(node(n, "ci", location, true, 3600));
+            w.servers
+                .get_mut("hetzner")
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .push(server(n, location, "running"));
+            w.pods.push(daemon(n));
+            w.idle_since.insert(n.to_string(), NOW - idle);
+        }
+        w
+    }
+
+    const IDLE: i64 = 30 * 60;
+
+    #[test]
+    fn idle_nodes_go_one_at_a_time_from_where_there_are_most() {
+        let mut w = after_burst(&[
+            ("ci-1", "nbg1", IDLE + 60),
+            ("ci-2", "fsn1", IDLE + 600),
+            ("ci-3", "nbg1", IDLE + 120),
+        ]);
+        // ci-2 has been idle longest, but fsn1 would be left empty while
+        // nbg1 has two: ci-3 goes first.
+        let actions = decide(&w);
+        assert_eq!(kinds(&actions), ["scale-down ci-3"]);
+        let Action::ScaleDown { why, .. } = &actions[0] else {
+            panic!()
+        };
+        assert!(why.contains("idle for 32m"), "{why}");
+        assert!(why.contains("2 node(s) stay (min 1)"), "{why}");
+        // Not idle long enough yet: nothing.
+        for since in w.idle_since.values_mut() {
+            *since = NOW - IDLE + 60;
+        }
+        assert!(decide(&w).is_empty(), "{:?}", kinds(&decide(&w)));
+        // A job queued for ci: nothing goes.
+        for since in w.idle_since.values_mut() {
+            *since = NOW - IDLE - 60;
+        }
+        w.pods.push(ci_job("job-9"));
+        assert!(
+            !kinds(&decide(&w))
+                .iter()
+                .any(|k| k.starts_with("scale-down")),
+            "{:?}",
+            kinds(&decide(&w))
+        );
+    }
+
+    #[test]
+    fn never_below_min() {
+        let mut w = after_burst(&[("ci-1", "nbg1", IDLE * 3), ("ci-2", "fsn1", IDLE * 3)]);
+        w.groups.get_mut("ci").unwrap().min = Some(2);
+        assert!(decide(&w).is_empty(), "{:?}", kinds(&decide(&w)));
+        w.groups.get_mut("ci").unwrap().min = Some(1);
+        assert_eq!(kinds(&decide(&w)), ["scale-down ci-1"]);
+        // A fixed size never scales down.
+        let ci = w.groups.get_mut("ci").unwrap();
+        ci.size = Some(2);
+        assert!(decide(&w).is_empty(), "{:?}", kinds(&decide(&w)));
+    }
+
+    #[test]
+    fn local_volumes_and_a_pods_wish_keep_a_node() {
+        let mut w = after_burst(&[("ci-1", "nbg1", IDLE * 3), ("ci-2", "nbg1", IDLE * 2)]);
+        w.nodes[2]["metadata"]["labels"][placement::HOST_LABEL] = json!("ci-1");
+        w.pvs = vec![
+            json!({"metadata": {"name": "local-1"}, "spec": {"nodeAffinity": {"required": {"nodeSelectorTerms": [
+            {"matchExpressions": [{"key": placement::HOST_LABEL, "operator": "In", "values": ["ci-1"]}]}]}}}}),
+        ];
+        assert_eq!(kinds(&decide(&w)), ["scale-down ci-2", "report IdleKept"]);
+        let mut wish = daemon("ci-2");
+        wish["metadata"]["name"] = json!("cache-ci-2");
+        wish["metadata"]["annotations"] = json!({scaledown::KEEP_ANNOTATION: "true"});
+        w.pods.push(wish);
+        let actions = decide(&w);
+        assert_eq!(kinds(&actions), ["report IdleKept"]);
+        let Action::Report { message, .. } = &actions[0] else {
+            panic!()
+        };
+        assert!(
+            message.contains("ci-1 holds local volume local-1"),
+            "{message}"
+        );
+        assert!(
+            message.contains("kube-system/cache-ci-2 asks to keep it"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn the_last_node_where_a_volume_is_stays() {
+        let mut w = after_burst(&[("ci-1", "nbg1", IDLE * 3), ("ci-2", "fsn1", IDLE * 2)]);
+        // A small pod that moves, on ci-2, on a volume in fsn1: ci-2 is
+        // still idle, but the only ci node in fsn1.
+        let mut cache = ci_job("cache-0");
+        cache["metadata"]["ownerReferences"] = json!([{"kind": "StatefulSet", "controller": true}]);
+        cache["spec"]["nodeName"] = json!("ci-2");
+        cache["spec"]["containers"][0]["resources"] = json!({"requests": {"cpu": "10m"}});
+        cache["spec"]["volumes"] =
+            json!([{"name": "d", "persistentVolumeClaim": {"claimName": "data"}}]);
+        cache["status"] = json!({"phase": "Running"});
+        w.pods.push(cache);
+        w.pvcs = vec![
+            json!({"metadata": {"namespace": "ci", "name": "data"}, "spec": {"volumeName": "pvc-9"}}),
+        ];
+        w.pvs = vec![json!({
+            "metadata": {"name": "pvc-9"},
+            "spec": {"nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [
+                {"key": "csi.hetzner.cloud/location", "operator": "In", "values": ["fsn1"]}
+            ]}]}}},
+        })];
+        // ci-2 was idle longer, yet ci-1 goes.
+        assert_eq!(kinds(&decide(&w)), ["scale-down ci-1", "report IdleKept"]);
+    }
+
+    fn being_removed(w: &mut World, i: usize, secs_ago: i64) {
+        let n = &mut w.nodes[i];
+        n["spec"] = json!({"unschedulable": true, "taints": [
+            {"key": UNSCHEDULABLE_TAINT, "effect": "NoSchedule", "timeAdded": at(secs_ago)}
+        ]});
+        n["metadata"]["annotations"] =
+            json!({scaledown::REMOVING_ANNOTATION: (NOW - secs_ago).to_string()});
+    }
+
+    #[test]
+    fn a_node_being_removed_is_drained_then_deleted_and_never_replaced() {
+        let mut w = after_burst(&[("ci-1", "nbg1", IDLE * 3), ("ci-2", "fsn1", IDLE * 3)]);
+        // Cordoned and drained long ago: no fence, no replacement, though
+        // ci is now at its min with the other node alone.
+        being_removed(&mut w, 2, DRAINED_AFTER + 60);
+        assert_eq!(kinds(&decide(&w)), ["remove ci-1 +server"]);
+        // A pod that moves is still on it: evicted.
+        let mut web = ci_job("web-1");
+        web["metadata"]["ownerReferences"] = json!([{"kind": "ReplicaSet", "controller": true}]);
+        web["spec"]["nodeName"] = json!("ci-1");
+        web["status"] = json!({"phase": "Running"});
+        w.pods.push(web.clone());
+        assert_eq!(kinds(&decide(&w)), ["drain ci-1 ci/web-1"]);
+        // It doesn't leave in time: undone.
+        being_removed(&mut w, 2, scaledown::DRAIN_FOR + 1);
+        assert_eq!(kinds(&decide(&w)), ["undo ci-1"]);
+        // A job landed on it: undone at once.
+        being_removed(&mut w, 2, 30);
+        web["metadata"]["ownerReferences"] = json!([{"kind": "Job", "controller": true}]);
+        *w.pods.last_mut().unwrap() = web;
+        assert_eq!(kinds(&decide(&w)), ["undo ci-1"]);
+        // Its server already gone: only the Node is left to delete.
+        w.pods.pop();
+        w.servers
+            .get_mut("hetzner")
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .retain(|s| s.name != "ci-1");
+        assert_eq!(kinds(&decide(&w)), ["remove ci-1"]);
+    }
+
+    #[test]
+    fn a_drain_that_failed_waits_another_idle() {
+        let mut w = after_burst(&[("ci-1", "nbg1", IDLE * 3), ("ci-2", "fsn1", IDLE * 3)]);
+        for i in [2, 3] {
+            w.nodes[i]["metadata"]["annotations"] = json!({
+                scaledown::DRAIN_FAILED_ANNOTATION: (NOW - 600).to_string()
+            });
+        }
+        assert!(decide(&w).is_empty(), "{:?}", kinds(&decide(&w)));
+        w.nodes[3]["metadata"]["annotations"] = json!({
+            scaledown::DRAIN_FAILED_ANNOTATION: (NOW - IDLE - 1).to_string()
+        });
+        assert_eq!(kinds(&decide(&w)), ["scale-down ci-2"]);
     }
 }

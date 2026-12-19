@@ -12,13 +12,14 @@ use crate::decide::{
 use crate::lease::status;
 use crate::metrics::Metrics;
 use crate::placement::{Need, Place};
+use crate::scaledown::{self, DRAIN_FAILED_ANNOTATION, REMOVING_ANNOTATION};
 use crate::scaleup::{self, Size};
 use anyhow::{Context, Result, bail};
 use k8s_openapi::api::core::v1::{
     ConfigMap, Event, Namespace, Node, PersistentVolume, PersistentVolumeClaim, Pod, Secret,
 };
 use k8s_openapi::api::storage::v1::{StorageClass, VolumeAttachment};
-use kube::api::{Api, DeleteParams, ListParams, Patch, PatchParams, PostParams};
+use kube::api::{Api, DeleteParams, EvictParams, ListParams, Patch, PatchParams, PostParams};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -55,6 +56,8 @@ pub struct Scaler {
     catalog: BTreeMap<String, (Instant, Vec<Value>)>,
     /// Since when each group has been under pressure.
     pressure_since: BTreeMap<String, i64>,
+    /// Since when each node has been idle.
+    idle_since: BTreeMap<String, i64>,
     /// Whether metrics-server answered last time, to say so once.
     metrics_server: Option<bool>,
 }
@@ -95,6 +98,7 @@ impl Scaler {
             said: BTreeMap::new(),
             catalog: BTreeMap::new(),
             pressure_since: BTreeMap::new(),
+            idle_since: BTreeMap::new(),
             metrics_server: None,
         }
     }
@@ -159,6 +163,18 @@ impl Scaler {
                 group.floor() as f64,
             );
             if scaleup::scalable(group) {
+                let idle = world
+                    .nodes
+                    .iter()
+                    .filter(|n| n["metadata"]["labels"][GROUP_LABEL] == name.as_str())
+                    .filter(|n| {
+                        n["metadata"]["name"]
+                            .as_str()
+                            .is_some_and(|n| world.idle_since.contains_key(n))
+                    })
+                    .count();
+                self.metrics
+                    .set("uz_autoscaler_group_idle", &[("group", name)], idle as f64);
                 self.metrics.set(
                     "uz_autoscaler_group_max",
                     &[("group", name)],
@@ -277,6 +293,7 @@ impl Scaler {
                 .collect(),
             usage,
             pressure: BTreeMap::new(),
+            idle_since: BTreeMap::new(),
         };
         let now_pressed = decide::pressures(&world);
         self.pressure_since
@@ -285,6 +302,12 @@ impl Scaler {
             let since = *self.pressure_since.entry(group.clone()).or_insert(now);
             world.pressure.insert(group, (since, how));
         }
+        let idle = scaledown::idle_now(&world);
+        self.idle_since.retain(|n, _| idle.contains(n));
+        for node in idle {
+            self.idle_since.entry(node).or_insert(now);
+        }
+        world.idle_since = self.idle_since.clone();
         Ok(world)
     }
 
@@ -400,6 +423,17 @@ impl Scaler {
                 .await;
                 Ok(())
             }
+            Action::ScaleDown { group, node, why } => self.scale_down(&group, &node, &why).await,
+            Action::Drain { group, node, pods } => {
+                self.drain(&group, &node, &pods).await;
+                Ok(())
+            }
+            Action::Remove {
+                group,
+                node,
+                server,
+            } => self.remove_idle(&group, &node, server.as_ref()).await,
+            Action::Undo { group, node, why } => self.undo(&group, &node, &why).await,
             Action::Report {
                 group,
                 reason,
@@ -553,6 +587,168 @@ impl Scaler {
         Ok(())
     }
 
+    /// Cordons an idle node and marks it as being removed, looks at its
+    /// pods again now that nothing new lands on it, and evicts what's left.
+    async fn scale_down(&mut self, group: &str, node: &str, why: &str) -> Result<()> {
+        let api: Api<Node> = Api::all(self.client.clone());
+        let n = api.get(node).await?;
+        let v = serde_json::to_value(&n)?;
+        let now = chrono::Utc::now().timestamp();
+        let patch = json!({
+            "metadata": {
+                "resourceVersion": v["metadata"]["resourceVersion"],
+                "annotations": {REMOVING_ANNOTATION: now.to_string(), DRAIN_FAILED_ANNOTATION: null},
+            },
+            "spec": {"unschedulable": true},
+        });
+        api.patch(node, &PatchParams::default(), &Patch::Merge(&patch))
+            .await
+            .context("cordoning it")?;
+        let pods = self.pods_on(node).await?;
+        let pods: Vec<&Value> = pods.iter().collect();
+        let left = scaledown::to_move(&pods);
+        if let Some(p) = left.iter().find(|p| !scaledown::movable(p)) {
+            let pod = format!(
+                "{}/{}",
+                p["metadata"]["namespace"].as_str().unwrap_or_default(),
+                p["metadata"]["name"].as_str().unwrap_or_default()
+            );
+            return self
+                .undo(
+                    group,
+                    node,
+                    &format!("{pod} landed on it before it was cordoned"),
+                )
+                .await;
+        }
+        self.metrics
+            .add("uz_autoscaler_scale_downs_total", &[("group", group)]);
+        self.event(
+            "Normal",
+            "ScaleDown",
+            &format!("{group}: removing {node}: {why}; cordoned, draining it"),
+        )
+        .await;
+        let names: Vec<String> = left
+            .iter()
+            .map(|p| {
+                format!(
+                    "{}/{}",
+                    p["metadata"]["namespace"].as_str().unwrap_or_default(),
+                    p["metadata"]["name"].as_str().unwrap_or_default()
+                )
+            })
+            .collect();
+        self.drain(group, node, &names).await;
+        Ok(())
+    }
+
+    async fn pods_on(&self, node: &str) -> Result<Vec<Value>> {
+        let pods: Api<Pod> = Api::all(self.client.clone());
+        items(
+            pods.list(&ListParams::default().fields(&format!("spec.nodeName={node}")))
+                .await?,
+        )
+    }
+
+    /// Evicts each pod through the Eviction API, so PodDisruptionBudgets
+    /// hold; one a budget keeps now is tried again next round.
+    async fn drain(&self, group: &str, node: &str, pods: &[String]) {
+        for pod in pods {
+            if self.leading().is_err() {
+                return;
+            }
+            let Some((ns, name)) = pod.split_once('/') else {
+                continue;
+            };
+            match Api::<Pod>::namespaced(self.client.clone(), ns)
+                .evict(name, &EvictParams::default())
+                .await
+            {
+                Ok(_) => log(&format!("{group}: {node}: evicted {pod}")),
+                Err(e) if status(&e) == Some(404) => {}
+                Err(e) if status(&e) == Some(429) => log(&format!(
+                    "{group}: {node}: {pod}'s disruption budget keeps it for now"
+                )),
+                Err(e) => log(&format!("{group}: {node}: evicting {pod}: {e}")),
+            }
+        }
+    }
+
+    /// Uncordons a node whose removal didn't go through, marked so it's
+    /// tried again only after another `idle`.
+    async fn undo(&mut self, group: &str, node: &str, why: &str) -> Result<()> {
+        let api: Api<Node> = Api::all(self.client.clone());
+        let now = chrono::Utc::now().timestamp();
+        let patch = json!({
+            "metadata": {"annotations": {REMOVING_ANNOTATION: null, DRAIN_FAILED_ANNOTATION: now.to_string()}},
+            "spec": {"unschedulable": false},
+        });
+        api.patch(node, &PatchParams::default(), &Patch::Merge(&patch))
+            .await
+            .context("uncordoning it")?;
+        self.idle_since.remove(node);
+        self.metrics.add(
+            "uz_autoscaler_scale_downs_undone_total",
+            &[("group", group)],
+        );
+        self.event(
+            "Warning",
+            "ScaleDownUndone",
+            &format!("{group}: kept {node}, uncordoned: {why}; tried again once it's idle again"),
+        )
+        .await;
+        Ok(())
+    }
+
+    /// Deletes a drained idle node's server, then its Node. Not a death:
+    /// nothing replaces it.
+    async fn remove_idle(&self, group: &str, node: &str, server: Option<&ServerRef>) -> Result<()> {
+        if let Some(s) = server {
+            self.delete_server(s).await?;
+            self.metrics.add(
+                "uz_autoscaler_servers_deleted_total",
+                &[("group", group), ("why", "idle")],
+            );
+        }
+        self.leading()?;
+        self.delete_node(node).await?;
+        self.metrics.add(
+            "uz_autoscaler_nodes_removed_total",
+            &[("group", group), ("why", "idle")],
+        );
+        self.event(
+            "Normal",
+            "NodeRemoved",
+            &format!(
+                "{group}: removed idle {node}: {}its Node deleted",
+                match server {
+                    Some(s) => format!("server deleted at {}, ", s.provider),
+                    None => String::new(),
+                }
+            ),
+        )
+        .await;
+        Ok(())
+    }
+
+    /// Takes the finalizer off a Node and deletes it.
+    async fn delete_node(&self, node: &str) -> Result<()> {
+        let api: Api<Node> = Api::all(self.client.clone());
+        if let Some(n) = api.get_opt(node).await? {
+            let deleting = n.metadata.deletion_timestamp.is_some();
+            self.finalizer(node, false).await?;
+            if !deleting {
+                match api.delete(node, &DeleteParams::default()).await {
+                    Ok(_) => {}
+                    Err(e) if status(&e) == Some(404) => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn delete_server(&self, s: &ServerRef) -> Result<()> {
         match provider(&s.provider)?
             .delete_server(self.credentials(&s.provider)?, &s.id)
@@ -587,18 +783,7 @@ impl Scaler {
             );
         }
         self.leading()?;
-        let api: Api<Node> = Api::all(self.client.clone());
-        if let Some(n) = api.get_opt(node).await? {
-            let deleting = n.metadata.deletion_timestamp.is_some();
-            self.finalizer(node, false).await?;
-            if !deleting {
-                match api.delete(node, &DeleteParams::default()).await {
-                    Ok(_) => {}
-                    Err(e) if status(&e) == Some(404) => {}
-                    Err(e) => return Err(e.into()),
-                }
-            }
-        }
+        self.delete_node(node).await?;
         self.event(
             "Normal",
             "NodeRemoved",
