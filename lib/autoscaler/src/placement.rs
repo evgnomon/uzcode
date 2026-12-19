@@ -146,9 +146,37 @@ pub fn matches_expression(e: &Value, labels: &Labels) -> bool {
     }
 }
 
+/// The storage class's `allowedTopologies` as node selector terms; none
+/// when it may provision anywhere.
+fn class_terms(class: &Value) -> Option<Value> {
+    let terms: Vec<Value> = list(&class["allowedTopologies"])
+        .iter()
+        .map(|t| {
+            let expressions: Vec<Value> = list(&t["matchLabelExpressions"])
+                .iter()
+                .map(|e| json!({"key": e["key"], "operator": "In", "values": e["values"]}))
+                .collect();
+            json!({"matchExpressions": expressions})
+        })
+        .collect();
+    (!terms.is_empty()).then(|| Value::Array(terms))
+}
+
+/// The claim's storage class: the one it names, else the default one.
+fn class_of<'a>(claim: &Value, classes: &'a [Value]) -> Option<&'a Value> {
+    match claim["spec"]["storageClassName"].as_str() {
+        Some(name) => classes.iter().find(|c| c["metadata"]["name"] == name),
+        None => classes.iter().find(|c| {
+            c["metadata"]["annotations"]["storageclass.kubernetes.io/is-default-class"] == "true"
+        }),
+    }
+}
+
 /// The volumes `pods` are bound to that only some places reach: each
-/// claim's PV with a required node affinity.
-pub fn needs_of(pods: &[&Value], pvcs: &[Value], pvs: &[Value]) -> Vec<Need> {
+/// claim's PV with a required node affinity, and a claim not bound yet
+/// whose storage class only provisions in some places (`allowedTopologies`),
+/// named `namespace/claim`.
+pub fn needs_of(pods: &[&Value], pvcs: &[Value], pvs: &[Value], classes: &[Value]) -> Vec<Need> {
     let mut found: Vec<Need> = Vec::new();
     for pod in pods {
         let ns = pod["metadata"]["namespace"].as_str().unwrap_or_default();
@@ -160,11 +188,23 @@ pub fn needs_of(pods: &[&Value], pvcs: &[Value], pvs: &[Value]) -> Vec<Need> {
             let Some(claim) = volume["persistentVolumeClaim"]["claimName"].as_str() else {
                 continue;
             };
-            let Some(pv_name) = pvcs
+            let Some(pvc) = pvcs
                 .iter()
                 .find(|c| c["metadata"]["namespace"] == ns && c["metadata"]["name"] == claim)
-                .and_then(|c| c["spec"]["volumeName"].as_str())
             else {
+                continue;
+            };
+            let Some(pv_name) = pvc["spec"]["volumeName"].as_str().filter(|v| !v.is_empty()) else {
+                let name = format!("{ns}/{claim}");
+                if let Some(terms) = class_of(pvc, classes).and_then(class_terms)
+                    && !found.iter().any(|n| n.volume == name)
+                {
+                    found.push(Need {
+                        volume: name,
+                        pod: pod_name.clone(),
+                        terms,
+                    });
+                }
                 continue;
             };
             let Some(pv) = pvs.iter().find(|p| p["metadata"]["name"] == pv_name) else {
@@ -440,7 +480,7 @@ mod tests {
                 {"key": "csi.hetzner.cloud/location", "operator": "In", "values": ["nbg1"]}
             ]}]}}},
         })];
-        let needs = needs_of(&[&pod], &pvcs, &pvs);
+        let needs = needs_of(&[&pod], &pvcs, &pvs, &[]);
         assert_eq!(needs.len(), 1);
         assert_eq!(needs[0].pod, "forgejo/forgejo-0");
         assert_eq!(Need::from_json(&needs[0].to_json()).unwrap(), needs[0]);

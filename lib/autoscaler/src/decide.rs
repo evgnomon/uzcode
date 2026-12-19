@@ -169,6 +169,8 @@ pub struct World {
     pub pods: Vec<Value>,
     pub pvcs: Vec<Value>,
     pub pvs: Vec<Value>,
+    /// The StorageClasses, for where a claim not bound yet can be made.
+    pub classes: Vec<Value>,
     pub attachments: Vec<Value>,
     /// Each provider's servers; `None` when they couldn't be listed.
     pub servers: BTreeMap<String, Option<Vec<cloud::Server>>>,
@@ -636,7 +638,7 @@ pub fn decide(world: &World) -> Vec<Action> {
         let server = lookup(node, &servers);
         match death(node, group, &server, &pods, world.now) {
             Some(why) => {
-                let needs = placement::needs_of(&pods, &world.pvcs, &world.pvs);
+                let needs = placement::needs_of(&pods, &world.pvcs, &world.pvs, &world.classes);
                 fences.push((group_name.as_str(), node, why, server, needs));
             }
             None => {
@@ -849,7 +851,7 @@ pub fn decide(world: &World) -> Vec<Action> {
             text(pod, &["metadata", "namespace"]).unwrap_or_default(),
             name(pod)
         );
-        let needs = placement::needs_of(&[pod], &world.pvcs, &world.pvs);
+        let needs = placement::needs_of(&[pod], &world.pvcs, &world.pvs, &world.classes);
         let asks = scaleup::requests(pod);
         let mut takers = Vec::new();
         let mut miss: Option<(&str, scaleup::Miss)> = None;
@@ -924,7 +926,7 @@ pub fn decide(world: &World) -> Vec<Action> {
                 })
             })
             .collect();
-        for need in placement::needs_of(&waiting, &world.pvcs, &world.pvs) {
+        for need in placement::needs_of(&waiting, &world.pvcs, &world.pvs, &world.classes) {
             if !needs.iter().any(|n| n.volume == need.volume) {
                 needs.push(need);
             }
@@ -1615,6 +1617,26 @@ mod tests {
             ]}]}}},
         })];
         assert_eq!(kinds(&decide(&w)), ["create ci hetzner:fsn1"]);
+    }
+
+    #[test]
+    fn a_new_claim_gets_a_node_where_its_storage_class_makes_volumes() {
+        let mut w = busy(0);
+        let mut pod = ci_job("ws-0");
+        pod["spec"]["volumes"] =
+            json!([{"name": "d", "persistentVolumeClaim": {"claimName": "data"}}]);
+        w.pods = vec![pod];
+        w.pvcs = vec![json!({"metadata": {"namespace": "ci", "name": "data"}, "spec": {}})];
+        w.classes = vec![json!({
+            "metadata": {"name": "hcloud-volumes", "annotations": {"storageclass.kubernetes.io/is-default-class": "true"}},
+            "allowedTopologies": [{"matchLabelExpressions": [
+                {"key": "csi.hetzner.cloud/location", "values": ["fsn1"]}
+            ]}],
+        })];
+        assert_eq!(kinds(&decide(&w)), ["create ci hetzner:fsn1"]);
+        // A class that makes volumes anywhere: anywhere, the fewest first.
+        w.classes[0]["allowedTopologies"] = json!(null);
+        assert_eq!(kinds(&decide(&w)), ["create ci hetzner:nbg1,hetzner:fsn1"]);
     }
 
     #[test]

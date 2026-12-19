@@ -122,7 +122,7 @@ pub fn rbac() -> Value {
                 rule(&[""], &["nodes"], &["get", "list", "watch", "patch", "update", "delete"]),
                 rule(&[""], &["pods"], &["get", "list", "watch", "delete"]),
                 rule(&[""], &["persistentvolumes", "persistentvolumeclaims"], &["get", "list", "watch"]),
-                rule(&["storage.k8s.io"], &["volumeattachments"], &["get", "list", "watch"]),
+                rule(&["storage.k8s.io"], &["volumeattachments", "storageclasses"], &["get", "list", "watch"]),
                 // What the nodes use, for pressure (#94).
                 rule(&["metrics.k8s.io"], &["nodes"], &["get", "list"]),
                 named(&[""], &["namespaces"], &["kube-system"], &["get"]),

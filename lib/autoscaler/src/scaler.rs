@@ -17,7 +17,7 @@ use anyhow::{Context, Result, bail};
 use k8s_openapi::api::core::v1::{
     ConfigMap, Event, Namespace, Node, PersistentVolume, PersistentVolumeClaim, Pod, Secret,
 };
-use k8s_openapi::api::storage::v1::VolumeAttachment;
+use k8s_openapi::api::storage::v1::{StorageClass, VolumeAttachment};
 use kube::api::{Api, DeleteParams, ListParams, Patch, PatchParams, PostParams};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -210,6 +210,7 @@ impl Scaler {
         )?;
         let pvs = items(Api::<PersistentVolume>::all(c.clone()).list(&all).await?)?;
         let attachments = items(Api::<VolumeAttachment>::all(c.clone()).list(&all).await?)?;
+        let classes = items(Api::<StorageClass>::all(c.clone()).list(&all).await?)?;
 
         // Every provider the groups use, and those the nodes say they're on.
         let mut providers: Vec<String> = groups::providers_used(&groups).into_iter().collect();
@@ -265,6 +266,7 @@ impl Scaler {
             pods,
             pvcs,
             pvs,
+            classes,
             attachments,
             servers,
             first_seen: self.first_seen.clone(),
