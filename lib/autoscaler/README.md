@@ -27,7 +27,14 @@ that runs on the controllers and keeps every node group
   a Prometheus metric (`uz_autoscaler_*`).
 
 Two copies run on controllers in two locations; the one holding the
-`uz-autoscaler` Lease acts.
+`uz-autoscaler` Lease acts. Its finalizer keeps a deleted Node until its
+server is powered off and gone, so with no autoscaler running, a
+`kubectl delete node` waits for it.
+
+Tried on `core` with a throwaway group of three: deleting a server,
+powering one off and `kubectl delete node` each brought a new node up in
+its volume's location in about 90 seconds, and the pod on that volume
+ran again 20 to 72 seconds after its node was declared dead.
 
 ## Ship it
 
