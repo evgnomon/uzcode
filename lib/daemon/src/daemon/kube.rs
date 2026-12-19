@@ -22,12 +22,12 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::config::{self, Config};
-use crate::daemon::{Module, host};
+use crate::daemon::{Module, host, quorum};
 use crate::error::{Context, Result};
 use crate::kube::{self, Settings};
 
 /// Where the installer puts k3s and its helper scripts.
-const K3S_BIN: &str = "/usr/local/bin/k3s";
+pub(super) const K3S_BIN: &str = "/usr/local/bin/k3s";
 const KILLALL: &str = "/usr/local/bin/k3s-killall.sh";
 
 /// The kubelet's kubeconfig, on a controller and a worker alike: it may
@@ -112,6 +112,9 @@ pub struct Kube {
     kept: Option<Instant>,
     /// What keeping it last said went wrong, to say it once.
     keep_failed: Option<String>,
+    /// On a controller with etcd: the watch on its quorum, which resets
+    /// the cluster when this is the only controller left (#104).
+    quorum: quorum::Watch,
 }
 
 /// How often a controller writes again what a new controller joins with,
@@ -124,6 +127,10 @@ impl Module for Kube {
     }
 
     fn reconcile(&mut self, force: bool) -> Result<()> {
+        // k3s is stopped and its data reset meanwhile: nothing starts it.
+        if self.quorum.resetting() {
+            return Ok(());
+        }
         let stamp = Stamp::now();
         if force || self.converged.as_ref() != Some(&stamp) {
             self.converged = None;
@@ -150,6 +157,9 @@ impl Module for Kube {
                         kube::api_state(&settings, firewall_on),
                     ));
                 }
+                if settings.runs_etcd() {
+                    self.to_note.push((quorum::ANNOTATION, "on"));
+                }
                 self.waiting = false;
             } else {
                 off(&settings, force)?;
@@ -168,6 +178,12 @@ impl Module for Kube {
                     self.waiting = true;
                 }
                 Err(_) => {}
+            }
+        }
+        if self.controller && self.settings.runs_etcd() {
+            self.quorum.look(&self.node);
+            if self.quorum.resetting() {
+                return Ok(());
             }
         }
         if self.controller && SERVER.active() {
@@ -321,7 +337,7 @@ fn node_name(settings: &Settings) -> String {
 
 /// `k3s kubectl` with `kubeconfig`: its output, or what it said went
 /// wrong.
-fn kubectl(kubeconfig: &str, args: &[&str]) -> Result<String> {
+pub(super) fn kubectl(kubeconfig: &str, args: &[&str]) -> Result<String> {
     let out = Command::new(K3S_BIN)
         .args([
             "kubectl",
@@ -360,7 +376,9 @@ fn kubectl_input(kubeconfig: &str, args: &[&str], input: &str) -> Result<String>
         .spawn()
         .ctx("run k3s kubectl")?;
     if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(input.as_bytes()).ctx("write to k3s kubectl")?;
+        stdin
+            .write_all(input.as_bytes())
+            .ctx("write to k3s kubectl")?;
     }
     let out = child.wait_with_output().ctx("run k3s kubectl")?;
     if !out.status.success() {
@@ -566,10 +584,10 @@ fn said(notes: &[(&str, &str)]) -> String {
     notes
         .iter()
         .map(|(key, state)| {
-            let what = if *key == kube::API_FROM_ANNOTATION {
-                "API"
-            } else {
-                "SSH"
+            let what = match *key {
+                kube::API_FROM_ANNOTATION => "API",
+                quorum::ANNOTATION => "quorum recovery",
+                _ => "SSH",
             };
             format!("its {what} is {state}")
         })
@@ -759,7 +777,11 @@ mod tests {
         let notes = [
             (kube::SSH_FROM_ANNOTATION, kube::API_LOCKED),
             (kube::API_FROM_ANNOTATION, kube::API_OPEN),
+            (quorum::ANNOTATION, "on"),
         ];
-        assert_eq!(said(&notes), "its SSH is locked, its API is open");
+        assert_eq!(
+            said(&notes),
+            "its SSH is locked, its API is open, its quorum recovery is on"
+        );
     }
 }

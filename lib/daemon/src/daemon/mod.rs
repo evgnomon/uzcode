@@ -27,6 +27,7 @@ pub mod host;
 pub mod kube;
 pub mod legacy;
 pub mod mesh;
+pub mod quorum;
 pub mod relay;
 pub mod ssh;
 
