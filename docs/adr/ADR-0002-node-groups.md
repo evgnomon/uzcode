@@ -275,8 +275,10 @@ Each step only needs the ones before it:
    console-db (#109) and the registry (#110).
 7. Rotation (#102), load scaling (#94, #95), quorum recovery (#104),
    volume moves (#106).
-8. Moving `core` onto groups (#96), the console page (#97), and the
-   end-to-end test that closes the milestone (#98).
+8. Moving `core` onto groups (#96: `ci` and `workspace` first, then
+   workers #120, ingress #121, the bastion #122 and controllers #123),
+   the console page (#97), and the end-to-end test that closes the
+   milestone (#98).
 
 ## Consequences
 
