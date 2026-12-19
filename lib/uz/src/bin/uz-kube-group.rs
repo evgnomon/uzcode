@@ -920,6 +920,21 @@ async fn remove(context: &str, name: &str, drain: bool) -> Result<()> {
             .await
             .map_err(|e| anyhow::anyhow!("listing {p}'s servers: {e}"))?;
         if let Some(server) = servers.iter().find(|s| s.name == name) {
+            // Its Floating IPs are freed, never deleted with it.
+            let ips = provider
+                .list_floating_ips(&credentials)
+                .await
+                .map_err(|e| anyhow::anyhow!("listing {p}'s Floating IPs: {e}"))?;
+            for ip in ips
+                .iter()
+                .filter(|ip| ip.server.as_deref() == Some(server.id.as_str()))
+            {
+                provider
+                    .unassign_floating_ip(&credentials, &ip.id)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("taking Floating IP {} off {name}: {e}", ip.ip))?;
+                println!("{name}: Floating IP {} taken off it; it stays at {p}", ip.ip);
+            }
             // UpCloud deletes a server only once it's stopped: it asks for
             // the stop and says so (409); the delete is tried again.
             let mut tries = 0;
