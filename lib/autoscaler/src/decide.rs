@@ -459,9 +459,26 @@ pub fn decide(world: &World) -> Vec<Action> {
             None => {
                 let (ready, _) = readiness(node);
                 let schedulable = node["spec"]["unschedulable"] != true;
+                // A node that just joined isn't Ready yet, nor has the
+                // labels its zone and its CSI driver give it: it takes
+                // pods in a moment, with the labels its place gives.
+                let joining = text(node, &["metadata", "creationTimestamp"])
+                    .and_then(epoch)
+                    .is_some_and(|t| world.now - t < ORPHAN_AFTER);
+                let location = label(node, REGION_LABEL).unwrap_or_default();
+                let takes_pods = (schedulable && (ready || joining)).then(|| {
+                    let mut l = match provider_of(node) {
+                        Some(p) if !location.is_empty() => {
+                            placement::labels_at(group_name, group, p, location)
+                        }
+                        _ => Labels::new(),
+                    };
+                    l.extend(labels(node));
+                    l
+                });
                 members.entry(group_name).or_default().push(Member {
-                    location: label(node, REGION_LABEL).unwrap_or_default().into(),
-                    takes_pods: (ready && schedulable).then(|| labels(node)),
+                    location: location.into(),
+                    takes_pods,
                 });
             }
         }
@@ -898,6 +915,30 @@ mod tests {
                 "create workers hetzner:nbg1,hetzner:fsn1"
             ]
         );
+    }
+
+    #[test]
+    fn a_node_still_joining_already_meets_its_place() {
+        let (mut pod, pvc, pv) = forgejo("");
+        pod["spec"].as_object_mut().unwrap().remove("nodeName");
+        pod["status"]["phase"] = json!("Pending");
+        let mut new = node("w-3", "workers", "nbg1", false, 20);
+        new["metadata"]["creationTimestamp"] = json!(at(30));
+        new["metadata"]["labels"]
+            .as_object_mut()
+            .unwrap()
+            .remove("csi.hetzner.cloud/location");
+        let mut w = world(
+            vec![new, node("w-2", "workers", "fsn1", true, 999)],
+            vec![
+                server("w-3", "nbg1", "running"),
+                server("w-2", "fsn1", "running"),
+            ],
+        );
+        w.pods = vec![pod];
+        w.pvcs = vec![pvc];
+        w.pvs = vec![pv];
+        assert!(decide(&w).is_empty(), "{:?}", kinds(&decide(&w)));
     }
 
     #[test]

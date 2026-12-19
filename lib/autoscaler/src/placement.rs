@@ -268,7 +268,11 @@ pub fn choose(
         needs.iter().all(|n| n.met_by(&labels))
     };
     let required: Vec<&Need> = uncovered.iter().filter(|n| !n.local()).collect();
-    let mut chosen: Vec<Place> = all.iter().filter(|p| meets(p, &required)).cloned().collect();
+    let mut chosen: Vec<Place> = all
+        .iter()
+        .filter(|p| meets(p, &required))
+        .cloned()
+        .collect();
     if chosen.is_empty()
         && let Some(first) = required.first()
     {
