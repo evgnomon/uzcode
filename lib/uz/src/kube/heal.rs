@@ -1,0 +1,1946 @@
+// License-Identifier: HGL
+// Copyright (C) The uzcode Authors (see AUTHORS)
+
+//! The end-to-end heal test (#98, ADR-0002): `uz kube group verify`.
+//!
+//! It kills nodes of a live cluster the ways they die (a server deleted, a
+//! Node deleted, a whole location powered off) and checks that the groups
+//! put everything back by themselves: the node replaced and Ready, in the
+//! place its volumes need, every workload that was ready ready again, the
+//! API and the edge answering meanwhile, the Floating IPs on the new nodes.
+//!
+//! Each [`Drill`] first [`plan`]s from a [`Snapshot`] of the cluster and
+//! its providers, touching nothing: a drill whose preconditions don't hold
+//! (a hand-made node that nothing would replace, a Floating IP not there
+//! yet, a role with only one copy) is *blocked* and never run, and says
+//! which issue it waits on. Killing a hand-made controller would lose an
+//! etcd member for good; the plan is what keeps the test from doing that.
+
+use super::groups::{
+    CONFIG, GROUP_LABEL, Group, Groups, LEASE, NAMESPACE, PROVIDER_LABEL, Purpose, REGION_LABEL,
+    Role, TEMPLATE_LABEL, groups_from_config, providers_used,
+};
+use super::remote::kubectl;
+use anyhow::{Context, Result, anyhow, bail};
+use serde_json::{Value, json};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+/// On the groups' ConfigMap: places the autoscaler must treat as down
+/// (out of capacity), comma-separated `provider:location`. The location
+/// drill sets it while the location's servers are off, so a powered-off
+/// location also can't take new servers, as in a real outage.
+pub const DOWN_ANNOTATION: &str = "uzcode.ai/down";
+
+/// On a controller's Node: uzcoded's kube module watches etcd's quorum
+/// there and resets the cluster by itself when it's lost (#104). The
+/// quorum drill only runs when every controller says so.
+pub const QUORUM_RECOVERY_ANNOTATION: &str = "uzcode.ai/quorum-recovery";
+
+/// The autoscaler counts as acting when its Lease was renewed this
+/// recently.
+const LEASE_FRESH: i64 = 60;
+/// An outage of the API or the edge shorter than this is one missed probe,
+/// not "down".
+const BLIP: Duration = Duration::from_secs(10);
+/// How soon `kubectl` works again after the API's Floating IP holder dies
+/// (#112).
+const API_BACK_WITHIN: Duration = Duration::from_secs(30);
+/// The newest etcd snapshot outside the cluster may be this old (#103).
+const SNAPSHOT_FRESH: i64 = 2 * 3600;
+
+/// One way of killing nodes, and what must happen after.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Drill {
+    WorkerForced,
+    WorkerGraceful,
+    Ingress,
+    Bastion,
+    ApiHolder,
+    Controller,
+    TwoControllers,
+    Location,
+}
+
+impl Drill {
+    /// In the order they run: the cheapest first, losing a location last.
+    pub const ALL: [Drill; 8] = [
+        Drill::WorkerForced,
+        Drill::WorkerGraceful,
+        Drill::Ingress,
+        Drill::Bastion,
+        Drill::ApiHolder,
+        Drill::Controller,
+        Drill::TwoControllers,
+        Drill::Location,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Drill::WorkerForced => "worker-forced",
+            Drill::WorkerGraceful => "worker-graceful",
+            Drill::Ingress => "ingress",
+            Drill::Bastion => "bastion",
+            Drill::ApiHolder => "api-holder",
+            Drill::Controller => "controller",
+            Drill::TwoControllers => "two-controllers",
+            Drill::Location => "location",
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Drill::WorkerForced => "a worker's server deleted",
+            Drill::WorkerGraceful => "a worker's Node deleted (kubectl delete node)",
+            Drill::Ingress => "an ingress node's server deleted, the edge answering on the other",
+            Drill::Bastion => "the bastion's server deleted",
+            Drill::ApiHolder => "the controller holding the API's Floating IP deleted",
+            Drill::Controller => "a controller's server deleted, the API answering throughout",
+            Drill::TwoControllers => "two controllers' servers deleted: quorum lost",
+            Drill::Location => "every node in one location powered off",
+        }
+    }
+
+    pub fn parse(text: &str) -> Result<Drill> {
+        Drill::ALL
+            .into_iter()
+            .find(|d| d.name() == text)
+            .ok_or_else(|| {
+                anyhow!(
+                    "no check {text:?}; the checks are: {}",
+                    Drill::ALL.map(Drill::name).join(", ")
+                )
+            })
+    }
+}
+
+/// What the test sees of the cluster and its providers at one moment.
+#[derive(Debug, Default, Clone)]
+pub struct Snapshot {
+    /// Seconds since the epoch.
+    pub now: i64,
+    pub groups: Groups,
+    pub nodes: Vec<Value>,
+    pub pods: Vec<Value>,
+    pub pvcs: Vec<Value>,
+    pub pvs: Vec<Value>,
+    /// Deployments, StatefulSets and DaemonSets.
+    pub workloads: Vec<Value>,
+    /// k3s's ETCDSnapshotFiles.
+    pub snapshots: Vec<Value>,
+    /// The hostnames the edge serves (HTTPRoutes).
+    pub hosts: Vec<String>,
+    pub servers: Vec<cloud::Server>,
+    pub floating_ips: Vec<cloud::FloatingIp>,
+    /// The groups' ConfigMap's annotations.
+    pub annotations: BTreeMap<String, String>,
+    /// When the autoscaler's Lease was last renewed.
+    pub lease_renewed: Option<i64>,
+    /// Whether `/readyz/etcd` says ok.
+    pub etcd_ok: bool,
+    /// The autoscaler's Warning events: (when, message).
+    pub warnings: Vec<(i64, String)>,
+}
+
+fn list(v: &Value) -> &[Value] {
+    v.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+
+fn str_of<'a>(v: &'a Value, path: &[&str]) -> Option<&'a str> {
+    path.iter().try_fold(v, |v, k| v.get(*k))?.as_str()
+}
+
+fn epoch(time: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(time)
+        .ok()
+        .map(|t| t.timestamp())
+}
+
+pub fn name(object: &Value) -> &str {
+    str_of(object, &["metadata", "name"]).unwrap_or_default()
+}
+
+fn namespace(object: &Value) -> &str {
+    str_of(object, &["metadata", "namespace"]).unwrap_or_default()
+}
+
+fn label<'a>(node: &'a Value, key: &str) -> Option<&'a str> {
+    node["metadata"]["labels"][key].as_str()
+}
+
+fn ready(node: &Value) -> bool {
+    list(&node["status"]["conditions"])
+        .iter()
+        .any(|c| c["type"] == "Ready" && c["status"] == "True")
+}
+
+/// Made by its group (`uz kube group add` or the autoscaler), not by hand
+/// and adopted: only those carry the template they were made from.
+fn made_by_group(node: &Value) -> bool {
+    label(node, TEMPLATE_LABEL).is_some()
+}
+
+fn location(node: &Value) -> Option<&str> {
+    label(node, REGION_LABEL)
+}
+
+fn provider_of(node: &Value) -> Option<&str> {
+    label(node, PROVIDER_LABEL).or(label(node, "provider"))
+}
+
+/// The locations a PV may be used from, by its node affinity.
+fn pv_locations(pv: &Value) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for term in list(&pv["spec"]["nodeAffinity"]["required"]["nodeSelectorTerms"]) {
+        for e in list(&term["matchExpressions"]) {
+            let key = e["key"].as_str().unwrap_or_default();
+            if (key == REGION_LABEL || key == "csi.hetzner.cloud/location") && e["operator"] == "In"
+            {
+                out.extend(
+                    list(&e["values"])
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string),
+                );
+            }
+        }
+    }
+    out
+}
+
+/// A workload's key: `Deployment ns/name`.
+fn workload_key(w: &Value) -> String {
+    format!(
+        "{} {}/{}",
+        w["kind"].as_str().unwrap_or_default(),
+        namespace(w),
+        name(w)
+    )
+}
+
+/// How many replicas a workload wants and has ready.
+fn replicas(w: &Value) -> (i64, i64) {
+    let n = |v: &Value| v.as_i64().unwrap_or(0);
+    match w["kind"].as_str() {
+        Some("DaemonSet") => (
+            n(&w["status"]["desiredNumberScheduled"]),
+            n(&w["status"]["numberReady"]),
+        ),
+        _ => (n(&w["spec"]["replicas"]), n(&w["status"]["readyReplicas"])),
+    }
+}
+
+impl Snapshot {
+    pub fn node(&self, name: &str) -> Option<&Value> {
+        self.nodes.iter().find(|n| self::name(n) == name)
+    }
+
+    /// The nodes of `group`.
+    pub fn members(&self, group: &str) -> Vec<&Value> {
+        self.nodes
+            .iter()
+            .filter(|n| label(n, GROUP_LABEL) == Some(group))
+            .collect()
+    }
+
+    /// The groups with `role`, by name.
+    pub fn groups_of(&self, role: Role) -> Vec<(&String, &Group)> {
+        self.groups.iter().filter(|(_, g)| g.role == role).collect()
+    }
+
+    /// The server a node runs on.
+    pub fn server_of(&self, node: &str) -> Option<&cloud::Server> {
+        let provider = self.node(node).and_then(provider_of);
+        self.servers
+            .iter()
+            .find(|s| s.name == node && provider.is_none_or(|p| s.provider == p))
+    }
+
+    /// The node holding the Floating IP `ip`, by its provider.
+    pub fn holder(&self, ip: &str) -> Option<&str> {
+        let fip = self.floating_ips.iter().find(|f| f.ip == ip)?;
+        let id = fip.server.as_deref()?;
+        self.servers
+            .iter()
+            .find(|s| s.id == id && s.provider == fip.provider)
+            .map(|s| s.name.as_str())
+    }
+
+    /// The group's Floating IPs for `purpose`.
+    fn ips(&self, group: &str, purpose: Purpose) -> Vec<String> {
+        self.groups
+            .get(group)
+            .map(|g| {
+                g.floating_ips
+                    .iter()
+                    .filter(|f| f.purpose == purpose)
+                    .map(|f| f.ip.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The locations the volumes of the pods on `node` are bound to.
+    pub fn volume_locations(&self, node: &str) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        for pod in self
+            .pods
+            .iter()
+            .filter(|p| p["spec"]["nodeName"].as_str() == Some(node))
+        {
+            for claim in list(&pod["spec"]["volumes"])
+                .iter()
+                .filter_map(|v| v["persistentVolumeClaim"]["claimName"].as_str())
+            {
+                let pv = self
+                    .pvcs
+                    .iter()
+                    .find(|c| namespace(c) == namespace(pod) && name(c) == claim)
+                    .and_then(|c| c["spec"]["volumeName"].as_str())
+                    .and_then(|v| self.pvs.iter().find(|pv| name(pv) == v));
+                if let Some(pv) = pv {
+                    out.extend(pv_locations(pv));
+                }
+            }
+        }
+        out
+    }
+
+    /// The PVs bound to `location`, with their claims.
+    pub fn bound_to(&self, location: &str) -> Vec<String> {
+        self.pvs
+            .iter()
+            .filter(|pv| pv_locations(pv).contains(location))
+            .map(|pv| {
+                format!(
+                    "{} ({}/{})",
+                    name(pv),
+                    str_of(pv, &["spec", "claimRef", "namespace"]).unwrap_or("-"),
+                    str_of(pv, &["spec", "claimRef", "name"]).unwrap_or("-")
+                )
+            })
+            .collect()
+    }
+
+    /// The workloads with every replica ready.
+    pub fn ready_workloads(&self) -> BTreeSet<String> {
+        self.workloads
+            .iter()
+            .filter(|w| {
+                let (want, have) = replicas(w);
+                want > 0 && have >= want
+            })
+            .map(workload_key)
+            .collect()
+    }
+
+    /// Those of `keys` not fully ready now.
+    pub fn unready(&self, keys: &BTreeSet<String>) -> Vec<String> {
+        let now = self.ready_workloads();
+        keys.iter().filter(|k| !now.contains(*k)).cloned().collect()
+    }
+
+    /// Deployments and StatefulSets of two replicas or more.
+    fn doubled(&self) -> Vec<&Value> {
+        self.workloads
+            .iter()
+            .filter(|w| w["kind"] != "DaemonSet" && replicas(w).0 >= 2)
+            .collect()
+    }
+
+    /// The locations of a workload's ready pods, by its selector's
+    /// `matchLabels`.
+    fn pod_locations(&self, w: &Value) -> BTreeSet<String> {
+        let Some(selector) = w["spec"]["selector"]["matchLabels"].as_object() else {
+            return BTreeSet::new();
+        };
+        self.pods
+            .iter()
+            .filter(|p| namespace(p) == namespace(w))
+            .filter(|p| {
+                selector
+                    .iter()
+                    .all(|(k, v)| p["metadata"]["labels"].get(k) == Some(v))
+            })
+            .filter(|p| {
+                list(&p["status"]["conditions"])
+                    .iter()
+                    .any(|c| c["type"] == "Ready" && c["status"] == "True")
+            })
+            .filter_map(|p| p["spec"]["nodeName"].as_str())
+            .filter_map(|n| self.node(n).and_then(location))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Workloads of two replicas or more whose ready pods all sit in one
+    /// location, so losing it loses them.
+    pub fn one_location_workloads(&self) -> Vec<String> {
+        self.doubled()
+            .into_iter()
+            .filter(|w| self.pod_locations(w).len() < 2)
+            .map(workload_key)
+            .collect()
+    }
+
+    /// Workloads of two replicas or more with none ready.
+    pub fn down_workloads(&self) -> Vec<String> {
+        self.doubled()
+            .into_iter()
+            .filter(|w| replicas(w).1 == 0)
+            .map(workload_key)
+            .collect()
+    }
+
+    /// Why the autoscaler isn't acting, if it isn't.
+    fn autoscaler_down(&self) -> Option<String> {
+        match self.lease_renewed {
+            Some(t) if self.now - t <= LEASE_FRESH => None,
+            Some(t) => Some(format!(
+                "the autoscaler's Lease wasn't renewed for {}s: it isn't acting (#93)",
+                self.now - t
+            )),
+            None => Some("the autoscaler isn't running: no uz-autoscaler Lease (#93)".into()),
+        }
+    }
+
+    /// Why `group` isn't whole and self-healing: hand-made nodes, which
+    /// nothing replaces like for like, or fewer Ready nodes than its size.
+    fn whole(&self, group: &str, issue: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let Some(g) = self.groups.get(group) else {
+            return vec![format!("no group {group} {issue}")];
+        };
+        let members = self.members(group);
+        let by_hand: Vec<&str> = members
+            .iter()
+            .filter(|n| !made_by_group(n))
+            .map(|n| name(n))
+            .collect();
+        if !by_hand.is_empty() {
+            out.push(format!(
+                "{group} has hand-made nodes: {} {issue}",
+                by_hand.join(", ")
+            ));
+        }
+        let up = members.iter().filter(|n| ready(n)).count() as u32;
+        if up < g.floor().max(1) {
+            out.push(format!(
+                "{group} has {up} Ready node(s) of {} {issue}",
+                g.floor().max(1)
+            ));
+        }
+        out
+    }
+
+    /// Why the controllers aren't three group-made nodes in three
+    /// locations, healthy.
+    fn controllers_whole(&self) -> (Option<&str>, Vec<String>) {
+        let groups = self.groups_of(Role::Controller);
+        let Some((name, g)) = groups.first() else {
+            return (None, vec!["no controllers group (#90)".into()]);
+        };
+        let mut out = self.whole(name, "(#123, needs #101 and #124)");
+        let members = self.members(name);
+        let places: BTreeSet<&str> = members.iter().filter_map(|n| location(n)).collect();
+        if (places.len() as u32) < g.floor() || places.len() < members.len() {
+            out.push(format!(
+                "{name} aren't one per location: {} (#123)",
+                members
+                    .iter()
+                    .map(|n| format!("{} in {}", self::name(n), location(n).unwrap_or("?")))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if !self.etcd_ok {
+            out.push("etcd isn't healthy (/readyz/etcd)".into());
+        }
+        (Some(name.as_str()), out)
+    }
+
+    /// The groups' places marked down ([`DOWN_ANNOTATION`]).
+    pub fn down(&self) -> BTreeSet<(String, String)> {
+        parse_down(
+            self.annotations
+                .get(DOWN_ANNOTATION)
+                .map(String::as_str)
+                .unwrap_or_default(),
+        )
+    }
+}
+
+/// `hetzner:nbg1,upcloud:de-fra1` as places.
+pub fn parse_down(text: &str) -> BTreeSet<(String, String)> {
+    text.split(',')
+        .filter_map(|p| p.trim().split_once(':'))
+        .map(|(p, l)| (p.trim().to_string(), l.trim().to_string()))
+        .filter(|(p, l)| !p.is_empty() && !l.is_empty())
+        .collect()
+}
+
+/// What a drill kills, decided before anything is touched.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Plan {
+    pub drill: Drill,
+    /// The group whose nodes die.
+    pub group: String,
+    /// The nodes it kills.
+    pub nodes: Vec<String>,
+    /// Where the replacement must come up, for a node with volumes.
+    pub needs: Option<String>,
+    /// The location drill's place.
+    pub place: Option<(String, String)>,
+    /// What else is checked: the other ingress IPs, the API's IP.
+    pub ips: Vec<String>,
+    /// An edge hostname to ask for.
+    pub host: Option<String>,
+}
+
+impl Plan {
+    fn new(drill: Drill, group: &str, nodes: Vec<String>) -> Plan {
+        Plan {
+            drill,
+            group: group.to_string(),
+            nodes,
+            needs: None,
+            place: None,
+            ips: Vec::new(),
+            host: None,
+        }
+    }
+
+    /// What it'll do, for people.
+    pub fn describe(&self) -> String {
+        let mut text = match &self.place {
+            Some((p, l)) => format!("power off every node in {p} {l}: {}", self.nodes.join(", ")),
+            None => format!("{} of {}", self.nodes.join(" and "), self.group),
+        };
+        if let Some(l) = &self.needs {
+            text.push_str(&format!(", its volumes in {l}"));
+        }
+        text
+    }
+}
+
+/// What `drill` kills on the cluster as `snap` has it, or why it can't run
+/// yet. `place` names the location drill's location (`nbg1`), else it
+/// takes the one with the most nodes that holds a controller not holding
+/// the API's IP.
+pub fn plan(snap: &Snapshot, drill: Drill, place: Option<&str>) -> Result<Plan, Vec<String>> {
+    let mut blocked: Vec<String> = snap.autoscaler_down().into_iter().collect();
+    let plan = match drill {
+        Drill::WorkerForced | Drill::WorkerGraceful => worker_plan(snap, drill, &mut blocked),
+        Drill::Ingress => ingress_plan(snap, &mut blocked),
+        Drill::Bastion => bastion_plan(snap, &mut blocked),
+        Drill::ApiHolder => api_plan(snap, &mut blocked),
+        Drill::Controller | Drill::TwoControllers => controller_plan(snap, drill, &mut blocked),
+        Drill::Location => location_plan(snap, place, &mut blocked),
+    };
+    match plan {
+        Some(plan) if blocked.is_empty() => Ok(plan),
+        _ => {
+            if blocked.is_empty() {
+                blocked.push("nothing to kill".into());
+            }
+            Err(blocked)
+        }
+    }
+}
+
+fn worker_plan(snap: &Snapshot, drill: Drill, blocked: &mut Vec<String>) -> Option<Plan> {
+    let groups: Vec<&String> = snap
+        .groups_of(Role::Worker)
+        .into_iter()
+        .filter(|(_, g)| g.zone.as_deref() == Some("worker"))
+        .map(|(n, _)| n)
+        .collect();
+    let Some(group) = groups.first() else {
+        blocked.push("no group of zone worker (#90)".into());
+        return None;
+    };
+    blocked.extend(snap.whole(group, "(#120)"));
+    // A node holding a volume says the most: its replacement must come up
+    // where the volume is.
+    let members = snap.members(group);
+    let target = members
+        .iter()
+        .filter(|n| ready(n))
+        .max_by_key(|n| snap.volume_locations(name(n)).len())?;
+    let mut plan = Plan::new(drill, group, vec![name(target).to_string()]);
+    let needs = snap.volume_locations(name(target));
+    if needs.len() == 1 {
+        plan.needs = needs.into_iter().next();
+    }
+    Some(plan)
+}
+
+fn edge_host(snap: &Snapshot, blocked: &mut Vec<String>) -> Option<String> {
+    let host = snap.hosts.first().cloned();
+    if host.is_none() {
+        blocked.push("the edge serves no hostname (no HTTPRoute)".into());
+    }
+    host
+}
+
+/// Why `group`'s node doesn't hold its Floating IP for `purpose`.
+fn holds_ip(snap: &Snapshot, group: &str, purpose: Purpose, issue: &str) -> Vec<String> {
+    let ips = snap.ips(group, purpose);
+    let Some(ip) = ips.first() else {
+        return vec![format!(
+            "{group} has no {} Floating IP (#100, {issue})",
+            purpose.name()
+        )];
+    };
+    match snap.holder(ip) {
+        Some(h) if snap.members(group).iter().any(|n| name(n) == h) => Vec::new(),
+        Some(h) => vec![format!("{ip} is on {h}, not a node of {group} ({issue})")],
+        None => vec![format!("{ip} is on no node of {group} ({issue})")],
+    }
+}
+
+fn ingress_plan(snap: &Snapshot, blocked: &mut Vec<String>) -> Option<Plan> {
+    let groups = snap.groups_of(Role::Ingress);
+    if groups.len() < 2 {
+        blocked.push(format!(
+            "{} ingress group(s); the edge needs two to stay up (#100)",
+            groups.len()
+        ));
+        return None;
+    }
+    for (g, _) in &groups {
+        blocked.extend(snap.whole(g, "(#121)"));
+        blocked.extend(holds_ip(snap, g, Purpose::Ingress, "#121"));
+    }
+    let host = edge_host(snap, blocked);
+    let (group, _) = groups[0];
+    let target = snap.members(group).first().map(|n| name(n).to_string())?;
+    let mut plan = Plan::new(Drill::Ingress, group, vec![target]);
+    // The IP to check comes back on the new node first, then the others,
+    // which must answer throughout.
+    plan.ips = snap.ips(group, Purpose::Ingress);
+    for (g, _) in &groups[1..] {
+        plan.ips.extend(snap.ips(g, Purpose::Ingress));
+    }
+    plan.host = host;
+    Some(plan)
+}
+
+fn bastion_plan(snap: &Snapshot, blocked: &mut Vec<String>) -> Option<Plan> {
+    let groups = snap.groups_of(Role::Bastion);
+    let Some((group, _)) = groups.first() else {
+        blocked.push("no bastion group (#90)".into());
+        return None;
+    };
+    blocked.extend(snap.whole(group, "(#122, needs #111)"));
+    blocked.extend(holds_ip(snap, group, Purpose::Bastion, "#122"));
+    let target = snap.members(group).first().map(|n| name(n).to_string())?;
+    let mut plan = Plan::new(Drill::Bastion, group, vec![target]);
+    plan.ips = snap.ips(group, Purpose::Bastion);
+    Some(plan)
+}
+
+fn api_plan(snap: &Snapshot, blocked: &mut Vec<String>) -> Option<Plan> {
+    let (group, why) = snap.controllers_whole();
+    blocked.extend(why);
+    let group = group?;
+    let ips = snap.ips(group, Purpose::Api);
+    let Some(ip) = ips.first() else {
+        blocked.push(format!("{group} has no api Floating IP (#112)"));
+        return None;
+    };
+    let holder = snap.holder(ip);
+    if holder.is_none_or(|h| !snap.members(group).iter().any(|n| name(n) == h)) {
+        blocked.push(format!("{ip} is on no controller (#112)"));
+    }
+    let mut plan = Plan::new(Drill::ApiHolder, group, vec![holder?.to_string()]);
+    plan.ips = vec![ip.clone()];
+    Some(plan)
+}
+
+/// The API's Floating IP's holder, when the controllers have one.
+fn api_holder<'a>(snap: &'a Snapshot, group: &str) -> Option<&'a str> {
+    snap.ips(group, Purpose::Api)
+        .first()
+        .and_then(|ip| snap.holder(ip))
+}
+
+fn controller_plan(snap: &Snapshot, drill: Drill, blocked: &mut Vec<String>) -> Option<Plan> {
+    let (group, why) = snap.controllers_whole();
+    blocked.extend(why);
+    let group = group?;
+    let holder = api_holder(snap, group);
+    let mut others: Vec<String> = snap
+        .members(group)
+        .iter()
+        .map(|n| name(n).to_string())
+        .filter(|n| Some(n.as_str()) != holder)
+        .collect();
+    let count = if drill == Drill::TwoControllers { 2 } else { 1 };
+    if drill == Drill::TwoControllers {
+        let fresh = snap
+            .snapshots
+            .iter()
+            .filter(|s| !s["spec"]["s3"].is_null())
+            .filter_map(|s| str_of(s, &["status", "creationTime"]).and_then(epoch))
+            .max();
+        match fresh {
+            Some(t) if snap.now - t <= SNAPSHOT_FRESH => {}
+            Some(t) => blocked.push(format!(
+                "the newest etcd snapshot outside the cluster is {}h old (#103)",
+                (snap.now - t) / 3600
+            )),
+            None => blocked.push("no etcd snapshot outside the cluster (#103)".into()),
+        }
+        let unwatched: Vec<String> = snap
+            .members(group)
+            .iter()
+            .filter(|n| n["metadata"]["annotations"][QUORUM_RECOVERY_ANNOTATION].is_null())
+            .map(|n| name(n).to_string())
+            .collect();
+        if !unwatched.is_empty() {
+            blocked.push(format!(
+                "no quorum recovery on {} ({QUORUM_RECOVERY_ANNOTATION}, #104)",
+                unwatched.join(", ")
+            ));
+        }
+    }
+    if others.len() < count {
+        blocked.push(format!(
+            "{group} has {} controller(s) besides the API's holder",
+            others.len()
+        ));
+        return None;
+    }
+    others.truncate(count);
+    let mut plan = Plan::new(drill, group, others);
+    plan.ips = snap.ips(group, Purpose::Api);
+    Some(plan)
+}
+
+fn location_plan(snap: &Snapshot, place: Option<&str>, blocked: &mut Vec<String>) -> Option<Plan> {
+    let (controllers, why) = snap.controllers_whole();
+    blocked.extend(why);
+    let place = match place {
+        Some(l) => l.to_string(),
+        None => {
+            let group = controllers?;
+            let holder = api_holder(snap, group);
+            let count = |l: &str| snap.nodes.iter().filter(|n| location(n) == Some(l)).count();
+            let candidate = snap
+                .members(group)
+                .iter()
+                .filter(|n| Some(name(n)) != holder)
+                .filter_map(|n| location(n))
+                .max_by_key(|l| count(l));
+            match candidate {
+                Some(l) => l.to_string(),
+                None => {
+                    blocked.push("no location to lose: name one with --location".into());
+                    return None;
+                }
+            }
+        }
+    };
+    let dying: Vec<&Value> = snap
+        .nodes
+        .iter()
+        .filter(|n| location(n) == Some(place.as_str()))
+        .collect();
+    if dying.is_empty() {
+        blocked.push(format!("no node in {place}"));
+        return None;
+    }
+    let providers: BTreeSet<&str> = dying.iter().filter_map(|n| provider_of(n)).collect();
+    let [provider] = providers.into_iter().collect::<Vec<_>>()[..] else {
+        blocked.push(format!("{place}'s nodes don't say one provider"));
+        return None;
+    };
+    let by_hand: Vec<&str> = dying
+        .iter()
+        .filter(|n| !made_by_group(n))
+        .map(|n| name(n))
+        .collect();
+    if !by_hand.is_empty() {
+        blocked.push(format!(
+            "hand-made nodes in {place}, which nothing replaces: {} (#120..#123)",
+            by_hand.join(", ")
+        ));
+    }
+    let ingress_left = snap
+        .groups_of(Role::Ingress)
+        .iter()
+        .flat_map(|(g, _)| snap.members(g))
+        .any(|n| location(n) != Some(place.as_str()) && ready(n));
+    if !ingress_left {
+        blocked.push(format!(
+            "every ingress node is in {place}: the edge would be gone (#121)"
+        ));
+    }
+    let lonely = snap.one_location_workloads();
+    if !lonely.is_empty() {
+        blocked.push(format!(
+            "two copies, one location: {} (#107, #114)",
+            lonely.join(", ")
+        ));
+    }
+    let mut plan = Plan::new(
+        Drill::Location,
+        "",
+        dying.iter().map(|n| name(n).to_string()).collect(),
+    );
+    plan.place = Some((provider.to_string(), place.clone()));
+    plan.host = edge_host(snap, blocked);
+    plan.ips = snap
+        .groups_of(Role::Ingress)
+        .iter()
+        .filter(|(g, _)| {
+            snap.members(g)
+                .iter()
+                .all(|n| location(n) != Some(place.as_str()))
+        })
+        .flat_map(|(g, _)| snap.ips(g, Purpose::Ingress))
+        .collect();
+    Some(plan)
+}
+
+/// Why `group` isn't back after `killed` died, or `None` when it is: its
+/// size in Ready group-made nodes, the dead ones gone, and a new one in
+/// `needs` when that's set.
+pub fn group_back(
+    snap: &Snapshot,
+    group: &str,
+    killed: &[String],
+    before: &BTreeSet<String>,
+    needs: Option<&str>,
+) -> Option<String> {
+    let g = snap.groups.get(group)?;
+    let members = snap.members(group);
+    let up: Vec<&&Value> = members
+        .iter()
+        .filter(|n| ready(n) && made_by_group(n) && !killed.iter().any(|k| k == name(n)))
+        .collect();
+    if (up.len() as u32) < g.floor().max(1) {
+        return Some(format!(
+            "{group}: {} of {} Ready",
+            up.len(),
+            g.floor().max(1)
+        ));
+    }
+    if let Some(l) = needs
+        && !up
+            .iter()
+            .any(|n| !before.contains(name(n)) && location(n) == Some(l))
+    {
+        return Some(format!("{group}: no new node in {l} yet"));
+    }
+    let left: Vec<&String> = killed.iter().filter(|k| snap.node(k).is_some()).collect();
+    if !left.is_empty() {
+        return Some(format!(
+            "{group}: {} still a node",
+            left.iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if g.role == Role::Controller {
+        let places: BTreeSet<&str> = up.iter().filter_map(|n| location(n)).collect();
+        if places.len() < up.len() {
+            return Some(format!("{group}: two controllers share a location"));
+        }
+        let etcd = snap
+            .nodes
+            .iter()
+            .filter(|n| label(n, "node-role.kubernetes.io/etcd") == Some("true") && ready(n))
+            .count();
+        if (etcd as u32) < g.floor() {
+            return Some(format!("etcd: {etcd} of {} members Ready", g.floor()));
+        }
+        if !snap.etcd_ok {
+            return Some("etcd isn't healthy yet".into());
+        }
+    }
+    None
+}
+
+/// Why the cluster isn't settled: a group short of its size, or a
+/// workload of `before` not ready.
+pub fn settled(snap: &Snapshot, before: &BTreeSet<String>) -> Option<String> {
+    for name in snap.groups.keys() {
+        if snap.members(name).is_empty() && snap.groups[name].floor() == 0 {
+            continue;
+        }
+        let up = snap.members(name).iter().filter(|n| ready(n)).count() as u32;
+        if up < snap.groups[name].floor() {
+            return Some(format!(
+                "{name}: {up} of {} Ready",
+                snap.groups[name].floor()
+            ));
+        }
+    }
+    let unready = snap.unready(before);
+    (!unready.is_empty()).then(|| format!("not ready: {}", unready.join(", ")))
+}
+
+// ---- the live part ----------------------------------------------------
+
+/// The cluster and the providers the test talks to.
+pub struct Target {
+    pub context: String,
+    pub credentials: BTreeMap<String, Value>,
+}
+
+impl Target {
+    /// `context`'s cluster, with the credentials of every provider its
+    /// groups use (as `uz vm` finds them).
+    pub async fn new(context: &str) -> Result<Target> {
+        let config: Value = serde_json::from_str(
+            &kubectl(
+                context,
+                &["-n", NAMESPACE, "get", "configmap", CONFIG, "-o", "json"],
+            )
+            .await
+            .context("reading the groups (uz kube group apply first)")?,
+        )?;
+        let groups = groups_from_config(&config)?;
+        let mut credentials = BTreeMap::new();
+        for p in providers_used(&groups) {
+            credentials.insert(p.clone(), crate::vm::cloud_credentials(&p)?);
+        }
+        Ok(Target {
+            context: context.to_string(),
+            credentials,
+        })
+    }
+
+    fn provider(&self, name: &str) -> Result<(cloud::Provider, &Value)> {
+        let p = cloud::Provider::parse(name).map_err(|e| anyhow!("{e}"))?;
+        let c = self
+            .credentials
+            .get(name)
+            .with_context(|| format!("no credentials for {name}"))?;
+        Ok((p, c))
+    }
+
+    async fn kubectl(&self, args: &[&str]) -> Result<String> {
+        kubectl(&self.context, args).await
+    }
+
+    async fn json(&self, args: &[&str]) -> Result<Value> {
+        let mut args = args.to_vec();
+        args.extend(["-o", "json"]);
+        Ok(serde_json::from_str(&self.kubectl(&args).await?)?)
+    }
+
+    /// What the cluster and its providers look like now.
+    pub async fn snapshot(&self) -> Result<Snapshot> {
+        let mut snap = Snapshot {
+            now: chrono::Utc::now().timestamp(),
+            ..Snapshot::default()
+        };
+        let config = self
+            .json(&["-n", NAMESPACE, "get", "configmap", CONFIG])
+            .await?;
+        snap.groups = groups_from_config(&config)?;
+        if let Some(a) = config["metadata"]["annotations"].as_object() {
+            snap.annotations = a
+                .iter()
+                .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+                .collect();
+        }
+        let all = self
+            .json(&[
+                "get",
+                "nodes,pods,pvc,pv,deployments,statefulsets,daemonsets",
+                "-A",
+            ])
+            .await?;
+        for item in list(&all["items"]) {
+            let bucket = match item["kind"].as_str() {
+                Some("Node") => &mut snap.nodes,
+                Some("Pod") => &mut snap.pods,
+                Some("PersistentVolumeClaim") => &mut snap.pvcs,
+                Some("PersistentVolume") => &mut snap.pvs,
+                Some("Deployment" | "StatefulSet" | "DaemonSet") => &mut snap.workloads,
+                _ => continue,
+            };
+            bucket.push(item.clone());
+        }
+        if let Ok(v) = self.json(&["get", "etcdsnapshotfiles"]).await {
+            snap.snapshots = list(&v["items"]).to_vec();
+        }
+        if let Ok(v) = self.json(&["get", "httproutes", "-A"]).await {
+            snap.hosts = list(&v["items"])
+                .iter()
+                .flat_map(|r| list(&r["spec"]["hostnames"]))
+                .filter_map(Value::as_str)
+                .filter(|h| !h.starts_with('*'))
+                .map(str::to_string)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+        }
+        if let Ok(v) = self.json(&["-n", NAMESPACE, "get", "lease", LEASE]).await {
+            snap.lease_renewed = str_of(&v, &["spec", "renewTime"]).and_then(epoch);
+        }
+        snap.etcd_ok = self
+            .kubectl(&["get", "--raw", "/readyz/etcd"])
+            .await
+            .is_ok_and(|s| s.trim() == "ok");
+        if let Ok(v) = self
+            .json(&[
+                "-n",
+                NAMESPACE,
+                "get",
+                "events",
+                "--field-selector",
+                "type=Warning",
+            ])
+            .await
+        {
+            snap.warnings = list(&v["items"])
+                .iter()
+                .filter_map(|e| {
+                    let at = str_of(e, &["lastTimestamp"])
+                        .or(str_of(e, &["eventTime"]))
+                        .and_then(epoch)?;
+                    Some((at, e["message"].as_str().unwrap_or_default().to_string()))
+                })
+                .collect();
+        }
+        for (name, creds) in &self.credentials {
+            let (p, _) = self.provider(name)?;
+            snap.servers.extend(
+                p.list_servers(creds)
+                    .await
+                    .map_err(|e| anyhow!("listing {name}'s servers: {e}"))?,
+            );
+            snap.floating_ips.extend(
+                p.list_floating_ips(creds)
+                    .await
+                    .map_err(|e| anyhow!("listing {name}'s Floating IPs: {e}"))?,
+            );
+        }
+        Ok(snap)
+    }
+
+    /// Deletes the server `node` runs on.
+    async fn delete_server(&self, snap: &Snapshot, node: &str) -> Result<()> {
+        let server = snap
+            .server_of(node)
+            .with_context(|| format!("no server for {node}"))?;
+        let (p, creds) = self.provider(&server.provider)?;
+        // UpCloud deletes a server only once it's stopped: it asks for the
+        // stop and says so (409); the delete is tried again.
+        for _ in 0..60 {
+            match p.delete_server(creds, &server.id).await {
+                Ok(()) => return Ok(()),
+                Err(cloud::ProviderError::Api { status: 409, .. }) => {
+                    tokio::time::sleep(Duration::from_secs(5)).await
+                }
+                Err(e) => bail!("deleting {node}'s server at {}: {e}", server.provider),
+            }
+        }
+        bail!("{} wouldn't delete {node}'s server", server.provider)
+    }
+
+    async fn power_off(&self, snap: &Snapshot, node: &str) -> Result<()> {
+        let server = snap
+            .server_of(node)
+            .with_context(|| format!("no server for {node}"))?;
+        let (p, creds) = self.provider(&server.provider)?;
+        p.power_off(creds, &server.id)
+            .await
+            .map_err(|e| anyhow!("powering {node} off at {}: {e}", server.provider))
+    }
+
+    /// Marks `places` down on the groups' ConfigMap, or none with `None`.
+    async fn mark_down(&self, place: Option<&(String, String)>) -> Result<()> {
+        let value = match place {
+            Some((p, l)) => json!(format!("{p}:{l}")),
+            None => Value::Null,
+        };
+        let patch = json!({"metadata": {"annotations": {DOWN_ANNOTATION: value}}});
+        self.kubectl(&[
+            "-n",
+            NAMESPACE,
+            "patch",
+            "configmap",
+            CONFIG,
+            "--type=merge",
+            "-p",
+            &patch.to_string(),
+        ])
+        .await
+        .map(|_| ())
+    }
+
+    /// Waits until `check` on a fresh snapshot says nothing is missing
+    /// (`None`), saying what it waits for when that changes. A snapshot
+    /// that can't be taken (the API is down) is waited out too.
+    async fn until(
+        &self,
+        timeout: Duration,
+        out: &mut dyn FnMut(&str),
+        check: &dyn Fn(&Snapshot) -> Option<String>,
+    ) -> Result<(Duration, Snapshot)> {
+        let started = Instant::now();
+        let mut said = String::new();
+        loop {
+            let why = match self.snapshot().await {
+                Ok(snap) => match check(&snap) {
+                    None => return Ok((started.elapsed(), snap)),
+                    Some(why) => why,
+                },
+                Err(e) => format!("can't see the cluster: {}", short(&format!("{e:#}"))),
+            };
+            if why != said {
+                out(&format!("  {:>4}s  {why}", started.elapsed().as_secs()));
+                said = why.clone();
+            }
+            if started.elapsed() > timeout {
+                bail!("not back after {}m: {why}", timeout.as_secs() / 60);
+            }
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
+    }
+}
+
+fn short(text: &str) -> String {
+    let line = text.lines().last().unwrap_or_default();
+    line.chars().take(160).collect()
+}
+
+/// How a probe went: how long the longest outage was, and when the last
+/// failure was.
+#[derive(Debug, Default, Clone)]
+pub struct Probed {
+    pub tries: u32,
+    pub fails: u32,
+    pub longest: Duration,
+    pub last_fail: Option<Instant>,
+}
+
+type Ask = Box<dyn Fn() -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
+
+/// A check asked every `every` in the background until stopped.
+struct Probe {
+    stop: Arc<AtomicBool>,
+    handle: tokio::task::JoinHandle<Probed>,
+}
+
+impl Probe {
+    fn start(every: Duration, ask: Ask) -> Probe {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let handle = tokio::spawn(async move {
+            let mut p = Probed::default();
+            let mut down_since: Option<Instant> = None;
+            while !flag.load(Ordering::Relaxed) {
+                let at = Instant::now();
+                p.tries += 1;
+                if ask().await {
+                    if let Some(since) = down_since.take() {
+                        p.longest = p.longest.max(at - since);
+                    }
+                } else {
+                    p.fails += 1;
+                    p.last_fail = Some(at);
+                    down_since.get_or_insert(at);
+                }
+                tokio::time::sleep(every.saturating_sub(at.elapsed())).await;
+            }
+            if let Some(since) = down_since {
+                p.longest = p.longest.max(since.elapsed());
+            }
+            p
+        });
+        Probe { stop, handle }
+    }
+
+    async fn finish(self) -> Probed {
+        self.stop.store(true, Ordering::Relaxed);
+        self.handle.await.unwrap_or_default()
+    }
+}
+
+/// `kubectl get --raw /readyz`, as you'd run it.
+fn api_probe(context: &str) -> Ask {
+    let context = context.to_string();
+    Box::new(move || {
+        let context = context.clone();
+        Box::pin(async move {
+            tokio::process::Command::new("kubectl")
+                .args(["--context", &context, "--request-timeout=3s"])
+                .args(["get", "--raw", "/readyz"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .await
+                .is_ok_and(|s| s.success())
+        })
+    })
+}
+
+/// An HTTPS request for `host` sent to `ip`: any answer counts.
+async fn edge_answers(host: &str, ip: &str) -> bool {
+    let Ok(addr) = format!("{ip}:443").parse::<std::net::SocketAddr>() else {
+        return false;
+    };
+    let Ok(client) = reqwest::Client::builder()
+        .resolve(host, addr)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(4))
+        .build()
+    else {
+        return false;
+    };
+    client.get(format!("https://{host}/")).send().await.is_ok()
+}
+
+fn edge_probe(host: &str, ip: &str) -> Ask {
+    let (host, ip) = (host.to_string(), ip.to_string());
+    Box::new(move || {
+        let (host, ip) = (host.clone(), ip.clone());
+        Box::pin(async move { edge_answers(&host, &ip).await })
+    })
+}
+
+/// How long the replacement may take.
+const NODE_BACK: Duration = Duration::from_secs(20 * 60);
+const CONTROLLER_BACK: Duration = Duration::from_secs(30 * 60);
+const QUORUM_BACK: Duration = Duration::from_secs(45 * 60);
+const WORKLOADS_BACK: Duration = Duration::from_secs(10 * 60);
+
+fn secs(d: Duration) -> String {
+    format!("{}m{:02}s", d.as_secs() / 60, d.as_secs() % 60)
+}
+
+/// Runs `plan` on the cluster, saying how it goes through `out`. `Ok` with
+/// what it saw when every check passed.
+pub async fn run(t: &Target, plan: &Plan, out: &mut dyn FnMut(&str)) -> Result<Vec<String>> {
+    let snap = t.snapshot().await?;
+    let before = snap.ready_workloads();
+    let members: BTreeSet<String> = snap
+        .members(&plan.group)
+        .iter()
+        .map(|n| name(n).to_string())
+        .collect();
+    let mut seen = Vec::new();
+    match plan.drill {
+        Drill::WorkerForced | Drill::WorkerGraceful => {
+            let node = &plan.nodes[0];
+            if plan.drill == Drill::WorkerForced {
+                t.delete_server(&snap, node).await?;
+                out(&format!("  deleted {node}'s server"));
+            } else {
+                t.kubectl(&["delete", "node", node, "--wait=false"]).await?;
+                out(&format!("  deleted node {node}"));
+            }
+            let (took, snap) = t
+                .until(NODE_BACK, out, &|s| {
+                    group_back(s, &plan.group, &plan.nodes, &members, plan.needs.as_deref())
+                })
+                .await?;
+            seen.push(format!("{} back after {}", plan.group, secs(took)));
+            seen.push(new_nodes(&snap, &plan.group, &members));
+            let (took, _) = t
+                .until(WORKLOADS_BACK, out, &|s| settled(s, &before))
+                .await?;
+            seen.push(format!("every workload ready {} later", secs(took)));
+        }
+        Drill::Ingress => {
+            let host = plan.host.as_deref().context("no edge hostname")?;
+            let (mine, others) = plan.ips.split_at(1.min(plan.ips.len()));
+            let probes: Vec<(String, Probe)> = others
+                .iter()
+                .map(|ip| {
+                    (
+                        ip.clone(),
+                        Probe::start(Duration::from_secs(2), edge_probe(host, ip)),
+                    )
+                })
+                .collect();
+            t.delete_server(&snap, &plan.nodes[0]).await?;
+            out(&format!("  deleted {}'s server", plan.nodes[0]));
+            let back = t
+                .until(NODE_BACK, out, &|s| {
+                    group_back(s, &plan.group, &plan.nodes, &members, None).or_else(|| {
+                        let ip = mine.first()?;
+                        match s.holder(ip) {
+                            Some(h) if !members.contains(h) => None,
+                            _ => Some(format!("{ip} not on a new node yet")),
+                        }
+                    })
+                })
+                .await;
+            let mut failed = Vec::new();
+            for (ip, probe) in probes {
+                let p = probe.finish().await;
+                seen.push(format!(
+                    "the edge on {ip}: {} of {} probes failed, longest outage {}s",
+                    p.fails,
+                    p.tries,
+                    p.longest.as_secs()
+                ));
+                if p.longest >= BLIP {
+                    failed.push(format!(
+                        "the edge on {ip} was down {}s",
+                        p.longest.as_secs()
+                    ));
+                }
+            }
+            let (took, snap) = back?;
+            seen.push(format!("{} back after {}", plan.group, secs(took)));
+            seen.push(new_nodes(&snap, &plan.group, &members));
+            if let Some(ip) = mine.first() {
+                let started = Instant::now();
+                while !edge_answers(host, ip).await {
+                    if started.elapsed() > Duration::from_secs(120) {
+                        failed.push(format!("the edge doesn't answer on {ip} again"));
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            }
+            if !failed.is_empty() {
+                bail!("{}", failed.join("; "));
+            }
+            let (took, _) = t
+                .until(WORKLOADS_BACK, out, &|s| settled(s, &before))
+                .await?;
+            seen.push(format!("every workload ready {} later", secs(took)));
+        }
+        Drill::Bastion => {
+            t.delete_server(&snap, &plan.nodes[0]).await?;
+            out(&format!(
+                "  deleted {}'s server; kubectl is gone until a new one holds its IP",
+                plan.nodes[0]
+            ));
+            let ip = plan.ips.first().cloned().unwrap_or_default();
+            let (took, snap) = t
+                .until(NODE_BACK, out, &|s| {
+                    group_back(s, &plan.group, &plan.nodes, &members, None).or_else(|| {
+                        match s.holder(&ip) {
+                            Some(h) if !members.contains(h) => None,
+                            _ => Some(format!("{ip} not on a new bastion yet")),
+                        }
+                    })
+                })
+                .await?;
+            seen.push(format!(
+                "{} back on {ip} after {}, kubectl through it",
+                plan.group,
+                secs(took)
+            ));
+            seen.push(new_nodes(&snap, &plan.group, &members));
+        }
+        Drill::ApiHolder => {
+            let kubeconfig = t.kubectl(&["config", "view", "--raw"]).await?;
+            let probe = Probe::start(Duration::from_secs(1), api_probe(&t.context));
+            let killed = Instant::now();
+            t.delete_server(&snap, &plan.nodes[0]).await?;
+            out(&format!(
+                "  deleted {}'s server, which held {}",
+                plan.nodes[0],
+                plan.ips.join(", ")
+            ));
+            // kubectl has 30 s; then the API must stay up.
+            tokio::time::sleep(API_BACK_WITHIN + Duration::from_secs(30)).await;
+            let p = probe.finish().await;
+            let back = p.last_fail.map(|f| f.saturating_duration_since(killed));
+            seen.push(format!(
+                "kubectl: {} of {} probes failed, the last {} after the kill",
+                p.fails,
+                p.tries,
+                back.map(|d| format!("{}s", d.as_secs()))
+                    .unwrap_or_else(|| "never".into())
+            ));
+            if back.is_some_and(|d| d >= API_BACK_WITHIN) {
+                bail!(
+                    "kubectl still failed {}s after the kill (#112: within {}s)",
+                    back.unwrap_or_default().as_secs(),
+                    API_BACK_WITHIN.as_secs()
+                );
+            }
+            if t.kubectl(&["config", "view", "--raw"]).await? != kubeconfig {
+                bail!("the kubeconfig changed");
+            }
+            let ip = plan.ips.first().cloned().unwrap_or_default();
+            let (took, _) = t
+                .until(CONTROLLER_BACK, out, &|s| {
+                    group_back(s, &plan.group, &plan.nodes, &members, None).or_else(|| {
+                        match s.holder(&ip) {
+                            Some(h) if s.node(h).is_some_and(ready) => None,
+                            _ => Some(format!("{ip} not on a Ready controller")),
+                        }
+                    })
+                })
+                .await?;
+            seen.push(format!("{} back after {}", plan.group, secs(took)));
+        }
+        Drill::Controller => {
+            let probe = Probe::start(Duration::from_secs(2), api_probe(&t.context));
+            let deleted = t.delete_server(&snap, &plan.nodes[0]).await;
+            out(&format!("  deleted {}'s server", plan.nodes[0]));
+            let back = match deleted {
+                Ok(()) => {
+                    t.until(CONTROLLER_BACK, out, &|s| {
+                        group_back(s, &plan.group, &plan.nodes, &members, None)
+                    })
+                    .await
+                }
+                Err(e) => Err(e),
+            };
+            let p = probe.finish().await;
+            seen.push(format!(
+                "the API: {} of {} probes failed, longest outage {}s",
+                p.fails,
+                p.tries,
+                p.longest.as_secs()
+            ));
+            let (took, snap) = back?;
+            seen.push(format!(
+                "{} back at 3 in 3 locations after {}",
+                plan.group,
+                secs(took)
+            ));
+            seen.push(new_nodes(&snap, &plan.group, &members));
+            if p.longest >= BLIP {
+                bail!("the API was down {}s (#101, #124)", p.longest.as_secs());
+            }
+        }
+        Drill::TwoControllers => {
+            let probe = Probe::start(Duration::from_secs(5), api_probe(&t.context));
+            for node in &plan.nodes {
+                t.delete_server(&snap, node).await?;
+                out(&format!("  deleted {node}'s server"));
+            }
+            let back = t
+                .until(QUORUM_BACK, out, &|s| {
+                    group_back(s, &plan.group, &plan.nodes, &members, None)
+                })
+                .await;
+            let p = probe.finish().await;
+            let (took, snap) = back?;
+            seen.push(format!(
+                "{} back at 3 after {}; the API was down {}",
+                plan.group,
+                secs(took),
+                secs(p.longest)
+            ));
+            seen.push(new_nodes(&snap, &plan.group, &members));
+            let (took, _) = t
+                .until(WORKLOADS_BACK, out, &|s| settled(s, &before))
+                .await?;
+            seen.push(format!("every workload ready {} later", secs(took)));
+        }
+        Drill::Location => {
+            let result = lose_location(t, plan, &snap, out, &mut seen).await;
+            if let Err(e) = t.mark_down(None).await {
+                out(&format!("  couldn't clear {DOWN_ANNOTATION}: {e:#}"));
+            }
+            result?;
+            let (took, _) = t.until(QUORUM_BACK, out, &|s| settled(s, &before)).await?;
+            seen.push(format!(
+                "with the location back, every group whole and every workload ready after {}",
+                secs(took)
+            ));
+            let snap = t.snapshot().await?;
+            if let Some((p, l)) = &plan.place {
+                let left: Vec<&str> = snap
+                    .servers
+                    .iter()
+                    .filter(|s| &s.provider == p && plan.nodes.contains(&s.name))
+                    .filter(|s| &s.location == l)
+                    .map(|s| s.name.as_str())
+                    .collect();
+                if !left.is_empty() {
+                    seen.push(format!(
+                        "note: servers left over in {l}: {}",
+                        left.join(", ")
+                    ));
+                }
+            }
+        }
+    }
+    Ok(seen)
+}
+
+/// The group's nodes that weren't there `before`.
+fn new_nodes(snap: &Snapshot, group: &str, before: &BTreeSet<String>) -> String {
+    let new: Vec<String> = snap
+        .members(group)
+        .iter()
+        .filter(|n| !before.contains(name(n)))
+        .map(|n| {
+            format!(
+                "{} ({} {})",
+                name(n),
+                provider_of(n).unwrap_or("?"),
+                location(n).unwrap_or("?")
+            )
+        })
+        .collect();
+    format!(
+        "new: {}",
+        if new.is_empty() {
+            "none".into()
+        } else {
+            new.join(", ")
+        }
+    )
+}
+
+/// Whether `group` can refill outside `place`: another place, and for
+/// controllers enough other locations to stay one per location.
+fn refills_without(group: &Group, place: &(String, String)) -> bool {
+    let others: BTreeSet<&str> = group
+        .providers
+        .iter()
+        .flat_map(|o| {
+            o.locations
+                .iter()
+                .map(move |l| (o.name.as_str(), l.as_str()))
+        })
+        .filter(|(p, l)| (*p, *l) != (place.0.as_str(), place.1.as_str()))
+        .map(|(_, l)| l)
+        .collect();
+    match group.role {
+        Role::Controller => others.len() as u32 >= group.floor(),
+        _ => !others.is_empty(),
+    }
+}
+
+async fn lose_location(
+    t: &Target,
+    plan: &Plan,
+    snap: &Snapshot,
+    out: &mut dyn FnMut(&str),
+    seen: &mut Vec<String>,
+) -> Result<()> {
+    let place = plan.place.clone().context("no place")?;
+    let l = place.1.clone();
+    let bound = snap.bound_to(&l);
+    // The groups losing a node there, and the ones whose pods' volumes
+    // are there: those can't refill and must say so.
+    let hit: BTreeSet<String> = plan
+        .nodes
+        .iter()
+        .filter_map(|n| snap.node(n).and_then(|n| label(n, GROUP_LABEL)))
+        .map(str::to_string)
+        .collect();
+    let bound_groups: BTreeSet<String> = plan
+        .nodes
+        .iter()
+        .filter(|n| !snap.volume_locations(n).is_empty())
+        .filter_map(|n| snap.node(n).and_then(|n| label(n, GROUP_LABEL)))
+        .map(str::to_string)
+        .collect();
+    seen.push(format!(
+        "bound to {l}: {}",
+        if bound.is_empty() {
+            "nothing".into()
+        } else {
+            bound.join(", ")
+        }
+    ));
+    let mut probes = vec![(
+        "the API".to_string(),
+        Probe::start(Duration::from_secs(2), api_probe(&t.context)),
+    )];
+    if let Some(host) = &plan.host {
+        for ip in &plan.ips {
+            probes.push((
+                format!("the edge on {ip}"),
+                Probe::start(Duration::from_secs(2), edge_probe(host, ip)),
+            ));
+        }
+    }
+    t.mark_down(Some(&place)).await?;
+    let started = chrono::Utc::now().timestamp();
+    for node in &plan.nodes {
+        t.power_off(snap, node).await?;
+        out(&format!("  powered {node} off"));
+    }
+    let lost = RefCell::new(BTreeSet::new());
+    let waited = t
+        .until(CONTROLLER_BACK, out, &|s| {
+            lost.borrow_mut().extend(s.down_workloads());
+            for g in &hit {
+                let group = s.groups.get(g)?;
+                let reported = s
+                    .warnings
+                    .iter()
+                    .any(|(at, m)| *at >= started && m.starts_with(&format!("{g}:")));
+                if refills_without(group, &place) && !bound_groups.contains(g) {
+                    let up = s
+                        .members(g)
+                        .iter()
+                        .filter(|n| ready(n) && location(n) != Some(l.as_str()))
+                        .count() as u32;
+                    if up < group.floor() {
+                        return Some(format!("{g}: {up} of {} Ready outside {l}", group.floor()));
+                    }
+                } else if !reported {
+                    return Some(format!("{g} can't refill outside {l}, and hasn't said so"));
+                }
+            }
+            None
+        })
+        .await;
+    let mut failed = Vec::new();
+    for (what, probe) in probes {
+        let p = probe.finish().await;
+        seen.push(format!(
+            "{what}: {} of {} probes failed, longest outage {}s",
+            p.fails,
+            p.tries,
+            p.longest.as_secs()
+        ));
+        if p.longest >= BLIP {
+            failed.push(format!("{what} was down {}s", p.longest.as_secs()));
+        }
+    }
+    let lost = lost.into_inner();
+    if !lost.is_empty() {
+        failed.push(format!(
+            "two copies, both gone: {}",
+            lost.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    let (took, now) = waited?;
+    seen.push(format!("groups refilled or reported after {}", secs(took)));
+    for (_, m) in now.warnings.iter().filter(|(at, _)| *at >= started) {
+        if hit.iter().any(|g| m.starts_with(&format!("{g}:"))) {
+            seen.push(format!("reported: {m}"));
+        }
+    }
+    let gone: Vec<String> = bound
+        .iter()
+        .filter(|b| {
+            let pv = b.split(' ').next().unwrap_or_default();
+            !now.pvs.iter().any(|p| name(p) == pv)
+        })
+        .cloned()
+        .collect();
+    if !gone.is_empty() {
+        failed.push(format!("volumes in {l} gone: {}", gone.join(", ")));
+    }
+    if !failed.is_empty() {
+        bail!("{}", failed.join("; "));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kube::groups::{CONTROL_PLANE_LABEL, FloatingIp, Offer};
+
+    fn offer(name: &str, locations: &[&str]) -> Offer {
+        Offer {
+            name: name.into(),
+            server_type: "cx23".into(),
+            locations: locations.iter().map(|l| l.to_string()).collect(),
+        }
+    }
+
+    fn group(role: Role, zone: Option<&str>, size: u32, locations: &[&str]) -> Group {
+        serde_json::from_value(json!({
+            "role": role,
+            "zone": zone,
+            "providers": [offer("hetzner", locations)],
+            "size": size,
+        }))
+        .unwrap()
+    }
+
+    fn node(name: &str, group: &str, loc: &str, by_group: bool) -> Value {
+        let mut labels = json!({
+            GROUP_LABEL: group,
+            REGION_LABEL: loc,
+            "provider": "hetzner",
+        });
+        if by_group {
+            labels[TEMPLATE_LABEL] = json!("abc");
+            labels[PROVIDER_LABEL] = json!("hetzner");
+        }
+        if group == "controllers" {
+            labels[CONTROL_PLANE_LABEL] = json!("true");
+            labels["node-role.kubernetes.io/etcd"] = json!("true");
+        }
+        json!({
+            "kind": "Node",
+            "metadata": {"name": name, "labels": labels},
+            "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+        })
+    }
+
+    fn server(name: &str, id: &str, loc: &str) -> cloud::Server {
+        cloud::Server {
+            provider: "hetzner".into(),
+            id: id.into(),
+            name: name.into(),
+            status: "running".into(),
+            server_type: "cx23".into(),
+            city: String::new(),
+            location: loc.into(),
+            public_ip4: None,
+            public_ip6: None,
+            labels: Default::default(),
+            created: None,
+        }
+    }
+
+    fn fip(ip: &str, server: Option<&str>) -> cloud::FloatingIp {
+        serde_json::from_value(json!({
+            "provider": "hetzner", "id": ip, "name": ip, "ip": ip,
+            "family": "ipv4", "server": server, "location": "nbg1",
+            "network_zone": "eu-central",
+        }))
+        .unwrap()
+    }
+
+    /// `core` as it is today: everything adopted, nothing group-made.
+    fn today() -> Snapshot {
+        let mut groups = Groups::new();
+        groups.insert(
+            "workers".into(),
+            group(Role::Worker, Some("worker"), 2, &["nbg1", "fsn1"]),
+        );
+        groups.insert(
+            "controllers".into(),
+            group(Role::Controller, None, 3, &["nbg1", "fsn1", "hel1"]),
+        );
+        groups.insert(
+            "bastion".into(),
+            group(Role::Bastion, None, 1, &["dk-cph1"]),
+        );
+        Snapshot {
+            now: 1000,
+            lease_renewed: Some(990),
+            etcd_ok: true,
+            groups,
+            nodes: vec![
+                node("worker-1", "workers", "nbg1", false),
+                node("worker-2", "workers", "fsn1", false),
+                node("cp-1", "controllers", "nbg1", false),
+                node("cp-2", "controllers", "nbg1", false),
+                node("cp-3", "controllers", "hel1", false),
+            ],
+            ..Snapshot::default()
+        }
+    }
+
+    /// Everything group-made and in place.
+    fn healed() -> Snapshot {
+        let mut snap = today();
+        snap.nodes = vec![
+            node("workers-a", "workers", "nbg1", true),
+            node("workers-b", "workers", "fsn1", true),
+            node("controllers-a", "controllers", "nbg1", true),
+            node("controllers-b", "controllers", "fsn1", true),
+            node("controllers-c", "controllers", "hel1", true),
+            node("bastion-a", "bastion", "dk-cph1", true),
+        ];
+        let c = snap.groups.get_mut("controllers").unwrap();
+        c.floating_ips.push(FloatingIp {
+            ip: "192.0.2.1".into(),
+            purpose: Purpose::Api,
+            provider: "hetzner".into(),
+            location: "nbg1".into(),
+        });
+        snap.servers = vec![
+            server("controllers-a", "1", "nbg1"),
+            server("controllers-b", "2", "fsn1"),
+            server("controllers-c", "3", "hel1"),
+        ];
+        snap.floating_ips = vec![fip("192.0.2.1", Some("1"))];
+        snap
+    }
+
+    #[test]
+    fn hand_made_nodes_block_the_drills_that_would_lose_them() {
+        let snap = today();
+        let why = plan(&snap, Drill::WorkerForced, None).unwrap_err();
+        assert!(
+            why.iter()
+                .any(|w| w.contains("worker-1, worker-2") && w.contains("#120"))
+        );
+        let why = plan(&snap, Drill::Controller, None).unwrap_err();
+        assert!(why.iter().any(|w| w.contains("#123")));
+        assert!(why.iter().any(|w| w.contains("one per location")));
+        let why = plan(&snap, Drill::Bastion, None).unwrap_err();
+        assert!(why.iter().any(|w| w.contains("bastion has 0 Ready")));
+        let why = plan(&snap, Drill::ApiHolder, None).unwrap_err();
+        assert!(why.iter().any(|w| w.contains("#112")));
+        let why = plan(&snap, Drill::Location, Some("nbg1")).unwrap_err();
+        assert!(why.iter().any(|w| w.contains("hand-made nodes in nbg1")));
+    }
+
+    #[test]
+    fn nothing_runs_without_the_autoscaler() {
+        let mut snap = healed();
+        snap.lease_renewed = Some(snap.now - 600);
+        let why = plan(&snap, Drill::WorkerGraceful, None).unwrap_err();
+        assert!(why[0].contains("isn't acting"));
+    }
+
+    #[test]
+    fn group_made_nodes_are_killed_the_api_holder_last() {
+        let snap = healed();
+        let p = plan(&snap, Drill::WorkerForced, None).unwrap();
+        assert_eq!(p.group, "workers");
+        let p = plan(&snap, Drill::Controller, None).unwrap();
+        assert_ne!(p.nodes, vec!["controllers-a".to_string()]);
+        let p = plan(&snap, Drill::ApiHolder, None).unwrap();
+        assert_eq!(p.nodes, vec!["controllers-a".to_string()]);
+        // Losing a location takes one without the API's holder.
+        let p = plan(&snap, Drill::Location, None);
+        let why = p.unwrap_err();
+        assert!(why.iter().any(|w| w.contains("ingress")), "{why:?}");
+    }
+
+    #[test]
+    fn quorum_needs_snapshots_and_recovery() {
+        let mut snap = healed();
+        let why = plan(&snap, Drill::TwoControllers, None).unwrap_err();
+        assert!(why.iter().any(|w| w.contains("#103")));
+        assert!(why.iter().any(|w| w.contains("#104")));
+        snap.snapshots = vec![json!({
+            "spec": {"s3": {"bucket": "b"}},
+            "status": {"creationTime": "1970-01-01T00:10:00Z"},
+        })];
+        for n in snap.nodes.iter_mut() {
+            n["metadata"]["annotations"] = json!({QUORUM_RECOVERY_ANNOTATION: "on"});
+        }
+        let p = plan(&snap, Drill::TwoControllers, None).unwrap();
+        assert_eq!(p.nodes.len(), 2);
+        assert!(!p.nodes.contains(&"controllers-a".to_string()));
+    }
+
+    #[test]
+    fn a_replacement_counts_only_new_ready_group_made_nodes_where_needed() {
+        let mut snap = healed();
+        let before: BTreeSet<String> = ["workers-a", "workers-b"].map(String::from).into();
+        let killed = vec!["workers-a".to_string()];
+        assert!(group_back(&snap, "workers", &killed, &before, Some("nbg1")).is_some());
+        snap.nodes[0] = node("workers-c", "workers", "fsn1", true);
+        assert_eq!(
+            group_back(&snap, "workers", &killed, &before, Some("nbg1")).unwrap(),
+            "workers: no new node in nbg1 yet"
+        );
+        snap.nodes[0] = node("workers-c", "workers", "nbg1", true);
+        assert_eq!(
+            group_back(&snap, "workers", &killed, &before, Some("nbg1")),
+            None
+        );
+    }
+
+    #[test]
+    fn controllers_come_back_one_per_location() {
+        let mut snap = healed();
+        let before: BTreeSet<String> = snap
+            .members("controllers")
+            .iter()
+            .map(|n| name(n).to_string())
+            .collect();
+        let killed = vec!["controllers-b".to_string()];
+        snap.nodes[3] = node("controllers-d", "controllers", "nbg1", true);
+        assert_eq!(
+            group_back(&snap, "controllers", &killed, &before, None).unwrap(),
+            "controllers: two controllers share a location"
+        );
+        snap.nodes[3] = node("controllers-d", "controllers", "fsn1", true);
+        assert_eq!(
+            group_back(&snap, "controllers", &killed, &before, None),
+            None
+        );
+    }
+
+    #[test]
+    fn controllers_refill_only_with_a_location_to_spare() {
+        let c = group(Role::Controller, None, 3, &["nbg1", "fsn1", "hel1"]);
+        let place = ("hetzner".to_string(), "nbg1".to_string());
+        assert!(!refills_without(&c, &place));
+        let w = group(Role::Worker, Some("worker"), 2, &["nbg1", "fsn1"]);
+        assert!(refills_without(&w, &place));
+        let one = group(Role::Ingress, Some("ingress"), 1, &["nbg1"]);
+        assert!(!refills_without(&one, &place));
+    }
+
+    #[test]
+    fn down_places_parse() {
+        assert_eq!(
+            parse_down("hetzner:nbg1, upcloud:de-fra1,bad,"),
+            [
+                ("hetzner".to_string(), "nbg1".to_string()),
+                ("upcloud".to_string(), "de-fra1".to_string())
+            ]
+            .into()
+        );
+    }
+
+    #[test]
+    fn workloads_in_one_location_are_found() {
+        let mut snap = healed();
+        snap.workloads = vec![json!({
+            "kind": "Deployment",
+            "metadata": {"namespace": "kube-system", "name": "coredns"},
+            "spec": {"replicas": 2, "selector": {"matchLabels": {"app": "dns"}}},
+            "status": {"readyReplicas": 2},
+        })];
+        let pod = |n: &str, on: &str| {
+            json!({
+                "metadata": {"namespace": "kube-system", "name": n, "labels": {"app": "dns"}},
+                "spec": {"nodeName": on},
+                "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+            })
+        };
+        snap.pods = vec![pod("a", "workers-a"), pod("b", "controllers-a")];
+        assert_eq!(
+            snap.one_location_workloads(),
+            vec!["Deployment kube-system/coredns"]
+        );
+        snap.pods[1] = pod("b", "workers-b");
+        assert!(snap.one_location_workloads().is_empty());
+        assert_eq!(
+            snap.ready_workloads(),
+            ["Deployment kube-system/coredns".to_string()].into()
+        );
+    }
+
+    #[test]
+    fn volumes_say_where_a_node_must_come_back() {
+        let mut snap = healed();
+        snap.pods = vec![json!({
+            "metadata": {"namespace": "forgejo", "name": "forgejo-0"},
+            "spec": {"nodeName": "workers-a", "volumes": [{"persistentVolumeClaim": {"claimName": "data"}}]},
+        })];
+        snap.pvcs = vec![json!({
+            "metadata": {"namespace": "forgejo", "name": "data"},
+            "spec": {"volumeName": "pv-1"},
+        })];
+        snap.pvs = vec![json!({
+            "metadata": {"name": "pv-1"},
+            "spec": {
+                "claimRef": {"namespace": "forgejo", "name": "data"},
+                "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [
+                    {"key": "csi.hetzner.cloud/location", "operator": "In", "values": ["nbg1"]}
+                ]}]}},
+            },
+        })];
+        let p = plan(&snap, Drill::WorkerForced, None).unwrap();
+        assert_eq!(p.nodes, vec!["workers-a".to_string()]);
+        assert_eq!(p.needs.as_deref(), Some("nbg1"));
+        assert_eq!(snap.bound_to("nbg1"), vec!["pv-1 (forgejo/data)"]);
+    }
+}

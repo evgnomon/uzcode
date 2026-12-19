@@ -59,6 +59,25 @@ powering one off and `kubectl delete node` each brought a new node up in
 its volume's location in about 90 seconds, and the pod on that volume
 ran again 20 to 72 seconds after its node was declared dead.
 
+## See it heal
+
+```sh
+uz kube group verify --dry-run  # what each check would kill, or why not yet
+uz kube group verify            # kill nodes and check everything comes back
+```
+
+The end-to-end test (#98) kills nodes the ways they die: a worker's
+server and a worker's Node, an ingress node while the edge answers on
+the other, the bastion, the controller holding the API's Floating IP
+(`kubectl` back within 30 s, the kubeconfig unchanged), a controller
+(the API up throughout), two controllers (quorum recovered), and a whole
+location powered off. Each check looks first and only runs when nothing
+it kills would stay dead: a hand-made node, a missing Floating IP or a
+role with both copies in one place blocks it, naming the issue it waits
+on. While a location is off the test marks it down on the groups'
+ConfigMap (`uzcode.ai/down: hetzner:nbg1`), and no new server goes there,
+as in a real outage.
+
 ## Ship it
 
 ```sh

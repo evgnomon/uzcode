@@ -106,6 +106,32 @@ enum Command {
         #[arg(long)]
         no_drain: bool,
     },
+    /// The end-to-end heal test (#98): kill nodes the ways they die and
+    /// check the groups bring everything back by themselves. A worker's
+    /// server deleted and its Node deleted, an ingress node (the edge
+    /// answering on the other), the bastion, the controller holding the
+    /// API's Floating IP (kubectl back within 30 s, the kubeconfig
+    /// unchanged), a controller (the API up throughout), two controllers
+    /// (quorum lost and recovered), and every node in one location powered
+    /// off. Each check first looks, touching nothing: one whose
+    /// preconditions don't hold (a hand-made node nothing replaces, a
+    /// Floating IP not there yet, a role with one copy) is blocked, says
+    /// which issue it waits on, and never runs. Exits non-zero unless
+    /// every check passed.
+    Verify {
+        /// Only say what each check would kill, or why it's blocked.
+        #[arg(long)]
+        dry_run: bool,
+        /// Only these checks, comma-separated: worker-forced,
+        /// worker-graceful, ingress, bastion, api-holder, controller,
+        /// two-controllers, location.
+        #[arg(long, value_delimiter = ',', value_name = "CHECK")]
+        only: Vec<String>,
+        /// The location to lose [default: the one with the most nodes that
+        /// holds a controller not holding the API's IP].
+        #[arg(long)]
+        location: Option<String>,
+    },
 }
 
 const EXAMPLES: &str = "\
@@ -118,6 +144,8 @@ Examples:
   uz kube group add workers --provider upcloud --location de-fra1
   uz kube group remove ci-3f9a1c   drain it, delete its node and server
   uz kube group adopt           put the nodes made by hand into their groups
+  uz kube group verify --dry-run   what the heal test would kill, or why not yet
+  uz kube group verify          kill nodes and check everything comes back
 
 A group in groups.yaml:
 
@@ -193,6 +221,103 @@ async fn run(cli: Cli) -> Result<()> {
             group,
             dry_run,
         } => adopt(&context, &nodes, group.as_deref(), dry_run).await,
+        Command::Verify {
+            dry_run,
+            only,
+            location,
+        } => verify(&context, dry_run, &only, location.as_deref()).await,
+    }
+}
+
+async fn verify(context: &str, dry_run: bool, only: &[String], place: Option<&str>) -> Result<()> {
+    use uz::kube::heal::{self, Drill};
+    let drills: Vec<Drill> = if only.is_empty() {
+        Drill::ALL.to_vec()
+    } else {
+        let mut d = only
+            .iter()
+            .map(|o| Drill::parse(o.trim()))
+            .collect::<Result<Vec<_>>>()?;
+        d.sort();
+        d.dedup();
+        d
+    };
+    let target = heal::Target::new(context).await?;
+    println!(
+        "uz kube group verify on {context}: {} check(s){}",
+        drills.len(),
+        if dry_run { ", looking only" } else { "" }
+    );
+    let (mut passed, mut failed, mut blocked) = (Vec::new(), Vec::new(), Vec::new());
+    for drill in drills {
+        // Each plans on the cluster as the one before left it.
+        let snap = target.snapshot().await?;
+        let plan = match heal::plan(&snap, drill, place) {
+            Ok(plan) => plan,
+            Err(why) => {
+                println!("blocked  {:16} {}", drill.name(), drill.title());
+                for w in &why {
+                    println!("         - {w}");
+                }
+                blocked.push(drill.name());
+                continue;
+            }
+        };
+        if dry_run {
+            println!(
+                "ready    {:16} {}: {}",
+                drill.name(),
+                drill.title(),
+                plan.describe()
+            );
+            passed.push(drill.name());
+            continue;
+        }
+        println!(
+            "running  {:16} {}: {}",
+            drill.name(),
+            drill.title(),
+            plan.describe()
+        );
+        let started = std::time::Instant::now();
+        match heal::run(&target, &plan, &mut |line| println!("{line}")).await {
+            Ok(seen) => {
+                println!(
+                    "passed   {:16} in {}s",
+                    drill.name(),
+                    started.elapsed().as_secs()
+                );
+                for s in seen {
+                    println!("         - {s}");
+                }
+                passed.push(drill.name());
+            }
+            Err(e) => {
+                println!("FAILED   {:16} {e:#}", drill.name());
+                failed.push(drill.name());
+            }
+        }
+    }
+    println!(
+        "{} {}, {} failed, {} blocked",
+        passed.len(),
+        if dry_run { "ready" } else { "passed" },
+        failed.len(),
+        blocked.len()
+    );
+    if failed.is_empty() && blocked.is_empty() {
+        Ok(())
+    } else {
+        bail!(
+            "not every check {}: {}",
+            if dry_run { "can run" } else { "passed" },
+            failed
+                .iter()
+                .chain(&blocked)
+                .copied()
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
     }
 }
 

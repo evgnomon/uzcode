@@ -21,13 +21,14 @@ use k8s_openapi::api::core::v1::{
 use k8s_openapi::api::storage::v1::{StorageClass, VolumeAttachment};
 use kube::api::{Api, DeleteParams, EvictParams, ListParams, Patch, PatchParams, PostParams};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use uz::kube::groups::{
     self, CONFIG, FINALIZER, GROUP_LABEL, NAMESPACE, TOKENS, groups_from_config,
 };
+use uz::kube::heal;
 use uz::kube::join::{self, Release, Token};
 
 /// What a join record says made it.
@@ -60,6 +61,11 @@ pub struct Scaler {
     idle_since: BTreeMap<String, i64>,
     /// Whether metrics-server answered last time, to say so once.
     metrics_server: Option<bool>,
+    /// The places the groups' ConfigMap says are down
+    /// ([`uz::kube::heal::DOWN_ANNOTATION`]): no new server goes there, as
+    /// if it were out of capacity. The heal test's location drill (#98)
+    /// sets it while it has a location powered off.
+    down: BTreeSet<(String, String)>,
 }
 
 fn log(line: &str) {
@@ -100,6 +106,7 @@ impl Scaler {
             pressure_since: BTreeMap::new(),
             idle_since: BTreeMap::new(),
             metrics_server: None,
+            down: BTreeSet::new(),
         }
     }
 
@@ -210,6 +217,11 @@ impl Scaler {
         let config = serde_json::to_value(&config)?;
         self.config_uid = config["metadata"]["uid"].as_str().map(str::to_string);
         self.ssh_key = groups::ssh_key_from_config(&config);
+        self.down = heal::parse_down(
+            config["metadata"]["annotations"][heal::DOWN_ANNOTATION]
+                .as_str()
+                .unwrap_or_default(),
+        );
         let groups = groups_from_config(&config)?;
         if self.cluster_id.is_none() {
             let ns: Namespace = Api::all(c.clone()).get("kube-system").await?;
@@ -843,6 +855,13 @@ impl Scaler {
             let Some(offer) = group.providers.iter().find(|o| &o.name == provider_name) else {
                 continue;
             };
+            if self
+                .down
+                .contains(&(provider_name.clone(), location.clone()))
+            {
+                full.push(format!("{provider_name} {location} (down)"));
+                continue;
+            }
             let p = provider(provider_name)?;
             let creds = self.credentials(provider_name)?.clone();
             let name = format!("{group_name}-{}", join::random_text(6)?);
