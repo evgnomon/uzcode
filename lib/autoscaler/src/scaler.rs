@@ -12,6 +12,7 @@ use crate::decide::{
 use crate::lease::status;
 use crate::metrics::Metrics;
 use crate::placement::{Need, Place};
+use crate::scaleup::{self, Size};
 use anyhow::{Context, Result, bail};
 use k8s_openapi::api::core::v1::{
     ConfigMap, Event, Namespace, Node, PersistentVolume, PersistentVolumeClaim, Pod, Secret,
@@ -34,6 +35,8 @@ const MADE_BY: &str = "uz-autoscaler";
 const REPEAT_AFTER: Duration = Duration::from_secs(15 * 60);
 /// How long a release of uzcoded is used before asking for a newer one.
 const RELEASE_TTL: Duration = Duration::from_secs(3600);
+/// How long a provider's server types are used before reading them again.
+const CATALOG_TTL: Duration = Duration::from_secs(3600);
 
 pub struct Scaler {
     client: kube::Client,
@@ -48,6 +51,12 @@ pub struct Scaler {
     first_seen: BTreeMap<String, i64>,
     release: Option<(Instant, Release)>,
     said: BTreeMap<String, (String, Instant)>,
+    /// Each provider's server types, and when they were read.
+    catalog: BTreeMap<String, (Instant, Vec<Value>)>,
+    /// Since when each group has been under pressure.
+    pressure_since: BTreeMap<String, i64>,
+    /// Whether metrics-server answered last time, to say so once.
+    metrics_server: Option<bool>,
 }
 
 fn log(line: &str) {
@@ -84,6 +93,9 @@ impl Scaler {
             first_seen: BTreeMap::new(),
             release: None,
             said: BTreeMap::new(),
+            catalog: BTreeMap::new(),
+            pressure_since: BTreeMap::new(),
+            metrics_server: None,
         }
     }
 
@@ -146,7 +158,30 @@ impl Scaler {
                 &[("group", name)],
                 group.floor() as f64,
             );
+            if scaleup::scalable(group) {
+                self.metrics.set(
+                    "uz_autoscaler_group_max",
+                    &[("group", name)],
+                    group.max.unwrap_or_default() as f64,
+                );
+                self.metrics.set(
+                    "uz_autoscaler_group_pressure",
+                    &[("group", name)],
+                    if world.pressure.contains_key(name) {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                );
+            }
         }
+        let stuck = world
+            .pods
+            .iter()
+            .filter(|p| scaleup::unschedulable(p))
+            .count();
+        self.metrics
+            .set("uz_autoscaler_unschedulable_pods", &[], stuck as f64);
     }
 
     /// What the cluster and the providers have now.
@@ -207,9 +242,22 @@ impl Scaler {
                     .entry(format!("{}/{}", s.provider, s.id))
                     .or_insert(now);
             }
+            let stale = self
+                .catalog
+                .get(&p)
+                .is_none_or(|(at, _)| at.elapsed() > CATALOG_TTL);
+            if stale && let (Ok(provider), Some(creds)) = (provider(&p), self.tokens.get(&p)) {
+                match provider.list_server_types(creds).await {
+                    Ok(types) => {
+                        self.catalog.insert(p.clone(), (Instant::now(), types));
+                    }
+                    Err(e) => log(&format!("listing {p}'s server types: {e}")),
+                }
+            }
             servers.insert(p, listed);
         }
-        Ok(World {
+        let usage = self.usage().await;
+        let mut world = World {
             now,
             cluster_id: self.cluster_id.clone().unwrap_or_default(),
             groups,
@@ -220,7 +268,57 @@ impl Scaler {
             attachments,
             servers,
             first_seen: self.first_seen.clone(),
-        })
+            catalog: self
+                .catalog
+                .iter()
+                .map(|(p, (_, types))| (p.clone(), types.clone()))
+                .collect(),
+            usage,
+            pressure: BTreeMap::new(),
+        };
+        let now_pressed = decide::pressures(&world);
+        self.pressure_since
+            .retain(|g, _| now_pressed.contains_key(g));
+        for (group, how) in now_pressed {
+            let since = *self.pressure_since.entry(group.clone()).or_insert(now);
+            world.pressure.insert(group, (since, how));
+        }
+        Ok(world)
+    }
+
+    /// Each node's CPU and memory in use, from metrics-server; none when
+    /// it doesn't answer, so only requests count as pressure.
+    async fn usage(&mut self) -> BTreeMap<String, Size> {
+        let read = async {
+            let request =
+                http::Request::get("/apis/metrics.k8s.io/v1beta1/nodes").body(Vec::new())?;
+            let list: Value = self.client.request(request).await?;
+            anyhow::Ok(list)
+        };
+        let list = match read.await {
+            Ok(list) => list,
+            Err(e) => {
+                if self.metrics_server != Some(false) {
+                    log(&format!(
+                        "no node metrics from metrics-server ({e:#}); pressure is by requests only"
+                    ));
+                }
+                self.metrics_server = Some(false);
+                return BTreeMap::new();
+            }
+        };
+        self.metrics_server = Some(true);
+        list["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| {
+                Some((
+                    m["metadata"]["name"].as_str()?.to_string(),
+                    scaleup::size_of(&m["usage"]),
+                ))
+            })
+            .collect()
     }
 
     /// Each provider's credentials, from the Secret `uz kube group apply`
@@ -263,8 +361,13 @@ impl Scaler {
                 node,
                 server,
             } => self.release_node(&group, &node, server.as_ref()).await,
-            Action::Create { group, places, why } => {
-                let made = self.create(world, &group, &places, &why).await;
+            Action::Create {
+                group,
+                places,
+                why,
+                cause,
+            } => {
+                let made = self.create(world, &group, &places, &why, cause).await;
                 self.metrics.set(
                     "uz_autoscaler_unplaceable",
                     &[("group", &group)],
@@ -537,6 +640,7 @@ impl Scaler {
         group_name: &str,
         places: &[Place],
         why: &str,
+        cause: &str,
     ) -> Result<()> {
         let group = world
             .groups
@@ -626,6 +730,7 @@ impl Scaler {
                     ("group", group_name),
                     ("provider", provider_name),
                     ("location", location),
+                    ("why", cause),
                 ],
             );
             let fallback = if full.is_empty() {

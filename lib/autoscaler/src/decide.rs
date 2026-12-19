@@ -22,9 +22,11 @@
 //!
 //! A group's size counts its live nodes and its servers that are still
 //! joining. A server with the group's labels and no Node after
-//! [`ORPHAN_AFTER`] is deleted.
+//! [`ORPHAN_AFTER`] is deleted. A group with `min` and `max` grows past
+//! `min` for pods no node takes, and for lasting pressure ([`scaleup`]).
 
 use crate::placement::{self, Labels, Need, Place};
+use crate::scaleup::{self, Size};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use uz::kube::groups::{
@@ -138,6 +140,9 @@ pub enum Action {
         group: String,
         places: Vec<Place>,
         why: String,
+        /// `size` (short of its size or `min`), `pending` (pods no node
+        /// takes) or `pressure`.
+        cause: &'static str,
     },
     /// Delete a server with the group's labels that never became a Node.
     DeleteOrphan {
@@ -170,6 +175,13 @@ pub struct World {
     /// When each server (`provider/id`) was first seen, for a provider
     /// that doesn't say when it made one.
     pub first_seen: BTreeMap<String, i64>,
+    /// Each provider's server types, as `cloud::Provider::list_server_types`
+    /// has them, for the size of a new node.
+    pub catalog: BTreeMap<String, Vec<Value>>,
+    /// Each node's CPU and memory in use, from metrics-server.
+    pub usage: BTreeMap<String, Size>,
+    /// The groups under pressure: since when, and how ([`pressures`]).
+    pub pressure: BTreeMap<String, (i64, String)>,
 }
 
 /// A group of ours: one whose nodes the autoscaler makes and replaces.
@@ -372,22 +384,193 @@ fn death(node: &Value, group: &Group, server: &Lookup, pods: &[&Value], now: i64
 
 /// A node that counts toward its group's size.
 struct Member {
+    provider: String,
     location: String,
     /// Its labels, if it can take pods now (Ready and schedulable), or
     /// will once it joins.
     takes_pods: Option<Labels>,
+    /// Still coming up: a server not yet a node, a new node not Ready, or
+    /// Ready so shortly the scheduler may not have tried it yet.
+    coming_up: bool,
+    /// What the pods on it ask for.
+    used: Size,
+    /// Since when it's Ready, if it is.
+    ready_since: Option<i64>,
+}
+
+/// What the pods on a node ask for, the finished ones aside.
+fn asked(pods: &[&Value]) -> Size {
+    pods.iter()
+        .filter(|p| !finished(p))
+        .fold(Size::default(), |s, p| s.plus(scaleup::requests(p)))
+}
+
+/// A group's Ready, schedulable nodes, each with what its pods ask.
+fn serving<'a>(
+    world: &'a World,
+    group_name: &str,
+    pods_on: &BTreeMap<&str, Vec<&Value>>,
+) -> Vec<(&'a Value, Size)> {
+    world
+        .nodes
+        .iter()
+        .filter(|n| label(n, GROUP_LABEL) == Some(group_name))
+        .filter(|n| !fenced(n) && !deleting(n) && n["spec"]["unschedulable"] != true)
+        .filter(|n| readiness(n).0)
+        .map(|n| {
+            let pods = pods_on.get(name(n)).cloned().unwrap_or_default();
+            (n, asked(&pods))
+        })
+        .collect()
+}
+
+fn pods_by_node(pods: &[Value]) -> BTreeMap<&str, Vec<&Value>> {
+    let mut on: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
+    for pod in pods {
+        if let Some(node) = text(pod, &["spec", "nodeName"]) {
+            on.entry(node).or_default().push(pod);
+        }
+    }
+    on
+}
+
+/// The live nodes and the pods placed on them, for a pending pod's spread
+/// and pod affinity.
+fn scene(world: &World) -> scaleup::Scene<'_> {
+    let live: Vec<&Value> = world
+        .nodes
+        .iter()
+        .filter(|n| !fenced(n) && !deleting(n))
+        .collect();
+    let index: BTreeMap<&str, usize> = live.iter().enumerate().map(|(i, n)| (name(n), i)).collect();
+    scaleup::Scene {
+        nodes: live.iter().map(|n| labels(n)).collect(),
+        pods: world
+            .pods
+            .iter()
+            .filter(|p| !finished(p) && !p["metadata"]["deletionTimestamp"].is_string())
+            .filter_map(|p| Some((p, *index.get(text(p, &["spec", "nodeName"])?)?)))
+            .collect(),
+    }
+}
+
+/// `a, b, c and 4 more`.
+fn some(pods: &[String]) -> String {
+    let mut text = pods.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+    if pods.len() > 3 {
+        text.push_str(&format!(" and {} more", pods.len() - 3));
+    }
+    text
+}
+
+/// What a group that follows the load and is at least at `min` needs for
+/// it: nodes for the pending pods (`stuck`) no node coming up takes, up to
+/// `max`; else one more after [`scaleup::PRESSURE_FOR`] of pressure.
+fn load(
+    world: &World,
+    group_name: &str,
+    group: &Group,
+    mine: &[Member],
+    stuck: &[scaleup::Waiting],
+    room_of: &dyn Fn(&str, &Group, &Place) -> Option<Size>,
+    reports: &mut Vec<Action>,
+) -> Vec<Action> {
+    let max = group.max.unwrap_or_default() as usize;
+    let room = max.saturating_sub(mine.len());
+    let count = |location: &str| mine.iter().filter(|m| m.location == location).count();
+    let size = |p: &Place| room_of(group_name, group, p);
+    let mut creates = Vec::new();
+    if !stuck.is_empty() {
+        let coming: Vec<(Place, Option<Size>)> = mine
+            .iter()
+            .filter(|m| m.coming_up && m.takes_pods.is_some())
+            .map(|m| {
+                let place = (m.provider.clone(), m.location.clone());
+                let free = size(&place).map(|s| s.minus(m.used));
+                (place, free)
+            })
+            .collect();
+        let plan = scaleup::plan(stuck, &coming, &size, &count, room);
+        for (places, pods) in plan.new {
+            creates.push(Action::Create {
+                group: group_name.into(),
+                places,
+                why: format!(
+                    "for {} pending pod(s) no node takes: {}",
+                    pods.len(),
+                    some(&pods)
+                ),
+                cause: "pending",
+            });
+        }
+        if !plan.left.is_empty() {
+            reports.push(Action::Report {
+                group: group_name.into(),
+                reason: "AtMax",
+                message: format!(
+                    "{} pending pod(s) need another node, and {group_name} is at its max \
+                     ({max}): {}",
+                    plan.left.len(),
+                    some(&plan.left)
+                ),
+            });
+        }
+        return creates;
+    }
+    let Some((since, how)) = world.pressure.get(group_name) else {
+        return creates;
+    };
+    // The pressure has to outlast the newest node, which takes its share
+    // of new pods.
+    let settled = mine.iter().filter_map(|m| m.ready_since).max().unwrap_or(0);
+    let lasted = world.now - since.max(&settled);
+    if lasted < scaleup::PRESSURE_FOR || mine.iter().any(|m| m.coming_up) {
+        return creates;
+    }
+    if room == 0 {
+        reports.push(Action::Report {
+            group: group_name.into(),
+            reason: "AtMax",
+            message: format!("under pressure ({how}), and at its max ({max})"),
+        });
+        return creates;
+    }
+    match placement::choose(group_name, group, count, &[], &[]) {
+        Ok(places) => creates.push(Action::Create {
+            group: group_name.into(),
+            places,
+            why: format!("under pressure for {}m: {how}", lasted / 60),
+            cause: "pressure",
+        }),
+        Err(why) => reports.push(Action::Report {
+            group: group_name.into(),
+            reason: "NoPlace",
+            message: format!("under pressure ({how}), and no place for another node: {why}"),
+        }),
+    }
+    creates
+}
+
+/// The groups that follow the load and whose nodes are under pressure
+/// now ([`scaleup::pressure`]), and how.
+pub fn pressures(world: &World) -> BTreeMap<String, String> {
+    let pods_on = pods_by_node(&world.pods);
+    world
+        .groups
+        .iter()
+        .filter(|(_, g)| managed(g) && scaleup::scalable(g))
+        .filter_map(|(name, _)| {
+            let nodes = serving(world, name, &pods_on);
+            Some((name.clone(), scaleup::pressure(&nodes, &world.usage)?))
+        })
+        .collect()
 }
 
 /// Everything to do now, in order: release fenced nodes, fence dead ones,
 /// make what groups are short of, delete orphans, and keep finalizers.
 pub fn decide(world: &World) -> Vec<Action> {
     let servers = trusted_servers(world);
-    let mut pods_on: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
-    for pod in &world.pods {
-        if let Some(node) = text(pod, &["spec", "nodeName"]) {
-            pods_on.entry(node).or_default().push(pod);
-        }
-    }
+    let pods_on = pods_by_node(&world.pods);
     let node_names: BTreeSet<&str> = world.nodes.iter().map(name).collect();
 
     let mut releases = Vec::new();
@@ -457,7 +640,7 @@ pub fn decide(world: &World) -> Vec<Action> {
                 fences.push((group_name.as_str(), node, why, server, needs));
             }
             None => {
-                let (ready, _) = readiness(node);
+                let (ready, since) = readiness(node);
                 let schedulable = node["spec"]["unschedulable"] != true;
                 // A node that just joined isn't Ready yet, nor has the
                 // labels its zone and its CSI driver give it: it takes
@@ -476,9 +659,14 @@ pub fn decide(world: &World) -> Vec<Action> {
                     l.extend(labels(node));
                     l
                 });
+                let settled = ready && since.is_none_or(|t| world.now - t >= scaleup::SETTLE);
                 members.entry(group_name).or_default().push(Member {
+                    provider: provider_of(node).unwrap_or_default().into(),
                     location: location.into(),
                     takes_pods,
+                    coming_up: joining && !settled,
+                    used: asked(&pods),
+                    ready_since: if ready { since } else { None },
                 });
             }
         }
@@ -497,8 +685,12 @@ pub fn decide(world: &World) -> Vec<Action> {
         // A dead node not fenced now still counts: its pods stay on it
         // until it is, so a replacement wouldn't take them.
         let unfenced = Member {
+            provider: provider_of(node).unwrap_or_default().into(),
             location: label(node, REGION_LABEL).unwrap_or_default().into(),
             takes_pods: None,
+            coming_up: false,
+            used: Size::default(),
+            ready_since: None,
         };
         if why != Death::Deleted && suspect > limit {
             members.entry(group_name).or_default().push(unfenced);
@@ -601,8 +793,12 @@ pub fn decide(world: &World) -> Vec<Action> {
             match world.groups.get_key_value(group_name) {
                 Some((g, group)) if age <= ORPHAN_AFTER && managed(group) => {
                     members.entry(g).or_default().push(Member {
+                        provider: s.provider.clone(),
                         location: s.location.clone(),
                         takes_pods: Some(placement::labels_at(g, group, &s.provider, &s.location)),
+                        coming_up: true,
+                        used: Size::default(),
+                        ready_since: None,
                     });
                 }
                 _ if age > ORPHAN_AFTER => orphans.push(Action::DeleteOrphan {
@@ -613,6 +809,94 @@ pub fn decide(world: &World) -> Vec<Action> {
                 _ => {}
             }
         }
+    }
+
+    // What a new node of a group holds in a place: its server type's size,
+    // less what the DaemonSets on the group's nodes ask for.
+    let sizes = scaleup::node_sizes(&world.catalog, &world.nodes, &servers);
+    let mut overheads: BTreeMap<&str, Size> = BTreeMap::new();
+    for node in &world.nodes {
+        if let Some(g) = label(node, GROUP_LABEL) {
+            let daemons: Vec<&Value> = pods_on
+                .get(name(node))
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|p| node_bound(p))
+                .collect();
+            let o = overheads.entry(g).or_default();
+            *o = o.max(asked(&daemons));
+        }
+    }
+    let room_of = |group_name: &str, group: &Group, place: &Place| -> Option<Size> {
+        let offer = group.providers.iter().find(|o| o.name == place.0)?;
+        let size = sizes.get(&format!("{}/{}", place.0, offer.server_type))?;
+        Some(size.minus(overheads.get(group_name).copied().unwrap_or_default()))
+    };
+
+    // Pods the scheduler found no node for, each to the group whose new
+    // node would take it, one with room under its max first.
+    let scene = scene(world);
+    let mut assigned: BTreeMap<&str, Vec<scaleup::Waiting>> = BTreeMap::new();
+    let mut misses = Vec::new();
+    for pod in world
+        .pods
+        .iter()
+        .filter(|p| scaleup::unschedulable(p) && !node_bound(p))
+    {
+        let pod_name = format!(
+            "{}/{}",
+            text(pod, &["metadata", "namespace"]).unwrap_or_default(),
+            name(pod)
+        );
+        let needs = placement::needs_of(&[pod], &world.pvcs, &world.pvs);
+        let asks = scaleup::requests(pod);
+        let mut takers = Vec::new();
+        let mut miss: Option<(&str, scaleup::Miss)> = None;
+        for (g, group) in world
+            .groups
+            .iter()
+            .filter(|(_, g)| managed(g) && scaleup::scalable(g))
+        {
+            let room = |p: &Place| room_of(g, group, p);
+            match scaleup::places_for(pod, g, group, asks, &needs, &room, &scene) {
+                Ok(places) => {
+                    let full = members.get(g.as_str()).map_or(0, Vec::len)
+                        >= group.max.unwrap_or_default() as usize;
+                    takers.push((full, g.as_str(), places));
+                }
+                Err(m) => {
+                    if miss.as_ref().is_none_or(|(_, b)| m.rank() > b.rank()) {
+                        miss = Some((g, m));
+                    }
+                }
+            }
+        }
+        // Stable: on a tie, the first group by name.
+        takers.sort_by_key(|(full, _, _)| *full);
+        if let Some((_, g, places)) = takers.into_iter().next() {
+            assigned.entry(g).or_default().push(scaleup::Waiting {
+                pod: pod_name,
+                asks,
+                places,
+            });
+            continue;
+        }
+        let fixed = world
+            .groups
+            .iter()
+            .filter(|(_, g)| managed(g) && !scaleup::scalable(g))
+            .find(|(g, group)| {
+                placement::places(group).iter().any(|(p, l)| {
+                    placement::fits(pod, group, &placement::labels_at(g, group, p, l))
+                })
+            });
+        let why = match (fixed, miss) {
+            (Some((g, _)), _) => format!("it goes on {g}, which has a fixed size"),
+            (None, Some((g, m))) => m.text(g),
+            (None, None) => "no group follows the load".into(),
+        };
+        misses.push(format!("{pod_name} ({why})"));
     }
 
     // Each group at its size, where its volumes are.
@@ -647,23 +931,35 @@ pub fn decide(world: &World) -> Vec<Action> {
         }
         let uncovered: Vec<Need> = needs
             .iter()
-            .cloned()
             .filter(|n| !n.local())
             .filter(|n| {
                 !mine
                     .iter()
                     .any(|m| m.takes_pods.as_ref().is_some_and(|l| n.met_by(l)))
             })
+            .cloned()
             .collect();
         let wanted = group.floor() as usize;
+        let count = |location: &str| mine.iter().filter(|m| m.location == location).count();
         if mine.len() >= wanted {
-            if let Some(n) = uncovered.first() {
+            if scaleup::scalable(group) {
+                let stuck_here = assigned.remove(group_name.as_str()).unwrap_or_default();
+                creates.extend(load(
+                    world,
+                    group_name,
+                    group,
+                    &mine,
+                    &stuck_here,
+                    &room_of,
+                    &mut reports,
+                ));
+            } else if let Some(n) = uncovered.first() {
                 reports.push(Action::Report {
                     group: group_name.clone(),
                     reason: "VolumeWaits",
                     message: format!(
                         "volume {} of {} needs a node where {}, and {group_name} has none \
-                         there; it's at its size ({wanted}), so it waits for scaling up (#94)",
+                         there; it has a fixed size ({wanted}), so it waits for one there",
                         n.volume,
                         n.pod,
                         n.place()
@@ -672,7 +968,8 @@ pub fn decide(world: &World) -> Vec<Action> {
             }
             continue;
         }
-        let count = |location: &str| mine.iter().filter(|m| m.location == location).count();
+        // Short of its size: one node a round, where its volumes are. The
+        // load is looked at again next round, with that node coming up.
         match placement::choose(group_name, group, count, &needs, &uncovered) {
             Ok(places) => {
                 let why = match uncovered.first().or(needs.iter().find(|n| !n.local())) {
@@ -689,6 +986,7 @@ pub fn decide(world: &World) -> Vec<Action> {
                     group: group_name.clone(),
                     places,
                     why,
+                    cause: "size",
                 });
             }
             Err(why) => reports.push(Action::Report {
@@ -700,6 +998,18 @@ pub fn decide(world: &World) -> Vec<Action> {
                 ),
             }),
         }
+    }
+    if !misses.is_empty() {
+        let n = misses.len();
+        misses.truncate(3);
+        reports.push(Action::Report {
+            group: String::new(),
+            reason: "NoGroupFits",
+            message: format!(
+                "{n} pending pod(s) no new node of a group that follows the load would take: {}",
+                misses.join("; ")
+            ),
+        });
     }
 
     // Groups we don't replace nodes of yet: say when one is dead.
@@ -758,6 +1068,10 @@ mod tests {
             "controllers": {
                 "role": "controller", "size": 3,
                 "providers": [{"name": "hetzner", "server_type": "cx23", "locations": ["nbg1", "fsn1", "hel1"]}],
+            },
+            "ci": {
+                "role": "worker", "zone": "ci", "min": 0, "max": 3,
+                "providers": [{"name": "hetzner", "server_type": "cx23", "locations": ["nbg1", "fsn1"]}],
             },
         }))
         .unwrap()
@@ -1198,5 +1512,182 @@ mod tests {
         w.pvcs = vec![pvc];
         w.pvs = vec![pv];
         assert_eq!(kinds(&decide(&w)), ["create workers hetzner:nbg1"]);
+    }
+
+    fn ci_job(name: &str) -> Value {
+        json!({
+            "metadata": {"namespace": "ci", "name": name},
+            "spec": {
+                "nodeSelector": {"node-restriction.kubernetes.io/zone": "ci"},
+                "tolerations": [{"key": "uzcode.ai/zone", "operator": "Equal", "value": "ci", "effect": "NoExecute"}],
+                "containers": [{"resources": {"requests": {"cpu": "2", "memory": "3Gi"}}}],
+            },
+            "status": {"phase": "Pending", "conditions": [
+                {"type": "PodScheduled", "status": "False", "reason": "Unschedulable"}
+            ]},
+        })
+    }
+
+    /// Two healthy workers, the ci group empty, and Hetzner's cx23.
+    fn busy(jobs: usize) -> World {
+        let mut w = world(
+            vec![
+                node("w-1", "workers", "nbg1", true, 999),
+                node("w-2", "workers", "fsn1", true, 999),
+            ],
+            vec![
+                server("w-1", "nbg1", "running"),
+                server("w-2", "fsn1", "running"),
+            ],
+        );
+        w.catalog = [(
+            "hetzner".to_string(),
+            vec![json!({"provider_server_type": "cx23", "cpu": 2, "memory_gb": 4.0})],
+        )]
+        .into();
+        w.pods = (0..jobs).map(|i| ci_job(&format!("job-{i}"))).collect();
+        w
+    }
+
+    #[test]
+    fn queued_jobs_get_ci_nodes_up_to_max() {
+        let w = busy(20);
+        let actions = decide(&w);
+        assert_eq!(
+            kinds(&actions),
+            [
+                "create ci hetzner:nbg1,hetzner:fsn1",
+                "create ci hetzner:fsn1,hetzner:nbg1",
+                "create ci hetzner:nbg1,hetzner:fsn1",
+                "report AtMax",
+            ]
+        );
+        let Action::Create { cause, why, .. } = &actions[0] else {
+            panic!()
+        };
+        assert_eq!(*cause, "pending");
+        assert!(why.contains("ci/job-"), "{why}");
+        // Two jobs: two nodes, no more.
+        assert_eq!(decide(&busy(2)).len(), 2);
+    }
+
+    #[test]
+    fn a_job_a_node_is_coming_up_for_gets_no_other() {
+        let mut w = busy(1);
+        let mut joining = server("ci-abc123", "nbg1", "running");
+        joining.labels = [
+            (SERVER_CLUSTER_LABEL.to_string(), "uid-1".to_string()),
+            (SERVER_GROUP_LABEL.to_string(), "ci".to_string()),
+        ]
+        .into();
+        joining.created = Some(at(30));
+        w.servers
+            .get_mut("hetzner")
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .push(joining);
+        assert!(decide(&w).is_empty(), "{:?}", kinds(&decide(&w)));
+        // Its node joined, not Ready yet: still coming up.
+        let mut new = node("ci-abc123", "ci", "nbg1", false, 10);
+        new["metadata"]["creationTimestamp"] = json!(at(60));
+        w.nodes.push(new);
+        assert!(decide(&w).is_empty(), "{:?}", kinds(&decide(&w)));
+        // A second job doesn't fit on it: one more node, in fsn1.
+        w.pods.push(ci_job("job-1"));
+        assert_eq!(kinds(&decide(&w)), ["create ci hetzner:fsn1,hetzner:nbg1"]);
+    }
+
+    #[test]
+    fn a_pod_on_a_volume_gets_a_node_where_the_volume_is() {
+        let mut w = busy(0);
+        let mut pod = ci_job("db-0");
+        pod["spec"]["volumes"] =
+            json!([{"name": "d", "persistentVolumeClaim": {"claimName": "data"}}]);
+        w.pods = vec![pod];
+        w.pvcs = vec![
+            json!({"metadata": {"namespace": "ci", "name": "data"}, "spec": {"volumeName": "pvc-9"}}),
+        ];
+        w.pvs = vec![json!({
+            "metadata": {"name": "pvc-9"},
+            "spec": {"nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [
+                {"key": "csi.hetzner.cloud/location", "operator": "In", "values": ["fsn1"]}
+            ]}]}}},
+        })];
+        assert_eq!(kinds(&decide(&w)), ["create ci hetzner:fsn1"]);
+    }
+
+    #[test]
+    fn a_pod_no_group_would_take_is_said() {
+        let mut w = busy(0);
+        let mut big = ci_job("huge");
+        big["spec"]["containers"][0]["resources"]["requests"]["cpu"] = json!("8");
+        w.pods = vec![big];
+        let actions = decide(&w);
+        assert_eq!(kinds(&actions), ["report NoGroupFits"]);
+        let Action::Report { message, .. } = &actions[0] else {
+            panic!()
+        };
+        assert!(
+            message.contains("ci/huge (it asks for 8 CPU, 3.0Gi, more than a ci node holds (2 CPU"),
+            "{message}"
+        );
+        // A web pod short of room on the workers, which have a fixed size.
+        let mut web = ci_job("web");
+        web["spec"] = json!({"containers": [{"resources": {"requests": {"cpu": "1"}}}]});
+        w.pods = vec![web];
+        let Action::Report { message, .. } = &decide(&w)[0] else {
+            panic!()
+        };
+        assert!(
+            message.contains("it goes on workers, which has a fixed size"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn lasting_pressure_adds_one_node_where_there_are_fewest() {
+        let mut w = busy(0);
+        let mut ci_1 = node("ci-1", "ci", "nbg1", true, 999);
+        ci_1["status"]["allocatable"] = json!({"cpu": "2", "memory": "4Gi"});
+        w.nodes.push(ci_1);
+        w.servers
+            .get_mut("hetzner")
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .push(server("ci-1", "nbg1", "running"));
+        let mut running = ci_job("job-0");
+        running["spec"]["nodeName"] = json!("ci-1");
+        running["status"] = json!({"phase": "Running"});
+        w.pods = vec![running];
+        let how = pressures(&w).remove("ci").expect("ci is under pressure");
+        assert!(how.contains("CPU requests at 100%"), "{how}");
+        // Not for long enough yet.
+        w.pressure.insert("ci".into(), (NOW - 60, how.clone()));
+        assert!(decide(&w).is_empty(), "{:?}", kinds(&decide(&w)));
+        w.pressure
+            .insert("ci".into(), (NOW - scaleup::PRESSURE_FOR, how));
+        let actions = decide(&w);
+        assert_eq!(kinds(&actions), ["create ci hetzner:fsn1,hetzner:nbg1"]);
+        let Action::Create { cause, .. } = &actions[0] else {
+            panic!()
+        };
+        assert_eq!(*cause, "pressure");
+        // At its max, it's said instead.
+        w.groups.get_mut("ci").unwrap().max = Some(1);
+        assert_eq!(kinds(&decide(&w)), ["report AtMax"]);
+    }
+
+    #[test]
+    fn a_group_with_a_fixed_size_doesnt_follow_the_load() {
+        let mut w = busy(0);
+        let mut web = ci_job("web");
+        web["spec"] = json!({"nodeSelector": {"node-restriction.kubernetes.io/zone": "worker"}});
+        w.pods = vec![web];
+        assert_eq!(kinds(&decide(&w)), ["report NoGroupFits"]);
+        w.pressure
+            .insert("workers".into(), (0, "CPU requests at 99%".into()));
+        assert_eq!(kinds(&decide(&w)), ["report NoGroupFits"]);
     }
 }

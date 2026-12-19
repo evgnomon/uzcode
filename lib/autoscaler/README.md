@@ -20,6 +20,15 @@ that runs on the controllers and keeps every node group
 - **In the right place.** The new node goes where the dead node's volumes
   can follow (a Hetzner Volume's location), falling back to the group's
   other places, or the next provider, only when nothing is stranded.
+- **Follows the load.** Groups with `min` and `max` (workers, `ci`,
+  `workspace`) grow when pods can't be scheduled: each pending pod is
+  matched to the group whose new node would take it (zone, node
+  selector, affinity, its requests against the server type, where its
+  volumes are, its spread), and they're packed onto as few new nodes as
+  hold them, up to `max`. A node already coming up counts, so nothing is
+  made twice. When a group's nodes stay above 80% of their CPU or
+  memory, by requests or by use (metrics-server), for 3 minutes, one
+  more comes up where the group has the fewest.
 - **Tidy.** A server with a group's labels that never became a node is
   deleted after 10 minutes.
 - **Says what it does.** Every decision is an Event on

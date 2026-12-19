@@ -126,7 +126,7 @@ pub fn matches_terms(terms: &Value, labels: &Labels) -> bool {
         })
 }
 
-fn matches_expression(e: &Value, labels: &Labels) -> bool {
+pub fn matches_expression(e: &Value, labels: &Labels) -> bool {
     let key = e["key"].as_str().unwrap_or_default();
     let have = labels.get(key);
     let values = strings(&e["values"]);
@@ -208,13 +208,27 @@ pub fn labels_at(group_name: &str, group: &Group, provider: &str, location: &str
     if provider == hcloud_csi::PROVIDER {
         labels.insert(hcloud_csi::TOPOLOGY_KEY.into(), location.into());
     }
+    // The kubelet's own, which charts select on.
+    let arm = provider == hcloud_csi::PROVIDER
+        && group
+            .providers
+            .iter()
+            .any(|o| o.name == provider && o.server_type.starts_with("cax"));
+    let arch = if arm { "arm64" } else { "amd64" };
+    for (key, value) in [
+        ("kubernetes.io/os", "linux"),
+        ("beta.kubernetes.io/os", "linux"),
+        ("kubernetes.io/arch", arch),
+        ("beta.kubernetes.io/arch", arch),
+    ] {
+        labels.insert(key.into(), value.into());
+    }
     labels
 }
 
-/// Whether a pod that isn't on a node yet would go on a node of `group`
-/// with `labels`: its node selector and required node affinity match, and
-/// it tolerates the zone's taint.
-pub fn fits(pod: &Value, group: &Group, labels: &Labels) -> bool {
+/// Whether a pod's node selector and required node affinity pick a node
+/// with `labels`.
+pub fn selects(pod: &Value, labels: &Labels) -> bool {
     let spec = &pod["spec"];
     let selected = spec["nodeSelector"]
         .as_object()
@@ -223,6 +237,14 @@ pub fn fits(pod: &Value, group: &Group, labels: &Labels) -> bool {
         .all(|(k, v)| labels.get(k).map(String::as_str) == v.as_str());
     let affinity = &spec["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]
         ["nodeSelectorTerms"];
+    selected && matches_terms(affinity, labels)
+}
+
+/// Whether a pod that isn't on a node yet would go on a node of `group`
+/// with `labels`: its node selector and required node affinity match, and
+/// it tolerates the zone's taint.
+pub fn fits(pod: &Value, group: &Group, labels: &Labels) -> bool {
+    let spec = &pod["spec"];
     let tolerated = match group.zone.as_deref() {
         Some(zone) if TAINTED_ZONES.contains(&zone) => list(&spec["tolerations"]).iter().any(|t| {
             let key = t["key"].as_str().unwrap_or_default();
@@ -231,7 +253,7 @@ pub fn fits(pod: &Value, group: &Group, labels: &Labels) -> bool {
         }),
         _ => true,
     };
-    selected && matches_terms(affinity, labels) && tolerated
+    selects(pod, labels) && tolerated
 }
 
 /// A place a group puts nodes in: a provider and one of its locations.

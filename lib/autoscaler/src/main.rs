@@ -18,6 +18,7 @@ mod lease;
 mod metrics;
 mod placement;
 mod scaler;
+mod scaleup;
 
 use anyhow::{Context, Result};
 use axum::Router;
