@@ -382,6 +382,28 @@ kept as the `ALERTS` series. More room or time: `obs_metrics_size`,
 `obs_logs_size`, `obs_metrics_retention`, `obs_logs_retention`. Your own
 alerts: `obs_alert_groups`, in the Prometheus rules format.
 
+## etcd snapshots, somewhere else
+
+Your control plane's data, kept away from the cluster, so even losing every
+controller isn't the end of it. Each controller takes an etcd snapshot every
+hour and uploads it to a bucket in UpCloud's object storage, which keeps a
+week of them. One command sets it all up: the object storage, a bucket for
+the cluster, a user that can only reach that bucket, its keys in your vault
+and in the Secret k3s reads, and a first snapshot to show it works:
+
+```bash
+uz kube snapshot apply     # writes ~/.config/uzcode/kube/<context>/snapshots.yaml first
+uz kube snapshot           # what's in the bucket, the newest last
+uz kube snapshot now       # one more, right now
+uz kube snapshot verify    # restore the newest into a throwaway server
+```
+
+`verify` is a fire drill: a fresh server takes the newest snapshot from the
+bucket with your cluster's token, comes up without a kubelet (so nothing in
+the snapshot runs twice), shows your namespaces, nodes and Secrets, and is
+deleted. With obs on, the `EtcdSnapshotStale` alert fires when the newest
+snapshot is over two hours old.
+
 ## Your workspaces
 
 A dev box of your own on the cluster: Debian trixie (`lib/base`), your

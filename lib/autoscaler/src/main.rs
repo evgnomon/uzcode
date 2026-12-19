@@ -21,6 +21,7 @@ mod rotate;
 mod scaledown;
 mod scaler;
 mod scaleup;
+mod snapshots;
 
 use anyhow::{Context, Result};
 use axum::Router;
@@ -116,6 +117,9 @@ async fn run() -> Result<()> {
             tokio::time::sleep(Duration::from_secs(lease::RENEW_SECS)).await;
         }
     });
+
+    // How fresh etcd's snapshots outside the cluster are (#103).
+    tokio::spawn(snapshots::watch(client.clone(), metrics.clone()));
 
     println!("{identity}: watching the node groups in {NAMESPACE}");
     let mut scaler = scaler::Scaler::new(client, metrics, leader.clone(), &identity);

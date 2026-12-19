@@ -998,6 +998,20 @@ pub fn k3s_config(settings: &Settings, cfg: &Config) -> Result<String> {
             taints.push(CONTROLLER_TAINT);
         }
     }
+    if settings.runs_etcd() {
+        // etcd's snapshots (#103): every hour on each controller, the last
+        // day of them kept on its disk, and each one uploaded to the
+        // bucket outside the cluster that `uz kube snapshot apply` names in
+        // the ETCD_S3_SECRET Secret (it keeps its 7 days there too). k3s
+        // reads that Secret on every snapshot, so the bucket and its keys
+        // change without a restart; while there is none, k3s only keeps
+        // the local ones.
+        set("etcd-snapshot-schedule-cron", SNAPSHOT_SCHEDULE.into());
+        set("etcd-snapshot-retention", LOCAL_SNAPSHOTS.into());
+        set("etcd-snapshot-compress", true.into());
+        set("etcd-s3", true.into());
+        set("etcd-s3-config-secret", ETCD_S3_SECRET.into());
+    }
     if !settings.agent && (settings.hardened || settings.no_traefik) {
         // The edge is Envoy Gateway (in the ingress zone, when there is
         // one), not k3s's own. ServiceLB stays: it publishes Envoy's
@@ -1020,6 +1034,24 @@ pub fn k3s_config(settings: &Settings, cfg: &Config) -> Result<String> {
         "# Written by the uzcode daemon from {SETTINGS_PATH}; change it with\n\
          # `uz kube`, not by hand.\n{body}"
     ))
+}
+
+/// The Secret in kube-system that says where etcd's snapshots go (#103):
+/// k3s's `etcd-s3-config-secret`, written by `uz kube snapshot apply`.
+pub const ETCD_S3_SECRET: &str = "uz-etcd-snapshots";
+
+/// When a controller takes etcd's snapshot: every hour, on the hour.
+pub const SNAPSHOT_SCHEDULE: &str = "0 * * * *";
+
+/// How many of its snapshots a controller keeps on its own disk: a day's.
+pub const LOCAL_SNAPSHOTS: u64 = 24;
+
+impl Settings {
+    /// Whether the host is a controller of an HA control plane, a member
+    /// of its etcd. A single controller keeps its data in SQLite.
+    pub fn runs_etcd(&self) -> bool {
+        !self.agent && (self.cluster_init || !self.server.is_empty())
+    }
 }
 
 /// etcd's client and peer ports, which only the controllers reach.
@@ -1265,6 +1297,46 @@ mod tests {
                 .unwrap()
                 .contains("cluster-init: true")
         );
+    }
+
+    #[test]
+    fn an_etcd_controller_snapshots_every_hour_to_the_bucket_secret() {
+        let snapshots = |yaml: &str| {
+            yaml.contains("etcd-snapshot-schedule-cron: 0 * * * *")
+                && yaml.contains("etcd-snapshot-retention: 24")
+                && yaml.contains("etcd-snapshot-compress: true")
+                && yaml.contains("etcd-s3: true")
+                && yaml.contains("etcd-s3-config-secret: uz-etcd-snapshots")
+        };
+        let founder = Settings {
+            enabled: true,
+            cluster_init: true,
+            ..Settings::default()
+        };
+        let joiner = Settings {
+            enabled: true,
+            server: "https://10.10.0.2:6443".into(),
+            ..Settings::default()
+        };
+        for s in [&founder, &joiner] {
+            let yaml = k3s_config(s, &mesh()).unwrap();
+            assert!(snapshots(&yaml), "{yaml}");
+            // Only the Secret: with any other etcd-s3 option k3s ignores it.
+            assert!(!yaml.contains("etcd-s3-bucket"), "{yaml}");
+        }
+        // A single controller has no etcd, and a worker no datastore.
+        let single = Settings {
+            enabled: true,
+            ..Settings::default()
+        };
+        let worker = Settings {
+            agent: true,
+            ..joiner.clone()
+        };
+        for s in [&single, &worker] {
+            let yaml = k3s_config(s, &mesh()).unwrap();
+            assert!(!yaml.contains("etcd-"), "{yaml}");
+        }
     }
 
     #[test]
@@ -1533,7 +1605,8 @@ mod tests {
             no_traefik: true,
             ..Settings::default()
         };
-        let nodes = serde_json::json!({"items": [node("cp-2", "2.31.7.49", serde_json::json!({}))]});
+        let nodes =
+            serde_json::json!({"items": [node("cp-2", "2.31.7.49", serde_json::json!({}))]});
         let join = ControllerJoin::of(&settings, "K10ca::server:secret\n", &nodes);
         assert_eq!(join.token, "K10ca::server:secret");
         assert_eq!(join.tls_san, ["api.example.com"]);

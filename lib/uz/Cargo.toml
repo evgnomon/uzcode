@@ -150,6 +150,10 @@ name = "uz-kube-group"
 path = "src/bin/uz-kube-group.rs"
 
 [[bin]]
+name = "uz-kube-snapshot"
+path = "src/bin/uz-kube-snapshot.rs"
+
+[[bin]]
 name = "uz-workspace"
 path = "src/bin/uz-workspace.rs"
 

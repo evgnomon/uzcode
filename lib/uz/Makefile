@@ -13,7 +13,7 @@ DIST_TARGET := $(or $(TARGET),$(shell uname -m)-unknown-linux-musl)
 ARCH := $(firstword $(subst -, ,$(DIST_TARGET)))
 BINS := uz uz-secret-encrypt uz-secret-decrypt uz-sync uz-kube-sync uz-image-push uz-image-pull uz-secret \
 	uz-image uz-secret-cert uz-deb uz-db uz-net uz-daemon uz-vm uz-new \
-	uz-agent uz-profile uz-terminal uz-mail uz-mail-configure uz-mail-settings uz-mail-domain uz-mail-account uz-mail-pull uz-mail-view uz-mail-send uz-dns uz-fs uz-kube-logs uz-kube-usage uz-kube-group uz-forward uz-workspace uz-ci uz-try
+	uz-agent uz-profile uz-terminal uz-mail uz-mail-configure uz-mail-settings uz-mail-domain uz-mail-account uz-mail-pull uz-mail-view uz-mail-send uz-dns uz-fs uz-kube-logs uz-kube-usage uz-kube-group uz-kube-snapshot uz-forward uz-workspace uz-ci uz-try
 OUT_DIR := $(ROOT_DIR)/target/$(TARGET:%=%/)$(PROFILE)
 OUTPUTS := $(addprefix $(OUT_DIR)/,$(BINS))
 DIST_OUTPUTS := $(addprefix $(ROOT_DIR)/target/$(DIST_TARGET)/$(PROFILE)/,$(BINS))

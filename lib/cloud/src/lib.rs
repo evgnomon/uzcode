@@ -22,6 +22,8 @@
 //! - [`Provider::prices`]: each server type's price per hour.
 //! - Catalog: [`Provider::list_server_types`], [`Provider::list_locations`]
 //!   and [`Provider::list_images`].
+//! - UpCloud's object storage, its buckets, users and keys:
+//!   [`object_storage`].
 //!
 //! A location is the provider's own code: Hetzner's `fsn1`, UpCloud's
 //! `fi-hel2`. [`Server::city`] is the shorter city code the uzcode API
@@ -39,6 +41,7 @@
 //! (`rustls_graviola::default_provider().install_default()`).
 
 mod hetzner;
+pub mod object_storage;
 mod upcloud;
 
 use std::collections::BTreeMap;

@@ -30,9 +30,7 @@ use crate::configure::ctx::Ctx;
 use crate::configure::engine::{Outcome, Plan, Task};
 use crate::configure::vars::Vars;
 use crate::kube::cluster::Cluster;
-use crate::kube::groups::{
-    CONFIG, CONTROL_PLANE_LABEL, CONTROLLER_JOIN, LEASE, NAMESPACE, TOKENS,
-};
+use crate::kube::groups::{CONFIG, CONTROL_PLANE_LABEL, CONTROLLER_JOIN, LEASE, NAMESPACE, TOKENS};
 use crate::kube::roles::console::registry_login;
 use crate::kube::roles::ha::{HOST_KEY, REGION_KEY, pdb};
 use crate::kube::{apply, kubectl, restricted_container, restricted_pod, var};
@@ -129,6 +127,8 @@ pub fn rbac() -> Value {
                 rule(&["storage.k8s.io"], &["volumeattachments", "storageclasses"], &["get", "list", "watch"]),
                 // What the nodes use, for pressure (#94).
                 rule(&["metrics.k8s.io"], &["nodes"], &["get", "list"]),
+                // How fresh etcd's snapshots in the bucket are (#103).
+                rule(&["k3s.cattle.io"], &["etcdsnapshotfiles"], &["get", "list"]),
                 named(&[""], &["namespaces"], &["kube-system"], &["get"]),
                 {"nonResourceURLs": ["/cacerts"], "verbs": ["get"]},
             ],

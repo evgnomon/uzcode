@@ -520,6 +520,13 @@ impl Settings {
                 rule("DeploymentUnavailable",
                     "kube_deployment_status_replicas_available < kube_deployment_spec_replicas", "15m",
                     "{{ $labels.namespace }}/{{ $labels.deployment }} is missing replicas"),
+                // The hourly etcd snapshots stopped landing in the bucket
+                // outside the cluster (#103); the autoscaler says when the
+                // newest was taken.
+                rule("EtcdSnapshotStale",
+                    "time() - max(uz_etcd_snapshot_newest_timestamp_seconds) > 7200", "10m",
+                    "the newest etcd snapshot in the bucket is over 2 hours old: \
+                     `uz kube snapshot` lists them"),
             ],
         });
         std::iter::once(cluster)

@@ -49,6 +49,8 @@ pub struct Store {
     endpoint: String,
     access_key: String,
     secret_key: String,
+    /// The region requests are signed for.
+    region: String,
 }
 
 /// An object's key and size, from a listing.
@@ -118,7 +120,16 @@ impl Store {
             endpoint,
             access_key: access_key.trim().to_string(),
             secret_key: secret_key.trim().to_string(),
+            region: REGION.to_string(),
         }
+    }
+
+    /// The same endpoint, signing for `region` (UpCloud's `europe-1`).
+    pub fn in_region(mut self, region: &str) -> Store {
+        if !region.trim().is_empty() {
+            self.region = region.trim().to_string();
+        }
+        self
     }
 
     pub fn endpoint(&self) -> &str {
@@ -201,15 +212,17 @@ impl Store {
             "{method}\n{uri}\n{query}\nhost:{host}\nx-amz-content-sha256:{payload}\n\
              x-amz-date:{amz_date}\n\n{signed}\n{payload}"
         );
-        let scope = format!("{day}/{REGION}/s3/aws4_request");
+        let scope = format!("{day}/{}/s3/aws4_request", self.region);
         let to_sign = format!(
             "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
             hex(&Sha256::digest(canonical.as_bytes()))
         );
-        let key = [day, REGION, "s3", "aws4_request"].iter().fold(
-            format!("AWS4{}", self.secret_key).into_bytes(),
-            |k, part| hmac(&k, part.as_bytes()),
-        );
+        let key = [day, self.region.as_str(), "s3", "aws4_request"]
+            .iter()
+            .fold(
+                format!("AWS4{}", self.secret_key).into_bytes(),
+                |k, part| hmac(&k, part.as_bytes()),
+            );
         let signature = hex(&hmac(&key, to_sign.as_bytes()));
         let auth = format!(
             "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed}, Signature={signature}",

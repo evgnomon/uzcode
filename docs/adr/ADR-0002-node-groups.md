@@ -173,6 +173,15 @@ or from the newest etcd snapshot in object storage outside the cluster
 (#103); the autoscaler then brings the rest back. With no controller left,
 `uz kube restore` on the control node makes one from the newest snapshot.
 
+The snapshots (#103) are k3s's own: every controller takes one every hour
+and uploads it to a bucket in UpCloud's object storage (europe-1, off
+Hetzner where the controllers run), which keeps a week of them. A user
+that reaches that bucket alone holds the keys, kept in the vault and in
+the kube-system Secret k3s reads. Nothing is encrypted on our side on top:
+the Secrets in a snapshot stay encrypted with the cluster's key, and the
+CAs and that key with the server token, which a restore needs. `uz kube
+snapshot verify` restores one into a throwaway server to show it works.
+
 ### Two of everything that can run twice
 
 Every role that can run twice runs twice, spread by location, with a PDB
@@ -326,8 +335,6 @@ Each step only needs the ones before it:
 
 - A pre-built image per provider, if boot to Ready takes over 3 minutes
   (#91).
-- Where the etcd snapshots live (Hetzner or UpCloud object storage), and
-  whether they're encrypted on our side as well (#103).
 - Whether ingress should move off ServiceLB to the Floating IPs directly,
   once each ingress group holds its own IP (#100).
 

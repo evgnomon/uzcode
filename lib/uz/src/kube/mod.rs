@@ -19,6 +19,7 @@ pub mod oci;
 pub mod probe;
 pub mod remote;
 pub mod roles;
+pub mod snapshot;
 
 use crate::configure::ctx::Ctx;
 use crate::configure::engine::{Outcome, Plan};

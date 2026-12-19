@@ -224,6 +224,61 @@ impl Store {
         yaml_to_json(&String::from_utf8_lossy(&plain))
     }
 
+    /// Puts `value` at the dotted `path` (`etcd_snapshots.core`), making
+    /// the store first if needed; whether anything changed. A new top-level
+    /// key is added at the end, keeping the file as it was; changing one
+    /// that is there writes the file anew, without its comments.
+    pub fn set(&self, path: &str, value: serde_json::Value) -> Result<bool> {
+        let keys: Vec<&str> = path.split('.').filter(|k| !k.is_empty()).collect();
+        let Some((top, _)) = keys.split_first() else {
+            bail!("no key to set");
+        };
+        self.ensure_password()?;
+        let plain = if self.secret_file.is_file() {
+            self.decrypt(&self.secret_file)?
+        } else {
+            Zeroizing::new(Vec::new())
+        };
+        let text = String::from_utf8_lossy(&plain).into_owned();
+        let current = if text.trim().is_empty() {
+            serde_json::Value::Object(Default::default())
+        } else {
+            yaml_to_json(&text)?
+        };
+        if field(&current, path) == Some(&value) {
+            return Ok(false);
+        }
+        let mut nested = value;
+        for key in keys.iter().skip(1).rev() {
+            nested = serde_json::json!({ *key: nested });
+        }
+        let updated = if current.get(*top).is_none() {
+            let block = serde_yaml::to_string(&serde_json::json!({ *top: nested }))?;
+            let sep = if text.is_empty() || text.ends_with('\n') {
+                ""
+            } else {
+                "\n"
+            };
+            format!("{text}{sep}{block}")
+        } else {
+            let mut all = current;
+            let mut at = &mut all;
+            for key in &keys[..keys.len() - 1] {
+                if !at.get(*key).is_some_and(|v| v.is_object()) {
+                    at[*key] = serde_json::json!({});
+                }
+                at = &mut at[*key];
+            }
+            at[keys[keys.len() - 1]] = field(&serde_json::json!({ *top: nested }), path)
+                .cloned()
+                .unwrap_or_default();
+            serde_yaml::to_string(&all)?
+        };
+        let password = self.password()?;
+        ansible_vault::encrypt_file(&self.secret_file, updated.as_bytes(), key(&password))?;
+        Ok(true)
+    }
+
     /// Opens the secrets in `$EDITOR`, creating the store first if needed.
     pub fn edit(&self) -> Result<()> {
         self.ensure_password()?;
@@ -474,6 +529,43 @@ mod tests {
         // has it too, the same.
         store.move_password(&b).unwrap();
         assert_eq!(&**b.get("x.vault").unwrap().unwrap(), &**before);
+    }
+
+    #[test]
+    fn a_field_is_set_keeping_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path().join("pw").display().to_string();
+        let pw = PasswordStore::Command {
+            get: format!("cat {at} 2>/dev/null || true"),
+            save: Some(format!("cat > {at}")),
+        };
+        let store = Store::on(&Profile::default(), dir.path(), "x", pw);
+        let keys = json!({"access_key": "a", "secret_key": "s"});
+        assert!(store.set("etcd_snapshots.core", keys.clone()).unwrap());
+        assert!(!store.set("etcd_snapshots.core", keys.clone()).unwrap());
+        assert_eq!(
+            field(&store.get().unwrap(), "etcd_snapshots.core"),
+            Some(&keys)
+        );
+
+        // A new top-level key leaves what's there as it was, comments too.
+        let plain = "# mine\nhetzner:\n  prod: tok\n";
+        let password = store.password().unwrap();
+        ansible_vault::encrypt_file(&store.secret_file, plain.as_bytes(), key(&password)).unwrap();
+        store.set("etcd_snapshots.core", keys.clone()).unwrap();
+        let text = String::from_utf8(store.decrypt(&store.secret_file).unwrap().to_vec()).unwrap();
+        assert!(text.starts_with(plain), "{text}");
+        // And one there is changed, the rest kept.
+        store
+            .set("etcd_snapshots.t4.access_key", json!("b"))
+            .unwrap();
+        let all = store.get().unwrap();
+        assert_eq!(raw(field(&all, "hetzner.prod").unwrap()), "tok");
+        assert_eq!(field(&all, "etcd_snapshots.core"), Some(&keys));
+        assert_eq!(
+            raw(field(&all, "etcd_snapshots.t4.access_key").unwrap()),
+            "b"
+        );
     }
 
     #[test]

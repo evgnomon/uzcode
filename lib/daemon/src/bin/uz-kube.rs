@@ -161,6 +161,13 @@ starts it, and keeps it running.
                               cluster, save takes them back, add makes a
                               node that joins by itself on first boot.
                               `uz kube group -h`
+  snapshot [list|apply|save|now|verify]
+                              etcd's snapshots, every hour from each
+                              controller to a bucket outside the cluster
+                              (UpCloud object storage), a week of them
+                              kept. apply makes the bucket and delivers
+                              its keys, now takes one, verify restores one
+                              into a throwaway server. `uz kube snapshot -h`
 
 HOST is an inventory name or any ssh destination ([USER@]HOST or an alias
 from ~/.ssh/config). The daemon has to be on it: `uz daemon install HOST`.
@@ -198,7 +205,7 @@ fn run(args: &[String]) -> Result<()> {
             println!("{USAGE}");
             Ok(())
         }
-        // sync, logs, usage and group answer -h themselves.
+        // sync, logs, usage, group and snapshot answer -h themselves.
         "enable" | "connect" | "status" | "disable" | "lock" | "unlock" | "remove" | "replace"
         | "traefik"
             if wants_help(rest) =>
@@ -221,13 +228,14 @@ fn run(args: &[String]) -> Result<()> {
         "logs" => hand_over("uz-kube-logs", rest),
         "usage" => hand_over("uz-kube-usage", rest),
         "group" => hand_over("uz-kube-group", rest),
+        "snapshot" => hand_over("uz-kube-snapshot", rest),
         other => bail!("{USAGE}\n\nunknown command {other:?}"),
     }
 }
 
 /// Hands over to `program` (`uz-kube-sync`, `uz-kube-logs`, `uz-kube-usage`,
-/// `uz-kube-group`), found next to this executable or on PATH. It only
-/// returns when that cannot be run.
+/// `uz-kube-group`, `uz-kube-snapshot`), found next to this executable or
+/// on PATH. It only returns when that cannot be run.
 fn hand_over(program: &str, args: &[String]) -> Result<()> {
     use std::os::unix::process::CommandExt;
     let beside = std::env::current_exe()

@@ -126,6 +126,11 @@ const METRICS: &[(&str, &str, &str)] = &[
         "How long the last rotation of a group's node took, marked to deleted",
     ),
     (
+        "uz_etcd_snapshot_newest_timestamp_seconds",
+        "gauge",
+        "When the newest etcd snapshot in the bucket outside the cluster was taken",
+    ),
+    (
         "uz_autoscaler_ticks_total",
         "counter",
         "Rounds of looking and acting",
