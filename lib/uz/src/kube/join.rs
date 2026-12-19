@@ -289,7 +289,12 @@ impl Node<'_> {
         self.group
             .floating_ips
             .iter()
-            .filter(|f| f.provider == self.provider && provider.network_zone(&f.location) == here)
+            .filter(|f| !f.ip.is_empty())
+            .filter(|f| {
+                self.group.ip_home(f).is_some_and(|(p, l)| {
+                    p == self.provider && provider.network_zone(&l) == here
+                })
+            })
             .map(|f| f.ip.clone())
             .collect()
     }

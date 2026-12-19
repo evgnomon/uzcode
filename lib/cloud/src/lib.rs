@@ -240,6 +240,16 @@ impl Provider {
         }
     }
 
+    /// The locations a Floating IP of `zone` can go to: Hetzner's
+    /// locations in that network zone (`eu-central`: `fsn1`, `hel1`,
+    /// `nbg1`), UpCloud's zone itself.
+    pub fn zone_locations(self, zone: &str) -> Vec<String> {
+        match self {
+            Self::Hetzner => hetzner::zone_locations(zone),
+            Self::UpCloud => vec![zone.to_string()],
+        }
+    }
+
     /// Whether `ip` can be assigned to `server`.
     pub fn reaches(ip: &FloatingIp, server: &Server) -> bool {
         ip.provider == server.provider

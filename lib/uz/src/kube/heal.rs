@@ -278,7 +278,7 @@ impl Snapshot {
             .map(|g| {
                 g.floating_ips
                     .iter()
-                    .filter(|f| f.purpose == purpose)
+                    .filter(|f| f.purpose == purpose && !f.ip.is_empty())
                     .map(|f| f.ip.clone())
                     .collect()
             })

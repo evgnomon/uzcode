@@ -66,6 +66,9 @@ pub struct Scaler {
     /// if it were out of capacity. The heal test's location drill (#98)
     /// sets it while it has a location powered off.
     down: BTreeSet<(String, String)>,
+    /// A group's Floating IP waits for a node coming up: the next round
+    /// comes sooner, so the IP is on the node seconds after it's Ready.
+    pub hurry: bool,
 }
 
 fn log(line: &str) {
@@ -107,6 +110,7 @@ impl Scaler {
             idle_since: BTreeMap::new(),
             metrics_server: None,
             down: BTreeSet::new(),
+            hurry: false,
         }
     }
 
@@ -128,6 +132,18 @@ impl Scaler {
             }
         };
         self.gauges(&world);
+        let moves = decide::ip_moves(&world);
+        self.hurry = moves.waiting;
+        for (name, group) in &world.groups {
+            if group.floating_ips.iter().any(|ip| !ip.ip.is_empty()) {
+                let held = moves.held.get(name).copied().unwrap_or_default();
+                self.metrics.set(
+                    "uz_autoscaler_floating_ips_held",
+                    &[("group", name)],
+                    held as f64,
+                );
+            }
+        }
         let actions = decide::decide(&world);
         // One change per group per round for a new node, so two rounds
         // never race to fill the same gap.
@@ -285,6 +301,26 @@ impl Scaler {
             }
             servers.insert(p, listed);
         }
+        // The Floating IPs of every provider a group has one at.
+        let mut floating_ips = BTreeMap::new();
+        let ip_providers: BTreeSet<String> = groups
+            .values()
+            .flat_map(|g| g.floating_ips.iter().filter_map(|ip| g.ip_home(ip)))
+            .map(|(p, _)| p)
+            .collect();
+        for p in ip_providers {
+            let listed = match (provider(&p), self.tokens.get(&p)) {
+                (Ok(provider), Some(creds)) => match provider.list_floating_ips(creds).await {
+                    Ok(list) => Some(list),
+                    Err(e) => {
+                        log(&format!("listing {p}'s Floating IPs: {e}"));
+                        None
+                    }
+                },
+                _ => None,
+            };
+            floating_ips.insert(p, listed);
+        }
         let usage = self.usage().await;
         let mut world = World {
             now,
@@ -306,6 +342,7 @@ impl Scaler {
             usage,
             pressure: BTreeMap::new(),
             idle_since: BTreeMap::new(),
+            floating_ips,
         };
         let now_pressed = decide::pressures(&world);
         self.pressure_since
@@ -434,6 +471,18 @@ impl Scaler {
                 )
                 .await;
                 Ok(())
+            }
+            Action::Assign {
+                group,
+                ip,
+                ip_id,
+                purpose,
+                node,
+                server,
+                from,
+            } => {
+                self.assign(&group, &ip, &ip_id, purpose, &node, &server, from.as_deref())
+                    .await
             }
             Action::ScaleDown { group, node, why } => self.scale_down(&group, &node, &why).await,
             Action::Drain { group, node, pods } => {
@@ -761,7 +810,73 @@ impl Scaler {
         Ok(())
     }
 
+    /// Moves a group's Floating IP to a node's server: the provider routes
+    /// it there at once, and the node has it on its interface already
+    /// (its join bundle listed it).
+    #[allow(clippy::too_many_arguments)]
+    async fn assign(
+        &self,
+        group: &str,
+        ip: &str,
+        ip_id: &str,
+        purpose: &str,
+        node: &str,
+        server: &ServerRef,
+        from: Option<&str>,
+    ) -> Result<()> {
+        let started = Instant::now();
+        provider(&server.provider)?
+            .assign_floating_ip(self.credentials(&server.provider)?, ip_id, &server.id)
+            .await
+            .map_err(|e| anyhow::anyhow!("moving Floating IP {ip} to {node}: {e}"))?;
+        let secs = started.elapsed().as_secs_f64();
+        self.metrics
+            .add("uz_autoscaler_floating_ip_moves_total", &[("group", group)]);
+        self.metrics.set(
+            "uz_autoscaler_floating_ip_move_seconds",
+            &[("group", group)],
+            secs,
+        );
+        let off = match from {
+            Some(old) => format!(", off {old}"),
+            None => String::new(),
+        };
+        self.event(
+            "Normal",
+            "FloatingIpMoved",
+            &format!("{group}: Floating IP {ip} ({purpose}) is on {node} now{off}, in {secs:.1}s"),
+        )
+        .await;
+        Ok(())
+    }
+
+    /// Takes every Floating IP off a server about to be deleted, keeping
+    /// them on the account: an IP is freed, never deleted, with its node.
+    /// Read again here, since an IP may have moved earlier this round.
+    async fn free_ips(&self, s: &ServerRef) -> Result<()> {
+        let p = provider(&s.provider)?;
+        let creds = self.credentials(&s.provider)?;
+        let ips = p
+            .list_floating_ips(creds)
+            .await
+            .map_err(|e| anyhow::anyhow!("listing {}'s Floating IPs: {e}", s.provider))?;
+        for ip in ips
+            .iter()
+            .filter(|ip| ip.server.as_deref() == Some(s.id.as_str()))
+        {
+            p.unassign_floating_ip(creds, &ip.id)
+                .await
+                .map_err(|e| anyhow::anyhow!("taking Floating IP {} off {}: {e}", ip.ip, s.name))?;
+            log(&format!(
+                "Floating IP {} taken off {} before it's deleted; it stays at {}",
+                ip.ip, s.name, s.provider
+            ));
+        }
+        Ok(())
+    }
+
     async fn delete_server(&self, s: &ServerRef) -> Result<()> {
+        self.free_ips(s).await?;
         match provider(&s.provider)?
             .delete_server(self.credentials(&s.provider)?, &s.id)
             .await

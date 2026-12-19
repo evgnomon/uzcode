@@ -33,6 +33,9 @@ use uz::kube::groups::{LEASE, NAMESPACE};
 
 /// How often the leader looks and acts.
 const TICK: Duration = Duration::from_secs(10);
+/// How often while a Floating IP waits for a node coming up, so it's on
+/// the node within seconds of it being Ready (#100).
+const HURRY_TICK: Duration = Duration::from_secs(2);
 /// Where `/metrics` and `/healthz` are.
 const PORT: u16 = 9090;
 
@@ -122,8 +125,9 @@ async fn run() -> Result<()> {
         {
             eprintln!("uzcode-autoscaler: {e:#}");
         }
+        let pause = if scaler.hurry { HURRY_TICK } else { TICK };
         tokio::select! {
-            _ = tokio::time::sleep(TICK) => {}
+            _ = tokio::time::sleep(pause) => {}
             _ = term.recv() => break,
             _ = tokio::signal::ctrl_c() => break,
         }

@@ -179,6 +179,19 @@ pub enum Action {
         node: String,
         why: String,
     },
+    /// Give a group's Floating IP to one of its nodes: a free one, or one
+    /// on a node that can't keep it (dead, going, not Ready).
+    Assign {
+        group: String,
+        /// The address, and what the provider calls it.
+        ip: String,
+        ip_id: String,
+        purpose: &'static str,
+        node: String,
+        server: ServerRef,
+        /// The node it's taken from, if a node of the group holds it.
+        from: Option<String>,
+    },
     /// Say something on the group's events, with no change.
     Report {
         group: String,
@@ -215,6 +228,9 @@ pub struct World {
     pub pressure: BTreeMap<String, (i64, String)>,
     /// Since when each node idle now has been ([`scaledown::idle_now`]).
     pub idle_since: BTreeMap<String, i64>,
+    /// The Floating IPs of each provider a group has one at; `None` when
+    /// they couldn't be listed.
+    pub floating_ips: BTreeMap<String, Option<Vec<cloud::FloatingIp>>>,
 }
 
 /// A group of ours: one whose nodes the autoscaler makes and replaces.
@@ -601,9 +617,200 @@ pub fn pressures(world: &World) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// Everything to do now, in order: release fenced nodes, fence dead ones,
-/// make what groups are short of, delete orphans, and keep finalizers.
+/// The group's Floating IPs (addresses) a node's server holds now.
+fn held_by(world: &World, group: &Group, server: &ServerRef) -> Vec<String> {
+    let Some(Some(list)) = world.floating_ips.get(&server.provider) else {
+        return Vec::new();
+    };
+    group
+        .floating_ips
+        .iter()
+        .filter(|ip| !ip.ip.is_empty())
+        .filter(|ip| {
+            list.iter()
+                .any(|f| f.ip == ip.ip && f.server.as_deref() == Some(server.id.as_str()))
+        })
+        .map(|ip| ip.ip.clone())
+        .collect()
+}
+
+/// The IPs a node going on purpose (its Node deleted, or drained) still
+/// serves: it's Ready, its server runs, and it holds some of its group's
+/// Floating IPs. Such a node is replaced add first.
+fn handing_over(
+    world: &World,
+    group: &Group,
+    node: &Value,
+    why: &Death,
+    server: &Lookup,
+) -> Option<Vec<String>> {
+    if !matches!(why, Death::Deleted | Death::Drained) || !readiness(node).0 {
+        return None;
+    }
+    let Lookup::Found(s) = server else {
+        return None;
+    };
+    let ips = held_by(world, group, s);
+    (!s.off && !ips.is_empty()).then_some(ips)
+}
+
+/// Whether a provider's Floating IP can go to a server.
+fn reaches(ip: &cloud::FloatingIp, server: &ServerRef) -> bool {
+    ip.provider == server.provider
+        && cloud::Provider::parse(&server.provider)
+            .is_ok_and(|p| p.network_zone(&server.location) == ip.network_zone)
+}
+
+/// What [`ip_moves`] decided: the IPs to give, what to say, and whether an
+/// IP waits for a node coming up (so the next round comes sooner).
+#[derive(Debug, Default)]
+pub struct IpMoves {
+    pub assigns: Vec<Action>,
+    pub reports: Vec<Action>,
+    /// Each group's IPs held by a node that can serve them.
+    pub held: BTreeMap<String, usize>,
+    pub waiting: bool,
+}
+
+/// Where each group's Floating IPs go (#100). An IP is held when it's on
+/// the server of a node of its group that can serve it: Ready,
+/// schedulable, not fenced, deleted or being removed, its server on. Any
+/// other IP is free, and goes to such a node that holds the fewest of the
+/// group's IPs, in its network zone. One taken from a node that still
+/// serves (going on purpose, or cordoned) only goes to a node Ready for
+/// [`scaleup::SETTLE`], so its pods are up first. Nothing here frees or
+/// deletes an IP: a node that goes leaves it on its server until it's
+/// moved, and its server is deleted only after it's taken off.
+pub fn ip_moves(world: &World) -> IpMoves {
+    let servers = trusted_servers(world);
+    let mut out = IpMoves::default();
+    for (group_name, group) in &world.groups {
+        let wanted: Vec<_> = group
+            .floating_ips
+            .iter()
+            .filter(|ip| !ip.ip.is_empty())
+            .collect();
+        if wanted.is_empty() {
+            continue;
+        }
+        struct Holder<'a> {
+            node: &'a str,
+            server: ServerRef,
+            /// Ready, its server on, not fenced: it answers on what it holds.
+            serving: bool,
+            /// Serving, and may take an IP.
+            takes: bool,
+            settled: bool,
+            holds: usize,
+        }
+        let mut holders: Vec<Holder> = Vec::new();
+        for node in world
+            .nodes
+            .iter()
+            .filter(|n| label(n, GROUP_LABEL) == Some(group_name.as_str()))
+        {
+            let Lookup::Found(server) = lookup(node, &servers) else {
+                continue;
+            };
+            let (ready, since) = readiness(node);
+            let serving = ready && !server.off && !fenced(node);
+            let takes = serving
+                && !deleting(node)
+                && node["spec"]["unschedulable"] != true
+                && scaledown::removing(node).is_none();
+            let settled = takes && since.is_none_or(|t| world.now - t >= scaleup::SETTLE);
+            holders.push(Holder {
+                node: name(node),
+                server,
+                serving,
+                takes,
+                settled,
+                holds: 0,
+            });
+        }
+        // First what's held, then the free ones to the nodes with fewest.
+        let mut free = Vec::new();
+        for ip in &wanted {
+            let Some((provider, _)) = group.ip_home(ip) else {
+                continue;
+            };
+            let Some(Some(list)) = world.floating_ips.get(&provider) else {
+                continue;
+            };
+            let Some(found) = list.iter().find(|f| f.ip == ip.ip) else {
+                out.reports.push(Action::Report {
+                    group: group_name.clone(),
+                    reason: "FloatingIpMissing",
+                    message: format!(
+                        "Floating IP {} for {} isn't one of {provider}'s; `uz kube group apply` \
+                         makes the ones groups.yaml lists without an address",
+                        ip.ip,
+                        ip.purpose.name()
+                    ),
+                });
+                continue;
+            };
+            let holder = found.server.as_deref().and_then(|id| {
+                holders
+                    .iter()
+                    .position(|h| h.server.id == id && h.server.provider == found.provider)
+            });
+            match holder {
+                Some(h) if holders[h].takes => {
+                    holders[h].holds += 1;
+                    *out.held.entry(group_name.clone()).or_default() += 1;
+                }
+                _ => free.push((ip, found, holder)),
+            }
+        }
+        for (ip, found, holder) in free {
+            let still_serving = holder.is_some_and(|h| holders[h].serving);
+            let taker = holders
+                .iter()
+                .enumerate()
+                .filter(|(_, h)| h.takes && reaches(found, &h.server))
+                .filter(|(_, h)| h.settled || !still_serving)
+                .min_by_key(|(_, h)| h.holds)
+                .map(|(i, _)| i);
+            let Some(t) = taker else {
+                // A node of the group coming up will take it.
+                let coming = holders.iter().any(|h| h.takes && !h.settled)
+                    || world.nodes.iter().any(|n| {
+                        label(n, GROUP_LABEL) == Some(group_name.as_str())
+                            && !readiness(n).0
+                            && !fenced(n)
+                            && text(n, &["metadata", "creationTimestamp"])
+                                .and_then(epoch)
+                                .is_some_and(|t| world.now - t < ORPHAN_AFTER)
+                    })
+                    || servers.values().flatten().flatten().any(|s| {
+                        s.labels.get(SERVER_GROUP_LABEL) == Some(group_name)
+                            && s.labels.get(SERVER_CLUSTER_LABEL) == Some(&world.cluster_id)
+                            && !world.nodes.iter().any(|n| name(n) == s.name)
+                    });
+                out.waiting |= coming;
+                continue;
+            };
+            holders[t].holds += 1;
+            out.assigns.push(Action::Assign {
+                group: group_name.clone(),
+                ip: ip.ip.clone(),
+                ip_id: found.id.clone(),
+                purpose: ip.purpose.name(),
+                node: holders[t].node.into(),
+                server: holders[t].server.clone(),
+                from: holder.map(|h| holders[h].node.to_string()),
+            });
+        }
+    }
+    out
+}
+
+/// Everything to do now, in order: give Floating IPs, release fenced
+/// nodes, fence dead ones, make what groups are short of, delete orphans,
+/// and keep finalizers.
 pub fn decide(world: &World) -> Vec<Action> {
+    let moves = ip_moves(world);
     let servers = trusted_servers(world);
     let pods_on = pods_by_node(&world.pods);
     let node_names: BTreeSet<&str> = world.nodes.iter().map(name).collect();
@@ -690,6 +897,23 @@ pub fn decide(world: &World) -> Vec<Action> {
         match death(node, group, &server, &pods, world.now) {
             Some(why) => {
                 busy.insert(group_name);
+                if let Some(ips) = handing_over(world, group, node, &why, &server) {
+                    // Add first: it serves its IPs until a new node is
+                    // Ready and holds them ([`ip_moves`]), and is fenced
+                    // only then. Meanwhile it doesn't count, so the new
+                    // node is made.
+                    reports.push(Action::Report {
+                        group: group_name.clone(),
+                        reason: "Handover",
+                        message: format!(
+                            "{node_name} is going ({}) and holds {}: it keeps serving until \
+                             a new node is Ready and holds them, then it goes",
+                            why.text(),
+                            ips.join(", ")
+                        ),
+                    });
+                    continue;
+                }
                 let needs = placement::needs_of(&pods, &world.pvcs, &world.pvs, &world.classes);
                 fences.push((group_name.as_str(), node, why, server, needs));
             }
@@ -1116,8 +1340,11 @@ pub fn decide(world: &World) -> Vec<Action> {
         }
     }
 
-    releases
+    reports.extend(moves.reports);
+    moves
+        .assigns
         .into_iter()
+        .chain(releases)
         .chain(removals)
         .chain(fence_actions)
         .chain(creates)
@@ -1244,6 +1471,10 @@ mod tests {
                     )
                 }
                 Action::Undo { node, .. } => format!("undo {node}"),
+                Action::Assign { ip, node, from, .. } => format!(
+                    "assign {ip} {node}{}",
+                    from.as_ref().map(|f| format!(" from {f}")).unwrap_or_default()
+                ),
                 Action::Report { reason, .. } => format!("report {reason}"),
             })
             .collect()
@@ -1989,5 +2220,156 @@ mod tests {
             scaledown::DRAIN_FAILED_ANNOTATION: (NOW - IDLE - 1).to_string()
         });
         assert_eq!(kinds(&decide(&w)), ["scale-down ci-2"]);
+    }
+
+    const FIP: &str = "203.0.113.7";
+
+    fn ingress() -> Group {
+        serde_json::from_value(serde_json::json!({
+            "role": "ingress", "zone": "ingress", "size": 1,
+            "providers": [{"name": "hetzner", "server_type": "cx23", "locations": ["fsn1"]}],
+            "floating_ips": [{"ip": FIP, "for": "ingress", "provider": "hetzner", "location": "fsn1"}],
+        }))
+        .unwrap()
+    }
+
+    fn fip(on: Option<&str>) -> cloud::FloatingIp {
+        cloud::FloatingIp {
+            provider: "hetzner".into(),
+            id: "fip-1".into(),
+            ip: FIP.into(),
+            server: on.map(|n| format!("id-{n}")),
+            location: "fsn1".into(),
+            network_zone: "eu-central".into(),
+            ..Default::default()
+        }
+    }
+
+    /// An ingress group of one holding [`FIP`], on node `on` if any.
+    fn edge(nodes: Vec<Value>, servers: Vec<cloud::Server>, on: Option<&str>) -> World {
+        let mut w = world(nodes, servers);
+        w.groups = Groups::from([("ingress-a".to_string(), ingress())]);
+        w.floating_ips = [("hetzner".to_string(), Some(vec![fip(on)]))].into();
+        w
+    }
+
+    #[test]
+    fn a_new_node_takes_the_free_ip_once_its_ready() {
+        // Its server was deleted: the IP is on no server, and the new node
+        // takes it the round it's Ready, settled or not.
+        let mut w = edge(
+            vec![node("i-2", "ingress-a", "fsn1", false, 30)],
+            vec![server("i-2", "fsn1", "running")],
+            None,
+        );
+        w.nodes[0]["metadata"]["creationTimestamp"] = serde_json::json!(at(60));
+        assert!(decide(&w).is_empty(), "{:?}", kinds(&decide(&w)));
+        assert!(ip_moves(&w).waiting, "it's coming up: look again soon");
+        w.nodes[0] = node("i-2", "ingress-a", "fsn1", true, 3);
+        assert_eq!(kinds(&decide(&w)), [format!("assign {FIP} i-2")]);
+        let Action::Assign { ip_id, server, .. } = &decide(&w)[0] else {
+            panic!()
+        };
+        assert_eq!((ip_id.as_str(), server.id.as_str()), ("fip-1", "id-i-2"));
+        // Held: nothing to do.
+        w.floating_ips = [("hetzner".to_string(), Some(vec![fip(Some("i-2"))]))].into();
+        assert!(decide(&w).is_empty(), "{:?}", kinds(&decide(&w)));
+        assert_eq!(ip_moves(&w).held["ingress-a"], 1);
+    }
+
+    #[test]
+    fn a_server_deleted_is_replaced_and_its_ip_waits_for_the_new_node() {
+        let w = edge(
+            vec![node("i-1", "ingress-a", "fsn1", true, 999)],
+            vec![],
+            None,
+        );
+        assert_eq!(
+            kinds(&decide(&w)),
+            [
+                "fence i-1 server-gone",
+                "create ingress-a hetzner:fsn1,hetzner:hel1,hetzner:nbg1"
+            ]
+        );
+        assert!(!ip_moves(&w).waiting, "nothing is coming up yet");
+        // The new server joining: the IP waits for it, the next round soon.
+        let mut joining = server("ingress-a-x1", "fsn1", "running");
+        joining.labels = [
+            (SERVER_CLUSTER_LABEL.to_string(), "uid-1".to_string()),
+            (SERVER_GROUP_LABEL.to_string(), "ingress-a".to_string()),
+        ]
+        .into();
+        let w = edge(vec![], vec![joining], None);
+        assert!(ip_moves(&w).waiting);
+    }
+
+    #[test]
+    fn a_node_going_on_purpose_keeps_its_ip_until_its_replacement_holds_it() {
+        let mut going = node("i-1", "ingress-a", "fsn1", true, 999);
+        going["metadata"]["deletionTimestamp"] = serde_json::json!(at(5));
+        let mut w = edge(
+            vec![going.clone()],
+            vec![server("i-1", "fsn1", "running")],
+            Some("i-1"),
+        );
+        // Not fenced: it serves while the new node is made.
+        assert_eq!(
+            kinds(&decide(&w)),
+            [
+                "create ingress-a hetzner:fsn1,hetzner:hel1,hetzner:nbg1",
+                "report Handover"
+            ]
+        );
+        // The new node Ready, but not long enough for its pods.
+        w.nodes.push(node("i-2", "ingress-a", "fsn1", true, 10));
+        w.servers = [(
+            "hetzner".to_string(),
+            Some(vec![
+                server("i-1", "fsn1", "running"),
+                server("i-2", "fsn1", "running"),
+            ]),
+        )]
+        .into();
+        assert_eq!(kinds(&decide(&w)), ["report Handover"]);
+        assert!(ip_moves(&w).waiting);
+        // Settled: the IP moves to it.
+        w.nodes[1] = node("i-2", "ingress-a", "fsn1", true, 999);
+        assert_eq!(
+            kinds(&decide(&w)),
+            [format!("assign {FIP} i-2 from i-1"), "report Handover".into()]
+        );
+        // Moved: now the old one goes.
+        w.floating_ips = [("hetzner".to_string(), Some(vec![fip(Some("i-2"))]))].into();
+        assert_eq!(kinds(&decide(&w)), ["fence i-1 deleted"]);
+    }
+
+    #[test]
+    fn an_ip_on_a_node_that_cant_serve_moves_to_a_peer_at_once() {
+        let mut w = world(
+            vec![
+                node("w-1", "workers", "nbg1", false, 60),
+                node("w-2", "workers", "fsn1", true, 999),
+            ],
+            vec![
+                server("w-1", "nbg1", "running"),
+                server("w-2", "fsn1", "running"),
+            ],
+        );
+        w.groups.get_mut("workers").unwrap().floating_ips = ingress()
+            .floating_ips
+            .into_iter()
+            .map(|mut ip| {
+                ip.purpose = uz::kube::groups::Purpose::Egress;
+                ip
+            })
+            .collect();
+        w.floating_ips = [("hetzner".to_string(), Some(vec![fip(Some("w-1"))]))].into();
+        assert_eq!(kinds(&decide(&w)), [format!("assign {FIP} w-2 from w-1")]);
+        // Not at the provider: said, nothing moved.
+        w.floating_ips = [("hetzner".to_string(), Some(vec![]))].into();
+        assert_eq!(kinds(&decide(&w)), ["report FloatingIpMissing"]);
+        // The provider couldn't be asked: nothing either way.
+        w.floating_ips = [("hetzner".to_string(), None)].into();
+        assert!(decide(&w).is_empty());
     }
 }

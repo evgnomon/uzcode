@@ -300,13 +300,54 @@ pub fn fits(pod: &Value, group: &Group, labels: &Labels) -> bool {
 pub type Place = (String, String);
 
 /// The group's places in its order of preference: providers as listed,
-/// each provider's locations as listed.
+/// each provider's locations as listed, but only where every one of its
+/// Floating IPs reaches (its provider, its network zone or zone): a node
+/// anywhere else couldn't hold them.
 pub fn places(group: &Group) -> Vec<Place> {
     group
         .providers
         .iter()
         .flat_map(|o| o.locations.iter().map(|l| (o.name.clone(), l.clone())))
+        .filter(|(p, l)| group.ips_reach(p, l))
         .collect()
+}
+
+/// Where a group with Floating IPs may also go when its own places have no
+/// room: the other locations its IPs reach (the rest of a Hetzner network
+/// zone), with its server type for that provider. None without IPs.
+pub fn fallback_places(group: &Group) -> Vec<Place> {
+    let own = group.places();
+    group
+        .ip_places()
+        .into_iter()
+        .filter(|p| !own.contains(p) && group.providers.iter().any(|o| o.name == p.0))
+        .collect()
+}
+
+/// Why no place of the group can hold its Floating IPs.
+fn unreachable(group_name: &str, group: &Group) -> String {
+    let ips: Vec<String> = group
+        .floating_ips
+        .iter()
+        .map(|ip| {
+            let (provider, location) = group.ip_home(ip).unwrap_or_default();
+            let zone = cloud::Provider::parse(&provider)
+                .map(|p| p.network_zone(&location))
+                .unwrap_or_default();
+            let addr = if ip.ip.is_empty() { "-" } else { &ip.ip };
+            format!("{addr} for {} reaches {provider} servers in {zone}", ip.purpose.name())
+        })
+        .collect();
+    let own: Vec<String> = group
+        .places()
+        .iter()
+        .map(|(p, l)| format!("{p} {l}"))
+        .collect();
+    format!(
+        "no place of {group_name} can hold its Floating IPs: {}; its places are {}",
+        ips.join(", "),
+        own.join(", ")
+    )
 }
 
 /// Where the group's next node may go, best first. Only the places that
@@ -315,8 +356,9 @@ pub fn places(group: &Group) -> Vec<Place> {
 /// strand a volume. Among those, first the places that meet every one of
 /// `needs` (the dead node's volumes, even where another node still
 /// reaches them), then the ones where the group has the fewest nodes
-/// (`count` per location). Capacity fallback walks this list and nothing
-/// else. `Err` says why no place will do.
+/// (`count` per location); last, for a group with Floating IPs, the
+/// other places its IPs reach ([`fallback_places`]). Capacity fallback
+/// walks this list and nothing else. `Err` says why no place will do.
 pub fn choose(
     group_name: &str,
     group: &Group,
@@ -324,26 +366,36 @@ pub fn choose(
     needs: &[Need],
     uncovered: &[Need],
 ) -> Result<Vec<Place>, String> {
-    let all = places(group);
+    let own = places(group);
+    let extra = fallback_places(group);
+    if own.is_empty() && extra.is_empty() {
+        return Err(unreachable(group_name, group));
+    }
     let meets = |place: &Place, needs: &[&Need]| {
         let labels = labels_at(group_name, group, &place.0, &place.1);
         needs.iter().all(|n| n.met_by(&labels))
     };
+    let pick = |list: &[Place], needs: &[&Need]| -> Vec<Place> {
+        list.iter().filter(|p| meets(p, needs)).cloned().collect()
+    };
     let required: Vec<&Need> = uncovered.iter().filter(|n| !n.local()).collect();
-    let mut chosen: Vec<Place> = all
-        .iter()
-        .filter(|p| meets(p, &required))
-        .cloned()
-        .collect();
+    let mut chosen = pick(&own, &required);
+    let mut spare = pick(&extra, &required);
     if chosen.is_empty()
+        && spare.is_empty()
         && let Some(first) = required.first()
     {
-        chosen = all.iter().filter(|p| meets(p, &[first])).cloned().collect();
-        if chosen.is_empty() {
-            let places: Vec<String> = all.iter().map(|(p, l)| format!("{p} {l}")).collect();
+        chosen = pick(&own, &[first]);
+        spare = pick(&extra, &[first]);
+        if chosen.is_empty() && spare.is_empty() {
+            let places: Vec<String> = own
+                .iter()
+                .chain(&extra)
+                .map(|(p, l)| format!("{p} {l}"))
+                .collect();
             return Err(format!(
-                "volume {} of pod {} needs a node where {}, and none of {group_name}'s \
-                 places ({}) is there",
+                "volume {} of pod {} needs a node where {}, and none of the places \
+                 {group_name} may go ({}) is there",
                 first.volume,
                 first.pod,
                 first.place(),
@@ -354,6 +406,8 @@ pub fn choose(
     // Stable: on a tie, the group's own order.
     let wanted: Vec<&Need> = needs.iter().filter(|n| !n.local()).collect();
     chosen.sort_by_key(|p| (!meets(p, &wanted), count(&p.1)));
+    spare.sort_by_key(|p| (!meets(p, &wanted), count(&p.1)));
+    chosen.extend(spare);
     Ok(chosen)
 }
 
@@ -459,6 +513,55 @@ mod tests {
                 ("upcloud".into(), "de-fra1".into()),
             ]
         );
+    }
+
+    fn with_ip(provider: &str, location: &str) -> Group {
+        let mut g = group();
+        g.role = uz::kube::groups::Role::Ingress;
+        g.zone = Some("ingress".into());
+        g.size = Some(1);
+        g.floating_ips = vec![uz::kube::groups::FloatingIp {
+            ip: "203.0.113.7".into(),
+            purpose: uz::kube::groups::Purpose::Ingress,
+            provider: provider.into(),
+            location: location.into(),
+        }];
+        g
+    }
+
+    fn named(places: &[Place]) -> Vec<String> {
+        places.iter().map(|(p, l)| format!("{p}:{l}")).collect()
+    }
+
+    #[test]
+    fn only_places_the_floating_ips_reach_then_the_rest_of_their_zone() {
+        // The IP is Hetzner's in eu-central: UpCloud can't hold it, and
+        // hel1 is the fallback when nbg1 and fsn1 have no room.
+        let g = with_ip("hetzner", "fsn1");
+        let places = choose("ingress-a", &g, |_| 0, &[], &[]).unwrap();
+        assert_eq!(
+            named(&places),
+            ["hetzner:nbg1", "hetzner:fsn1", "hetzner:hel1"]
+        );
+        // A volume in hel1, only the fallback reaches it.
+        let hel1 = [hetzner_volume("hel1")];
+        let places = choose("ingress-a", &g, |_| 0, &hel1, &hel1).unwrap();
+        assert_eq!(named(&places), ["hetzner:hel1"]);
+        // An UpCloud IP: only UpCloud's zone.
+        let up = with_ip("upcloud", "de-fra1");
+        let places = choose("ingress-a", &up, |_| 0, &[], &[]).unwrap();
+        assert_eq!(named(&places), ["upcloud:de-fra1"]);
+        assert!(fallback_places(&up).is_empty());
+        assert!(fallback_places(&group()).is_empty(), "no IP, no fallback");
+    }
+
+    #[test]
+    fn no_place_for_the_floating_ips_is_said() {
+        let mut g = with_ip("upcloud", "fi-hel2");
+        g.providers.retain(|o| o.name == "hetzner");
+        let why = choose("ingress-a", &g, |_| 0, &[], &[]).unwrap_err();
+        assert!(why.contains("can hold its Floating IPs"), "{why}");
+        assert!(why.contains("203.0.113.7 for ingress reaches upcloud servers in fi-hel2"), "{why}");
     }
 
     #[test]

@@ -54,6 +54,21 @@ pub(crate) fn network_zone(location: &str) -> String {
         .to_string()
 }
 
+/// The locations of a network zone; a zone this doesn't know is taken as
+/// a location of its own, as [`network_zone`] does.
+pub(crate) fn zone_locations(zone: &str) -> Vec<String> {
+    let found: Vec<String> = LOCATIONS
+        .iter()
+        .filter(|(_, _, z)| *z == zone)
+        .map(|(_, loc, _)| loc.to_string())
+        .collect();
+    if found.is_empty() {
+        vec![zone.to_string()]
+    } else {
+        found
+    }
+}
+
 fn nested<'a>(value: &'a Value, key: &str) -> &'a Value {
     value
         .get(key)
@@ -505,6 +520,8 @@ mod tests {
         assert_eq!(network_zone("hel1"), "eu-central");
         assert_eq!(network_zone("ash"), "us-east");
         assert_eq!(network_zone("new1"), "new1");
+        assert_eq!(zone_locations("eu-central"), ["fsn1", "hel1", "nbg1"]);
+        assert_eq!(zone_locations("new1"), ["new1"]);
     }
 
     #[test]

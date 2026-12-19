@@ -168,17 +168,29 @@ pub struct Offer {
 }
 
 /// An address advertised outside the cluster, held by one of the group's
-/// nodes.
+/// nodes. Only `for` has to be given: `uz kube group apply` makes the IP
+/// at the provider and writes it, its provider and its location back.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FloatingIp {
+    /// The address; none until `uz kube group apply` makes it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ip: String,
     #[serde(rename = "for")]
     pub purpose: Purpose,
+    /// [default: the group's first provider]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub provider: String,
     /// Its home location; it can go anywhere in that location's network
-    /// zone (Hetzner) or zone (UpCloud).
+    /// zone (Hetzner) or zone (UpCloud) [default: the provider's first
+    /// location in the group].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub location: String,
 }
+
+/// The labels `uz kube group apply` puts on a Floating IP it makes, where
+/// the provider takes labels (Hetzner): the cluster, the group and what
+/// it's for, so one made by an apply that failed after is found again.
+pub const IP_FOR_LABEL: &str = "uzcode-for";
 
 /// A group: what its nodes are, where they come from and how many.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -250,6 +262,74 @@ impl Group {
         self.providers
             .iter()
             .flat_map(|o| o.locations.iter().map(|l| (o.name.clone(), l.clone())))
+            .collect()
+    }
+
+    /// Where a Floating IP of the group lives: its own provider and
+    /// location, else the group's first provider and that provider's first
+    /// location. `None` when neither says.
+    pub fn ip_home(&self, ip: &FloatingIp) -> Option<(String, String)> {
+        let provider = if ip.provider.is_empty() {
+            self.providers.first()?.name.clone()
+        } else {
+            ip.provider.clone()
+        };
+        let location = if ip.location.is_empty() {
+            self.providers
+                .iter()
+                .find(|o| o.name == provider)?
+                .locations
+                .first()?
+                .clone()
+        } else {
+            ip.location.clone()
+        };
+        Some((provider, location))
+    }
+
+    /// Every Floating IP with its provider and location filled in.
+    pub fn with_ip_homes(&self) -> Group {
+        let mut group = self.clone();
+        for ip in &mut group.floating_ips {
+            if let Some((provider, location)) = self.ip_home(ip) {
+                ip.provider = provider;
+                ip.location = location;
+            }
+        }
+        group
+    }
+
+    /// Whether a node at `provider`'s `location` can hold every one of the
+    /// group's Floating IPs: its own provider, in each one's network zone
+    /// (Hetzner) or zone (UpCloud).
+    pub fn ips_reach(&self, provider: &str, location: &str) -> bool {
+        self.floating_ips.iter().all(|ip| {
+            let Some((home_provider, home)) = self.ip_home(ip) else {
+                return false;
+            };
+            home_provider == provider
+                && cloud::Provider::parse(provider)
+                    .is_ok_and(|p| p.network_zone(location) == p.network_zone(&home))
+        })
+    }
+
+    /// Every place all of the group's Floating IPs reach, its own places
+    /// or not: with a Hetzner IP, each location of its network zone. None
+    /// for a group without Floating IPs.
+    pub fn ip_places(&self) -> Vec<(String, String)> {
+        let Some(first) = self.floating_ips.first() else {
+            return Vec::new();
+        };
+        let Some((provider, home)) = self.ip_home(first) else {
+            return Vec::new();
+        };
+        let Ok(p) = cloud::Provider::parse(&provider) else {
+            return Vec::new();
+        };
+        p.zone_locations(&p.network_zone(&home))
+            .into_iter()
+            .filter(|l| self.ips_reach(&provider, l))
+            .map(|l| (provider.clone(), l))
             .collect()
     }
 
@@ -447,14 +527,27 @@ pub fn check_group(name: &str, group: &Group) -> Result<()> {
                 group.role.name()
             ));
         }
-        let home = provider(&ip.provider).with_context(|| format!("group {name}"))?;
-        let zone = home.network_zone(&ip.location);
+        if !ip.ip.is_empty() && ip.ip.parse::<std::net::IpAddr>().is_err() {
+            return fail(format!("Floating IP {:?} is not an IP address", ip.ip));
+        }
+        let shown = if ip.ip.is_empty() {
+            format!("the Floating IP for {}", ip.purpose.name())
+        } else {
+            format!("Floating IP {}", ip.ip)
+        };
+        let Some((ip_provider, ip_location)) = group.ip_home(ip) else {
+            return fail(format!(
+                "{shown}: {} isn't one of its providers, so give it a location:",
+                ip.provider
+            ));
+        };
+        let home = provider(&ip_provider).with_context(|| format!("group {name}"))?;
+        let zone = home.network_zone(&ip_location);
         for (p, location) in &places {
-            if *p != ip.provider || provider(p)?.network_zone(location) != zone {
+            if *p != ip_provider || provider(p)?.network_zone(location) != zone {
                 return fail(format!(
-                    "Floating IP {} ({} {}) can only go to {} servers in {zone}, \
-                     and {p} {location} isn't there",
-                    ip.ip, ip.provider, ip.location, ip.provider
+                    "{shown} ({ip_provider} {ip_location}) can only go to {ip_provider} \
+                     servers in {zone}, and {p} {location} isn't there"
                 ));
             }
         }
@@ -483,7 +576,7 @@ pub fn check_groups(groups: &Groups) -> Result<()> {
     }
     let mut ips: BTreeMap<&str, &str> = BTreeMap::new();
     for (name, group) in groups {
-        for ip in &group.floating_ips {
+        for ip in group.floating_ips.iter().filter(|ip| !ip.ip.is_empty()) {
             if let Some(other) = ips.insert(ip.ip.as_str(), name.as_str()) {
                 bail!("Floating IP {} is in both {other} and {name}", ip.ip);
             }
@@ -505,10 +598,17 @@ pub fn check_groups(groups: &Groups) -> Result<()> {
 }
 
 /// What isn't wrong but should change: an ingress or bastion group without
-/// its Floating IP, whose address changes with its node until #100.
+/// its Floating IP, whose address changes with its node, and a Floating IP
+/// not made yet.
 pub fn warnings(groups: &Groups) -> Vec<String> {
     let mut found = Vec::new();
     for (name, group) in groups {
+        for ip in group.floating_ips.iter().filter(|ip| ip.ip.is_empty()) {
+            found.push(format!(
+                "group {name}'s Floating IP for {} isn't made yet: `uz kube group apply` makes it",
+                ip.purpose.name()
+            ));
+        }
         let wanted = match group.role {
             Role::Ingress => Purpose::Ingress,
             Role::Bastion => Purpose::Bastion,
@@ -522,6 +622,45 @@ pub fn warnings(groups: &Groups) -> Vec<String> {
         }
     }
     found
+}
+
+/// The name a Floating IP `uz kube group apply` makes gets: the group and
+/// what it's for (`ingress-a-ingress`).
+pub fn ip_name(group: &str, purpose: Purpose) -> String {
+    format!("{group}-{}", purpose.name())
+}
+
+/// The labels of a Floating IP `uz kube group apply` makes for `group`.
+pub fn ip_labels(cluster: &str, group: &str, purpose: Purpose) -> cloud::Labels {
+    cloud::Labels::from([
+        (SERVER_CLUSTER_LABEL.to_string(), cluster.to_string()),
+        (SERVER_GROUP_LABEL.to_string(), group.to_string()),
+        (IP_FOR_LABEL.to_string(), purpose.name().to_string()),
+    ])
+}
+
+/// Of a provider's Floating IPs, one an earlier apply made for `group` and
+/// `purpose` (by its labels) in `location`'s network zone that no group
+/// lists: what an apply that failed before writing groups.yaml left.
+pub fn reusable_ip<'a>(
+    have: &'a [cloud::FloatingIp],
+    groups: &Groups,
+    cluster: &str,
+    group: &str,
+    purpose: Purpose,
+    location: &str,
+) -> Option<&'a cloud::FloatingIp> {
+    let listed: BTreeSet<&str> = groups
+        .values()
+        .flat_map(|g| g.floating_ips.iter().map(|ip| ip.ip.as_str()))
+        .collect();
+    let want = ip_labels(cluster, group, purpose);
+    have.iter().find(|ip| {
+        !listed.contains(ip.ip.as_str())
+            && want.iter().all(|(k, v)| ip.labels.get(k) == Some(v))
+            && cloud::Provider::parse(&ip.provider)
+                .is_ok_and(|p| p.network_zone(location) == ip.network_zone)
+    })
 }
 
 fn join(names: &[&String]) -> String {
@@ -736,7 +875,10 @@ pub fn report(groups: &Groups, nodes: &[GroupNode]) -> Vec<String> {
         let ips: Vec<String> = group
             .floating_ips
             .iter()
-            .map(|ip| format!("{} ({})", ip.ip, ip.purpose.name()))
+            .map(|ip| match ip.ip.as_str() {
+                "" => format!("not made yet ({})", ip.purpose.name()),
+                addr => format!("{addr} ({})", ip.purpose.name()),
+            })
             .collect();
         let mut head = format!(
             "{name}: {}{}, size {}, {} node(s), template {}, in {}",
@@ -951,6 +1093,83 @@ mod tests {
         check_group("bastion", &up).unwrap();
         up.providers.push(offer("hetzner", &["fsn1"]));
         assert!(err("bastion", &up).contains("can only go to upcloud servers"));
+    }
+
+    #[test]
+    fn a_floating_ip_needs_only_what_its_for() {
+        let yaml = "groups:\n  ingress-a:\n    role: ingress\n    zone: ingress\n    providers:\n      \
+                    - name: hetzner\n        server_type: cx23\n        locations: [fsn1]\n    size: 1\n    \
+                    floating_ips:\n      - for: ingress\n";
+        let file: GroupsFile = serde_yaml::from_str(yaml).unwrap();
+        check_groups(&file.groups).unwrap();
+        let g = &file.groups["ingress-a"];
+        assert!(warnings(&file.groups)[0].contains("isn't made yet"));
+        assert_eq!(
+            g.ip_home(&g.floating_ips[0]),
+            Some(("hetzner".into(), "fsn1".into()))
+        );
+        let filled = g.with_ip_homes();
+        assert_eq!(filled.floating_ips[0].location, "fsn1");
+        // What apply writes back reads the same.
+        let mut made = filled.clone();
+        made.floating_ips[0].ip = "203.0.113.7".into();
+        let text = serde_yaml::to_string(&made).unwrap();
+        assert!(text.contains("ip: 203.0.113.7"), "{text}");
+        assert_eq!(serde_yaml::from_str::<Group>(&text).unwrap(), made);
+        made.floating_ips[0].ip = "nope".into();
+        assert!(err("ingress-a", &made).contains("not an IP address"));
+    }
+
+    #[test]
+    fn a_group_with_floating_ips_reaches_its_network_zone() {
+        let mut ingress = group(Role::Ingress, 1, vec![offer("hetzner", &["fsn1"])]);
+        assert!(ingress.ip_places().is_empty());
+        assert!(ingress.ips_reach("upcloud", "de-fra1"), "no IP, anywhere");
+        ingress
+            .floating_ips
+            .push(ip("1.2.3.4", Purpose::Ingress, "hetzner", "fsn1"));
+        assert!(ingress.ips_reach("hetzner", "nbg1"));
+        assert!(!ingress.ips_reach("hetzner", "ash"));
+        assert!(!ingress.ips_reach("upcloud", "de-fra1"));
+        let places: Vec<String> = ingress.ip_places().iter().map(|(_, l)| l.clone()).collect();
+        assert_eq!(places, ["fsn1", "hel1", "nbg1"]);
+        let mut up = group(Role::Bastion, 1, vec![offer("upcloud", &["dk-cph1"])]);
+        up.floating_ips
+            .push(ip("5.6.7.8", Purpose::Bastion, "upcloud", "dk-cph1"));
+        assert_eq!(up.ip_places(), [("upcloud".into(), "dk-cph1".into())]);
+    }
+
+    #[test]
+    fn an_ip_an_earlier_apply_made_is_found_again() {
+        let groups = Groups::new();
+        let labels = ip_labels("uid-1", "ingress-a", Purpose::Ingress);
+        let made = cloud::FloatingIp {
+            provider: "hetzner".into(),
+            id: "7".into(),
+            name: ip_name("ingress-a", Purpose::Ingress),
+            ip: "203.0.113.7".into(),
+            location: "fsn1".into(),
+            network_zone: "eu-central".into(),
+            labels,
+            ..Default::default()
+        };
+        let have = [made.clone()];
+        let find = |groups: &Groups, location: &str| {
+            reusable_ip(&have, groups, "uid-1", "ingress-a", Purpose::Ingress, location)
+                .map(|ip| ip.ip.clone())
+        };
+        assert_eq!(find(&groups, "nbg1").as_deref(), Some("203.0.113.7"));
+        assert_eq!(find(&groups, "ash"), None, "another network zone");
+        assert_eq!(
+            reusable_ip(&have, &groups, "uid-2", "ingress-a", Purpose::Ingress, "fsn1"),
+            None,
+            "another cluster's"
+        );
+        let mut a = group(Role::Ingress, 1, vec![offer("hetzner", &["fsn1"])]);
+        a.floating_ips
+            .push(ip("203.0.113.7", Purpose::Ingress, "hetzner", "fsn1"));
+        let listed = Groups::from([("ingress-a".to_string(), a)]);
+        assert_eq!(find(&listed, "fsn1"), None, "listed already");
     }
 
     #[test]

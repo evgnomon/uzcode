@@ -20,6 +20,17 @@ that runs on the controllers and keeps every node group
 - **In the right place.** The new node goes where the dead node's volumes
   can follow (a Hetzner Volume's location), falling back to the group's
   other places, or the next provider, only when nothing is stranded.
+- **Same address, new node.** A group's Floating IPs (`floating_ips` in
+  `groups.yaml`; `uz kube group apply` makes the ones listed without an
+  address) go to its nodes: a new node takes a free one the moment it's
+  Ready, and one on a node that can't serve it (NotReady, off, cordoned)
+  moves to another at once. A node going on purpose (drained, or its Node
+  deleted) that holds one is replaced add first: it keeps serving until
+  the new node has been Ready a minute, the IP moves, and only then is it
+  fenced. An IP is taken off a server before it's deleted, never deleted
+  itself. New nodes only go where all the group's IPs reach, and with a
+  Hetzner IP the rest of its network zone (`fsn1`, `nbg1`, `hel1`) is the
+  fallback when the group's own locations are full.
 - **Follows the load.** Groups with `min` and `max` (workers, `ci`,
   `workspace`) grow when pods can't be scheduled: each pending pod is
   matched to the group whose new node would take it (zone, node

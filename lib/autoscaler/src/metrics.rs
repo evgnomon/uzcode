@@ -91,6 +91,21 @@ const METRICS: &[(&str, &str, &str)] = &[
         "1 while a group is short of a node and has no place for one",
     ),
     (
+        "uz_autoscaler_floating_ip_moves_total",
+        "counter",
+        "Floating IPs given to a group's node: a free one, or one moved off a node that can't keep it",
+    ),
+    (
+        "uz_autoscaler_floating_ip_move_seconds",
+        "gauge",
+        "How long the provider took for the last move of a group's Floating IP",
+    ),
+    (
+        "uz_autoscaler_floating_ips_held",
+        "gauge",
+        "A group's Floating IPs held by one of its nodes that can serve them",
+    ),
+    (
         "uz_autoscaler_ticks_total",
         "counter",
         "Rounds of looking and acting",

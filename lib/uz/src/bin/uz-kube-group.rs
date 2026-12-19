@@ -44,6 +44,8 @@ enum Command {
     /// Check the groups in the user config and deliver them to the
     /// cluster, with the providers' credentials (from HCLOUD_TOKEN,
     /// UPCLOUD_TOKEN or the vault, as `uz vm` finds them; never printed).
+    /// A Floating IP listed without its address is made at its provider
+    /// first and written back into groups.yaml.
     Apply {
         /// Deliver the groups only, keeping the credentials the cluster has.
         #[arg(long)]
@@ -166,12 +168,16 @@ A group in groups.yaml:
       max_age: 30d              # older nodes are rotated
       floating_ips:             # every address advertised outside
         - {ip: 203.0.113.7, for: egress, provider: hetzner, location: fsn1}
+        - {for: egress}         # apply makes it, and writes its ip, provider and location
 
 Controllers go one per location (3 locations or more), ingress and the
 bastion are groups of one, each with its Floating IP (a warning until it
 has one), and a group of 2 or more spans at least 2 locations. A Floating IP only reaches its own
 provider's servers in its network zone (Hetzner) or zone (UpCloud), so
-every location of its group has to be there.";
+every location of its group has to be there. A node takes a free one of
+its group's IPs once it's Ready; the IP is freed, never deleted, when the
+node goes, and a node going on purpose keeps it until its replacement is
+Ready and holds it.";
 
 fn main() -> ExitCode {
     if std::env::args().nth(1).as_deref() == Some("--summary") {
@@ -405,12 +411,17 @@ async fn ls(context: &str) -> Result<()> {
 
 async fn apply(context: &str, no_tokens: bool) -> Result<()> {
     let path = path(context)?;
-    let groups = read_groups(&path)?;
+    let mut groups = read_groups(&path)?;
     if groups.is_empty() {
         bail!(
             "no groups in {}: write them first (see `uz kube group -h`)",
             path.display()
         );
+    }
+    if make_floating_ips(context, &mut groups).await? {
+        check_groups(&groups)?;
+        write_groups(&path, &groups)?;
+        println!("wrote the Floating IPs into {}", path.display());
     }
     check_groups(&groups)?;
     let mut items = vec![
@@ -445,6 +456,129 @@ async fn apply(context: &str, no_tokens: bool) -> Result<()> {
         eprintln!("warning: {warning}");
     }
     Ok(())
+}
+
+/// Fills in each Floating IP's provider and location, and makes the ones
+/// without an address at their provider (or finds one an earlier apply
+/// made), never deleting one. A listed IP the provider doesn't have is a
+/// warning. Says whether `groups` changed.
+async fn make_floating_ips(context: &str, groups: &mut Groups) -> Result<bool> {
+    let mut changed = false;
+    for group in groups.values_mut() {
+        let filled = group.with_ip_homes();
+        if filled != *group {
+            *group = filled;
+            changed = true;
+        }
+    }
+    let providers: std::collections::BTreeSet<String> = groups
+        .values()
+        .flat_map(|g| g.floating_ips.iter().map(|ip| ip.provider.clone()))
+        .collect();
+    let mut cluster: Option<String> = None;
+    for provider_name in providers {
+        let wanted = groups.values().any(|g| {
+            g.floating_ips
+                .iter()
+                .any(|ip| ip.provider == provider_name && ip.ip.is_empty())
+        });
+        let creds = match uz::vm::cloud_credentials(&provider_name) {
+            Ok(creds) => creds,
+            Err(e) if wanted => {
+                return Err(e.context(format!("making the {provider_name} Floating IPs")));
+            }
+            Err(e) => {
+                eprintln!(
+                    "warning: can't check the {provider_name} Floating IPs are there: {e:#}"
+                );
+                continue;
+            }
+        };
+        let p = cloud::Provider::parse(&provider_name).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let mut have = p
+            .list_floating_ips(&creds)
+            .await
+            .map_err(|e| anyhow::anyhow!("listing {provider_name}'s Floating IPs: {e}"))?;
+        let names: Vec<String> = groups.keys().cloned().collect();
+        for name in names {
+            for i in 0..groups[&name].floating_ips.len() {
+                let ip = groups[&name].floating_ips[i].clone();
+                if ip.provider != provider_name {
+                    continue;
+                }
+                if !ip.ip.is_empty() {
+                    if !have.iter().any(|h| h.ip == ip.ip) {
+                        eprintln!(
+                            "warning: group {name}'s Floating IP {} isn't one of \
+                             {provider_name}'s: its nodes can't hold it",
+                            ip.ip
+                        );
+                    }
+                    continue;
+                }
+                if cluster.is_none() {
+                    let ns = kubectl(context, &["get", "namespace", "kube-system", "-o", "json"])
+                        .await?;
+                    cluster = Some(groups::cluster_id(&serde_json::from_str(&ns)?)?);
+                }
+                let cluster = cluster.as_deref().unwrap_or_default();
+                let found =
+                    groups::reusable_ip(&have, groups, cluster, &name, ip.purpose, &ip.location)
+                        .cloned();
+                let got = match found {
+                    Some(found) => {
+                        println!(
+                            "group {name}: Floating IP {} for {} at {provider_name} {}, made \
+                             by an earlier apply",
+                            found.ip,
+                            ip.purpose.name(),
+                            found.location
+                        );
+                        found
+                    }
+                    None => {
+                        let base = groups::ip_name(&name, ip.purpose);
+                        let ip_name = (1..)
+                            .map(|n| match n {
+                                1 => base.clone(),
+                                n => format!("{base}-{n}"),
+                            })
+                            .find(|candidate| !have.iter().any(|h| h.name == *candidate))
+                            .unwrap_or(base);
+                        let made = p
+                            .create_floating_ip(
+                                &creds,
+                                &ip.location,
+                                &ip_name,
+                                &groups::ip_labels(cluster, &name, ip.purpose),
+                            )
+                            .await
+                            .map_err(|e| {
+                                anyhow::anyhow!(
+                                    "making group {name}'s Floating IP for {} at \
+                                     {provider_name} {}: {e}",
+                                    ip.purpose.name(),
+                                    ip.location
+                                )
+                            })?;
+                        println!(
+                            "group {name}: made Floating IP {} for {} at {provider_name} {}",
+                            made.ip,
+                            ip.purpose.name(),
+                            made.location
+                        );
+                        have.push(made.clone());
+                        made
+                    }
+                };
+                if let Some(group) = groups.get_mut(&name) {
+                    group.floating_ips[i].ip = got.ip;
+                }
+                changed = true;
+            }
+        }
+    }
+    Ok(changed)
 }
 
 async fn save(context: &str) -> Result<()> {
