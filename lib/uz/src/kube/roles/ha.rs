@@ -124,6 +124,7 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>) {
             "ha/coredns-pdb",
             "envoy_gateway/install",
             "console/install",
+            "autoscaler/install",
         ])
         .run(move |ctx| async move { check(&ctx, &c).await }),
     );

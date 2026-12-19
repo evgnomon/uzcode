@@ -1,0 +1,709 @@
+// License-Identifier: HGL
+// Copyright (C) The uzcode Authors (see AUTHORS)
+
+//! The autoscaler's hands: it looks at the cluster and the providers
+//! ([`Scaler::observe`]), asks [`decide`] what to do, and does it, saying
+//! each decision as an Event on the groups' ConfigMap and in the metrics.
+
+use crate::decide::{
+    self, Action, DEAD_ANNOTATION, Death, NEEDS_ANNOTATION, OUT_OF_SERVICE, OUT_OF_SERVICE_VALUE,
+    ServerRef, World,
+};
+use crate::lease::status;
+use crate::metrics::Metrics;
+use crate::placement::{Need, Place};
+use anyhow::{Context, Result, bail};
+use k8s_openapi::api::core::v1::{
+    ConfigMap, Event, Namespace, Node, PersistentVolume, PersistentVolumeClaim, Pod, Secret,
+};
+use k8s_openapi::api::storage::v1::VolumeAttachment;
+use kube::api::{Api, DeleteParams, ListParams, Patch, PatchParams, PostParams};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use uz::kube::groups::{
+    self, CONFIG, FINALIZER, GROUP_LABEL, NAMESPACE, TOKENS, groups_from_config,
+};
+use uz::kube::join::{self, Release, Token};
+
+/// What a join record says made it.
+const MADE_BY: &str = "uz-autoscaler";
+/// A report said again only when it changes, or after this long.
+const REPEAT_AFTER: Duration = Duration::from_secs(15 * 60);
+/// How long a release of uzcoded is used before asking for a newer one.
+const RELEASE_TTL: Duration = Duration::from_secs(3600);
+
+pub struct Scaler {
+    client: kube::Client,
+    pub metrics: Arc<Metrics>,
+    /// Whether this copy holds the Lease; checked before every change.
+    leader: Arc<AtomicBool>,
+    identity: String,
+    cluster_id: Option<String>,
+    config_uid: Option<String>,
+    ssh_key: Option<String>,
+    tokens: BTreeMap<String, Value>,
+    first_seen: BTreeMap<String, i64>,
+    release: Option<(Instant, Release)>,
+    said: BTreeMap<String, (String, Instant)>,
+}
+
+fn log(line: &str) {
+    println!("{} {line}", chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ"));
+}
+
+fn items<T: serde::Serialize + Clone>(list: kube::core::ObjectList<T>) -> Result<Vec<Value>> {
+    list.items
+        .iter()
+        .map(|i| serde_json::to_value(i).map_err(Into::into))
+        .collect()
+}
+
+fn provider(name: &str) -> Result<cloud::Provider> {
+    cloud::Provider::parse(name).map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+impl Scaler {
+    pub fn new(
+        client: kube::Client,
+        metrics: Arc<Metrics>,
+        leader: Arc<AtomicBool>,
+        identity: &str,
+    ) -> Scaler {
+        Scaler {
+            client,
+            metrics,
+            leader,
+            identity: identity.into(),
+            cluster_id: None,
+            config_uid: None,
+            ssh_key: None,
+            tokens: BTreeMap::new(),
+            first_seen: BTreeMap::new(),
+            release: None,
+            said: BTreeMap::new(),
+        }
+    }
+
+    fn leading(&self) -> Result<()> {
+        if !self.leader.load(Ordering::SeqCst) {
+            bail!("this copy lost the Lease; another acts now");
+        }
+        Ok(())
+    }
+
+    /// One round: look, decide, act.
+    pub async fn tick(&mut self) -> Result<()> {
+        self.metrics.add("uz_autoscaler_ticks_total", &[]);
+        let world = match self.observe().await {
+            Ok(w) => w,
+            Err(e) => {
+                self.metrics.add("uz_autoscaler_tick_errors_total", &[]);
+                return Err(e);
+            }
+        };
+        self.gauges(&world);
+        let actions = decide::decide(&world);
+        // One change per group per round for a new node, so two rounds
+        // never race to fill the same gap.
+        for action in actions {
+            self.leading()?;
+            let what = format!("{action:?}");
+            if let Err(e) = self.act(&world, action).await {
+                log(&format!(
+                    "failed: {e:#} ({})",
+                    what.chars().take(200).collect::<String>()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// What one round would do, changing nothing.
+    pub async fn dry_run(&mut self) -> Result<Vec<String>> {
+        let world = self.observe().await?;
+        let actions = decide::decide(&world);
+        if actions.is_empty() {
+            return Ok(vec!["nothing to do: every group is at its size".into()]);
+        }
+        Ok(actions.iter().map(|a| format!("{a:?}")).collect())
+    }
+
+    fn gauges(&self, world: &World) {
+        for (name, group) in &world.groups {
+            let live = world
+                .nodes
+                .iter()
+                .filter(|n| n["metadata"]["labels"][GROUP_LABEL] == name.as_str())
+                .filter(|n| !decide::fenced(n))
+                .count();
+            self.metrics
+                .set("uz_autoscaler_group_nodes", &[("group", name)], live as f64);
+            self.metrics.set(
+                "uz_autoscaler_group_wanted",
+                &[("group", name)],
+                group.floor() as f64,
+            );
+        }
+    }
+
+    /// What the cluster and the providers have now.
+    pub async fn observe(&mut self) -> Result<World> {
+        let c = &self.client;
+        let config: ConfigMap = Api::namespaced(c.clone(), NAMESPACE)
+            .get(CONFIG)
+            .await
+            .with_context(|| format!("reading {NAMESPACE}/{CONFIG}"))?;
+        let config = serde_json::to_value(&config)?;
+        self.config_uid = config["metadata"]["uid"].as_str().map(str::to_string);
+        self.ssh_key = groups::ssh_key_from_config(&config);
+        let groups = groups_from_config(&config)?;
+        if self.cluster_id.is_none() {
+            let ns: Namespace = Api::all(c.clone()).get("kube-system").await?;
+            self.cluster_id = Some(groups::cluster_id(&serde_json::to_value(&ns)?)?);
+        }
+        self.tokens = self.read_tokens().await?;
+        let all = ListParams::default();
+        let nodes = items(Api::<Node>::all(c.clone()).list(&all).await?)?;
+        let pods = items(Api::<Pod>::all(c.clone()).list(&all).await?)?;
+        let pvcs = items(
+            Api::<PersistentVolumeClaim>::all(c.clone())
+                .list(&all)
+                .await?,
+        )?;
+        let pvs = items(Api::<PersistentVolume>::all(c.clone()).list(&all).await?)?;
+        let attachments = items(Api::<VolumeAttachment>::all(c.clone()).list(&all).await?)?;
+
+        // Every provider the groups use, and those the nodes say they're on.
+        let mut providers: Vec<String> = groups::providers_used(&groups).into_iter().collect();
+        for n in &nodes {
+            let labels = &n["metadata"]["labels"];
+            for key in [groups::PROVIDER_LABEL, "provider"] {
+                if let Some(p) = labels[key].as_str()
+                    && cloud::Provider::parse(p).is_ok()
+                    && !providers.iter().any(|q| q == p)
+                {
+                    providers.push(p.to_string());
+                }
+            }
+        }
+        let now = chrono::Utc::now().timestamp();
+        let mut servers = BTreeMap::new();
+        for p in providers {
+            let listed = match (provider(&p), self.tokens.get(&p)) {
+                (Ok(provider), Some(creds)) => match provider.list_servers(creds).await {
+                    Ok(list) => Some(list),
+                    Err(e) => {
+                        log(&format!("listing {p}'s servers: {e}"));
+                        None
+                    }
+                },
+                _ => None,
+            };
+            for s in listed.iter().flatten() {
+                self.first_seen
+                    .entry(format!("{}/{}", s.provider, s.id))
+                    .or_insert(now);
+            }
+            servers.insert(p, listed);
+        }
+        Ok(World {
+            now,
+            cluster_id: self.cluster_id.clone().unwrap_or_default(),
+            groups,
+            nodes,
+            pods,
+            pvcs,
+            pvs,
+            attachments,
+            servers,
+            first_seen: self.first_seen.clone(),
+        })
+    }
+
+    /// Each provider's credentials, from the Secret `uz kube group apply`
+    /// delivered: JSON under the provider's name.
+    async fn read_tokens(&self) -> Result<BTreeMap<String, Value>> {
+        let secret: Secret = Api::namespaced(self.client.clone(), NAMESPACE)
+            .get(TOKENS)
+            .await
+            .with_context(|| format!("reading {NAMESPACE}/{TOKENS}"))?;
+        Ok(secret
+            .data
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(k, v)| Some((k, serde_json::from_slice(&v.0).ok()?)))
+            .collect())
+    }
+
+    fn credentials(&self, p: &str) -> Result<&Value> {
+        self.tokens
+            .get(p)
+            .with_context(|| format!("{NAMESPACE}/{TOKENS} has no {p} credentials"))
+    }
+
+    async fn act(&mut self, world: &World, action: Action) -> Result<()> {
+        match action {
+            Action::Finalize { node } => self.finalizer(&node, true).await,
+            Action::Unfinalize { node } => self.finalizer(&node, false).await,
+            Action::Fence {
+                group,
+                node,
+                why,
+                server,
+                needs,
+            } => {
+                self.fence(&group, &node, &why, server.as_ref(), &needs)
+                    .await
+            }
+            Action::Release {
+                group,
+                node,
+                server,
+            } => self.release_node(&group, &node, server.as_ref()).await,
+            Action::Create { group, places, why } => {
+                let made = self.create(world, &group, &places, &why).await;
+                self.metrics.set(
+                    "uz_autoscaler_unplaceable",
+                    &[("group", &group)],
+                    if made.is_ok() { 0.0 } else { 1.0 },
+                );
+                if let Err(e) = &made {
+                    self.report(&group, "CreateFailed", &format!("{e:#}")).await;
+                }
+                made
+            }
+            Action::DeleteOrphan { group, server, age } => {
+                self.delete_server(&server).await?;
+                self.metrics.add(
+                    "uz_autoscaler_servers_deleted_total",
+                    &[("group", &group), ("why", "orphan")],
+                );
+                self.event(
+                    "Normal",
+                    "OrphanDeleted",
+                    &format!(
+                        "{group}: deleted server {} at {} ({}): it never became a node in {}m",
+                        server.name,
+                        server.provider,
+                        server.location,
+                        age / 60
+                    ),
+                )
+                .await;
+                Ok(())
+            }
+            Action::Report {
+                group,
+                reason,
+                message,
+            } => {
+                if reason == "NoPlace" {
+                    self.metrics
+                        .set("uz_autoscaler_unplaceable", &[("group", &group)], 1.0);
+                }
+                self.report(&group, reason, &message).await;
+                Ok(())
+            }
+        }
+    }
+
+    async fn finalizer(&self, node: &str, on: bool) -> Result<()> {
+        let api: Api<Node> = Api::all(self.client.clone());
+        let Some(n) = api.get_opt(node).await? else {
+            return Ok(());
+        };
+        let v = serde_json::to_value(&n)?;
+        let mut list: Vec<Value> = v["metadata"]["finalizers"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        list.retain(|f| f != FINALIZER);
+        if on {
+            list.push(json!(FINALIZER));
+        }
+        let patch = json!({"metadata": {
+            "finalizers": list,
+            "resourceVersion": v["metadata"]["resourceVersion"],
+        }});
+        api.patch(node, &PatchParams::default(), &Patch::Merge(&patch))
+            .await?;
+        log(&format!(
+            "{node}: finalizer {}",
+            if on { "added" } else { "removed" }
+        ));
+        Ok(())
+    }
+
+    /// Powers the server off, taints the Node out-of-service and deletes
+    /// its pods, in that order: nothing moves while it may still write.
+    async fn fence(
+        &self,
+        group: &str,
+        node: &str,
+        why: &Death,
+        server: Option<&ServerRef>,
+        needs: &[Need],
+    ) -> Result<()> {
+        let started = Instant::now();
+        let mut how = Vec::new();
+        match server {
+            Some(s) if !s.off => {
+                provider(&s.provider)?
+                    .power_off(self.credentials(&s.provider)?, &s.id)
+                    .await
+                    .map_err(|e| {
+                        anyhow::anyhow!("powering {} off at {}: {e}", s.name, s.provider)
+                    })?;
+                how.push(format!("powered its server off at {}", s.provider));
+            }
+            Some(_) => how.push("its server was off".to_string()),
+            None => how.push("its server is gone".to_string()),
+        }
+        self.leading()?;
+        let api: Api<Node> = Api::all(self.client.clone());
+        let n = api.get(node).await?;
+        let v = serde_json::to_value(&n)?;
+        let now = chrono::Utc::now();
+        let mut taints: Vec<Value> = v["spec"]["taints"].as_array().cloned().unwrap_or_default();
+        taints.retain(|t| t["key"] != OUT_OF_SERVICE);
+        taints.push(json!({
+            "key": OUT_OF_SERVICE,
+            "value": OUT_OF_SERVICE_VALUE,
+            "effect": "NoExecute",
+            "timeAdded": now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        }));
+        let needs_json: Vec<Value> = needs.iter().map(Need::to_json).collect();
+        let patch = json!({
+            "metadata": {
+                "resourceVersion": v["metadata"]["resourceVersion"],
+                "annotations": {
+                    DEAD_ANNOTATION: format!("{} {}", now.timestamp(), why.tag()),
+                    NEEDS_ANNOTATION: Value::Array(needs_json).to_string(),
+                },
+            },
+            "spec": {"unschedulable": true, "taints": taints},
+        });
+        api.patch(node, &PatchParams::default(), &Patch::Merge(&patch))
+            .await
+            .context("tainting it out-of-service")?;
+        how.push("tainted it out-of-service".into());
+
+        let pods: Api<Pod> = Api::all(self.client.clone());
+        let on_node = pods
+            .list(&ListParams::default().fields(&format!("spec.nodeName={node}")))
+            .await?;
+        let force = DeleteParams {
+            grace_period_seconds: Some(0),
+            ..DeleteParams::default()
+        };
+        let mut moved = 0;
+        for pod in on_node.items {
+            let (Some(ns), Some(name)) = (pod.metadata.namespace, pod.metadata.name) else {
+                continue;
+            };
+            match Api::<Pod>::namespaced(self.client.clone(), &ns)
+                .delete(&name, &force)
+                .await
+            {
+                Ok(_) => moved += 1,
+                Err(e) if status(&e) == Some(404) => {}
+                Err(e) => log(&format!("deleting pod {ns}/{name} on {node}: {e}")),
+            }
+        }
+        how.push(format!(
+            "deleted its {moved} pod(s) so they start elsewhere"
+        ));
+        let secs = started.elapsed().as_secs_f64();
+        self.metrics.add(
+            "uz_autoscaler_nodes_dead_total",
+            &[("group", group), ("why", why.tag())],
+        );
+        self.metrics
+            .set("uz_autoscaler_fence_seconds", &[("group", group)], secs);
+        let volumes = if needs.is_empty() {
+            String::new()
+        } else {
+            let list: Vec<String> = needs
+                .iter()
+                .map(|n| format!("{} ({})", n.volume, n.place()))
+                .collect();
+            format!(
+                "; its replacement goes where its volumes are: {}",
+                list.join(", ")
+            )
+        };
+        self.event(
+            "Warning",
+            "NodeDead",
+            &format!(
+                "{group}: {node} is dead ({}): {} in {secs:.0}s{volumes}",
+                why.text(),
+                how.join(", ")
+            ),
+        )
+        .await;
+        Ok(())
+    }
+
+    async fn delete_server(&self, s: &ServerRef) -> Result<()> {
+        match provider(&s.provider)?
+            .delete_server(self.credentials(&s.provider)?, &s.id)
+            .await
+        {
+            Ok(()) => Ok(()),
+            // UpCloud deletes a server only once it's stopped; it's asked
+            // to stop and the delete comes again next round.
+            Err(cloud::ProviderError::Api { status: 409, .. }) => {
+                bail!(
+                    "{} at {} isn't stopped yet; deleting it next round",
+                    s.name,
+                    s.provider
+                )
+            }
+            Err(e) => bail!("deleting {} at {}: {e}", s.name, s.provider),
+        }
+    }
+
+    /// Deletes a fenced node's server, then its Node.
+    async fn release_node(
+        &self,
+        group: &str,
+        node: &str,
+        server: Option<&ServerRef>,
+    ) -> Result<()> {
+        if let Some(s) = server {
+            self.delete_server(s).await?;
+            self.metrics.add(
+                "uz_autoscaler_servers_deleted_total",
+                &[("group", group), ("why", "dead")],
+            );
+        }
+        self.leading()?;
+        let api: Api<Node> = Api::all(self.client.clone());
+        if let Some(n) = api.get_opt(node).await? {
+            let deleting = n.metadata.deletion_timestamp.is_some();
+            self.finalizer(node, false).await?;
+            if !deleting {
+                match api.delete(node, &DeleteParams::default()).await {
+                    Ok(_) => {}
+                    Err(e) if status(&e) == Some(404) => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        self.event(
+            "Normal",
+            "NodeRemoved",
+            &format!(
+                "{group}: {node} is gone: {}its Node deleted",
+                match server {
+                    Some(s) => format!("server deleted at {}, ", s.provider),
+                    None => String::new(),
+                }
+            ),
+        )
+        .await;
+        Ok(())
+    }
+
+    async fn cacerts(&self) -> Result<String> {
+        let request = http::Request::get("/cacerts").body(Vec::new())?;
+        self.client
+            .request_text(request)
+            .await
+            .context("reading the cluster's CA (/cacerts)")
+    }
+
+    async fn uzcoded(&mut self) -> Result<Release> {
+        if let Some((at, release)) = &self.release
+            && at.elapsed() < RELEASE_TTL
+        {
+            return Ok(release.clone());
+        }
+        let release = Release::fetch(None).await?;
+        self.release = Some((Instant::now(), release.clone()));
+        Ok(release)
+    }
+
+    /// Makes a node of `group_name` in the first of `places` with room,
+    /// as `uz kube group add` does: a server whose user-data joins it on
+    /// first boot, and its one-hour, single-use join record.
+    async fn create(
+        &mut self,
+        world: &World,
+        group_name: &str,
+        places: &[Place],
+        why: &str,
+    ) -> Result<()> {
+        let group = world
+            .groups
+            .get(group_name)
+            .with_context(|| format!("no group {group_name}"))?;
+        join::joins_as_agent(group_name, group)?;
+        let cluster = join::cluster(&json!({"items": world.nodes}))?;
+        let ca_hash = join::ca_hash(self.cacerts().await?.as_bytes());
+        let release = self.uzcoded().await?;
+        let records: Api<Secret> = Api::namespaced(self.client.clone(), "kube-system");
+        let mut full = Vec::new();
+        for (provider_name, location) in places {
+            let Some(offer) = group.providers.iter().find(|o| &o.name == provider_name) else {
+                continue;
+            };
+            let p = provider(provider_name)?;
+            let creds = self.credentials(provider_name)?.clone();
+            let name = format!("{group_name}-{}", join::random_text(6)?);
+            let node = join::Node {
+                name: name.clone(),
+                group_name,
+                group,
+                provider: provider_name,
+                location,
+            };
+            let token = Token::new()?;
+            let bundle = join::bundle(&node, &cluster, &token.k3s(&ca_hash))?;
+            let spec = cloud::ServerSpec {
+                provider: provider_name.clone(),
+                name: name.clone(),
+                server_type: offer.server_type.clone(),
+                image: group.image.clone(),
+                location: Some(location.clone()),
+                ssh_public_key: self.ssh_key.clone(),
+                user_data: Some(join::user_data(&bundle, &release)),
+                labels: join::server_labels(&world.cluster_id, &node),
+                ..cloud::ServerSpec::default()
+            };
+            self.leading()?;
+            let server = match p.create_server(&creds, &spec).await {
+                Ok(server) => server,
+                Err(e) if e.is_out_of_capacity() => {
+                    self.metrics.add(
+                        "uz_autoscaler_create_failures_total",
+                        &[
+                            ("group", group_name),
+                            ("provider", provider_name),
+                            ("location", location),
+                            ("why", "capacity"),
+                        ],
+                    );
+                    full.push(format!("{provider_name} {location}"));
+                    continue;
+                }
+                Err(e) => {
+                    self.metrics.add(
+                        "uz_autoscaler_create_failures_total",
+                        &[
+                            ("group", group_name),
+                            ("provider", provider_name),
+                            ("location", location),
+                            ("why", "error"),
+                        ],
+                    );
+                    bail!("making {name} at {provider_name} {location}: {e}");
+                }
+            };
+            let now = chrono::Utc::now().timestamp() as u64;
+            let record = join::with_addresses(
+                join::record(&token, &node, now, MADE_BY),
+                &join::server_addresses(&server),
+            );
+            let made = match serde_json::from_value::<Secret>(record) {
+                Ok(secret) => records
+                    .create(&PostParams::default(), &secret)
+                    .await
+                    .map_err(anyhow::Error::from),
+                Err(e) => Err(e.into()),
+            };
+            if let Err(e) = made {
+                let _ = p.delete_server(&creds, &server.id).await;
+                bail!("making {name}'s join token: {e:#}; its server is deleted again");
+            }
+            self.metrics.add(
+                "uz_autoscaler_nodes_created_total",
+                &[
+                    ("group", group_name),
+                    ("provider", provider_name),
+                    ("location", location),
+                ],
+            );
+            let fallback = if full.is_empty() {
+                String::new()
+            } else {
+                format!(" ({} had no room)", full.join(", "))
+            };
+            self.event(
+                "Normal",
+                "NodeCreated",
+                &format!(
+                    "{group_name}: making {name} at {provider_name} {location}{fallback}, \
+                     joining on first boot: {why}"
+                ),
+            )
+            .await;
+            return Ok(());
+        }
+        bail!(
+            "no room for a {group_name} node in any place it may go: {}",
+            full.join(", ")
+        )
+    }
+
+    /// A report, said once until it changes.
+    async fn report(&mut self, group: &str, reason: &str, message: &str) {
+        let key = format!("{group}/{reason}");
+        if let Some((said, at)) = self.said.get(&key)
+            && said == message
+            && at.elapsed() < REPEAT_AFTER
+        {
+            return;
+        }
+        self.said.insert(key, (message.to_string(), Instant::now()));
+        let message = if group.is_empty() {
+            message.to_string()
+        } else {
+            format!("{group}: {message}")
+        };
+        self.event("Warning", reason, &message).await;
+    }
+
+    /// An Event on the groups' ConfigMap, and the same line in the log.
+    async fn event(&self, kind: &str, reason: &str, message: &str) {
+        log(&format!("{reason}: {message}"));
+        let now = chrono::Utc::now();
+        let stamp = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let event = json!({
+            "apiVersion": "v1",
+            "kind": "Event",
+            "metadata": {"generateName": format!("{CONFIG}."), "namespace": NAMESPACE},
+            "involvedObject": {
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "name": CONFIG,
+                "namespace": NAMESPACE,
+                "uid": self.config_uid,
+            },
+            "reason": reason,
+            "message": message.chars().take(1000).collect::<String>(),
+            "type": kind,
+            "firstTimestamp": stamp,
+            "lastTimestamp": stamp,
+            "count": 1,
+            "source": {"component": MADE_BY, "host": self.identity},
+            "reportingComponent": MADE_BY,
+            "reportingInstance": self.identity,
+        });
+        let sent = match serde_json::from_value::<Event>(event) {
+            Ok(e) => Api::<Event>::namespaced(self.client.clone(), NAMESPACE)
+                .create(&PostParams::default(), &e)
+                .await
+                .map(|_| ())
+                .map_err(anyhow::Error::from),
+            Err(e) => Err(e.into()),
+        };
+        if let Err(e) = sent {
+            log(&format!("couldn't record the event: {e:#}"));
+        }
+    }
+}

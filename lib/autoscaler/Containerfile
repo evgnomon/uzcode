@@ -1,0 +1,28 @@
+# License-Identifier: HGL
+# Copyright (C) The uzcode Authors (see AUTHORS)
+
+# The autoscaler (ADR-0002, #93): one pure-Rust binary on distroless, as
+# its `nonroot` user. Built by scripts/image.sh from the latest push.
+
+FROM docker.io/library/rust:1-bookworm AS build
+
+# The build context is the repo root: cargo needs the whole workspace
+# (every member's manifest) to resolve, even though only this is built.
+WORKDIR /src
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY lib ./lib
+# The registry and target/ live in cache mounts, so a rebuild only
+# recompiles what changed. PROFILE=release gives the LTO'd binary.
+ARG PROFILE=local
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/src/target,sharing=locked \
+    cargo build -p uzcode-autoscaler --profile "$PROFILE" --locked \
+    && cp "target/$PROFILE/uzcode-autoscaler" /usr/local/bin/
+
+# glibc and the CA certificates the providers' APIs are checked against.
+FROM gcr.io/distroless/cc-debian12:nonroot
+
+COPY --from=build /usr/local/bin/uzcode-autoscaler /usr/local/bin/uzcode-autoscaler
+USER 65532:65532
+EXPOSE 9090
+ENTRYPOINT ["/usr/local/bin/uzcode-autoscaler"]

@@ -1,0 +1,420 @@
+// License-Identifier: HGL
+// Copyright (C) The uzcode Authors (see AUTHORS)
+
+//! Placement (#105): where a group's next node may go.
+//!
+//! A group spreads its nodes across its providers' locations on purpose,
+//! but a volume is bound to a place: a Hetzner Volume to its location, an
+//! UpCloud storage to its zone, each only to its own provider's servers.
+//! Its PV says so in its node affinity, which the CSI driver wrote. So
+//! the question "may a node there use this volume?" is answered the way
+//! the scheduler answers it: does a node with the labels a new node there
+//! would carry match the PV's node affinity?
+//!
+//! A [`Need`] is one such volume of one of the group's pods. The next node
+//! goes where it meets the needs no node of the group meets yet, and else
+//! where the group has the fewest nodes. A volume pinned to one host (a
+//! local volume) died with it: it's reported and never blocks a
+//! replacement.
+
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use uz::kube::groups::{Group, ZONE_LABEL};
+use uz::kube::join;
+use uz::kube::roles::hcloud_csi;
+
+/// A node's labels.
+pub type Labels = BTreeMap<String, String>;
+
+/// The label each node has its own value of.
+pub const HOST_LABEL: &str = "kubernetes.io/hostname";
+
+/// The zones whose nodes are tainted so only their own pods run there
+/// (`uz_daemon::kube::TAINTED_ZONES`), and the taint's key.
+const TAINTED_ZONES: [&str; 3] = ["ingress", "workspace", "ci"];
+const ZONE_TAINT_KEY: &str = "uzcode.ai/zone";
+
+/// A volume bound to a place, which a pod of the group needs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Need {
+    /// The PV.
+    pub volume: String,
+    /// `namespace/name` of the pod.
+    pub pod: String,
+    /// The PV's `nodeAffinity.required.nodeSelectorTerms`.
+    pub terms: Value,
+}
+
+impl Need {
+    /// Whether only one host can use it: a local volume, gone with it.
+    pub fn local(&self) -> bool {
+        let terms = self.terms.as_array().cloned().unwrap_or_default();
+        !terms.is_empty()
+            && terms.iter().all(|t| {
+                list(&t["matchExpressions"])
+                    .iter()
+                    .any(|e| e["key"] == HOST_LABEL)
+                    || !list(&t["matchFields"]).is_empty()
+            })
+    }
+
+    /// Where it is, for people: `csi.hetzner.cloud/location in nbg1`.
+    pub fn place(&self) -> String {
+        list(&self.terms)
+            .iter()
+            .map(|t| {
+                list(&t["matchExpressions"])
+                    .iter()
+                    .map(|e| {
+                        let values = strings(&e["values"]);
+                        format!(
+                            "{} {} {}",
+                            e["key"].as_str().unwrap_or_default(),
+                            e["operator"].as_str().unwrap_or_default().to_lowercase(),
+                            values.join(",")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" and ")
+            })
+            .collect::<Vec<_>>()
+            .join(" or ")
+    }
+
+    /// Whether a node with `labels` can use it.
+    pub fn met_by(&self, labels: &Labels) -> bool {
+        matches_terms(&self.terms, labels)
+    }
+
+    /// As a node annotation keeps it.
+    pub fn to_json(&self) -> Value {
+        json!({"volume": self.volume, "pod": self.pod, "terms": self.terms})
+    }
+
+    pub fn from_json(v: &Value) -> Option<Need> {
+        Some(Need {
+            volume: v["volume"].as_str()?.to_string(),
+            pod: v["pod"].as_str().unwrap_or_default().to_string(),
+            terms: v["terms"].clone(),
+        })
+    }
+}
+
+fn strings(v: &Value) -> Vec<&str> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect()
+}
+
+fn list(v: &Value) -> Vec<Value> {
+    v.as_array().cloned().unwrap_or_default()
+}
+
+/// Whether a node with `labels` matches a NodeSelector's terms: any one
+/// term, with every expression in it. A term on fields (the node's name)
+/// matches no node that doesn't exist yet.
+pub fn matches_terms(terms: &Value, labels: &Labels) -> bool {
+    let terms = list(terms);
+    terms.is_empty()
+        || terms.iter().any(|t| {
+            list(&t["matchFields"]).is_empty()
+                && list(&t["matchExpressions"])
+                    .iter()
+                    .all(|e| matches_expression(e, labels))
+        })
+}
+
+fn matches_expression(e: &Value, labels: &Labels) -> bool {
+    let key = e["key"].as_str().unwrap_or_default();
+    let have = labels.get(key);
+    let values = strings(&e["values"]);
+    let number = |s: &str| s.parse::<i64>().ok();
+    match e["operator"].as_str().unwrap_or_default() {
+        "In" => have.is_some_and(|v| values.contains(&v.as_str())),
+        "NotIn" => have.is_none_or(|v| !values.contains(&v.as_str())),
+        "Exists" => have.is_some(),
+        "DoesNotExist" => have.is_none(),
+        "Gt" => {
+            matches!((have.and_then(|v| number(v)), values.first().and_then(|v| number(v))), (Some(a), Some(b)) if a > b)
+        }
+        "Lt" => {
+            matches!((have.and_then(|v| number(v)), values.first().and_then(|v| number(v))), (Some(a), Some(b)) if a < b)
+        }
+        _ => false,
+    }
+}
+
+/// The volumes `pods` are bound to that only some places reach: each
+/// claim's PV with a required node affinity.
+pub fn needs_of(pods: &[&Value], pvcs: &[Value], pvs: &[Value]) -> Vec<Need> {
+    let mut found: Vec<Need> = Vec::new();
+    for pod in pods {
+        let ns = pod["metadata"]["namespace"].as_str().unwrap_or_default();
+        let pod_name = format!(
+            "{ns}/{}",
+            pod["metadata"]["name"].as_str().unwrap_or_default()
+        );
+        for volume in list(&pod["spec"]["volumes"]) {
+            let Some(claim) = volume["persistentVolumeClaim"]["claimName"].as_str() else {
+                continue;
+            };
+            let Some(pv_name) = pvcs
+                .iter()
+                .find(|c| c["metadata"]["namespace"] == ns && c["metadata"]["name"] == claim)
+                .and_then(|c| c["spec"]["volumeName"].as_str())
+            else {
+                continue;
+            };
+            let Some(pv) = pvs.iter().find(|p| p["metadata"]["name"] == pv_name) else {
+                continue;
+            };
+            let terms = &pv["spec"]["nodeAffinity"]["required"]["nodeSelectorTerms"];
+            if list(terms).is_empty() || found.iter().any(|n| n.volume == pv_name) {
+                continue;
+            }
+            found.push(Need {
+                volume: pv_name.to_string(),
+                pod: pod_name.clone(),
+                terms: terms.clone(),
+            });
+        }
+    }
+    found
+}
+
+/// The labels a new node of `group` would carry at `provider`'s
+/// `location`, once the controllers put it in its zone.
+pub fn labels_at(group_name: &str, group: &Group, provider: &str, location: &str) -> Labels {
+    let node = join::Node {
+        name: String::new(),
+        group_name,
+        group,
+        provider,
+        location,
+    };
+    let mut labels: Labels = node
+        .labels()
+        .iter()
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    if let Some(zone) = &group.zone {
+        labels.insert(ZONE_LABEL.into(), zone.clone());
+    }
+    // The Hetzner CSI driver's node plugin labels it with its location,
+    // which the driver's volumes ask for.
+    if provider == hcloud_csi::PROVIDER {
+        labels.insert(hcloud_csi::TOPOLOGY_KEY.into(), location.into());
+    }
+    labels
+}
+
+/// Whether a pod that isn't on a node yet would go on a node of `group`
+/// with `labels`: its node selector and required node affinity match, and
+/// it tolerates the zone's taint.
+pub fn fits(pod: &Value, group: &Group, labels: &Labels) -> bool {
+    let spec = &pod["spec"];
+    let selected = spec["nodeSelector"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .all(|(k, v)| labels.get(k).map(String::as_str) == v.as_str());
+    let affinity = &spec["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]
+        ["nodeSelectorTerms"];
+    let tolerated = match group.zone.as_deref() {
+        Some(zone) if TAINTED_ZONES.contains(&zone) => list(&spec["tolerations"]).iter().any(|t| {
+            let key = t["key"].as_str().unwrap_or_default();
+            let exists = t["operator"] == "Exists";
+            (key.is_empty() && exists) || (key == ZONE_TAINT_KEY && (exists || t["value"] == zone))
+        }),
+        _ => true,
+    };
+    selected && matches_terms(affinity, labels) && tolerated
+}
+
+/// A place a group puts nodes in: a provider and one of its locations.
+pub type Place = (String, String);
+
+/// The group's places in its order of preference: providers as listed,
+/// each provider's locations as listed.
+pub fn places(group: &Group) -> Vec<Place> {
+    group
+        .providers
+        .iter()
+        .flat_map(|o| o.locations.iter().map(|l| (o.name.clone(), l.clone())))
+        .collect()
+}
+
+/// Where the group's next node may go, best first: the places that meet
+/// the needs no node meets yet (all of them if one place can, else the
+/// first need), and among those the ones where the group has the fewest
+/// nodes (`count` per location). Capacity fallback walks this list and
+/// nothing else, so a node is never made where it strands a volume. `Err`
+/// says why no place will do.
+pub fn choose(
+    group_name: &str,
+    group: &Group,
+    count: impl Fn(&str) -> usize,
+    uncovered: &[Need],
+) -> Result<Vec<Place>, String> {
+    let all = places(group);
+    let meets = |place: &Place, needs: &[&Need]| {
+        let labels = labels_at(group_name, group, &place.0, &place.1);
+        needs.iter().all(|n| n.met_by(&labels))
+    };
+    let needs: Vec<&Need> = uncovered.iter().filter(|n| !n.local()).collect();
+    let mut chosen: Vec<Place> = all.iter().filter(|p| meets(p, &needs)).cloned().collect();
+    if chosen.is_empty()
+        && let Some(first) = needs.first()
+    {
+        chosen = all.iter().filter(|p| meets(p, &[first])).cloned().collect();
+        if chosen.is_empty() {
+            let places: Vec<String> = all.iter().map(|(p, l)| format!("{p} {l}")).collect();
+            return Err(format!(
+                "volume {} of pod {} needs a node where {}, and none of {group_name}'s \
+                 places ({}) is there",
+                first.volume,
+                first.pod,
+                first.place(),
+                places.join(", ")
+            ));
+        }
+    }
+    // Stable: on a tie, the group's own order.
+    chosen.sort_by_key(|(_, l)| count(l));
+    Ok(chosen)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn group() -> Group {
+        serde_json::from_value(json!({
+            "role": "worker",
+            "zone": "worker",
+            "providers": [
+                {"name": "hetzner", "server_type": "cx23", "locations": ["nbg1", "fsn1"]},
+                {"name": "upcloud", "server_type": "2xCPU-4GB", "locations": ["de-fra1"]},
+            ],
+            "size": 2,
+        }))
+        .unwrap()
+    }
+
+    fn hetzner_volume(location: &str) -> Need {
+        Need {
+            volume: format!("pvc-{location}"),
+            pod: "forgejo/forgejo-0".into(),
+            terms: json!([{"matchExpressions": [
+                {"key": "csi.hetzner.cloud/location", "operator": "In", "values": [location]}
+            ]}]),
+        }
+    }
+
+    #[test]
+    fn a_new_node_carries_the_labels_volumes_ask_for() {
+        let g = group();
+        let labels = labels_at("workers", &g, "hetzner", "nbg1");
+        assert!(hetzner_volume("nbg1").met_by(&labels));
+        assert!(!hetzner_volume("fsn1").met_by(&labels));
+        let upcloud = labels_at("workers", &g, "upcloud", "de-fra1");
+        assert!(!hetzner_volume("nbg1").met_by(&upcloud));
+        assert_eq!(labels[ZONE_LABEL], "worker");
+    }
+
+    #[test]
+    fn a_volume_picks_the_location_even_against_the_spread() {
+        let g = group();
+        let count = |l: &str| if l == "nbg1" { 3 } else { 0 };
+        let places = choose("workers", &g, count, &[hetzner_volume("nbg1")]).unwrap();
+        assert_eq!(places, vec![("hetzner".into(), "nbg1".into())]);
+        // Without one, the fewest first, then the group's order.
+        let places = choose("workers", &g, count, &[]).unwrap();
+        assert_eq!(
+            places,
+            vec![
+                ("hetzner".to_string(), "fsn1".to_string()),
+                ("upcloud".into(), "de-fra1".into()),
+                ("hetzner".into(), "nbg1".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_volume_no_place_reaches_is_said() {
+        let g = group();
+        let why = choose("workers", &g, |_| 0, &[hetzner_volume("hel1")]).unwrap_err();
+        assert!(why.contains("pvc-hel1"), "{why}");
+        assert!(why.contains("csi.hetzner.cloud/location in hel1"), "{why}");
+        // Two volumes in two places: the first one's place.
+        let places = choose(
+            "workers",
+            &g,
+            |_| 0,
+            &[hetzner_volume("fsn1"), hetzner_volume("nbg1")],
+        )
+        .unwrap();
+        assert_eq!(places, vec![("hetzner".into(), "fsn1".into())]);
+    }
+
+    #[test]
+    fn a_local_volume_never_blocks() {
+        let local = Need {
+            volume: "pvc-local".into(),
+            pod: "workspace/ws-0".into(),
+            terms: json!([{"matchExpressions": [
+                {"key": HOST_LABEL, "operator": "In", "values": ["cp-3"]}
+            ]}]),
+        };
+        assert!(local.local());
+        assert!(!hetzner_volume("nbg1").local());
+        let places = choose("workers", &group(), |_| 0, &[local]).unwrap();
+        assert_eq!(places.len(), 3);
+    }
+
+    #[test]
+    fn needs_come_from_the_pods_claims() {
+        let pod = json!({
+            "metadata": {"namespace": "forgejo", "name": "forgejo-0"},
+            "spec": {"volumes": [
+                {"name": "data", "persistentVolumeClaim": {"claimName": "data"}},
+                {"name": "tmp", "emptyDir": {}},
+            ]},
+        });
+        let pvcs = vec![json!({
+            "metadata": {"namespace": "forgejo", "name": "data"},
+            "spec": {"volumeName": "pvc-1"},
+        })];
+        let pvs = vec![json!({
+            "metadata": {"name": "pvc-1"},
+            "spec": {"nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [
+                {"key": "csi.hetzner.cloud/location", "operator": "In", "values": ["nbg1"]}
+            ]}]}}},
+        })];
+        let needs = needs_of(&[&pod], &pvcs, &pvs);
+        assert_eq!(needs.len(), 1);
+        assert_eq!(needs[0].pod, "forgejo/forgejo-0");
+        assert_eq!(Need::from_json(&needs[0].to_json()).unwrap(), needs[0]);
+    }
+
+    #[test]
+    fn pods_of_a_tainted_zone_tolerate_it() {
+        let mut ci: Group = group();
+        ci.zone = Some("ci".into());
+        let labels = labels_at("ci", &ci, "hetzner", "nbg1");
+        let job = json!({"spec": {
+            "nodeSelector": {ZONE_LABEL: "ci"},
+            "tolerations": [{"key": ZONE_TAINT_KEY, "value": "ci", "effect": "NoExecute"}],
+        }});
+        assert!(fits(&job, &ci, &labels));
+        let web = json!({"spec": {"nodeSelector": {ZONE_LABEL: "worker"}}});
+        assert!(!fits(&web, &ci, &labels));
+        let untolerated = json!({"spec": {}});
+        assert!(!fits(&untolerated, &ci, &labels));
+        let g = group();
+        assert!(fits(&web, &g, &labels_at("workers", &g, "hetzner", "nbg1")));
+    }
+}

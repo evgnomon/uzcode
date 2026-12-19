@@ -1,0 +1,34 @@
+# License-Identifier: HGL
+# Copyright (C) The uzcode Authors (see AUTHORS)
+
+[package]
+name = "uzcode-autoscaler"
+version = "0.1.0"
+edition.workspace = true
+description = "Keeps each node group of a uzcode cluster at its size and replaces dead nodes (ADR-0002)"
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[[bin]]
+name = "uzcode-autoscaler"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+axum = { workspace = true, features = ["http1", "tokio"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+cloud = { path = "../cloud" }
+http = "1"
+# No TLS provider of its own: rustls-graviola is installed at start, so the
+# whole binary stays pure Rust.
+k8s-openapi = { version = "0.29", features = ["v1_36"] }
+kube = { version = "5.3", default-features = false, features = ["client", "rustls-tls"] }
+base64 = "0.22"
+rustls-graviola = "0.4"
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["preserve_order"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "signal", "net", "sync"] }
+# The groups, the join bundle and the user-data, as `uz kube group` has them.
+uz = { path = "../uz" }
+

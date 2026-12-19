@@ -81,6 +81,21 @@ enum Command {
         #[arg(long)]
         no_wait: bool,
     },
+    /// Put nodes made by hand into their groups, so the autoscaler counts
+    /// them and replaces them when they die: a controller goes in the
+    /// controllers' group, any other node in the group of its zone that
+    /// has its provider and location. Nodes in a group already are left
+    /// as they are.
+    Adopt {
+        /// The nodes [default: every node in no group].
+        nodes: Vec<String>,
+        /// The group to put them in, rather than the one that fits.
+        #[arg(long)]
+        group: Option<String>,
+        /// Say what would be labelled, touching nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Take a node of a group away for good: drain it (PDBs respected),
     /// delete its Node, and delete its server at its provider. The group
     /// isn't told to be smaller, so the autoscaler makes another.
@@ -102,6 +117,7 @@ Examples:
   uz kube group add ci          one more node of ci, joining on first boot
   uz kube group add workers --provider upcloud --location de-fra1
   uz kube group remove ci-3f9a1c   drain it, delete its node and server
+  uz kube group adopt           put the nodes made by hand into their groups
 
 A group in groups.yaml:
 
@@ -172,7 +188,21 @@ async fn run(cli: Cli) -> Result<()> {
             add(&context, &group, at, release.as_deref(), !no_wait).await
         }
         Command::Remove { node, no_drain } => remove(&context, &node, !no_drain).await,
+        Command::Adopt {
+            nodes,
+            group,
+            dry_run,
+        } => adopt(&context, &nodes, group.as_deref(), dry_run).await,
     }
+}
+
+/// The SSH public key new servers take: yours.
+fn ssh_public_key() -> Option<String> {
+    home()
+        .ok()
+        .and_then(|h| std::fs::read_to_string(h.join(".ssh/id_ed25519.pub")).ok())
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty())
 }
 
 fn home() -> Result<PathBuf> {
@@ -258,7 +288,10 @@ async fn apply(context: &str, no_tokens: bool) -> Result<()> {
         );
     }
     check_groups(&groups)?;
-    let mut items = vec![groups::namespace(), groups::groups_config(&groups)];
+    let mut items = vec![
+        groups::namespace(),
+        groups::groups_config(&groups, ssh_public_key().as_deref()),
+    ];
     let mut notes = Vec::new();
     if !no_tokens {
         let mut credentials = BTreeMap::new();
@@ -384,7 +417,10 @@ async fn add(
     let token = Token::new()?;
     let bundle = join::bundle(&node, &cluster, &token.k3s(&ca_hash))?;
     let user_data = join::user_data(&bundle, &release);
-    let record = join::record(&token, &node, epoch());
+    let cluster_id = groups::cluster_id(&serde_json::from_str(
+        &kubectl(context, &["get", "namespace", "kube-system", "-o", "json"]).await?,
+    )?)?;
+    let record = join::record(&token, &node, epoch(), "uz kube group add");
     kubectl_stdin(context, &["create", "-f", "-"], &record.to_string())
         .await
         .context("making the join token")?;
@@ -404,10 +440,7 @@ async fn add(
         .await;
     };
 
-    let ssh_public_key = home()
-        .ok()
-        .and_then(|h| std::fs::read_to_string(h.join(".ssh/id_ed25519.pub")).ok())
-        .map(|k| k.trim().to_string());
+    let ssh_public_key = ssh_public_key();
     let spec = cloud::ServerSpec {
         provider: offer.name.clone(),
         name: name.clone(),
@@ -416,11 +449,7 @@ async fn add(
         location: Some(location.clone()),
         ssh_public_key,
         user_data: Some(user_data),
-        labels: [
-            ("uzcode-group".to_string(), group_name.to_string()),
-            ("uzcode-template".to_string(), group.template()),
-        ]
-        .into(),
+        labels: join::server_labels(&cluster_id, &node),
         ..cloud::ServerSpec::default()
     };
     println!(
@@ -435,21 +464,7 @@ async fn add(
             bail!("making {name} on {}: {e}", offer.name);
         }
     };
-    let addresses: Vec<String> = server
-        .public_ip4
-        .iter()
-        .chain(&server.public_ip6)
-        .map(|a| a.split('/').next().unwrap_or(a).to_string())
-        // Hetzner gives the /64; the server takes its ::1.
-        .map(|a| {
-            if a.ends_with("::") {
-                format!("{a}1")
-            } else {
-                a
-            }
-        })
-        .filter(|a| a.parse::<std::net::IpAddr>().is_ok())
-        .collect();
+    let addresses = join::server_addresses(&server);
     if addresses.is_empty() {
         eprintln!(
             "warning: {} gave {name} no address yet; the controllers won't let it in \
@@ -536,6 +551,57 @@ async fn add(
             return Ok(());
         }
     }
+}
+
+async fn adopt(context: &str, names: &[String], group: Option<&str>, dry_run: bool) -> Result<()> {
+    let Some(groups) = cluster_groups(context).await? else {
+        bail!("{context} has no node groups yet: `uz kube group apply` first");
+    };
+    if let Some(g) = group.filter(|g| !groups.contains_key(*g)) {
+        bail!("{context} has no group {g}");
+    }
+    let nodes: Value =
+        serde_json::from_str(&kubectl(context, &["get", "nodes", "-o", "json"]).await?)
+            .context("reading the cluster's nodes")?;
+    let items = nodes["items"].as_array().cloned().unwrap_or_default();
+    for name in names {
+        if !items.iter().any(|n| n["metadata"]["name"] == name.as_str()) {
+            bail!("{context} has no node {name}");
+        }
+    }
+    let mut left = Vec::new();
+    for node in &items {
+        let name = node["metadata"]["name"].as_str().unwrap_or_default();
+        let labels = &node["metadata"]["labels"];
+        let chosen = !names.is_empty() && names.iter().any(|n| n == name);
+        if !names.is_empty() && !chosen {
+            continue;
+        }
+        if let Some(have) = labels[groups::GROUP_LABEL].as_str() {
+            if chosen {
+                println!("{name} is in {have} already");
+            }
+            continue;
+        }
+        let Some(into) = group.or_else(|| groups::adoptive_group(&groups, labels)) else {
+            left.push(name.to_string());
+            continue;
+        };
+        if dry_run {
+            println!("{name} would go in {into}");
+            continue;
+        }
+        let label = format!("{}={into}", groups::GROUP_LABEL);
+        kubectl(context, &["label", "node", name, &label]).await?;
+        println!("{name} is in {into} now");
+    }
+    if !left.is_empty() {
+        eprintln!(
+            "no group fits {} (by zone, provider and location); name one with --group",
+            left.join(", ")
+        );
+    }
+    Ok(())
 }
 
 async fn remove(context: &str, name: &str, drain: bool) -> Result<()> {

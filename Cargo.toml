@@ -6,6 +6,7 @@ resolver = "3"
 members = [
     "lib/ansible_vault",
     "lib/api",
+    "lib/autoscaler",
     "lib/barge",
     "lib/bot",
     "lib/certgen",

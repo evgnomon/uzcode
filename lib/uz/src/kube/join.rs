@@ -33,7 +33,8 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 use crate::kube::groups::{
-    GROUP_LABEL, Group, Offer, PROVIDER_LABEL, REGION_LABEL, Role, TEMPLATE_LABEL,
+    GROUP_LABEL, Group, Offer, PROVIDER_LABEL, REGION_LABEL, Role, SERVER_CLUSTER_LABEL,
+    SERVER_GROUP_LABEL, SERVER_TEMPLATE_LABEL, TEMPLATE_LABEL,
 };
 use crate::kube::roles::hcloud_csi;
 
@@ -368,9 +369,11 @@ pub fn bundle(node: &Node, cluster: &Cluster, token: &str) -> Result<String> {
 }
 
 /// The join record of `node` (the bootstrap token's Secret), made at
-/// `now` (seconds since the epoch). The server's addresses come later
-/// ([`JOIN_ADDRESS_ANNOTATION`]), once the provider has given them.
-pub fn record(token: &Token, node: &Node, now: u64) -> Value {
+/// `now` (seconds since the epoch) by `made_by` (`uz kube group add`, the
+/// autoscaler). The server's addresses come later
+/// ([`JOIN_ADDRESS_ANNOTATION`], [`with_addresses`]), once the provider
+/// has given them.
+pub fn record(token: &Token, node: &Node, now: u64, made_by: &str) -> Value {
     let expires = now + TOKEN_TTL_SECS;
     json!({
         "apiVersion": "v1",
@@ -386,7 +389,7 @@ pub fn record(token: &Token, node: &Node, now: u64) -> Value {
             },
         },
         "stringData": {
-            "description": format!("uz kube group add: {} joins {}", node.name, node.group_name),
+            "description": format!("{made_by}: {} joins {}", node.name, node.group_name),
             "token-id": token.id,
             "token-secret": token.secret,
             "expiration": rfc3339(expires),
@@ -395,6 +398,45 @@ pub fn record(token: &Token, node: &Node, now: u64) -> Value {
             "auth-extra-groups": NODE_TOKEN_GROUP,
         },
     })
+}
+
+/// The record with the server's `addresses` on it, which the controllers
+/// let through their firewall until its node is there.
+pub fn with_addresses(mut record: Value, addresses: &[String]) -> Value {
+    if !addresses.is_empty() {
+        record["metadata"]["annotations"][JOIN_ADDRESS_ANNOTATION] = json!(addresses.join(","));
+    }
+    record
+}
+
+/// The addresses a new server joins from, as its provider gives them:
+/// Hetzner gives the IPv6 /64, and the server takes its `::1`.
+pub fn server_addresses(server: &cloud::Server) -> Vec<String> {
+    server
+        .public_ip4
+        .iter()
+        .chain(&server.public_ip6)
+        .map(|a| a.split('/').next().unwrap_or(a).to_string())
+        .map(|a| {
+            if a.ends_with("::") {
+                format!("{a}1")
+            } else {
+                a
+            }
+        })
+        .filter(|a| a.parse::<std::net::IpAddr>().is_ok())
+        .collect()
+}
+
+/// The labels a node's server carries at its provider, in the cluster
+/// `cluster_id` ([`crate::kube::groups::cluster_id`]).
+pub fn server_labels(cluster_id: &str, node: &Node) -> cloud::Labels {
+    [
+        (SERVER_CLUSTER_LABEL.to_string(), cluster_id.to_string()),
+        (SERVER_GROUP_LABEL.to_string(), node.group_name.to_string()),
+        (SERVER_TEMPLATE_LABEL.to_string(), node.group.template()),
+    ]
+    .into()
 }
 
 /// Seconds since the epoch as RFC 3339, in UTC.
@@ -487,7 +529,7 @@ pub fn user_data(bundle: &str, release: &Release) -> String {
     format!(
         r#"#!/bin/sh
 # A node of a uzcode cluster (ADR-0002): uzcoded joins it on first boot.
-# Made by `uz kube group add`.
+# Made by `uz kube group add` or the autoscaler.
 set -eu
 umask 077
 mkdir -p /etc/uz
@@ -652,7 +694,7 @@ max: 3
             id: "abcdef".into(),
             secret: "0123456789abcdef".into(),
         };
-        let r = record(&token, &node, 1_800_000_000);
+        let r = record(&token, &node, 1_800_000_000, "uz kube group add");
         assert_eq!(r["metadata"]["name"], "bootstrap-token-abcdef");
         assert_eq!(r["metadata"]["labels"][JOIN_LABEL], "ci-3f9a1c");
         assert_eq!(r["metadata"]["annotations"][JOIN_ZONE_ANNOTATION], "ci");

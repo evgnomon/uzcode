@@ -38,6 +38,69 @@ pub const TEMPLATE_LABEL: &str = "uzcode.ai/template";
 pub const PROVIDER_LABEL: &str = "uzcode.ai/provider";
 /// The provider location a node runs in (`fsn1`, `de-fra1`).
 pub const REGION_LABEL: &str = "topology.kubernetes.io/region";
+/// The zone a node is in (ADR-0001), set by the controllers once it joined.
+pub const ZONE_LABEL: &str = "node-restriction.kubernetes.io/zone";
+/// The label k3s gives a controller's node.
+pub const CONTROL_PLANE_LABEL: &str = "node-role.kubernetes.io/control-plane";
+
+/// The finalizer the autoscaler keeps on its groups' Nodes, so a Node
+/// deleted by hand (`kubectl delete node`) stays until its server is
+/// powered off and deleted, and a replacement is on its way (#93).
+pub const FINALIZER: &str = "uzcode.ai/autoscaler";
+
+/// What a group's servers carry at their provider: the cluster (its
+/// kube-system namespace's UID, see [`cluster_id`]), the group and the
+/// template hash. The autoscaler counts a server with these and no Node
+/// yet as joining, and deletes it once it's been that way too long.
+pub const SERVER_CLUSTER_LABEL: &str = "uzcode-cluster";
+pub const SERVER_GROUP_LABEL: &str = "uzcode-group";
+pub const SERVER_TEMPLATE_LABEL: &str = "uzcode-template";
+
+/// The key of [`CONFIG`] with the SSH public key new servers take (your
+/// `~/.ssh/id_ed25519.pub`), so a provider never mails a root password.
+pub const SSH_KEY: &str = "ssh_public_key";
+
+/// The autoscaler's Lease in [`NAMESPACE`]: only its holder acts.
+pub const LEASE: &str = "uz-autoscaler";
+
+/// A cluster's id at the providers: its kube-system namespace's UID,
+/// which every client of the cluster can read and which no other cluster
+/// has. From `kubectl get namespace kube-system -o json`.
+pub fn cluster_id(kube_system: &Value) -> Result<String> {
+    kube_system["metadata"]["uid"]
+        .as_str()
+        .filter(|u| !u.is_empty())
+        .map(str::to_string)
+        .context("the kube-system namespace has no uid")
+}
+
+/// The group a node made by hand belongs to (`uz kube group adopt`): a
+/// controller to the controllers' group; any other node to the group of
+/// its zone that has its provider and location. `None` when no group, or
+/// more than one, fits.
+pub fn adoptive_group<'a>(groups: &'a Groups, labels: &Value) -> Option<&'a str> {
+    let label = |key: &str| labels[key].as_str();
+    let controller = label(CONTROL_PLANE_LABEL) == Some("true");
+    let provider = label(PROVIDER_LABEL).or(label("provider"));
+    let location = label(REGION_LABEL);
+    let fits: Vec<&str> = groups
+        .iter()
+        .filter(|(_, g)| match g.role {
+            Role::Controller => controller,
+            Role::Bastion => false,
+            _ => !controller && g.zone.is_some() && g.zone.as_deref() == label(ZONE_LABEL),
+        })
+        .filter(|(_, g)| match (provider, location) {
+            (Some(p), Some(l)) => g.places().contains(&(p.to_string(), l.to_string())),
+            _ => false,
+        })
+        .map(|(n, _)| n.as_str())
+        .collect();
+    match fits.as_slice() {
+        [one] => Some(one),
+        _ => None,
+    }
+}
 
 pub const DEFAULT_IMAGE: &str = "debian-13";
 pub const DEFAULT_IDLE: &str = "30m";
@@ -532,14 +595,28 @@ pub fn namespace() -> Value {
     })
 }
 
-/// The ConfigMap the autoscaler reads the groups from.
-pub fn groups_config(groups: &Groups) -> Value {
+/// The ConfigMap the autoscaler reads the groups from, with the SSH
+/// public key its servers take ([`SSH_KEY`]).
+pub fn groups_config(groups: &Groups, ssh_public_key: Option<&str>) -> Value {
+    let mut data = json!({CONFIG_KEY: serde_json::to_string_pretty(groups).unwrap_or_default()});
+    if let Some(key) = ssh_public_key.map(str::trim).filter(|k| !k.is_empty()) {
+        data[SSH_KEY] = json!(key);
+    }
     json!({
         "apiVersion": "v1",
         "kind": "ConfigMap",
         "metadata": {"name": CONFIG, "namespace": NAMESPACE, "labels": {MANAGED_BY: MANAGER}},
-        "data": {CONFIG_KEY: serde_json::to_string_pretty(groups).unwrap_or_default()},
+        "data": data,
     })
+}
+
+/// The SSH public key in the [`CONFIG`] ConfigMap.
+pub fn ssh_key_from_config(config: &Value) -> Option<String> {
+    config["data"][SSH_KEY]
+        .as_str()
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(str::to_string)
 }
 
 /// The Secret with each provider's credentials, as the `cloud` crate takes
@@ -609,7 +686,8 @@ pub fn parse_group_nodes(nodes: &Value, now: i64) -> Vec<GroupNode> {
                     .unwrap_or_default()
                     .to_string(),
                 group: label(GROUP_LABEL),
-                provider: label(PROVIDER_LABEL),
+                // Nodes made by hand have the CSI driver's older label.
+                provider: label(PROVIDER_LABEL).or_else(|| label("provider")),
                 location: label(REGION_LABEL),
                 ready,
                 age,
@@ -743,6 +821,52 @@ mod tests {
 
     fn err(name: &str, g: &Group) -> String {
         format!("{:#}", check_group(name, g).unwrap_err())
+    }
+
+    #[test]
+    fn nodes_made_by_hand_go_in_the_group_of_their_zone_and_place() {
+        let mut workers = group(Role::Worker, 2, vec![offer("hetzner", &["nbg1", "fsn1"])]);
+        workers.zone = Some("worker".into());
+        let mut ingress_a = group(Role::Ingress, 1, vec![offer("hetzner", &["nbg1"])]);
+        ingress_a.zone = Some("ingress".into());
+        let mut ingress_b = group(Role::Ingress, 1, vec![offer("hetzner", &["fsn1"])]);
+        ingress_b.zone = Some("ingress".into());
+        let controllers = group(
+            Role::Controller,
+            3,
+            vec![offer("hetzner", &["fsn1", "nbg1", "hel1"])],
+        );
+        let groups: Groups = [
+            ("workers".to_string(), workers),
+            ("ingress-a".to_string(), ingress_a),
+            ("ingress-b".to_string(), ingress_b),
+            ("controllers".to_string(), controllers),
+        ]
+        .into();
+        let node = |zone: &str, location: &str| json!({ZONE_LABEL: zone, "provider": "hetzner", REGION_LABEL: location});
+        assert_eq!(
+            adoptive_group(&groups, &node("worker", "fsn1")),
+            Some("workers")
+        );
+        assert_eq!(
+            adoptive_group(&groups, &node("ingress", "nbg1")),
+            Some("ingress-a")
+        );
+        assert_eq!(
+            adoptive_group(&groups, &node("ingress", "fsn1")),
+            Some("ingress-b")
+        );
+        assert_eq!(adoptive_group(&groups, &node("ci", "fsn1")), None);
+        assert_eq!(adoptive_group(&groups, &node("worker", "hel1")), None);
+        let cp = json!({CONTROL_PLANE_LABEL: "true", "provider": "hetzner", REGION_LABEL: "hel1"});
+        assert_eq!(adoptive_group(&groups, &cp), Some("controllers"));
+        let config = groups_config(&groups, Some("ssh-ed25519 AAAA me\n"));
+        assert_eq!(
+            ssh_key_from_config(&config).as_deref(),
+            Some("ssh-ed25519 AAAA me")
+        );
+        assert_eq!(groups_from_config(&config).unwrap(), groups);
+        assert!(ssh_key_from_config(&groups_config(&groups, None)).is_none());
     }
 
     #[test]
@@ -897,7 +1021,7 @@ mod tests {
         write_groups(&path, &groups).unwrap();
         let read = read_groups(&path).unwrap();
         assert_eq!(read, groups);
-        let config = groups_config(&read);
+        let config = groups_config(&read, None);
         assert_eq!(groups_from_config(&config).unwrap(), groups);
         // save after apply changes nothing.
         let first = std::fs::read_to_string(&path).unwrap();

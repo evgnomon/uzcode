@@ -5,6 +5,7 @@
 //! [`configure::roles`](crate::configure::roles). Task ids are
 //! `<role>/<step>`, so `-t hcloud_csi` selects a role.
 
+pub mod autoscaler;
 pub mod ci;
 pub mod console;
 pub mod control_plane;

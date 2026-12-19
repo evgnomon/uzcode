@@ -1,0 +1,135 @@
+// License-Identifier: HGL
+// Copyright (C) The uzcode Authors (see AUTHORS)
+
+//! `uzcode-autoscaler`: keeps each node group of a uzcode cluster at its
+//! size and replaces dead nodes (ADR-0002, #93).
+//!
+//! It runs in the cluster, deployed by `uz kube sync` (the `autoscaler`
+//! role), reads the groups `uz kube group apply` delivered, and talks to
+//! Hetzner and UpCloud through the `cloud` crate. Two copies run; the one
+//! holding the Lease acts, every [`TICK`]. Both serve `/metrics` and
+//! `/healthz` on [`PORT`].
+//!
+//! `uzcode-autoscaler --dry-run` looks once, with your kubeconfig, and
+//! prints what it would do, changing nothing.
+
+mod decide;
+mod lease;
+mod metrics;
+mod placement;
+mod scaler;
+
+use anyhow::{Context, Result};
+use axum::Router;
+use axum::routing::get;
+use metrics::Metrics;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use uz::kube::groups::{LEASE, NAMESPACE};
+
+/// How often the leader looks and acts.
+const TICK: Duration = Duration::from_secs(10);
+/// Where `/metrics` and `/healthz` are.
+const PORT: u16 = 9090;
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    if std::env::args().any(|a| a == "--version" || a == "-V") {
+        println!("uzcode-autoscaler {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("uzcode-autoscaler: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> Result<()> {
+    // The API, the providers and the releases all go over rustls.
+    let _ = rustls_graviola::default_provider().install_default();
+    let client = kube::Client::try_default()
+        .await
+        .context("connecting to the cluster")?;
+    let identity = std::env::var("POD_NAME")
+        .ok()
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| format!("uzcode-autoscaler-{}", std::process::id()));
+    let metrics = Arc::new(Metrics::default());
+    let leader = Arc::new(AtomicBool::new(false));
+    if std::env::args().any(|a| a == "--dry-run") {
+        let mut scaler = scaler::Scaler::new(client, metrics, leader, &identity);
+        for line in scaler.dry_run().await? {
+            println!("{line}");
+        }
+        return Ok(());
+    }
+
+    let m = metrics.clone();
+    let app = Router::new()
+        .route("/healthz", get(|| async { "ok\n" }))
+        .route("/metrics", get(move || async move { m.render() }));
+    let listener = tokio::net::TcpListener::bind(("0.0.0.0", PORT))
+        .await
+        .with_context(|| format!("listening on :{PORT}"))?;
+    tokio::spawn(async move {
+        if let Err(e) = axum::serve(listener, app).await {
+            eprintln!("uzcode-autoscaler: metrics: {e}");
+        }
+    });
+
+    // The Lease, renewed on its own so a long round can't let it lapse.
+    let lease = Arc::new(lease::Lease::new(
+        client.clone(),
+        NAMESPACE,
+        LEASE,
+        &identity,
+    ));
+    let (l, flag, m) = (lease.clone(), leader.clone(), metrics.clone());
+    let id = identity.clone();
+    let renewing = tokio::spawn(async move {
+        loop {
+            let held = match l.hold().await {
+                Ok(held) => held,
+                Err(e) => {
+                    eprintln!("uzcode-autoscaler: the Lease: {e:#}");
+                    false
+                }
+            };
+            if held != flag.swap(held, Ordering::SeqCst) {
+                println!(
+                    "{id} {} the Lease",
+                    if held { "holds" } else { "doesn't hold" }
+                );
+            }
+            m.set("uz_autoscaler_leader", &[], if held { 1.0 } else { 0.0 });
+            tokio::time::sleep(Duration::from_secs(lease::RENEW_SECS)).await;
+        }
+    });
+
+    println!("{identity}: watching the node groups in {NAMESPACE}");
+    let mut scaler = scaler::Scaler::new(client, metrics, leader.clone(), &identity);
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    loop {
+        if leader.load(Ordering::SeqCst)
+            && let Err(e) = scaler.tick().await
+        {
+            eprintln!("uzcode-autoscaler: {e:#}");
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(TICK) => {}
+            _ = term.recv() => break,
+            _ = tokio::signal::ctrl_c() => break,
+        }
+    }
+    renewing.abort();
+    leader.store(false, Ordering::SeqCst);
+    if let Err(e) = lease.release().await {
+        eprintln!("uzcode-autoscaler: giving the Lease up: {e:#}");
+    }
+    Ok(())
+}

@@ -1,0 +1,1133 @@
+// License-Identifier: HGL
+// Copyright (C) The uzcode Authors (see AUTHORS)
+
+//! What the autoscaler does next, from what it sees: a pure function of
+//! the cluster's Nodes, Pods and volumes, and the providers' servers, so
+//! every decision is tested without a cluster.
+//!
+//! A node of a group (worker or ingress) is dead when
+//!
+//! * forcefully killed: its server is gone, its server is off and it's
+//!   not Ready, or it's been NotReady longer than the group's
+//!   `dead_after`;
+//! * gracefully killed: its Node was deleted (the [`FINALIZER`] keeps it
+//!   until it's dealt with), or it's been cordoned and drained.
+//!
+//! A dead node is fenced: its server is powered off, then the Node is
+//! tainted `node.kubernetes.io/out-of-service:NoExecute` and its pods are
+//! deleted, so they and their volumes move at once, never with two
+//! writers. Once its volumes are detached, its server and Node are
+//! deleted. Meanwhile the group, short of a node, gets a new one where
+//! the dead node's volumes are ([`placement`]).
+//!
+//! A group's size counts its live nodes and its servers that are still
+//! joining. A server with the group's labels and no Node after
+//! [`ORPHAN_AFTER`] is deleted.
+
+use crate::placement::{self, Labels, Need, Place};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use uz::kube::groups::{
+    FINALIZER, GROUP_LABEL, Group, Groups, PROVIDER_LABEL, REGION_LABEL, Role,
+    SERVER_CLUSTER_LABEL, SERVER_GROUP_LABEL, parse_duration,
+};
+
+/// The taint that lets a dead node's pods and volumes go at once.
+pub const OUT_OF_SERVICE: &str = "node.kubernetes.io/out-of-service";
+pub const OUT_OF_SERVICE_VALUE: &str = "nodeshutdown";
+/// When the autoscaler declared a node dead (seconds since the epoch) and
+/// why, and the volumes its pods had, which its replacement has to reach.
+pub const DEAD_ANNOTATION: &str = "uzcode.ai/dead";
+pub const NEEDS_ANNOTATION: &str = "uzcode.ai/needs";
+/// The label k3s's CSI driver for Hetzner gave hand-made nodes before
+/// [`PROVIDER_LABEL`].
+const OLD_PROVIDER_LABEL: &str = "provider";
+const UNSCHEDULABLE_TAINT: &str = "node.kubernetes.io/unschedulable";
+
+/// A server with the group's labels and no Node this long is deleted; a
+/// younger one is still joining.
+pub const ORPHAN_AFTER: i64 = 10 * 60;
+/// A node cordoned and drained this long is gone on purpose.
+pub const DRAINED_AFTER: i64 = 2 * 60;
+/// A fenced node whose volumes are still attached after this is deleted
+/// anyway.
+pub const RELEASE_AFTER: i64 = 3 * 60;
+
+/// Why a node is dead.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Death {
+    /// Its Node was deleted.
+    Deleted,
+    /// Its server is gone.
+    ServerGone,
+    /// Its server is off and it isn't Ready.
+    PoweredOff,
+    /// NotReady this many seconds.
+    NotReady(i64),
+    /// Cordoned and drained.
+    Drained,
+}
+
+impl Death {
+    pub fn tag(&self) -> &'static str {
+        match self {
+            Death::Deleted => "deleted",
+            Death::ServerGone => "server-gone",
+            Death::PoweredOff => "powered-off",
+            Death::NotReady(_) => "not-ready",
+            Death::Drained => "drained",
+        }
+    }
+
+    pub fn text(&self) -> String {
+        match self {
+            Death::Deleted => "its Node was deleted".into(),
+            Death::ServerGone => "its server is gone".into(),
+            Death::PoweredOff => "its server is off".into(),
+            Death::NotReady(secs) => format!("NotReady for {}m{:02}s", secs / 60, secs % 60),
+            Death::Drained => "cordoned and drained".into(),
+        }
+    }
+}
+
+/// A server at its provider.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ServerRef {
+    pub provider: String,
+    pub id: String,
+    pub name: String,
+    pub location: String,
+    pub off: bool,
+}
+
+impl ServerRef {
+    fn of(s: &cloud::Server) -> ServerRef {
+        ServerRef {
+            provider: s.provider.clone(),
+            id: s.id.clone(),
+            name: s.name.clone(),
+            location: s.location.clone(),
+            off: matches!(s.status.as_str(), "off" | "stopped"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Action {
+    /// Put the [`FINALIZER`] on a group's node.
+    Finalize { node: String },
+    /// Take it off a node no group of ours has any more.
+    Unfinalize { node: String },
+    /// Power the server off (unless it's gone or off), taint the Node
+    /// out-of-service and delete its pods.
+    Fence {
+        group: String,
+        node: String,
+        why: Death,
+        server: Option<ServerRef>,
+        needs: Vec<Need>,
+    },
+    /// Delete a fenced node's server and Node.
+    Release {
+        group: String,
+        node: String,
+        server: Option<ServerRef>,
+    },
+    /// Make a node of the group in the first of `places` with room.
+    Create {
+        group: String,
+        places: Vec<Place>,
+        why: String,
+    },
+    /// Delete a server with the group's labels that never became a Node.
+    DeleteOrphan {
+        group: String,
+        server: ServerRef,
+        age: i64,
+    },
+    /// Say something on the group's events, with no change.
+    Report {
+        group: String,
+        reason: &'static str,
+        message: String,
+    },
+}
+
+/// What the autoscaler sees.
+#[derive(Debug, Clone, Default)]
+pub struct World {
+    /// Seconds since the epoch.
+    pub now: i64,
+    pub cluster_id: String,
+    pub groups: Groups,
+    pub nodes: Vec<Value>,
+    pub pods: Vec<Value>,
+    pub pvcs: Vec<Value>,
+    pub pvs: Vec<Value>,
+    pub attachments: Vec<Value>,
+    /// Each provider's servers; `None` when they couldn't be listed.
+    pub servers: BTreeMap<String, Option<Vec<cloud::Server>>>,
+    /// When each server (`provider/id`) was first seen, for a provider
+    /// that doesn't say when it made one.
+    pub first_seen: BTreeMap<String, i64>,
+}
+
+/// A group of ours: one whose nodes the autoscaler makes and replaces.
+/// Controllers (#101) and the bastion (#111) are replaced another way.
+pub fn managed(group: &Group) -> bool {
+    matches!(group.role, Role::Worker | Role::Ingress)
+}
+
+fn text<'a>(v: &'a Value, path: &[&str]) -> Option<&'a str> {
+    path.iter().try_fold(v, |v, k| v.get(*k))?.as_str()
+}
+
+fn epoch(time: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(time)
+        .ok()
+        .map(|t| t.timestamp())
+}
+
+fn name(node: &Value) -> &str {
+    text(node, &["metadata", "name"]).unwrap_or_default()
+}
+
+fn label<'a>(node: &'a Value, key: &str) -> Option<&'a str> {
+    node["metadata"]["labels"][key].as_str()
+}
+
+pub fn labels(node: &Value) -> Labels {
+    node["metadata"]["labels"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+        .collect()
+}
+
+fn taints(node: &Value) -> Vec<Value> {
+    node["spec"]["taints"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+}
+
+pub fn fenced(node: &Value) -> bool {
+    taints(node).iter().any(|t| t["key"] == OUT_OF_SERVICE)
+        && node["metadata"]["annotations"][DEAD_ANNOTATION].is_string()
+}
+
+/// When it was fenced, from [`DEAD_ANNOTATION`] (`<epoch> <why>`).
+fn fenced_at(node: &Value) -> Option<i64> {
+    node["metadata"]["annotations"][DEAD_ANNOTATION]
+        .as_str()?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+fn deleting(node: &Value) -> bool {
+    node["metadata"]["deletionTimestamp"].is_string()
+}
+
+fn has_finalizer(node: &Value) -> bool {
+    node["metadata"]["finalizers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|f| f == FINALIZER)
+}
+
+/// Whether it's Ready, and since when its Ready condition is what it is.
+fn readiness(node: &Value) -> (bool, Option<i64>) {
+    let ready = node["status"]["conditions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|c| c["type"] == "Ready");
+    match ready {
+        Some(c) => (
+            c["status"] == "True",
+            c["lastTransitionTime"].as_str().and_then(epoch),
+        ),
+        None => (
+            false,
+            text(node, &["metadata", "creationTimestamp"]).and_then(epoch),
+        ),
+    }
+}
+
+/// Whether a pod is one only its node runs: a DaemonSet's or a static one.
+fn node_bound(pod: &Value) -> bool {
+    pod["metadata"]["ownerReferences"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|o| o["kind"] == "DaemonSet" || o["kind"] == "Node")
+        || pod["metadata"]["annotations"]["kubernetes.io/config.mirror"].is_string()
+}
+
+fn finished(pod: &Value) -> bool {
+    matches!(
+        pod["status"]["phase"].as_str(),
+        Some("Succeeded" | "Failed")
+    )
+}
+
+/// What a node's server looks like at its provider.
+#[derive(Debug, Clone, PartialEq)]
+enum Lookup {
+    Found(ServerRef),
+    Gone,
+    Unknown,
+}
+
+/// Each provider's list, unless it can't be trusted: a list that has none
+/// of the two or more nodes that say they're there is a wrong token or
+/// project, not every server gone at once.
+fn trusted_servers(world: &World) -> BTreeMap<String, Option<Vec<cloud::Server>>> {
+    let mut out = world.servers.clone();
+    for (provider, servers) in out.iter_mut() {
+        let Some(list) = servers else { continue };
+        let claimed: Vec<&str> = world
+            .nodes
+            .iter()
+            .filter(|n| provider_of(n) == Some(provider.as_str()))
+            .map(name)
+            .collect();
+        if claimed.len() >= 2 && !claimed.iter().any(|n| list.iter().any(|s| s.name == *n)) {
+            *servers = None;
+        }
+    }
+    out
+}
+
+fn provider_of(node: &Value) -> Option<&str> {
+    label(node, PROVIDER_LABEL).or(label(node, OLD_PROVIDER_LABEL))
+}
+
+fn lookup(node: &Value, servers: &BTreeMap<String, Option<Vec<cloud::Server>>>) -> Lookup {
+    let node_name = name(node);
+    let find =
+        |list: &Vec<cloud::Server>| list.iter().find(|s| s.name == node_name).map(ServerRef::of);
+    match provider_of(node) {
+        Some(p) => match servers.get(p) {
+            Some(Some(list)) => find(list).map_or(Lookup::Gone, Lookup::Found),
+            _ => Lookup::Unknown,
+        },
+        None => {
+            let mut all_listed = true;
+            for list in servers.values() {
+                match list {
+                    Some(list) => {
+                        if let Some(s) = find(list) {
+                            return Lookup::Found(s);
+                        }
+                    }
+                    None => all_listed = false,
+                }
+            }
+            if all_listed && !servers.is_empty() {
+                Lookup::Gone
+            } else {
+                Lookup::Unknown
+            }
+        }
+    }
+}
+
+/// Whether a node of `group` is dead, and why.
+fn death(node: &Value, group: &Group, server: &Lookup, pods: &[&Value], now: i64) -> Option<Death> {
+    if deleting(node) {
+        return Some(Death::Deleted);
+    }
+    let (ready, since) = readiness(node);
+    match server {
+        Lookup::Gone => return Some(Death::ServerGone),
+        Lookup::Found(s) if s.off && !ready => return Some(Death::PoweredOff),
+        _ => {}
+    }
+    if !ready {
+        let dead_after = parse_duration(group.dead_after()).unwrap_or(300) as i64;
+        let for_secs = now - since.unwrap_or(now);
+        if for_secs > dead_after {
+            return Some(Death::NotReady(for_secs));
+        }
+        return None;
+    }
+    let cordoned_at = taints(node)
+        .iter()
+        .find(|t| t["key"] == UNSCHEDULABLE_TAINT)
+        .and_then(|t| t["timeAdded"].as_str().and_then(epoch));
+    let drained = pods.iter().all(|p| node_bound(p) || finished(p));
+    if node["spec"]["unschedulable"] == true
+        && drained
+        && cordoned_at.is_some_and(|t| now - t > DRAINED_AFTER)
+    {
+        return Some(Death::Drained);
+    }
+    None
+}
+
+/// A node that counts toward its group's size.
+struct Member {
+    location: String,
+    /// Its labels, if it can take pods now (Ready and schedulable), or
+    /// will once it joins.
+    takes_pods: Option<Labels>,
+}
+
+/// Everything to do now, in order: release fenced nodes, fence dead ones,
+/// make what groups are short of, delete orphans, and keep finalizers.
+pub fn decide(world: &World) -> Vec<Action> {
+    let servers = trusted_servers(world);
+    let mut pods_on: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
+    for pod in &world.pods {
+        if let Some(node) = text(pod, &["spec", "nodeName"]) {
+            pods_on.entry(node).or_default().push(pod);
+        }
+    }
+    let node_names: BTreeSet<&str> = world.nodes.iter().map(name).collect();
+
+    let mut releases = Vec::new();
+    let mut fences = Vec::new();
+    let mut reports = Vec::new();
+    let mut finalizers = Vec::new();
+    let mut members: BTreeMap<&str, Vec<Member>> = BTreeMap::new();
+    // The volumes the dead nodes of each group had.
+    let mut dead_needs: BTreeMap<&str, Vec<Need>> = BTreeMap::new();
+
+    for node in &world.nodes {
+        let node_name = name(node);
+        let group = label(node, GROUP_LABEL)
+            .and_then(|g| world.groups.get_key_value(g))
+            .filter(|(_, g)| managed(g));
+        let Some((group_name, group)) = group else {
+            if has_finalizer(node) {
+                finalizers.push(Action::Unfinalize {
+                    node: node_name.into(),
+                });
+            }
+            continue;
+        };
+        let pods = pods_on.get(node_name).cloned().unwrap_or_default();
+        if fenced(node) {
+            let needs: Vec<Need> = node["metadata"]["annotations"][NEEDS_ANNOTATION]
+                .as_str()
+                .and_then(|t| serde_json::from_str::<Vec<Value>>(t).ok())
+                .unwrap_or_default()
+                .iter()
+                .filter_map(Need::from_json)
+                .collect();
+            dead_needs.entry(group_name).or_default().extend(needs);
+            let attached = world
+                .attachments
+                .iter()
+                .any(|a| a["spec"]["nodeName"] == node_name);
+            let left = pods.iter().any(|p| !finished(p));
+            let waited = fenced_at(node).is_some_and(|t| world.now - t > RELEASE_AFTER);
+            if (!attached && !left) || waited {
+                // Its server is deleted with it, so not while the provider
+                // can't say where it is.
+                let server = match lookup(node, &servers) {
+                    Lookup::Found(s) => Some(Some(s)),
+                    Lookup::Gone => Some(None),
+                    Lookup::Unknown => None,
+                };
+                if let Some(server) = server {
+                    releases.push(Action::Release {
+                        group: group_name.clone(),
+                        node: node_name.into(),
+                        server,
+                    });
+                }
+            }
+            continue;
+        }
+        if !deleting(node) && !has_finalizer(node) {
+            finalizers.push(Action::Finalize {
+                node: node_name.into(),
+            });
+        }
+        let server = lookup(node, &servers);
+        match death(node, group, &server, &pods, world.now) {
+            Some(why) => {
+                let needs = placement::needs_of(&pods, &world.pvcs, &world.pvs);
+                fences.push((group_name.as_str(), node, why, server, needs));
+            }
+            None => {
+                let (ready, _) = readiness(node);
+                let schedulable = node["spec"]["unschedulable"] != true;
+                members.entry(group_name).or_default().push(Member {
+                    location: label(node, REGION_LABEL).unwrap_or_default().into(),
+                    takes_pods: (ready && schedulable).then(|| labels(node)),
+                });
+            }
+        }
+    }
+
+    // A dead node deleted on purpose is always dealt with; the others only
+    // while they're not half the cluster: that's the controllers or the
+    // network failing, not the nodes, and fencing would make it worse.
+    let suspect = fences
+        .iter()
+        .filter(|(_, _, why, _, _)| *why != Death::Deleted)
+        .count();
+    let limit = (world.nodes.len() / 2).max(1);
+    let mut fence_actions = Vec::new();
+    for (group_name, node, why, server, needs) in fences {
+        // A dead node not fenced now still counts: its pods stay on it
+        // until it is, so a replacement wouldn't take them.
+        let unfenced = Member {
+            location: label(node, REGION_LABEL).unwrap_or_default().into(),
+            takes_pods: None,
+        };
+        if why != Death::Deleted && suspect > limit {
+            members.entry(group_name).or_default().push(unfenced);
+            continue;
+        }
+        let server = match server {
+            Lookup::Found(s) => Some(s),
+            Lookup::Gone => None,
+            Lookup::Unknown if why == Death::Deleted => {
+                // Its Node is going either way; the power comes off once
+                // the provider answers.
+                reports.push(Action::Report {
+                    group: group_name.into(),
+                    reason: "ProviderUnreachable",
+                    message: format!(
+                        "{} was deleted, but its server can't be looked up to power it off; \
+                         trying again",
+                        name(node)
+                    ),
+                });
+                members.entry(group_name).or_default().push(unfenced);
+                continue;
+            }
+            Lookup::Unknown => {
+                reports.push(Action::Report {
+                    group: group_name.into(),
+                    reason: "ProviderUnreachable",
+                    message: format!(
+                        "{} is dead ({}), but its server can't be looked up to power it off \
+                         first; it isn't fenced until it can be",
+                        name(node),
+                        why.text()
+                    ),
+                });
+                members.entry(group_name).or_default().push(unfenced);
+                continue;
+            }
+        };
+        for need in needs.iter().filter(|n| n.local()) {
+            reports.push(Action::Report {
+                group: group_name.into(),
+                reason: "LocalVolumeLost",
+                message: format!(
+                    "{} is dead, and volume {} of {} was only on it ({})",
+                    name(node),
+                    need.volume,
+                    need.pod,
+                    need.place()
+                ),
+            });
+        }
+        dead_needs
+            .entry(group_name)
+            .or_default()
+            .extend(needs.iter().filter(|n| !n.local()).cloned());
+        fence_actions.push(Action::Fence {
+            group: group_name.into(),
+            node: name(node).into(),
+            why,
+            server,
+            needs,
+        });
+    }
+    if suspect > limit {
+        reports.push(Action::Report {
+            group: String::new(),
+            reason: "TooManyDead",
+            message: format!(
+                "{suspect} of {} nodes look dead at once; that's the network or the \
+                 controllers, not the nodes, so none is fenced",
+                world.nodes.len()
+            ),
+        });
+    }
+
+    // Servers of ours with no Node: joining, or orphans.
+    let mut orphans = Vec::new();
+    for list in servers.values().flatten() {
+        for s in list {
+            let ours = s.labels.get(SERVER_CLUSTER_LABEL) == Some(&world.cluster_id)
+                && !world.cluster_id.is_empty();
+            let Some(group_name) = s.labels.get(SERVER_GROUP_LABEL).filter(|_| ours) else {
+                continue;
+            };
+            if node_names.contains(s.name.as_str()) {
+                continue;
+            }
+            let made = s
+                .created
+                .as_deref()
+                .and_then(epoch)
+                .or_else(|| {
+                    world
+                        .first_seen
+                        .get(&format!("{}/{}", s.provider, s.id))
+                        .copied()
+                })
+                .unwrap_or(world.now);
+            let age = world.now - made;
+            match world.groups.get_key_value(group_name) {
+                Some((g, group)) if age <= ORPHAN_AFTER && managed(group) => {
+                    members.entry(g).or_default().push(Member {
+                        location: s.location.clone(),
+                        takes_pods: Some(placement::labels_at(g, group, &s.provider, &s.location)),
+                    });
+                }
+                _ if age > ORPHAN_AFTER => orphans.push(Action::DeleteOrphan {
+                    group: group_name.clone(),
+                    server: ServerRef::of(s),
+                    age,
+                }),
+                _ => {}
+            }
+        }
+    }
+
+    // Each group at its size, where its volumes are.
+    let mut creates = Vec::new();
+    let pending: Vec<&Value> = world
+        .pods
+        .iter()
+        .filter(|p| p["status"]["phase"] == "Pending" && text(p, &["spec", "nodeName"]).is_none())
+        .collect();
+    for (group_name, group) in world.groups.iter().filter(|(_, g)| managed(g)) {
+        let mine = members.remove(group_name.as_str()).unwrap_or_default();
+        let mut needs = dead_needs.remove(group_name.as_str()).unwrap_or_default();
+        // Pods waiting for a node of this group with a volume bound to a
+        // place: the dead node's, once they're made again.
+        let waiting: Vec<&Value> = pending
+            .iter()
+            .copied()
+            .filter(|p| {
+                placement::places(group).iter().any(|(provider, location)| {
+                    placement::fits(
+                        p,
+                        group,
+                        &placement::labels_at(group_name, group, provider, location),
+                    )
+                })
+            })
+            .collect();
+        for need in placement::needs_of(&waiting, &world.pvcs, &world.pvs) {
+            if !needs.iter().any(|n| n.volume == need.volume) {
+                needs.push(need);
+            }
+        }
+        let uncovered: Vec<Need> = needs
+            .into_iter()
+            .filter(|n| !n.local())
+            .filter(|n| {
+                !mine
+                    .iter()
+                    .any(|m| m.takes_pods.as_ref().is_some_and(|l| n.met_by(l)))
+            })
+            .collect();
+        let wanted = group.floor() as usize;
+        if mine.len() >= wanted {
+            if let Some(n) = uncovered.first() {
+                reports.push(Action::Report {
+                    group: group_name.clone(),
+                    reason: "VolumeWaits",
+                    message: format!(
+                        "volume {} of {} needs a node where {}, and {group_name} has none \
+                         there; it's at its size ({wanted}), so it waits for scaling up (#94)",
+                        n.volume,
+                        n.pod,
+                        n.place()
+                    ),
+                });
+            }
+            continue;
+        }
+        let count = |location: &str| mine.iter().filter(|m| m.location == location).count();
+        match placement::choose(group_name, group, count, &uncovered) {
+            Ok(places) => {
+                let why = match uncovered.first() {
+                    Some(n) => format!(
+                        "{} of {wanted} nodes; volume {} of {} is where {}",
+                        mine.len(),
+                        n.volume,
+                        n.pod,
+                        n.place()
+                    ),
+                    None => format!("{} of {wanted} nodes", mine.len()),
+                };
+                creates.push(Action::Create {
+                    group: group_name.clone(),
+                    places,
+                    why,
+                });
+            }
+            Err(why) => reports.push(Action::Report {
+                group: group_name.clone(),
+                reason: "NoPlace",
+                message: format!(
+                    "{group_name} has {} of {wanted} nodes and no place for another: {why}",
+                    mine.len()
+                ),
+            }),
+        }
+    }
+
+    // Groups we don't replace nodes of yet: say when one is dead.
+    for node in &world.nodes {
+        let Some((group_name, group)) =
+            label(node, GROUP_LABEL).and_then(|g| world.groups.get_key_value(g))
+        else {
+            continue;
+        };
+        if managed(group) {
+            continue;
+        }
+        let pods = pods_on.get(name(node)).cloned().unwrap_or_default();
+        if let Some(why) = death(node, group, &lookup(node, &servers), &pods, world.now) {
+            let how = match group.role {
+                Role::Controller => "a controller is replaced keeping etcd's quorum (#101)",
+                _ => "the bastion is replaced on its own (#111)",
+            };
+            reports.push(Action::Report {
+                group: group_name.clone(),
+                reason: "NotReplaced",
+                message: format!("{} is dead ({}); {how}", name(node), why.text()),
+            });
+        }
+    }
+
+    releases
+        .into_iter()
+        .chain(fence_actions)
+        .chain(creates)
+        .chain(orphans)
+        .chain(finalizers)
+        .chain(reports)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const NOW: i64 = 1_800_000_000;
+
+    fn at(secs_ago: i64) -> String {
+        chrono::DateTime::from_timestamp(NOW - secs_ago, 0)
+            .unwrap()
+            .to_rfc3339()
+    }
+
+    fn groups() -> Groups {
+        serde_json::from_value(json!({
+            "workers": {
+                "role": "worker", "zone": "worker", "size": 2,
+                "providers": [{"name": "hetzner", "server_type": "cx23", "locations": ["nbg1", "fsn1"]}],
+            },
+            "controllers": {
+                "role": "controller", "size": 3,
+                "providers": [{"name": "hetzner", "server_type": "cx23", "locations": ["nbg1", "fsn1", "hel1"]}],
+            },
+        }))
+        .unwrap()
+    }
+
+    fn node(name: &str, group: &str, location: &str, ready: bool, since: i64) -> Value {
+        json!({
+            "metadata": {
+                "name": name,
+                "labels": {
+                    GROUP_LABEL: group,
+                    PROVIDER_LABEL: "hetzner",
+                    REGION_LABEL: location,
+                    "csi.hetzner.cloud/location": location,
+                    "node-restriction.kubernetes.io/zone": "worker",
+                },
+                "finalizers": [FINALIZER],
+                "creationTimestamp": at(86400),
+            },
+            "spec": {},
+            "status": {"conditions": [
+                {"type": "Ready", "status": if ready { "True" } else { "Unknown" }, "lastTransitionTime": at(since)}
+            ]},
+        })
+    }
+
+    fn server(name: &str, location: &str, status: &str) -> cloud::Server {
+        cloud::Server {
+            provider: "hetzner".into(),
+            id: format!("id-{name}"),
+            name: name.into(),
+            status: status.into(),
+            location: location.into(),
+            ..Default::default()
+        }
+    }
+
+    fn forgejo(node: &str) -> (Value, Value, Value) {
+        let pod = json!({
+            "metadata": {"namespace": "forgejo", "name": "forgejo-0"},
+            "spec": {"nodeName": node, "volumes": [{"name": "d", "persistentVolumeClaim": {"claimName": "data"}}]},
+            "status": {"phase": "Running"},
+        });
+        let pvc = json!({"metadata": {"namespace": "forgejo", "name": "data"}, "spec": {"volumeName": "pvc-1"}});
+        let pv = json!({
+            "metadata": {"name": "pvc-1"},
+            "spec": {"nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [
+                {"key": "csi.hetzner.cloud/location", "operator": "In", "values": ["nbg1"]}
+            ]}]}}},
+        });
+        (pod, pvc, pv)
+    }
+
+    fn world(nodes: Vec<Value>, servers: Vec<cloud::Server>) -> World {
+        World {
+            now: NOW,
+            cluster_id: "uid-1".into(),
+            groups: groups(),
+            nodes,
+            servers: [("hetzner".to_string(), Some(servers))].into(),
+            ..World::default()
+        }
+    }
+
+    fn kinds(actions: &[Action]) -> Vec<String> {
+        actions
+            .iter()
+            .map(|a| match a {
+                Action::Finalize { node } => format!("finalize {node}"),
+                Action::Unfinalize { node } => format!("unfinalize {node}"),
+                Action::Fence { node, why, .. } => format!("fence {node} {}", why.tag()),
+                Action::Release { node, .. } => format!("release {node}"),
+                Action::Create { group, places, .. } => format!(
+                    "create {group} {}",
+                    places
+                        .iter()
+                        .map(|(p, l)| format!("{p}:{l}"))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ),
+                Action::DeleteOrphan { server, .. } => format!("orphan {}", server.name),
+                Action::Report { reason, .. } => format!("report {reason}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_healthy_group_is_left_alone() {
+        let w = world(
+            vec![
+                node("w-1", "workers", "nbg1", true, 999),
+                node("w-2", "workers", "fsn1", true, 999),
+            ],
+            vec![
+                server("w-1", "nbg1", "running"),
+                server("w-2", "fsn1", "running"),
+            ],
+        );
+        assert!(decide(&w).is_empty(), "{:?}", kinds(&decide(&w)));
+    }
+
+    #[test]
+    fn not_ready_past_dead_after_is_fenced_and_replaced_where_its_volume_is() {
+        let (pod, pvc, pv) = forgejo("w-1");
+        let mut w = world(
+            vec![
+                node("w-1", "workers", "nbg1", false, 301),
+                node("w-2", "workers", "fsn1", true, 999),
+            ],
+            vec![
+                server("w-1", "nbg1", "running"),
+                server("w-2", "fsn1", "running"),
+            ],
+        );
+        w.pods = vec![pod];
+        w.pvcs = vec![pvc];
+        w.pvs = vec![pv];
+        let actions = decide(&w);
+        assert_eq!(
+            kinds(&actions),
+            ["fence w-1 not-ready", "create workers hetzner:nbg1"]
+        );
+        let Action::Fence { server, needs, .. } = &actions[0] else {
+            panic!()
+        };
+        assert_eq!(server.as_ref().unwrap().id, "id-w-1");
+        assert_eq!(needs[0].volume, "pvc-1");
+        // Before dead_after, nothing.
+        w.nodes[0] = node("w-1", "workers", "nbg1", false, 200);
+        assert!(decide(&w).is_empty());
+    }
+
+    #[test]
+    fn a_deleted_server_or_node_is_dead_at_once() {
+        let w = world(
+            vec![
+                node("w-1", "workers", "nbg1", true, 999),
+                node("w-2", "workers", "fsn1", true, 999),
+            ],
+            vec![server("w-2", "fsn1", "running")],
+        );
+        assert_eq!(
+            kinds(&decide(&w)),
+            [
+                "fence w-1 server-gone",
+                "create workers hetzner:nbg1,hetzner:fsn1"
+            ]
+        );
+        let mut deleted = node("w-2", "workers", "fsn1", true, 999);
+        deleted["metadata"]["deletionTimestamp"] = json!(at(1));
+        let w = world(
+            vec![node("w-1", "workers", "nbg1", true, 999), deleted],
+            vec![
+                server("w-1", "nbg1", "running"),
+                server("w-2", "fsn1", "running"),
+            ],
+        );
+        let actions = decide(&w);
+        assert_eq!(
+            kinds(&actions),
+            [
+                "fence w-2 deleted",
+                "create workers hetzner:fsn1,hetzner:nbg1"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_server_powered_off_is_dead_once_its_node_is_not_ready() {
+        let w = world(
+            vec![
+                node("w-1", "workers", "nbg1", false, 30),
+                node("w-2", "workers", "fsn1", true, 999),
+            ],
+            vec![
+                server("w-1", "nbg1", "off"),
+                server("w-2", "fsn1", "running"),
+            ],
+        );
+        assert_eq!(kinds(&decide(&w))[0], "fence w-1 powered-off");
+    }
+
+    #[test]
+    fn cordoned_and_drained_is_gone_on_purpose() {
+        let mut n = node("w-1", "workers", "nbg1", true, 999);
+        n["spec"] = json!({"unschedulable": true, "taints": [
+            {"key": UNSCHEDULABLE_TAINT, "effect": "NoSchedule", "timeAdded": at(DRAINED_AFTER + 5)}
+        ]});
+        let mut w = world(
+            vec![n, node("w-2", "workers", "fsn1", true, 999)],
+            vec![
+                server("w-1", "nbg1", "running"),
+                server("w-2", "fsn1", "running"),
+            ],
+        );
+        w.pods = vec![json!({
+            "metadata": {"namespace": "obs", "name": "node-exporter-x", "ownerReferences": [{"kind": "DaemonSet"}]},
+            "spec": {"nodeName": "w-1"}, "status": {"phase": "Running"},
+        })];
+        assert_eq!(kinds(&decide(&w))[0], "fence w-1 drained");
+        // Still holding a pod: a drain in progress.
+        let (pod, _, _) = forgejo("w-1");
+        w.pods.push(pod);
+        assert!(decide(&w).is_empty());
+    }
+
+    #[test]
+    fn a_fenced_node_goes_once_its_volumes_are_detached() {
+        let mut n = node("w-1", "workers", "nbg1", false, 999);
+        n["spec"]["taints"] =
+            json!([{"key": OUT_OF_SERVICE, "value": OUT_OF_SERVICE_VALUE, "effect": "NoExecute"}]);
+        n["metadata"]["annotations"] = json!({
+            DEAD_ANNOTATION: format!("{} not-ready", NOW - 20),
+            NEEDS_ANNOTATION: json!([forgejo_need()]).to_string(),
+        });
+        let mut w = world(
+            vec![n, node("w-2", "workers", "fsn1", true, 999)],
+            vec![
+                server("w-1", "nbg1", "off"),
+                server("w-2", "fsn1", "running"),
+            ],
+        );
+        w.attachments = vec![json!({"spec": {"nodeName": "w-1"}})];
+        // Its replacement still goes where the volume is.
+        assert_eq!(kinds(&decide(&w)), ["create workers hetzner:nbg1"]);
+        w.attachments.clear();
+        let actions = decide(&w);
+        assert_eq!(
+            kinds(&actions),
+            ["release w-1", "create workers hetzner:nbg1"]
+        );
+        let Action::Release { server, .. } = &actions[0] else {
+            panic!()
+        };
+        assert_eq!(server.as_ref().unwrap().id, "id-w-1");
+    }
+
+    fn forgejo_need() -> Value {
+        json!({"volume": "pvc-1", "pod": "forgejo/forgejo-0", "terms": [{"matchExpressions": [
+            {"key": "csi.hetzner.cloud/location", "operator": "In", "values": ["nbg1"]}
+        ]}]})
+    }
+
+    #[test]
+    fn a_joining_server_counts_and_an_old_one_is_an_orphan() {
+        let mut joining = server("workers-abc123", "nbg1", "running");
+        joining.labels = [
+            (SERVER_CLUSTER_LABEL.to_string(), "uid-1".to_string()),
+            (SERVER_GROUP_LABEL.to_string(), "workers".to_string()),
+        ]
+        .into();
+        joining.created = Some(at(60));
+        let w = world(
+            vec![node("w-2", "workers", "fsn1", true, 999)],
+            vec![joining.clone(), server("w-2", "fsn1", "running")],
+        );
+        assert!(decide(&w).is_empty(), "{:?}", kinds(&decide(&w)));
+        joining.created = Some(at(ORPHAN_AFTER + 1));
+        let w = world(
+            vec![node("w-2", "workers", "fsn1", true, 999)],
+            vec![joining.clone(), server("w-2", "fsn1", "running")],
+        );
+        assert_eq!(
+            kinds(&decide(&w)),
+            [
+                "create workers hetzner:nbg1,hetzner:fsn1",
+                "orphan workers-abc123"
+            ]
+        );
+        // Another cluster's server is none of our business.
+        joining
+            .labels
+            .insert(SERVER_CLUSTER_LABEL.into(), "uid-2".into());
+        let w = world(
+            vec![node("w-2", "workers", "fsn1", true, 999)],
+            vec![joining, server("w-2", "fsn1", "running")],
+        );
+        assert_eq!(
+            kinds(&decide(&w)),
+            ["create workers hetzner:nbg1,hetzner:fsn1"]
+        );
+    }
+
+    #[test]
+    fn half_the_cluster_dead_at_once_is_not_the_nodes() {
+        let w = world(
+            vec![
+                node("w-1", "workers", "nbg1", false, 999),
+                node("w-2", "workers", "fsn1", false, 999),
+                node("w-3", "workers", "fsn1", true, 999),
+            ],
+            vec![
+                server("w-1", "nbg1", "running"),
+                server("w-2", "fsn1", "running"),
+                server("w-3", "fsn1", "running"),
+            ],
+        );
+        assert_eq!(kinds(&decide(&w)), ["report TooManyDead"]);
+    }
+
+    #[test]
+    fn a_provider_that_lists_none_of_its_nodes_is_not_trusted() {
+        let w = world(
+            vec![
+                node("w-1", "workers", "nbg1", true, 999),
+                node("w-2", "workers", "fsn1", true, 999),
+            ],
+            vec![],
+        );
+        assert!(decide(&w).is_empty(), "{:?}", kinds(&decide(&w)));
+        // Unreachable: a NotReady node isn't fenced blind.
+        let mut w = world(
+            vec![
+                node("w-1", "workers", "nbg1", false, 999),
+                node("w-2", "workers", "fsn1", true, 999),
+            ],
+            vec![],
+        );
+        w.servers.insert("hetzner".into(), None);
+        assert_eq!(kinds(&decide(&w)), ["report ProviderUnreachable"]);
+    }
+
+    #[test]
+    fn controllers_are_reported_not_replaced() {
+        let mut cp = node("cp-1", "controllers", "nbg1", false, 9999);
+        cp["metadata"]["finalizers"] = json!([]);
+        let w = world(
+            vec![
+                cp,
+                node("w-1", "workers", "nbg1", true, 999),
+                node("w-2", "workers", "fsn1", true, 999),
+            ],
+            vec![
+                server("cp-1", "nbg1", "running"),
+                server("w-1", "nbg1", "running"),
+                server("w-2", "fsn1", "running"),
+            ],
+        );
+        assert_eq!(kinds(&decide(&w)), ["report NotReplaced"]);
+    }
+
+    #[test]
+    fn hand_made_nodes_get_the_finalizer_and_leavers_lose_it() {
+        let mut adopted = node("worker-1", "workers", "nbg1", true, 999);
+        adopted["metadata"]["finalizers"] = json!([]);
+        let mut gone = node("ci-1", "ci", "nbg1", true, 999);
+        gone["metadata"]["labels"] = json!({"provider": "hetzner"});
+        let w = world(
+            vec![adopted, node("w-2", "workers", "fsn1", true, 999), gone],
+            vec![
+                server("worker-1", "nbg1", "running"),
+                server("w-2", "fsn1", "running"),
+                server("ci-1", "nbg1", "running"),
+            ],
+        );
+        assert_eq!(kinds(&decide(&w)), ["finalize worker-1", "unfinalize ci-1"]);
+    }
+
+    #[test]
+    fn a_short_group_fills_where_it_has_fewest() {
+        let w = world(
+            vec![node("w-1", "workers", "nbg1", true, 999)],
+            vec![server("w-1", "nbg1", "running")],
+        );
+        assert_eq!(
+            kinds(&decide(&w)),
+            ["create workers hetzner:fsn1,hetzner:nbg1"]
+        );
+        let empty = world(vec![], vec![]);
+        assert_eq!(
+            kinds(&decide(&empty)),
+            ["create workers hetzner:nbg1,hetzner:fsn1"]
+        );
+    }
+
+    #[test]
+    fn a_pending_pod_steers_the_next_node_to_its_volume() {
+        let (mut pod, pvc, pv) = forgejo("");
+        pod["spec"].as_object_mut().unwrap().remove("nodeName");
+        pod["spec"]["nodeSelector"] = json!({"node-restriction.kubernetes.io/zone": "worker"});
+        pod["status"]["phase"] = json!("Pending");
+        let mut w = world(
+            vec![node("w-2", "workers", "fsn1", true, 999)],
+            vec![server("w-2", "fsn1", "running")],
+        );
+        w.pods = vec![pod];
+        w.pvcs = vec![pvc];
+        w.pvs = vec![pv];
+        assert_eq!(kinds(&decide(&w)), ["create workers hetzner:nbg1"]);
+    }
+}
