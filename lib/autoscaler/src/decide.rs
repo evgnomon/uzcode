@@ -629,7 +629,8 @@ pub fn decide(world: &World) -> Vec<Action> {
             }
         }
         let uncovered: Vec<Need> = needs
-            .into_iter()
+            .iter()
+            .cloned()
             .filter(|n| !n.local())
             .filter(|n| {
                 !mine
@@ -655,9 +656,9 @@ pub fn decide(world: &World) -> Vec<Action> {
             continue;
         }
         let count = |location: &str| mine.iter().filter(|m| m.location == location).count();
-        match placement::choose(group_name, group, count, &uncovered) {
+        match placement::choose(group_name, group, count, &needs, &uncovered) {
             Ok(places) => {
-                let why = match uncovered.first() {
+                let why = match uncovered.first().or(needs.iter().find(|n| !n.local())) {
                     Some(n) => format!(
                         "{} of {wanted} nodes; volume {} of {} is where {}",
                         mine.len(),
@@ -870,6 +871,33 @@ mod tests {
         // Before dead_after, nothing.
         w.nodes[0] = node("w-1", "workers", "nbg1", false, 200);
         assert!(decide(&w).is_empty());
+    }
+
+    #[test]
+    fn the_replacement_goes_to_the_dead_nodes_volume_even_if_another_node_is_there() {
+        let (pod, pvc, pv) = forgejo("w-1");
+        let mut w = world(
+            vec![
+                node("w-1", "workers", "nbg1", true, 999),
+                node("w-3", "workers", "nbg1", true, 999),
+                node("w-2", "workers", "fsn1", true, 999),
+            ],
+            vec![
+                server("w-3", "nbg1", "running"),
+                server("w-2", "fsn1", "running"),
+            ],
+        );
+        w.groups.get_mut("workers").unwrap().size = Some(3);
+        w.pods = vec![pod];
+        w.pvcs = vec![pvc];
+        w.pvs = vec![pv];
+        assert_eq!(
+            kinds(&decide(&w)),
+            [
+                "fence w-1 server-gone",
+                "create workers hetzner:nbg1,hetzner:fsn1"
+            ]
+        );
     }
 
     #[test]

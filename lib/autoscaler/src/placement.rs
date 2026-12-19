@@ -247,16 +247,19 @@ pub fn places(group: &Group) -> Vec<Place> {
         .collect()
 }
 
-/// Where the group's next node may go, best first: the places that meet
-/// the needs no node meets yet (all of them if one place can, else the
-/// first need), and among those the ones where the group has the fewest
-/// nodes (`count` per location). Capacity fallback walks this list and
-/// nothing else, so a node is never made where it strands a volume. `Err`
-/// says why no place will do.
+/// Where the group's next node may go, best first. Only the places that
+/// meet the `uncovered` needs, which no node of the group meets now (all
+/// of them if one place can, else the first one): anywhere else would
+/// strand a volume. Among those, first the places that meet every one of
+/// `needs` (the dead node's volumes, even where another node still
+/// reaches them), then the ones where the group has the fewest nodes
+/// (`count` per location). Capacity fallback walks this list and nothing
+/// else. `Err` says why no place will do.
 pub fn choose(
     group_name: &str,
     group: &Group,
     count: impl Fn(&str) -> usize,
+    needs: &[Need],
     uncovered: &[Need],
 ) -> Result<Vec<Place>, String> {
     let all = places(group);
@@ -264,10 +267,10 @@ pub fn choose(
         let labels = labels_at(group_name, group, &place.0, &place.1);
         needs.iter().all(|n| n.met_by(&labels))
     };
-    let needs: Vec<&Need> = uncovered.iter().filter(|n| !n.local()).collect();
-    let mut chosen: Vec<Place> = all.iter().filter(|p| meets(p, &needs)).cloned().collect();
+    let required: Vec<&Need> = uncovered.iter().filter(|n| !n.local()).collect();
+    let mut chosen: Vec<Place> = all.iter().filter(|p| meets(p, &required)).cloned().collect();
     if chosen.is_empty()
-        && let Some(first) = needs.first()
+        && let Some(first) = required.first()
     {
         chosen = all.iter().filter(|p| meets(p, &[first])).cloned().collect();
         if chosen.is_empty() {
@@ -283,7 +286,8 @@ pub fn choose(
         }
     }
     // Stable: on a tie, the group's own order.
-    chosen.sort_by_key(|(_, l)| count(l));
+    let wanted: Vec<&Need> = needs.iter().filter(|n| !n.local()).collect();
+    chosen.sort_by_key(|p| (!meets(p, &wanted), count(&p.1)));
     Ok(chosen)
 }
 
@@ -329,10 +333,11 @@ mod tests {
     fn a_volume_picks_the_location_even_against_the_spread() {
         let g = group();
         let count = |l: &str| if l == "nbg1" { 3 } else { 0 };
-        let places = choose("workers", &g, count, &[hetzner_volume("nbg1")]).unwrap();
+        let nbg1 = [hetzner_volume("nbg1")];
+        let places = choose("workers", &g, count, &nbg1, &nbg1).unwrap();
         assert_eq!(places, vec![("hetzner".into(), "nbg1".into())]);
         // Without one, the fewest first, then the group's order.
-        let places = choose("workers", &g, count, &[]).unwrap();
+        let places = choose("workers", &g, count, &[], &[]).unwrap();
         assert_eq!(
             places,
             vec![
@@ -346,17 +351,13 @@ mod tests {
     #[test]
     fn a_volume_no_place_reaches_is_said() {
         let g = group();
-        let why = choose("workers", &g, |_| 0, &[hetzner_volume("hel1")]).unwrap_err();
+        let hel1 = [hetzner_volume("hel1")];
+        let why = choose("workers", &g, |_| 0, &hel1, &hel1).unwrap_err();
         assert!(why.contains("pvc-hel1"), "{why}");
         assert!(why.contains("csi.hetzner.cloud/location in hel1"), "{why}");
         // Two volumes in two places: the first one's place.
-        let places = choose(
-            "workers",
-            &g,
-            |_| 0,
-            &[hetzner_volume("fsn1"), hetzner_volume("nbg1")],
-        )
-        .unwrap();
+        let two = [hetzner_volume("fsn1"), hetzner_volume("nbg1")];
+        let places = choose("workers", &g, |_| 0, &two, &two).unwrap();
         assert_eq!(places, vec![("hetzner".into(), "fsn1".into())]);
     }
 
@@ -371,8 +372,27 @@ mod tests {
         };
         assert!(local.local());
         assert!(!hetzner_volume("nbg1").local());
-        let places = choose("workers", &group(), |_| 0, &[local]).unwrap();
+        let local = [local];
+        let places = choose("workers", &group(), |_| 0, &local, &local).unwrap();
         assert_eq!(places.len(), 3);
+    }
+
+    #[test]
+    fn a_volume_another_node_still_reaches_is_preferred_not_required() {
+        let g = group();
+        // fsn1 has fewer nodes, but the dead node's volume is in nbg1:
+        // nbg1 first, and the rest stay as fallback, since a node there
+        // still reaches it.
+        let count = |l: &str| if l == "nbg1" { 1 } else { 0 };
+        let places = choose("workers", &g, count, &[hetzner_volume("nbg1")], &[]).unwrap();
+        assert_eq!(
+            places,
+            vec![
+                ("hetzner".to_string(), "nbg1".to_string()),
+                ("hetzner".into(), "fsn1".into()),
+                ("upcloud".into(), "de-fra1".into()),
+            ]
+        );
     }
 
     #[test]
