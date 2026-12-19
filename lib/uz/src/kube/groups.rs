@@ -26,6 +26,15 @@ pub const CONFIG_KEY: &str = "groups.json";
 /// The Secret in [`NAMESPACE`] with each provider's credentials, as JSON
 /// under the provider's name (`hetzner`, `upcloud`).
 pub const TOKENS: &str = "provider-tokens";
+/// The Secret in [`NAMESPACE`] with what a new controller joins with
+/// (#101): each controller's uzcoded keeps its own key there, the node's
+/// name, holding a [`crate::kube::join::ControllerJoin`] as JSON (the
+/// cluster's server token, the API's allow-list, the shared TLS names).
+pub const CONTROLLER_JOIN: &str = "controller-join";
+/// On a node: it's to be replaced, since when (seconds since the epoch).
+/// `uz kube group remove` puts it on a controller, and rotation (#102) on
+/// an out-of-date one; the autoscaler then brings a new one in first.
+pub const REPLACE_ANNOTATION: &str = "uzcode.ai/replace";
 /// What every object `uz kube group` makes carries.
 pub const MANAGED_BY: &str = "app.kubernetes.io/managed-by";
 pub const MANAGER: &str = "uz-kube-group";

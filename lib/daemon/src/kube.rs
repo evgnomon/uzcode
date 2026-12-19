@@ -230,6 +230,8 @@ pub const JOIN_LABEL: &str = "uzcode.ai/join";
 pub const JOIN_ADDRESS_ANNOTATION: &str = "uzcode.ai/address";
 pub const JOIN_ZONE_ANNOTATION: &str = "uzcode.ai/zone";
 pub const JOIN_EXPIRES_ANNOTATION: &str = "uzcode.ai/expires";
+/// On a controller's join record: `controller` ([`JoinRecord::controller`]).
+pub const JOIN_ROLE_ANNOTATION: &str = "uzcode.ai/role";
 
 /// The label k3s gives a controller's node. A kubelet can't set it on
 /// itself, so it says who is a controller.
@@ -250,6 +252,9 @@ pub struct JoinRecord {
     pub zone: String,
     /// Seconds since the epoch; 0 for never (a record we didn't write).
     pub expires: u64,
+    /// A controller on its way in (#101): the controllers let it in on
+    /// etcd's ports too, which it joins before it's a Node.
+    pub controller: bool,
 }
 
 impl JoinRecord {
@@ -279,6 +284,7 @@ pub fn join_records(secrets: &serde_json::Value) -> Vec<JoinRecord> {
                     .collect(),
                 zone: note(JOIN_ZONE_ANNOTATION).to_string(),
                 expires: note(JOIN_EXPIRES_ANNOTATION).parse().unwrap_or(0),
+                controller: note(JOIN_ROLE_ANNOTATION) == "controller",
             })
         })
         .collect()
@@ -371,6 +377,9 @@ pub fn members(nodes: &serde_json::Value, joins: &[JoinRecord], own: &str, now: 
     for join in joins.iter().filter(|j| !j.expired(now) && j.node != own) {
         for addr in &join.addresses {
             push(&mut m.peers, addr);
+            if join.controller {
+                push(&mut m.controllers, addr);
+            }
             if UNTRUSTED_ZONES.contains(&join.zone.as_str()) {
                 push(&mut m.untrusted, addr);
             }
@@ -422,6 +431,56 @@ pub fn admissions(records: &[JoinRecord], nodes: &serde_json::Value, now: u64) -
             }
         })
         .collect()
+}
+
+/// Where the autoscaler runs (`uz::kube::groups::NAMESPACE`), and the
+/// Secret there each controller keeps what a new controller joins with in
+/// (`uz::kube::groups::CONTROLLER_JOIN`), under its node's name.
+pub const AUTOSCALER_NAMESPACE: &str = "uz-autoscaler";
+pub const CONTROLLER_JOIN: &str = "controller-join";
+
+/// What a new controller joins with (#101), as this controller has it:
+/// `uz::kube::join::ControllerJoin`, the same shape (a test on each side
+/// pins it). The autoscaler makes a new controller with it, add first,
+/// when one is replaced.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControllerJoin {
+    /// The cluster's server token: a bootstrap token joins agents only.
+    pub token: String,
+    /// The API's allow-list as delivered here (#60): `None` for open.
+    pub api_from: Option<Vec<String>>,
+    /// The names the API's certificate has besides any node's own
+    /// address: those every controller shares.
+    pub tls_san: Vec<String>,
+    pub hardened: bool,
+    pub no_traefik: bool,
+}
+
+impl ControllerJoin {
+    /// What a controller with `settings` and the server `token` keeps,
+    /// given `kubectl get nodes -o json`: its TLS names but the nodes'
+    /// addresses (each controller's own is its own).
+    pub fn of(settings: &Settings, token: &str, nodes: &serde_json::Value) -> ControllerJoin {
+        let addresses: Vec<&str> = nodes["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|n| n["status"]["addresses"].as_array().into_iter().flatten())
+            .filter_map(|a| a["address"].as_str())
+            .collect();
+        ControllerJoin {
+            token: token.trim().to_string(),
+            api_from: settings.api_from.clone(),
+            tls_san: settings
+                .tls_san
+                .iter()
+                .filter(|s| !addresses.contains(&s.as_str()))
+                .cloned()
+                .collect(),
+            hardened: settings.hardened,
+            no_traefik: settings.no_traefik,
+        }
+    }
 }
 
 /// The zones a worker can be in (ADR-0001): `ingress` runs the edge
@@ -1431,6 +1490,63 @@ mod tests {
         assert_eq!(
             delivered.with_members(&Members::default(), &seen),
             delivered
+        );
+    }
+
+    #[test]
+    fn a_controller_on_its_way_in_reaches_etcd() {
+        let nodes = serde_json::json!({"items": [
+            node("cp-1", "10.0.0.1", serde_json::json!({CONTROL_PLANE_LABEL: "true"})),
+        ]});
+        let mut cp = record("controllers-x1", "10.0.0.7", "", 2000);
+        cp["metadata"]["annotations"][JOIN_ROLE_ANNOTATION] = "controller".into();
+        let joins = join_records(&serde_json::json!({"items": [
+            cp,
+            record("wor-on-the-way", "10.0.0.5", "worker", 2000),
+        ]}));
+        assert!(joins[0].controller && !joins[1].controller);
+        let m = members(&nodes, &joins, "cp-2", 1000);
+        assert_eq!(m.controllers, ["10.0.0.1", "10.0.0.7"]);
+        let s = Settings {
+            enabled: true,
+            controllers: Some(Vec::new()),
+            ..Settings::default()
+        }
+        .with_members(&m, &[]);
+        let rules = inbound_rules(&s, true);
+        let etcd = |peer: &str| {
+            rules
+                .iter()
+                .any(|r| r.contains(&peer.to_string()) && r.contains(&ETCD_PORTS.to_string()))
+        };
+        assert!(etcd("10.0.0.7") && !etcd("10.0.0.5"));
+    }
+
+    /// What the autoscaler reads (`uz::kube::join::ControllerJoin`, whose
+    /// test reads the same shape).
+    #[test]
+    fn a_controller_keeps_how_to_join_without_its_own_address() {
+        let settings = Settings {
+            enabled: true,
+            tls_san: vec!["2.31.7.49".into(), "api.example.com".into()],
+            api_from: Some(vec!["81.27.109.188".into()]),
+            no_traefik: true,
+            ..Settings::default()
+        };
+        let nodes = serde_json::json!({"items": [node("cp-2", "2.31.7.49", serde_json::json!({}))]});
+        let join = ControllerJoin::of(&settings, "K10ca::server:secret\n", &nodes);
+        assert_eq!(join.token, "K10ca::server:secret");
+        assert_eq!(join.tls_san, ["api.example.com"]);
+        let json = serde_json::to_value(&join).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "token": "K10ca::server:secret",
+                "api_from": ["81.27.109.188"],
+                "tls_san": ["api.example.com"],
+                "hardened": false,
+                "no_traefik": true,
+            })
         );
     }
 

@@ -30,7 +30,9 @@ use crate::configure::ctx::Ctx;
 use crate::configure::engine::{Outcome, Plan, Task};
 use crate::configure::vars::Vars;
 use crate::kube::cluster::Cluster;
-use crate::kube::groups::{CONFIG, CONTROL_PLANE_LABEL, LEASE, NAMESPACE, TOKENS};
+use crate::kube::groups::{
+    CONFIG, CONTROL_PLANE_LABEL, CONTROLLER_JOIN, LEASE, NAMESPACE, TOKENS,
+};
 use crate::kube::roles::console::registry_login;
 use crate::kube::roles::ha::{HOST_KEY, REGION_KEY, pdb};
 use crate::kube::{apply, kubectl, restricted_container, restricted_pod, var};
@@ -138,7 +140,9 @@ pub fn rbac() -> Value {
             "metadata": {"name": NAME, "namespace": NAMESPACE, "labels": labels()},
             "rules": [
                 named(&[""], &["configmaps"], &[CONFIG], &["get", "watch"]),
-                named(&[""], &["secrets"], &[TOKENS], &["get"]),
+                // The providers' tokens, and what a new controller joins with
+                // (#101), which the controllers keep.
+                named(&[""], &["secrets"], &[TOKENS, CONTROLLER_JOIN], &["get"]),
                 rule(&["coordination.k8s.io"], &["leases"], &["create"]),
                 named(&["coordination.k8s.io"], &["leases"], &[LEASE], &["get", "update", "patch"]),
                 rule(&["", "events.k8s.io"], &["events"], &["create", "patch"]),
@@ -390,7 +394,7 @@ mod tests {
             .iter()
             .find(|r| r["resources"] == json!(["secrets"]))
             .unwrap();
-        assert_eq!(secrets["resourceNames"], json!([TOKENS]));
+        assert_eq!(secrets["resourceNames"], json!([TOKENS, CONTROLLER_JOIN]));
     }
 
     #[test]

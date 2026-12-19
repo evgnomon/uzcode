@@ -19,7 +19,7 @@
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::config::{self, Config};
 use crate::daemon::{Module, host};
@@ -104,7 +104,19 @@ pub struct Kube {
     /// Whether the host is a controller, which places the servers that
     /// joined ([`admit`]).
     controller: bool,
+    /// The settings last read, for what a controller keeps for the next
+    /// one ([`keep_join`]).
+    settings: Settings,
+    /// When a controller last kept what a new controller joins with;
+    /// `None` until it has, or since its settings changed.
+    kept: Option<Instant>,
+    /// What keeping it last said went wrong, to say it once.
+    keep_failed: Option<String>,
 }
+
+/// How often a controller writes again what a new controller joins with,
+/// so a Secret deleted or a key gone comes back.
+const KEEP_EVERY: Duration = Duration::from_secs(600);
 
 impl Module for Kube {
     fn name(&self) -> &'static str {
@@ -120,6 +132,8 @@ impl Module for Kube {
             let settings = Settings::load(kube::SETTINGS_PATH)?;
             self.node = node_name(&settings);
             self.controller = settings.enabled && !settings.agent;
+            self.settings = settings.clone();
+            self.kept = None;
             if settings.enabled {
                 run(&settings)?;
                 // A firewall that is off, or can't be read, locks
@@ -158,6 +172,28 @@ impl Module for Kube {
         }
         if self.controller && SERVER.active() {
             admit()?;
+            if self.kept.is_none_or(|at| at.elapsed() > KEEP_EVERY) {
+                match keep_join(&self.settings, &self.node) {
+                    Ok(kept) => {
+                        if kept && self.kept.is_none() {
+                            eprintln!(
+                                "kube: keeping how a new controller joins in {}/{}",
+                                kube::AUTOSCALER_NAMESPACE,
+                                kube::CONTROLLER_JOIN
+                            );
+                        }
+                        self.kept = Some(Instant::now());
+                        self.keep_failed = None;
+                    }
+                    Err(e) => {
+                        let e = e.to_string();
+                        if self.keep_failed.as_ref() != Some(&e) {
+                            eprintln!("kube: can't keep how a new controller joins yet ({e})");
+                        }
+                        self.keep_failed = Some(e);
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -305,6 +341,119 @@ fn kubectl(kubeconfig: &str, args: &[&str]) -> Result<String> {
         );
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// `k3s kubectl` with `kubeconfig`, `input` on its stdin.
+fn kubectl_input(kubeconfig: &str, args: &[&str], input: &str) -> Result<String> {
+    use std::io::Write;
+    let mut child = Command::new(K3S_BIN)
+        .args([
+            "kubectl",
+            "--kubeconfig",
+            kubeconfig,
+            "--request-timeout=15s",
+        ])
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ctx("run k3s kubectl")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(input.as_bytes()).ctx("write to k3s kubectl")?;
+    }
+    let out = child.wait_with_output().ctx("run k3s kubectl")?;
+    if !out.status.success() {
+        bail!(
+            "k3s kubectl {}: {}",
+            args.first().copied().unwrap_or_default(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// On a controller of a cluster with the autoscaler: keep what a new
+/// controller joins with (#101) under this node's name in
+/// [`kube::CONTROLLER_JOIN`] (server-side apply, each controller owning its
+/// own key), and drop the keys of nodes that are no controllers any more.
+/// Whether there was an autoscaler to keep it for.
+fn keep_join(settings: &Settings, node: &str) -> Result<bool> {
+    use base64::Engine as _;
+    let admin = |args: &[&str]| kubectl(kube::KUBECONFIG_PATH, args);
+    let ns = kube::AUTOSCALER_NAMESPACE;
+    let there = admin(&["get", "namespace", ns, "--ignore-not-found", "-o", "name"])?;
+    if there.trim().is_empty() {
+        return Ok(false);
+    }
+    let token = fs::read_to_string(kube::TOKEN_PATH)
+        .ok()
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| settings.token.clone());
+    if token.trim().is_empty() {
+        bail!("no server token in {} yet", kube::TOKEN_PATH);
+    }
+    let nodes: serde_json::Value =
+        serde_json::from_str(&admin(&["get", "nodes", "-o", "json"])?).ctx("parse the nodes")?;
+    let join = kube::ControllerJoin::of(settings, &token, &nodes);
+    let value = serde_json::to_vec(&join).ctx("encode the join settings")?;
+    let secret = serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "type": "Opaque",
+        "metadata": {"name": kube::CONTROLLER_JOIN, "namespace": ns},
+        "data": {node: base64::engine::general_purpose::STANDARD.encode(value)},
+    });
+    let manager = format!("--field-manager=uzcoded-{node}");
+    kubectl_input(
+        kube::KUBECONFIG_PATH,
+        &[
+            "apply",
+            "--server-side",
+            "--force-conflicts",
+            &manager,
+            "-f",
+            "-",
+        ],
+        &secret.to_string(),
+    )?;
+    let controllers: Vec<&str> = nodes["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|n| n["metadata"]["labels"][kube::CONTROL_PLANE_LABEL] == "true")
+        .filter_map(|n| n["metadata"]["name"].as_str())
+        .collect();
+    let have: serde_json::Value = serde_json::from_str(&admin(&[
+        "-n",
+        ns,
+        "get",
+        "secret",
+        kube::CONTROLLER_JOIN,
+        "-o",
+        "json",
+    ])?)
+    .ctx("parse the join settings")?;
+    for key in have["data"]
+        .as_object()
+        .into_iter()
+        .flat_map(|d| d.keys())
+        .filter(|k| !controllers.contains(&k.as_str()))
+    {
+        let patch = serde_json::json!([{"op": "remove", "path": format!("/data/{key}")}]);
+        admin(&[
+            "-n",
+            ns,
+            "patch",
+            "secret",
+            kube::CONTROLLER_JOIN,
+            "--type=json",
+            "-p",
+            &patch.to_string(),
+        ])?;
+        eprintln!("kube: {key} is no controller any more; its join settings dropped");
+    }
+    Ok(true)
 }
 
 fn now() -> u64 {

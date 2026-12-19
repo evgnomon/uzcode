@@ -54,6 +54,19 @@ that runs on the controllers and keeps every node group
   the node meanwhile, is undone: the node is uncordoned and tried again
   after another `idle`. Annotate a pod `uzcode.ai/keep-node: "true"` (or
   cluster-autoscaler's `safe-to-evict: "false"`) and its node stays.
+- **Controllers swap without losing quorum.** `uz kube group remove cp-2`
+  doesn't delete a controller: it marks it for replacement, and the
+  autoscaler replaces it add first. A new controller joins etcd in a
+  location that has none (the one the old one leaves, or another, so
+  one location going down never takes quorum), with the cluster's
+  server token, the API's allow-list and TLS names (each controller's
+  uzcoded keeps them in `uz-autoscaler/controller-join`), and the API's
+  Floating IP. Once it's been a Ready etcd voter for a minute and the old
+  one holds none of the group's IPs, the old one is cordoned and drained,
+  and, while the others alone are the group's size in voters, k3s
+  removes its etcd member and its server and Node go. One controller
+  change at a time: nothing moves while one is joining, a learner or
+  dead.
 - **Tidy.** A server with a group's labels that never became a node is
   deleted after 10 minutes.
 - **Says what it does.** Every decision is an Event on

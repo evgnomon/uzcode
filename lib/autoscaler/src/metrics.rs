@@ -43,7 +43,7 @@ const METRICS: &[(&str, &str, &str)] = &[
     (
         "uz_autoscaler_servers_deleted_total",
         "counter",
-        "Servers deleted, by why: a released dead node's, an idle node's, or an orphan's",
+        "Servers deleted, by why: a released dead node's, an idle node's, a replaced controller's, or an orphan's",
     ),
     (
         "uz_autoscaler_group_max",
@@ -104,6 +104,11 @@ const METRICS: &[(&str, &str, &str)] = &[
         "uz_autoscaler_floating_ips_held",
         "gauge",
         "A group's Floating IPs held by one of its nodes that can serve them",
+    ),
+    (
+        "uz_autoscaler_controllers_replaced_total",
+        "counter",
+        "Controllers replaced add first: a new one joined etcd, then the old member was removed and its server deleted",
     ),
     (
         "uz_autoscaler_ticks_total",

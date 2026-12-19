@@ -22,6 +22,12 @@
 //!    nobody joins with it again (`uz_daemon::kube::admissions`). From
 //!    then on every host lets the node in because it's a Node.
 //!
+//! A controller (#101, made by the autoscaler alone) joins the same way,
+//! as a k3s server: its bundle carries the cluster's server token, the
+//! API's allow-list and TLS names instead ([`ControllerJoin`], which the
+//! live controllers keep), and its record says `controller`, so the
+//! controllers let it in on etcd's ports too.
+//!
 //! The bundle is the daemon's (`uz_daemon::bundle::Bundle`, a TOML file);
 //! uz can't link the daemon (it isn't pure Rust), so its shape is written
 //! down here again, and a test on each side pins it.
@@ -33,8 +39,8 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 use crate::kube::groups::{
-    GROUP_LABEL, Group, Offer, PROVIDER_LABEL, REGION_LABEL, Role, SERVER_CLUSTER_LABEL,
-    SERVER_GROUP_LABEL, SERVER_TEMPLATE_LABEL, TEMPLATE_LABEL,
+    GROUP_LABEL, Group, Offer, PROVIDER_LABEL, Purpose, REGION_LABEL, REPLACE_ANNOTATION, Role,
+    SERVER_CLUSTER_LABEL, SERVER_GROUP_LABEL, SERVER_TEMPLATE_LABEL, TEMPLATE_LABEL,
 };
 use crate::kube::roles::hcloud_csi;
 
@@ -43,6 +49,10 @@ pub const JOIN_LABEL: &str = "uzcode.ai/join";
 pub const JOIN_ADDRESS_ANNOTATION: &str = "uzcode.ai/address";
 pub const JOIN_ZONE_ANNOTATION: &str = "uzcode.ai/zone";
 pub const JOIN_EXPIRES_ANNOTATION: &str = "uzcode.ai/expires";
+/// On a controller's record: `controller`, so the controllers let it in on
+/// etcd's ports too while it joins (#101).
+pub const JOIN_ROLE_ANNOTATION: &str = "uzcode.ai/role";
+pub const ROLE_CONTROLLER: &str = "controller";
 /// Where the node is within its region, for placement (#105).
 pub const TOPOLOGY_ZONE_LABEL: &str = "topology.kubernetes.io/zone";
 
@@ -169,9 +179,14 @@ pub fn cluster(nodes: &Value) -> Result<Cluster> {
             all.extend(address(n, ipv4));
         }
     }
+    // Through one that stays: a controller marked for replacement goes
+    // soon, so it's only joined through when no other is Ready.
+    let replacing = |n: &&&Value| n["metadata"]["annotations"][REPLACE_ANNOTATION].is_string();
     let first = controllers
         .iter()
         .filter(|n| ready(n))
+        .filter(|n| !replacing(n))
+        .chain(controllers.iter().filter(|n| ready(n) && replacing(n)))
         .find_map(|n| address(n, true).or_else(|| address(n, false)))
         .context("no controller is Ready to join through")?;
     let host = if first.contains(':') {
@@ -300,18 +315,90 @@ impl Node<'_> {
     }
 }
 
-/// A group's role as a node joins: workers and ingress join as agents
-/// here; controllers (#101) and the bastion (#111) join another way.
+/// A group's role as a node joins by hand (`uz kube group add`): workers
+/// and ingress join as agents; a controller joins etcd, one at a time,
+/// which the autoscaler does (#101); the bastion is no node (#111).
 pub fn joins_as_agent(group_name: &str, group: &Group) -> Result<()> {
     match group.role {
         Role::Worker | Role::Ingress => Ok(()),
         Role::Controller => bail!(
             "{group_name} is a controllers' group: a controller joins etcd one at a time, \
-             which `uz kube replace` does for now (#101)"
+             which the autoscaler does; `uz kube group remove CONTROLLER` has it replace one"
         ),
-        Role::Bastion => {
-            bail!("{group_name} is the bastion's group: it isn't a node of the cluster (#111)")
+        Role::Bastion => bail!("{group_name} is the bastion's group: it isn't a node (#111)"),
+    }
+}
+
+/// Whether the autoscaler makes nodes of a group: workers, ingress and
+/// controllers; the bastion is replaced another way (#111).
+pub fn joins(group_name: &str, group: &Group) -> Result<()> {
+    match group.role {
+        Role::Bastion => bail!("{group_name} is the bastion's group: it isn't a node (#111)"),
+        _ => Ok(()),
+    }
+}
+
+/// What a new controller joins with, which every controller's uzcoded
+/// keeps in [`crate::kube::groups::CONTROLLER_JOIN`] under its node's name
+/// (`uz_daemon::kube::ControllerJoin`, the same shape, pinned by a test on
+/// each side): the cluster's server token (a bootstrap token joins agents
+/// only), the API's allow-list as delivered (#60, the bastions in it),
+/// the names the API's certificate has besides the controllers' own
+/// addresses, and how the cluster was founded.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct ControllerJoin {
+    pub token: String,
+    #[serde(default)]
+    pub api_from: Option<Vec<String>>,
+    #[serde(default)]
+    pub tls_san: Vec<String>,
+    #[serde(default)]
+    pub hardened: bool,
+    #[serde(default)]
+    pub no_traefik: bool,
+}
+
+impl ControllerJoin {
+    /// What a new controller of `group` joins with, from what the live
+    /// controllers keep (`entries`, by node name; `from` the ones to read,
+    /// the first first): the first one's token, allow-list and founding,
+    /// and every one's TLS names with the group's `api` Floating IPs
+    /// (#112), so kubeconfigs pointing at them trust the new one too.
+    pub fn of(
+        group: &Group,
+        entries: &BTreeMap<String, ControllerJoin>,
+        from: &[&str],
+    ) -> Result<ControllerJoin> {
+        let mut chosen = from.iter().filter_map(|n| entries.get(*n));
+        let first = chosen
+            .next()
+            .filter(|j| !j.token.is_empty())
+            .with_context(|| {
+                format!(
+                    "none of the controllers ({}) keeps how to join in {}; their uzcoded does, \
+                     once it's a release that knows how (#101)",
+                    from.join(", "),
+                    crate::kube::groups::CONTROLLER_JOIN
+                )
+            })?;
+        let mut join = first.clone();
+        for other in chosen {
+            for san in &other.tls_san {
+                if !join.tls_san.contains(san) {
+                    join.tls_san.push(san.clone());
+                }
+            }
         }
+        for ip in group
+            .floating_ips
+            .iter()
+            .filter(|f| f.purpose == Purpose::Api && !f.ip.is_empty())
+        {
+            if !join.tls_san.contains(&ip.ip) {
+                join.tls_san.push(ip.ip.clone());
+            }
+        }
+        Ok(join)
     }
 }
 
@@ -332,12 +419,19 @@ struct Kube<'a> {
     agent: bool,
     server: &'a str,
     token: &'a str,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    tls_san: &'a [String],
     #[serde(skip_serializing_if = "str::is_empty")]
     version: &'a str,
     peers: &'a [String],
     controllers: &'a [String],
+    /// Left out, the API is open to anyone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    api_from: Option<&'a [String]>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     hardened: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    no_traefik: bool,
     #[serde(skip_serializing_if = "str::is_empty")]
     zone: &'a str,
     node_name: &'a str,
@@ -350,21 +444,44 @@ struct Address {
     floating_ips: Vec<String>,
 }
 
-/// The join bundle of `node`, joining `cluster` with the k3s `token`.
+/// The join bundle of `node`, joining `cluster` as an agent with the k3s
+/// `token` (a bootstrap token).
 pub fn bundle(node: &Node, cluster: &Cluster, token: &str) -> Result<String> {
+    encode(node, cluster, token, None)
+}
+
+/// The join bundle of a new controller `node`: a k3s server joining
+/// `cluster`'s etcd with what the live controllers keep (`join`).
+pub fn controller_bundle(node: &Node, cluster: &Cluster, join: &ControllerJoin) -> Result<String> {
+    if join.token.is_empty() {
+        bail!("a controller joins with the cluster's server token, and there is none");
+    }
+    encode(node, cluster, &join.token, Some(join))
+}
+
+fn encode(
+    node: &Node,
+    cluster: &Cluster,
+    token: &str,
+    controller: Option<&ControllerJoin>,
+) -> Result<String> {
     let floating_ips = node.floating_ips();
     let bundle = Bundle {
         host: &node.name,
         kube: Kube {
             enabled: true,
-            agent: true,
+            agent: controller.is_none(),
             server: &cluster.server,
             token,
+            tls_san: controller.map(|c| c.tls_san.as_slice()).unwrap_or_default(),
             version: &cluster.version,
             peers: &cluster.controllers,
             controllers: &cluster.controllers,
-            hardened: cluster.hardened,
-            zone: node.zone(),
+            api_from: controller.and_then(|c| c.api_from.as_deref()),
+            hardened: cluster.hardened || controller.is_some_and(|c| c.hardened),
+            no_traefik: controller.is_some_and(|c| c.no_traefik),
+            // A controller is in no zone: the controllers are one of their own.
+            zone: if controller.is_some() { "" } else { node.zone() },
             node_name: &node.name,
             labels: node.labels(),
         },
@@ -380,7 +497,7 @@ pub fn bundle(node: &Node, cluster: &Cluster, token: &str) -> Result<String> {
 /// has given them.
 pub fn record(token: &Token, node: &Node, now: u64, made_by: &str) -> Value {
     let expires = now + TOKEN_TTL_SECS;
-    json!({
+    let mut record = json!({
         "apiVersion": "v1",
         "kind": "Secret",
         "type": "bootstrap.kubernetes.io/token",
@@ -402,7 +519,13 @@ pub fn record(token: &Token, node: &Node, now: u64, made_by: &str) -> Value {
             "usage-bootstrap-signing": "true",
             "auth-extra-groups": NODE_TOKEN_GROUP,
         },
-    })
+    });
+    if node.group.role == Role::Controller {
+        // It joins with the server token, not this one; the record lets
+        // it through the controllers' firewall, etcd's ports included.
+        record["metadata"]["annotations"][JOIN_ROLE_ANNOTATION] = json!(ROLE_CONTROLLER);
+    }
+    record
 }
 
 /// The record with the server's `addresses` on it, which the controllers
@@ -683,6 +806,116 @@ max: 3
             parsed["address"]["floating_ips"].as_array().unwrap().len(),
             1
         );
+    }
+
+    fn controllers() -> Group {
+        serde_yaml::from_str(
+            "role: controller
+providers:
+- name: hetzner
+  server_type: cx23
+  locations: [nbg1, fsn1, hel1]
+size: 3
+floating_ips:
+- {ip: 203.0.113.9, for: api, provider: hetzner, location: nbg1}
+",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_node_joins_through_a_controller_that_stays() {
+        let mut n = nodes();
+        n["items"][0]["status"]["conditions"][0]["status"] = json!("True");
+        n["items"][0]["metadata"]["annotations"] = json!({REPLACE_ANNOTATION: "1"});
+        n["items"][1]["metadata"]["annotations"] = json!({REPLACE_ANNOTATION: "1"});
+        // Both marked: either is better than none.
+        assert_eq!(cluster(&n).unwrap().server, "https://2.31.0.145:6443");
+        n["items"][1]["metadata"]["annotations"] = json!({});
+        assert_eq!(cluster(&n).unwrap().server, "https://2.31.7.49:6443");
+        n["items"][0]["metadata"]["annotations"] = json!({});
+        assert_eq!(cluster(&n).unwrap().server, "https://2.31.0.145:6443");
+    }
+
+    #[test]
+    fn a_controller_joins_etcd_with_what_the_live_ones_keep() {
+        let g = controllers();
+        let entries: BTreeMap<String, ControllerJoin> = [
+            (
+                "cp-1".to_string(),
+                ControllerJoin {
+                    token: "K10ca::server:secret".into(),
+                    api_from: Some(vec!["81.27.109.188".into()]),
+                    tls_san: vec!["api.example.com".into()],
+                    hardened: false,
+                    no_traefik: true,
+                },
+            ),
+            (
+                "cp-3".to_string(),
+                ControllerJoin {
+                    token: "K10ca::server:secret".into(),
+                    tls_san: vec!["kube.example.com".into()],
+                    ..ControllerJoin::default()
+                },
+            ),
+        ]
+        .into();
+        assert!(ControllerJoin::of(&g, &entries, &["cp-2"]).is_err());
+        // What uzcoded keeps (`uz_daemon::kube::ControllerJoin`, whose test
+        // writes the same).
+        let kept: ControllerJoin = serde_json::from_value(json!({
+            "token": "K10ca::server:secret",
+            "api_from": ["81.27.109.188"],
+            "tls_san": ["api.example.com"],
+            "hardened": false,
+            "no_traefik": true,
+        }))
+        .unwrap();
+        assert_eq!(kept, entries["cp-1"]);
+        let join = ControllerJoin::of(&g, &entries, &["cp-2", "cp-1", "cp-3"]).unwrap();
+        assert_eq!(join.api_from, Some(vec!["81.27.109.188".to_string()]));
+        assert_eq!(
+            join.tls_san,
+            ["api.example.com", "kube.example.com", "203.0.113.9"]
+        );
+        let node = Node {
+            name: "controllers-x1y2z3".into(),
+            group_name: "controllers",
+            group: &g,
+            provider: "hetzner",
+            location: "fsn1",
+        };
+        let c = cluster(&nodes()).unwrap();
+        let text = controller_bundle(&node, &c, &join).unwrap();
+        let parsed: toml::Value = toml::from_str(&text).unwrap();
+        let kube = &parsed["kube"];
+        assert_eq!(kube["agent"].as_bool(), Some(false));
+        assert_eq!(kube["token"].as_str(), Some("K10ca::server:secret"));
+        assert_eq!(kube["server"].as_str(), Some("https://2.31.7.49:6443"));
+        assert_eq!(kube["api_from"].as_array().unwrap().len(), 1);
+        assert_eq!(kube["tls_san"].as_array().unwrap().len(), 3);
+        assert_eq!(kube["no_traefik"].as_bool(), Some(true));
+        assert!(kube.get("zone").is_none());
+        // The API's IP is the group's, and reaches fsn1.
+        assert_eq!(parsed["address"]["floating_ips"][0].as_str(), Some("203.0.113.9"));
+        // Open: the allow-list is left out.
+        let open = ControllerJoin {
+            api_from: None,
+            ..join.clone()
+        };
+        let text = controller_bundle(&node, &c, &open).unwrap();
+        assert!(!text.contains("api_from"), "{text}");
+        assert!(
+            controller_bundle(&node, &c, &ControllerJoin::default()).is_err(),
+            "no token, no join"
+        );
+        // Its record says it's a controller.
+        let token = Token::new().unwrap();
+        let r = record(&token, &node, 1_800_000_000, "uz-autoscaler");
+        assert_eq!(r["metadata"]["annotations"][JOIN_ROLE_ANNOTATION], ROLE_CONTROLLER);
+        assert!(joins("controllers", &g).is_ok());
+        assert!(joins_as_agent("controllers", &g).is_err());
     }
 
     #[test]

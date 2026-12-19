@@ -100,7 +100,9 @@ enum Command {
     },
     /// Take a node of a group away for good: drain it (PDBs respected),
     /// delete its Node, and delete its server at its provider. The group
-    /// isn't told to be smaller, so the autoscaler makes another.
+    /// isn't told to be smaller, so the autoscaler makes another. A
+    /// controller is marked for replacement instead: the autoscaler
+    /// brings a new one into etcd first, then removes this one.
     Remove {
         /// The node, as `kubectl get nodes` names it.
         node: String,
@@ -145,6 +147,7 @@ Examples:
   uz kube group add ci          one more node of ci, joining on first boot
   uz kube group add workers --provider upcloud --location de-fra1
   uz kube group remove ci-3f9a1c   drain it, delete its node and server
+  uz kube group remove cp-2     replace a controller: a new one joins etcd first
   uz kube group adopt           put the nodes made by hand into their groups
   uz kube group verify --dry-run   what the heal test would kill, or why not yet
   uz kube group verify          kill nodes and check everything comes back
@@ -863,6 +866,33 @@ async fn adopt(context: &str, names: &[String], group: Option<&str>, dry_run: bo
     Ok(())
 }
 
+/// A controller isn't deleted here: etcd would lose a member before a new
+/// one joins. It's marked for replacement instead, and the autoscaler
+/// replaces it add first (#101): a new controller joins etcd in a
+/// location with none, then this one is drained, its member removed and
+/// its server and Node deleted, one controller at a time.
+async fn replace_controller(context: &str, name: &str, node: &Value) -> Result<()> {
+    let group = node["metadata"]["labels"][groups::GROUP_LABEL]
+        .as_str()
+        .with_context(|| {
+            format!("{name} is a controller in no group; `uz kube group adopt {name}` first")
+        })?;
+    if let Some(since) = node["metadata"]["annotations"][groups::REPLACE_ANNOTATION].as_str() {
+        println!("{name} is being replaced already (marked at {since}); follow it with `uz kube group`");
+        return Ok(());
+    }
+    let note = format!("{}={}", groups::REPLACE_ANNOTATION, epoch());
+    kubectl(context, &["annotate", "node", name, &note]).await?;
+    println!(
+        "{name} is marked for replacement: the autoscaler brings a new controller of {group} \
+         into etcd first, then drains {name}, removes its etcd member and deletes its server. \
+         Follow it with `uz kube group` and the events of {}/{}",
+        groups::NAMESPACE,
+        groups::CONFIG
+    );
+    Ok(())
+}
+
 async fn remove(context: &str, name: &str, drain: bool) -> Result<()> {
     let out = kubectl(
         context,
@@ -878,8 +908,8 @@ async fn remove(context: &str, name: &str, drain: bool) -> Result<()> {
             .and_then(|n| n["metadata"]["labels"][key].as_str())
             .map(str::to_string)
     };
-    if label("node-role.kubernetes.io/control-plane").is_some() {
-        bail!("{name} is a controller: `uz kube remove {name}` takes it out of etcd first (#101)");
+    if label(groups::CONTROL_PLANE_LABEL).is_some() {
+        return replace_controller(context, name, node.as_ref().expect("labelled")).await;
     }
     let provider_name = label(groups::PROVIDER_LABEL);
     if node.is_some() {

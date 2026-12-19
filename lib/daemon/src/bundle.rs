@@ -189,6 +189,39 @@ floating_ips = ["203.0.113.7"]
         assert_eq!(bundle.address.unwrap().floating_ips, ["203.0.113.7"]);
     }
 
+    /// What the autoscaler puts in a new controller's user-data
+    /// (`uz::kube::join::controller_bundle`, whose test checks the same
+    /// shape): a k3s server joining etcd with the server token.
+    #[test]
+    fn a_controllers_join_bundle_decodes() {
+        let text = r#"host = "controllers-x1y2z3"
+
+[kube]
+enabled = true
+agent = false
+server = "https://2.31.7.49:6443"
+token = "K10ca::server:secret"
+tls_san = ["api.example.com", "203.0.113.9"]
+version = "v1.36.5+k3s1"
+peers = ["2.31.0.145", "2.31.7.49"]
+controllers = ["2.31.0.145", "2.31.7.49"]
+api_from = ["81.27.109.188"]
+no_traefik = true
+node_name = "controllers-x1y2z3"
+labels = ["uzcode.ai/group=controllers", "uzcode.ai/provider=hetzner", "topology.kubernetes.io/region=fsn1"]
+
+[address]
+floating_ips = ["203.0.113.9"]
+"#;
+        let bundle: Bundle = toml::from_str(text).unwrap();
+        let kube = bundle.kube.unwrap();
+        kube.validate().unwrap();
+        assert!(!kube.agent && kube.no_traefik && !kube.cluster_init);
+        assert_eq!(kube.tls_san.len(), 2);
+        assert_eq!(kube.api_from, Some(vec!["81.27.109.188".to_string()]));
+        assert!(kube.zone.is_empty());
+    }
+
     #[test]
     fn a_mesh_bundle_without_a_firewall_section_still_decodes() {
         let text = "host = \"edge\"\n\

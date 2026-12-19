@@ -26,6 +26,9 @@
 //! `min` for pods no node takes, and for lasting pressure ([`scaleup`]),
 //! and shrinks back, slowly, when its nodes are idle ([`scaledown`]): a
 //! node removed that way isn't dead and isn't replaced.
+//!
+//! Controllers are replaced on purpose, add first and one at a time,
+//! keeping etcd's quorum ([`controller_changes`]).
 
 use crate::placement::{self, Labels, Need, Place};
 use crate::scaledown;
@@ -33,7 +36,7 @@ use crate::scaleup::{self, Size};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use uz::kube::groups::{
-    FINALIZER, GROUP_LABEL, Group, Groups, PROVIDER_LABEL, REGION_LABEL, Role,
+    FINALIZER, GROUP_LABEL, Group, Groups, PROVIDER_LABEL, REGION_LABEL, REPLACE_ANNOTATION, Role,
     SERVER_CLUSTER_LABEL, SERVER_GROUP_LABEL, parse_duration,
 };
 
@@ -192,6 +195,24 @@ pub enum Action {
         /// The node it's taken from, if a node of the group holds it.
         from: Option<String>,
     },
+    /// Retire a controller being replaced (#101): cordon it, mark it
+    /// [`RETIRING_ANNOTATION`] and evict these pods; with `remove_member`,
+    /// have k3s remove its etcd member ([`ETCD_REMOVE_ANNOTATION`]) and,
+    /// once it's gone, delete its server and Node.
+    Retire {
+        group: String,
+        node: String,
+        pods: Vec<String>,
+        remove_member: bool,
+        server: Option<ServerRef>,
+    },
+    /// Delete a replaced controller's server and Node: its etcd member is
+    /// removed already.
+    Replaced {
+        group: String,
+        node: String,
+        server: Option<ServerRef>,
+    },
     /// Say something on the group's events, with no change.
     Report {
         group: String,
@@ -233,10 +254,64 @@ pub struct World {
     pub floating_ips: BTreeMap<String, Option<Vec<cloud::FloatingIp>>>,
 }
 
-/// A group of ours: one whose nodes the autoscaler makes and replaces.
-/// Controllers (#101) and the bastion (#111) are replaced another way.
+/// A group whose nodes the autoscaler makes, fences and replaces as
+/// [`decide`] says. Controllers are replaced one at a time, keeping etcd's
+/// quorum ([`controller_changes`]), and the bastion another way (#111).
 pub fn managed(group: &Group) -> bool {
     matches!(group.role, Role::Worker | Role::Ingress)
+}
+
+/// k3s's condition on a controller's Node: its etcd member votes (it's
+/// no learner any more).
+const ETCD_VOTER: &str = "EtcdIsVoter";
+/// k3s removes a controller's etcd member once its Node has this
+/// (`true`), then names the member it removed in the other.
+pub const ETCD_REMOVE_ANNOTATION: &str = "etcd.k3s.cattle.io/remove";
+pub const ETCD_REMOVED_ANNOTATION: &str = "etcd.k3s.cattle.io/removed-node-name";
+/// On a controller being replaced: since when it's cordoned and drained.
+pub const RETIRING_ANNOTATION: &str = "uzcode.ai/retiring";
+/// How long a retiring controller's pods get to go before its etcd member
+/// is removed anyway; what's left goes with its Node.
+pub const RETIRE_DRAIN_FOR: i64 = 5 * 60;
+
+fn stamp(node: &Value, key: &str) -> Option<i64> {
+    let text = node["metadata"]["annotations"][key].as_str()?;
+    Some(text.trim().parse().unwrap_or(0))
+}
+
+/// Since when a node is to be replaced ([`REPLACE_ANNOTATION`]), if it is.
+pub fn replacing(node: &Value) -> Option<i64> {
+    stamp(node, REPLACE_ANNOTATION)
+}
+
+fn retiring(node: &Value) -> Option<i64> {
+    stamp(node, RETIRING_ANNOTATION)
+}
+
+/// Whether a controller's etcd member votes, as k3s says.
+fn voter(node: &Value) -> bool {
+    node["status"]["conditions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|c| c["type"] == ETCD_VOTER && c["status"] == "True")
+}
+
+/// Since when a controller's etcd member is what it is (voter or not).
+fn voter_since(node: &Value) -> Option<i64> {
+    node["status"]["conditions"]
+        .as_array()?
+        .iter()
+        .find(|c| c["type"] == ETCD_VOTER)?["lastTransitionTime"]
+        .as_str()
+        .and_then(epoch)
+}
+
+/// Whether k3s removed a controller's etcd member.
+fn member_removed(node: &Value) -> bool {
+    node["metadata"]["annotations"][ETCD_REMOVED_ANNOTATION]
+        .as_str()
+        .is_some_and(|n| !n.is_empty())
 }
 
 fn text<'a>(v: &'a Value, path: &[&str]) -> Option<&'a str> {
@@ -674,7 +749,8 @@ pub struct IpMoves {
 
 /// Where each group's Floating IPs go (#100). An IP is held when it's on
 /// the server of a node of its group that can serve it: Ready,
-/// schedulable, not fenced, deleted or being removed, its server on. Any
+/// schedulable, not fenced, deleted, being removed or to be replaced
+/// ([`REPLACE_ANNOTATION`]), its server on. Any
 /// other IP is free, and goes to such a node that holds the fewest of the
 /// group's IPs, in its network zone. One taken from a node that still
 /// serves (going on purpose, or cordoned) only goes to a node Ready for
@@ -717,7 +793,8 @@ pub fn ip_moves(world: &World) -> IpMoves {
             let takes = serving
                 && !deleting(node)
                 && node["spec"]["unschedulable"] != true
-                && scaledown::removing(node).is_none();
+                && scaledown::removing(node).is_none()
+                && replacing(node).is_none();
             let settled = takes && since.is_none_or(|t| world.now - t >= scaleup::SETTLE);
             holders.push(Holder {
                 node: name(node),
@@ -1316,26 +1393,29 @@ pub fn decide(world: &World) -> Vec<Action> {
         });
     }
 
-    // Groups we don't replace nodes of yet: say when one is dead.
+    // The controllers, one change at a time.
+    let controllers = controller_changes(world, &servers, &pods_on);
+
+    // The bastion isn't replaced here: say when it's dead.
     for node in &world.nodes {
         let Some((group_name, group)) =
             label(node, GROUP_LABEL).and_then(|g| world.groups.get_key_value(g))
         else {
             continue;
         };
-        if managed(group) {
+        if group.role != Role::Bastion {
             continue;
         }
         let pods = pods_on.get(name(node)).cloned().unwrap_or_default();
         if let Some(why) = death(node, group, &lookup(node, &servers), &pods, world.now) {
-            let how = match group.role {
-                Role::Controller => "a controller is replaced keeping etcd's quorum (#101)",
-                _ => "the bastion is replaced on its own (#111)",
-            };
             reports.push(Action::Report {
                 group: group_name.clone(),
                 reason: "NotReplaced",
-                message: format!("{} is dead ({}); {how}", name(node), why.text()),
+                message: format!(
+                    "{} is dead ({}); the bastion is replaced on its own (#111)",
+                    name(node),
+                    why.text()
+                ),
             });
         }
     }
@@ -1348,11 +1428,311 @@ pub fn decide(world: &World) -> Vec<Action> {
         .chain(removals)
         .chain(fence_actions)
         .chain(creates)
+        .chain(controllers)
         .chain(scale_downs)
         .chain(orphans)
         .chain(finalizers)
         .chain(reports)
         .collect()
+}
+
+/// What each controllers' group does next (#101): at most one change, and
+/// only while etcd's quorum doesn't hang on it.
+///
+/// A controller marked for replacement ([`REPLACE_ANNOTATION`], the
+/// oldest mark first) is replaced add first: a new controller joins etcd
+/// in a location with none (the one the old one leaves, else another),
+/// and once it's a Ready voter for [`scaleup::SETTLE`], and the old one
+/// holds none of the group's Floating IPs ([`ip_moves`] moves them), the
+/// old one is cordoned and drained ([`RETIRE_DRAIN_FOR`] at most). Then,
+/// while the others alone are still the group's size in Ready voters, its
+/// etcd member is removed and its server and Node deleted. A group short
+/// of its size gets a new controller the same way. Nothing changes while
+/// a controller is joining, not a Ready voter, or dead: a dead one's
+/// member is removed first, then a new one joins (#124).
+pub(crate) fn controller_changes(
+    world: &World,
+    servers: &BTreeMap<String, Option<Vec<cloud::Server>>>,
+    pods_on: &BTreeMap<&str, Vec<&Value>>,
+) -> Vec<Action> {
+    world
+        .groups
+        .iter()
+        .filter(|(_, g)| g.role == Role::Controller)
+        .flat_map(|(group_name, group)| {
+            controller_group(world, servers, pods_on, group_name, group)
+        })
+        .collect()
+}
+
+fn controller_group(
+    world: &World,
+    servers: &BTreeMap<String, Option<Vec<cloud::Server>>>,
+    pods_on: &BTreeMap<&str, Vec<&Value>>,
+    group_name: &str,
+    group: &Group,
+) -> Vec<Action> {
+    let report = |reason: &'static str, message: String| {
+        vec![Action::Report {
+            group: group_name.into(),
+            reason,
+            message,
+        }]
+    };
+    let server_of = |n: &Value| match lookup(n, servers) {
+        Lookup::Found(s) => Some(Some(s)),
+        Lookup::Gone => Some(None),
+        Lookup::Unknown => None,
+    };
+    let unreachable = |n: &Value, what: &str| {
+        report(
+            "ProviderUnreachable",
+            format!(
+                "{} {what}, but its server can't be looked up; trying again",
+                name(n)
+            ),
+        )
+    };
+    let nodes: Vec<&Value> = world
+        .nodes
+        .iter()
+        .filter(|n| label(n, GROUP_LABEL) == Some(group_name))
+        .collect();
+    // Only a group that has the cluster's controllers: one made before
+    // they're adopted (`uz kube group adopt`) would make a second set.
+    let strays: Vec<&str> = world
+        .nodes
+        .iter()
+        .filter(|n| label(n, uz::kube::groups::CONTROL_PLANE_LABEL) == Some("true"))
+        .filter(|n| label(n, GROUP_LABEL) != Some(group_name))
+        .map(name)
+        .collect();
+    if nodes.is_empty() {
+        return Vec::new();
+    }
+    if !strays.is_empty() {
+        return report(
+            "Unadopted",
+            format!(
+                "{} {} no node of {group_name}, so its controllers aren't changed; \
+                 `uz kube group adopt` puts them in",
+                strays.join(", "),
+                if strays.len() == 1 { "is" } else { "are" }
+            ),
+        );
+    }
+    // What's left to evict on a node: not its own pods, nor finished ones.
+    let movable = |n: &Value| -> Vec<String> {
+        pods_on
+            .get(name(n))
+            .into_iter()
+            .flatten()
+            .filter(|p| !node_bound(p) && !finished(p))
+            .filter(|p| !p["metadata"]["deletionTimestamp"].is_string())
+            .map(|p| {
+                format!(
+                    "{}/{}",
+                    text(p, &["metadata", "namespace"]).unwrap_or_default(),
+                    name(p)
+                )
+            })
+            .collect()
+    };
+
+    // A replaced controller whose member k3s removed: its server and Node go.
+    if let Some(n) = nodes
+        .iter()
+        .find(|n| replacing(n).is_some() && member_removed(n))
+    {
+        return match server_of(n) {
+            Some(server) => vec![Action::Replaced {
+                group: group_name.into(),
+                node: name(n).into(),
+                server,
+            }],
+            None => unreachable(n, "is out of etcd"),
+        };
+    }
+
+    // The one being replaced: marked first, by name on a tie.
+    let current = nodes
+        .iter()
+        .filter(|n| replacing(n).is_some() && !deleting(n))
+        .min_by_key(|n| (replacing(n), name(n)))
+        .copied();
+    let others: Vec<&Value> = nodes
+        .iter()
+        .copied()
+        .filter(|n| Some(name(n)) != current.map(name))
+        .collect();
+    let healthy = |n: &Value| readiness(n).0 && voter(n) && !deleting(n);
+    let voters = others.iter().filter(|n| healthy(n)).count();
+    let wanted = group.floor() as usize;
+    let quorum = wanted.max(1);
+
+    // Retiring: drained (or given long enough), its member goes, as long
+    // as the others are the group's size in voters without it.
+    if let Some(cur) = current
+        && let Some(since) = retiring(cur)
+    {
+        let left = movable(cur);
+        if !left.is_empty() && world.now - since < RETIRE_DRAIN_FOR {
+            return vec![Action::Retire {
+                group: group_name.into(),
+                node: name(cur).into(),
+                pods: left,
+                remove_member: false,
+                server: None,
+            }];
+        }
+        if voters < quorum {
+            return report(
+                "QuorumWaits",
+                format!(
+                    "{} is drained, and its etcd member goes once {quorum} other controllers \
+                     are Ready voters; {voters} are",
+                    name(cur)
+                ),
+            );
+        }
+        let Some(server) = server_of(cur) else {
+            return unreachable(cur, "is drained");
+        };
+        return vec![Action::Retire {
+            group: group_name.into(),
+            node: name(cur).into(),
+            pods: left,
+            remove_member: true,
+            server,
+        }];
+    }
+
+    // Never two changes at once: a dead controller, one joining or one not
+    // a Ready voter yet waits for the next round.
+    let mut dead = Vec::new();
+    for n in &nodes {
+        let pods = pods_on.get(name(n)).cloned().unwrap_or_default();
+        match death(n, group, &lookup(n, servers), &pods, world.now) {
+            Some(Death::Drained) | None => {}
+            Some(why) => dead.push(format!("{} ({})", name(n), why.text())),
+        }
+    }
+    if !dead.is_empty() {
+        return report(
+            "NotReplaced",
+            format!(
+                "{} dead; a dead controller's etcd member is removed first, then a new one \
+                 joins (#124), and nothing else changes meanwhile",
+                if dead.len() == 1 {
+                    format!("{} is", dead[0])
+                } else {
+                    format!("{} are", dead.join(", "))
+                }
+            ),
+        );
+    }
+    let joining: Vec<String> = servers
+        .values()
+        .flatten()
+        .flatten()
+        .filter(|s| {
+            s.labels.get(SERVER_GROUP_LABEL).map(String::as_str) == Some(group_name)
+                && s.labels.get(SERVER_CLUSTER_LABEL) == Some(&world.cluster_id)
+                && !world.cluster_id.is_empty()
+                && !world.nodes.iter().any(|n| name(n) == s.name)
+        })
+        .map(|s| s.name.clone())
+        .chain(
+            others
+                .iter()
+                .filter(|n| !healthy(n))
+                .map(|n| name(n).to_string()),
+        )
+        .collect();
+    if !joining.is_empty() {
+        return report(
+            "ControllerJoining",
+            format!(
+                "waiting for {} to be a Ready etcd voter before anything else changes",
+                joining.join(", ")
+            ),
+        );
+    }
+
+    // Short of its size without the one being replaced: a new controller,
+    // in a location with none.
+    if others.len() < wanted {
+        let taken: BTreeSet<&str> = others
+            .iter()
+            .filter_map(|n| label(n, REGION_LABEL))
+            .collect();
+        let leaves = current.and_then(|c| label(c, REGION_LABEL));
+        let mut places: Vec<Place> = placement::places(group)
+            .into_iter()
+            .filter(|(_, l)| !taken.contains(l.as_str()))
+            .collect();
+        // The location the old one leaves first; stable otherwise.
+        places.sort_by_key(|(_, l)| Some(l.as_str()) != leaves);
+        if places.is_empty() {
+            return report(
+                "NoPlace",
+                format!(
+                    "{group_name} needs another controller, and every location of the group has \
+                     one already (one per location, so one going down never takes etcd's \
+                     quorum); give the group another location"
+                ),
+            );
+        }
+        let why = match current {
+            Some(c) => format!(
+                "{} is to be replaced: a new controller joins etcd first ({} of {wanted} stay)",
+                name(c),
+                others.len()
+            ),
+            None => format!("{} of {wanted} controllers", others.len()),
+        };
+        return vec![Action::Create {
+            group: group_name.into(),
+            places,
+            why,
+            cause: if current.is_some() { "replace" } else { "size" },
+        }];
+    }
+
+    // The new one is in: once it's settled and the old one serves none of
+    // the group's IPs, the old one is retired.
+    let Some(cur) = current else {
+        return Vec::new();
+    };
+    let newest = others
+        .iter()
+        .flat_map(|n| [readiness(n).1, voter_since(n)])
+        .flatten()
+        .max()
+        .unwrap_or(0);
+    if world.now - newest < scaleup::SETTLE {
+        return Vec::new();
+    }
+    if let Lookup::Found(s) = lookup(cur, servers) {
+        let ips = held_by(world, group, &s);
+        if !ips.is_empty() {
+            return report(
+                "Handover",
+                format!(
+                    "{} is to be replaced and holds {}: they move to another controller first",
+                    name(cur),
+                    ips.join(", ")
+                ),
+            );
+        }
+    }
+    vec![Action::Retire {
+        group: group_name.into(),
+        node: name(cur).into(),
+        pods: movable(cur),
+        remove_member: false,
+        server: None,
+    }]
 }
 
 #[cfg(test)]
@@ -1475,9 +1855,196 @@ mod tests {
                     "assign {ip} {node}{}",
                     from.as_ref().map(|f| format!(" from {f}")).unwrap_or_default()
                 ),
+                Action::Retire {
+                    node,
+                    pods,
+                    remove_member,
+                    server,
+                    ..
+                } => format!(
+                    "retire {node} {}{}{}",
+                    pods.join(","),
+                    if *remove_member { " -member" } else { "" },
+                    if server.is_some() { " +server" } else { "" }
+                ),
+                Action::Replaced { node, server, .. } => format!(
+                    "replaced {node}{}",
+                    if server.is_some() { " +server" } else { "" }
+                ),
                 Action::Report { reason, .. } => format!("report {reason}"),
             })
             .collect()
+    }
+
+    /// A Ready controller whose etcd member votes, Ready since `since`
+    /// seconds ago.
+    fn cp(name: &str, location: &str, since: i64) -> Value {
+        let mut n = node(name, "controllers", location, true, since);
+        n["metadata"]["labels"][uz::kube::groups::CONTROL_PLANE_LABEL] = json!("true");
+        n["metadata"]["finalizers"] = json!([]);
+        n["status"]["conditions"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type": ETCD_VOTER, "status": "True", "lastTransitionTime": at(since)}));
+        n
+    }
+
+    fn mark(n: &mut Value, key: &str, value: &str) {
+        n["metadata"]["annotations"][key] = json!(value);
+    }
+
+    /// core: two controllers in nbg1, one in hel1, and the workers.
+    fn core(cps: Vec<Value>) -> World {
+        let mut servers = vec![
+            server("w-1", "nbg1", "running"),
+            server("w-2", "fsn1", "running"),
+        ];
+        for c in &cps {
+            servers.push(server(
+                name(c),
+                label(c, REGION_LABEL).unwrap(),
+                "running",
+            ));
+        }
+        let mut nodes = cps;
+        nodes.push(node("w-1", "workers", "nbg1", true, 999));
+        nodes.push(node("w-2", "workers", "fsn1", true, 999));
+        world(nodes, servers)
+    }
+
+    fn system_pod(node: &str) -> Value {
+        json!({
+            "metadata": {"namespace": "kube-system", "name": "coredns-1",
+                "ownerReferences": [{"kind": "ReplicaSet", "controller": true}]},
+            "spec": {"nodeName": node},
+            "status": {"phase": "Running"},
+        })
+    }
+
+    #[test]
+    fn healthy_controllers_are_left_alone() {
+        let w = core(vec![
+            cp("cp-1", "nbg1", 9999),
+            cp("cp-2", "nbg1", 9999),
+            cp("cp-3", "hel1", 9999),
+        ]);
+        assert!(decide(&w).is_empty(), "{:?}", kinds(&decide(&w)));
+    }
+
+    #[test]
+    fn a_controller_to_replace_gets_its_successor_where_none_is() {
+        let mut cp2 = cp("cp-2", "nbg1", 9999);
+        mark(&mut cp2, REPLACE_ANNOTATION, "100");
+        let w = core(vec![cp("cp-1", "nbg1", 9999), cp2, cp("cp-3", "hel1", 9999)]);
+        // nbg1 keeps cp-1, so the new one goes to fsn1.
+        assert_eq!(kinds(&decide(&w)), ["create controllers hetzner:fsn1"]);
+
+        // Leaving hel1, the new one goes there first.
+        let mut cp3 = cp("cp-3", "hel1", 9999);
+        mark(&mut cp3, REPLACE_ANNOTATION, "100");
+        let w = core(vec![cp("cp-1", "nbg1", 9999), cp("cp-2", "fsn1", 9999), cp3]);
+        assert_eq!(kinds(&decide(&w)), ["create controllers hetzner:hel1"]);
+    }
+
+    #[test]
+    fn one_controller_change_at_a_time() {
+        let mut cp2 = cp("cp-2", "nbg1", 9999);
+        mark(&mut cp2, REPLACE_ANNOTATION, "100");
+        let mut cp1 = cp("cp-1", "nbg1", 9999);
+        mark(&mut cp1, REPLACE_ANNOTATION, "200");
+        let mut w = core(vec![cp1, cp2, cp("cp-3", "hel1", 9999)]);
+        // cp-2 was marked first; cp-1 still holds nbg1 meanwhile.
+        assert_eq!(kinds(&decide(&w)), ["create controllers hetzner:fsn1"]);
+
+        // A server joining: nothing else until it's a Ready voter.
+        let mut joining = server("controllers-abc", "fsn1", "running");
+        joining.labels = [
+            (SERVER_CLUSTER_LABEL.to_string(), "uid-1".to_string()),
+            (SERVER_GROUP_LABEL.to_string(), "controllers".to_string()),
+        ]
+        .into();
+        w.servers
+            .get_mut("hetzner")
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .push(joining);
+        assert_eq!(kinds(&decide(&w)), ["report ControllerJoining"]);
+
+        // Its Node is there but its member is a learner still.
+        let mut learner = cp("controllers-abc", "fsn1", 30);
+        learner["status"]["conditions"][1]["status"] = json!("False");
+        w.nodes.push(learner);
+        assert_eq!(kinds(&decide(&w)), ["report ControllerJoining"]);
+    }
+
+    #[test]
+    fn a_dead_controller_stops_planned_changes() {
+        let mut cp2 = cp("cp-2", "nbg1", 9999);
+        mark(&mut cp2, REPLACE_ANNOTATION, "100");
+        let mut cp3 = cp("cp-3", "hel1", 9999);
+        cp3["status"]["conditions"][0]["status"] = json!("Unknown");
+        let w = core(vec![cp("cp-1", "nbg1", 9999), cp2, cp3]);
+        assert_eq!(kinds(&decide(&w)), ["report NotReplaced"]);
+    }
+
+    #[test]
+    fn the_old_controller_goes_once_the_new_one_votes() {
+        let mut cp2 = cp("cp-2", "nbg1", 9999);
+        mark(&mut cp2, REPLACE_ANNOTATION, "100");
+        let mut w = core(vec![
+            cp("cp-1", "nbg1", 9999),
+            cp2,
+            cp("cp-3", "hel1", 9999),
+            cp("controllers-abc", "fsn1", 30),
+        ]);
+        w.pods = vec![system_pod("cp-2")];
+        // Settling first.
+        assert!(decide(&w).is_empty(), "{:?}", kinds(&decide(&w)));
+        w.nodes[3] = cp("controllers-abc", "fsn1", 120);
+        assert_eq!(
+            kinds(&decide(&w)),
+            ["retire cp-2 kube-system/coredns-1"]
+        );
+
+        // Draining: evicted again until it's empty or the time's up.
+        mark(&mut w.nodes[1], RETIRING_ANNOTATION, &(NOW - 60).to_string());
+        assert_eq!(
+            kinds(&decide(&w)),
+            ["retire cp-2 kube-system/coredns-1"]
+        );
+        mark(
+            &mut w.nodes[1],
+            RETIRING_ANNOTATION,
+            &(NOW - RETIRE_DRAIN_FOR - 1).to_string(),
+        );
+        assert_eq!(
+            kinds(&decide(&w)),
+            ["retire cp-2 kube-system/coredns-1 -member +server"]
+        );
+
+        // Not while the others alone aren't three voters.
+        w.nodes[3]["status"]["conditions"][1]["status"] = json!("False");
+        assert_eq!(kinds(&decide(&w)), ["report QuorumWaits"]);
+        w.nodes[3] = cp("controllers-abc", "fsn1", 120);
+
+        // k3s removed its member: its server and Node go.
+        mark(&mut w.nodes[1], ETCD_REMOVED_ANNOTATION, "cp-2-5c43cd37");
+        assert_eq!(kinds(&decide(&w)), ["replaced cp-2 +server"]);
+    }
+
+    #[test]
+    fn controllers_not_in_the_group_are_never_changed() {
+        let mut stray = cp("cp-3", "hel1", 9999);
+        stray["metadata"]["labels"]
+            .as_object_mut()
+            .unwrap()
+            .remove(GROUP_LABEL);
+        let w = core(vec![cp("cp-1", "nbg1", 9999), stray]);
+        assert_eq!(kinds(&decide(&w)), ["report Unadopted"]);
+        // Short of its size with all of them in: one more, where none is.
+        let w = core(vec![cp("cp-1", "nbg1", 9999), cp("cp-3", "hel1", 9999)]);
+        assert_eq!(kinds(&decide(&w)), ["create controllers hetzner:fsn1"]);
     }
 
     #[test]

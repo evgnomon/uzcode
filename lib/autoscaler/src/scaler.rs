@@ -39,6 +39,9 @@ const REPEAT_AFTER: Duration = Duration::from_secs(15 * 60);
 const RELEASE_TTL: Duration = Duration::from_secs(3600);
 /// How long a provider's server types are used before reading them again.
 const CATALOG_TTL: Duration = Duration::from_secs(3600);
+/// How long retiring a controller waits for k3s to remove its etcd member
+/// before leaving it to the next round.
+const MEMBER_REMOVAL_WAIT: Duration = Duration::from_secs(90);
 
 pub struct Scaler {
     client: kube::Client,
@@ -495,6 +498,21 @@ impl Scaler {
                 server,
             } => self.remove_idle(&group, &node, server.as_ref()).await,
             Action::Undo { group, node, why } => self.undo(&group, &node, &why).await,
+            Action::Retire {
+                group,
+                node,
+                pods,
+                remove_member,
+                server,
+            } => {
+                self.retire(&group, &node, &pods, remove_member, server.as_ref())
+                    .await
+            }
+            Action::Replaced {
+                group,
+                node,
+                server,
+            } => self.replaced(&group, &node, server.as_ref()).await,
             Action::Report {
                 group,
                 reason,
@@ -793,6 +811,107 @@ impl Scaler {
         Ok(())
     }
 
+    /// Retires a controller being replaced (#101): cordons it and marks it
+    /// retiring (once), evicts `pods` as their budgets allow, and with
+    /// `remove_member` has k3s remove its etcd member. Once k3s says the
+    /// member is gone, its server and Node are deleted at once, so its k3s
+    /// never comes back as a member; else the next round does it.
+    async fn retire(
+        &self,
+        group: &str,
+        node: &str,
+        pods: &[String],
+        remove_member: bool,
+        server: Option<&ServerRef>,
+    ) -> Result<()> {
+        let api: Api<Node> = Api::all(self.client.clone());
+        let n = serde_json::to_value(api.get(node).await?)?;
+        if n["metadata"]["annotations"][decide::RETIRING_ANNOTATION].is_null() {
+            let now = chrono::Utc::now().timestamp();
+            let patch = json!({
+                "metadata": {
+                    "resourceVersion": n["metadata"]["resourceVersion"],
+                    "annotations": {decide::RETIRING_ANNOTATION: now.to_string()},
+                },
+                "spec": {"unschedulable": true},
+            });
+            api.patch(node, &PatchParams::default(), &Patch::Merge(&patch))
+                .await
+                .context("cordoning it")?;
+            self.event(
+                "Normal",
+                "ControllerRetiring",
+                &format!(
+                    "{group}: its new controller is a Ready etcd voter, so {node} is cordoned \
+                     and drained; its etcd member goes next"
+                ),
+            )
+            .await;
+        }
+        self.drain(group, node, pods).await;
+        if !remove_member {
+            return Ok(());
+        }
+        self.leading()?;
+        let patch = json!({"metadata": {"annotations": {decide::ETCD_REMOVE_ANNOTATION: "true"}}});
+        api.patch(node, &PatchParams::default(), &Patch::Merge(&patch))
+            .await
+            .context("asking k3s to remove its etcd member")?;
+        log(&format!(
+            "{group}: {node}: asked k3s to remove its etcd member"
+        ));
+        let started = Instant::now();
+        while started.elapsed() < MEMBER_REMOVAL_WAIT {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let Some(n) = api.get_opt(node).await? else {
+                return Ok(());
+            };
+            let removed = n
+                .metadata
+                .annotations
+                .as_ref()
+                .and_then(|a| a.get(decide::ETCD_REMOVED_ANNOTATION))
+                .is_some_and(|v| !v.is_empty());
+            if removed {
+                self.leading()?;
+                return self.replaced(group, node, server).await;
+            }
+        }
+        bail!(
+            "k3s hasn't removed {node}'s etcd member after {}s; the next round looks again",
+            MEMBER_REMOVAL_WAIT.as_secs()
+        )
+    }
+
+    /// Deletes a replaced controller's server, then its Node: its etcd
+    /// member is gone, and its replacement votes.
+    async fn replaced(&self, group: &str, node: &str, server: Option<&ServerRef>) -> Result<()> {
+        if let Some(s) = server {
+            self.delete_server(s).await?;
+            self.metrics.add(
+                "uz_autoscaler_servers_deleted_total",
+                &[("group", group), ("why", "replaced")],
+            );
+        }
+        self.leading()?;
+        self.delete_node(node).await?;
+        self.metrics
+            .add("uz_autoscaler_controllers_replaced_total", &[("group", group)]);
+        self.event(
+            "Normal",
+            "ControllerReplaced",
+            &format!(
+                "{group}: {node} is replaced: its etcd member removed, {}its Node deleted",
+                match server {
+                    Some(s) => format!("its server deleted at {}, ", s.provider),
+                    None => String::new(),
+                }
+            ),
+        )
+        .await;
+        Ok(())
+    }
+
     /// Takes the finalizer off a Node and deletes it.
     async fn delete_node(&self, node: &str) -> Result<()> {
         let api: Api<Node> = Api::all(self.client.clone());
@@ -960,8 +1079,15 @@ impl Scaler {
             .groups
             .get(group_name)
             .with_context(|| format!("no group {group_name}"))?;
-        join::joins_as_agent(group_name, group)?;
+        join::joins(group_name, group)?;
         let cluster = join::cluster(&json!({"items": world.nodes}))?;
+        // A controller joins etcd with the server token, as the live
+        // controllers keep it; any other node with a bootstrap token of
+        // its own.
+        let controller = match group.role {
+            groups::Role::Controller => Some(self.controller_join(world, group_name, group).await?),
+            _ => None,
+        };
         let ca_hash = join::ca_hash(self.cacerts().await?.as_bytes());
         let release = self.uzcoded().await?;
         let records: Api<Secret> = Api::namespaced(self.client.clone(), "kube-system");
@@ -988,7 +1114,10 @@ impl Scaler {
                 location,
             };
             let token = Token::new()?;
-            let bundle = join::bundle(&node, &cluster, &token.k3s(&ca_hash))?;
+            let bundle = match &controller {
+                Some(c) => join::controller_bundle(&node, &cluster, c)?,
+                None => join::bundle(&node, &cluster, &token.k3s(&ca_hash))?,
+            };
             let spec = cloud::ServerSpec {
                 provider: provider_name.clone(),
                 name: name.clone(),
@@ -1074,6 +1203,46 @@ impl Scaler {
             "no room for a {group_name} node in any place it may go: {}",
             full.join(", ")
         )
+    }
+
+    /// What a new controller of `group_name` joins with: what its live
+    /// controllers keep in [`groups::CONTROLLER_JOIN`], the Ready ones not
+    /// being replaced first.
+    async fn controller_join(
+        &self,
+        world: &World,
+        group_name: &str,
+        group: &groups::Group,
+    ) -> Result<join::ControllerJoin> {
+        let secret: Secret = Api::namespaced(self.client.clone(), NAMESPACE)
+            .get(groups::CONTROLLER_JOIN)
+            .await
+            .with_context(|| {
+                format!(
+                    "reading {NAMESPACE}/{}, where the controllers' uzcoded keeps how a new \
+                     controller joins",
+                    groups::CONTROLLER_JOIN
+                )
+            })?;
+        let entries: BTreeMap<String, join::ControllerJoin> = secret
+            .data
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(k, v)| Some((k, serde_json::from_slice(&v.0).ok()?)))
+            .collect();
+        let mut from: Vec<(bool, &str)> = world
+            .nodes
+            .iter()
+            .filter(|n| n["metadata"]["labels"][GROUP_LABEL] == group_name)
+            .filter(|n| decide::readiness(n).0)
+            .filter_map(|n| {
+                let name = n["metadata"]["name"].as_str()?;
+                Some((decide::replacing(n).is_some(), name))
+            })
+            .collect();
+        from.sort();
+        let from: Vec<&str> = from.into_iter().map(|(_, n)| n).collect();
+        join::ControllerJoin::of(group, &entries, &from)
     }
 
     /// A report, said once until it changes.
