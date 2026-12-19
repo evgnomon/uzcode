@@ -43,7 +43,42 @@ const METRICS: &[(&str, &str, &str)] = &[
     (
         "uz_autoscaler_servers_deleted_total",
         "counter",
-        "Servers deleted: a released dead node's, or an orphan's",
+        "Servers deleted, by why: a released dead node's, an idle node's, or an orphan's",
+    ),
+    (
+        "uz_autoscaler_group_max",
+        "gauge",
+        "The most nodes a group that follows the load may have",
+    ),
+    (
+        "uz_autoscaler_group_pressure",
+        "gauge",
+        "1 while a group's nodes are above 80% of their CPU or memory",
+    ),
+    (
+        "uz_autoscaler_unschedulable_pods",
+        "gauge",
+        "Pods the scheduler found no node for",
+    ),
+    (
+        "uz_autoscaler_group_idle",
+        "gauge",
+        "Nodes of a group with nothing but DaemonSets on them now",
+    ),
+    (
+        "uz_autoscaler_scale_downs_total",
+        "counter",
+        "Idle nodes cordoned and drained to be removed",
+    ),
+    (
+        "uz_autoscaler_scale_downs_undone_total",
+        "counter",
+        "Removals of idle nodes undone: a drain that didn't finish, or a pod that mustn't move",
+    ),
+    (
+        "uz_autoscaler_nodes_removed_total",
+        "counter",
+        "Idle nodes removed, server and Node, with no replacement",
     ),
     (
         "uz_autoscaler_fence_seconds",
@@ -135,5 +170,24 @@ mod tests {
         ));
         assert!(text.contains("uz_autoscaler_leader 1\n"));
         assert!(text.contains("# TYPE uz_autoscaler_ticks_total counter\n"));
+    }
+
+    #[test]
+    fn every_metric_set_is_described() {
+        let sources = [
+            include_str!("main.rs"),
+            include_str!("scaler.rs"),
+            include_str!("lease.rs"),
+        ];
+        for source in sources {
+            for part in source.split('"').skip(1).step_by(2) {
+                if part.starts_with("uz_autoscaler_") {
+                    assert!(
+                        METRICS.iter().any(|(name, _, _)| *name == part),
+                        "{part} isn't in METRICS, so /metrics never shows it"
+                    );
+                }
+            }
+        }
     }
 }
