@@ -11,8 +11,8 @@ in 1676, as SVG `<symbol>`s (`glyph-01` … `glyph-90`). They were traced from
 a public-domain scan of the letter: each one is a single line through the
 middle of the pen stroke, coloured by `currentColor`.
 
-`scripts/glyphs.py` scatters them into `public/glyphs.svg`, the faint
-backdrop of the front page's first screen. Run it after changing the glyphs.
+They were once the animated backdrop of the front page's first screen; the
+page doesn't use them now.
 
 `uzcode.svg` is uzcode's icon, as it was drawn. `scripts/icons.sh` makes
 everything else from it: `public/icon.svg` (squared and slimmed), the PNGs,

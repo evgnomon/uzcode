@@ -24,7 +24,6 @@ import {
   TurnSketch,
   WorkSketch,
 } from "@/components/sketches";
-import { GlyphField } from "@/components/glyph-field";
 import { FAQS, REPO_URL, STORY } from "@/content";
 import { useMe } from "@/lib/api";
 import { Link } from "@/lib/router";
@@ -102,7 +101,7 @@ function Cta() {
 
 /**
  * The first screen, a screen tall everywhere: the icon over the words
- * across the middle 80% of the page, centred over the glyphs, and the
+ * across the middle 80% of the page, centred, and the
  * buttons in its bottom eighth.
  */
 function Hero() {
@@ -204,8 +203,7 @@ export function Faqs() {
 
 export function Home() {
   return (
-    <div className="relative isolate">
-      <GlyphField />
+    <div>
       <Hero />
       <Slide story={STORY.problem} sketch={<ProblemSketch />} />
       <Slide story={STORY.turn} sketch={<TurnSketch />} />

@@ -307,42 +307,6 @@
   }
 }
 
-/* Behind the front page's first screen, the glyphs of the Devil's letter
-   (src/components/glyph-field.tsx): clear at rest, so they show the page's
-   background and hide, and faint grey ink while lit. Clear rather than the
-   background colour, so a hidden glyph never cuts through a lit one.
-   Stroke widths are in the glyphs' own units. */
-@layer components {
-  .glyph-field {
-    --glyph-rest: color-mix(in srgb, var(--foreground) 0%, transparent);
-    --glyph-lit: color-mix(in srgb, var(--foreground) 22%, transparent);
-  }
-  .dark .glyph-field {
-    --glyph-lit: color-mix(in srgb, var(--foreground) 20%, transparent);
-  }
-  .glyph-layer {
-    animation: glyph-in 1.2s ease-out both;
-  }
-  .glyph {
-    color: var(--glyph-rest);
-    stroke-width: 12;
-    transition: color 1.6s ease;
-  }
-  .glyph.lit {
-    color: var(--glyph-lit);
-    transition: color 0.2s;
-  }
-  .glyph.flicker {
-    animation: glyph-flick 0.11s steps(2) 3;
-  }
-  @keyframes glyph-in {
-    from { opacity: 0; }
-  }
-  @keyframes glyph-flick {
-    50% { opacity: 0.2; }
-  }
-}
-
 /* Where the screens are a screen tall (md and up), the page settles onto the
    nearest one when a scroll stops close to it, under the sticky top bar (h-9).
    Proximity, not mandatory: it never stops a scroll or traps you in one. */
