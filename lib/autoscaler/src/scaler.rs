@@ -484,8 +484,16 @@ impl Scaler {
                 server,
                 from,
             } => {
-                self.assign(&group, &ip, &ip_id, purpose, &node, &server, from.as_deref())
-                    .await
+                self.assign(
+                    &group,
+                    &ip,
+                    &ip_id,
+                    purpose,
+                    &node,
+                    &server,
+                    from.as_deref(),
+                )
+                .await
             }
             Action::ScaleDown { group, node, why } => self.scale_down(&group, &node, &why).await,
             Action::Drain { group, node, pods } => {
@@ -513,6 +521,19 @@ impl Scaler {
                 node,
                 server,
             } => self.replaced(&group, &node, server.as_ref()).await,
+            Action::MarkReplace { group, node, why } => self.mark(&group, &node, &why).await,
+            Action::Rotate {
+                group,
+                node,
+                successor,
+                pods,
+            } => self.rotate(&group, &node, &successor, &pods).await,
+            Action::Rotated {
+                group,
+                node,
+                server,
+                took,
+            } => self.rotated(&group, &node, server.as_ref(), took).await,
             Action::Report {
                 group,
                 reason,
@@ -895,8 +916,10 @@ impl Scaler {
         }
         self.leading()?;
         self.delete_node(node).await?;
-        self.metrics
-            .add("uz_autoscaler_controllers_replaced_total", &[("group", group)]);
+        self.metrics.add(
+            "uz_autoscaler_controllers_replaced_total",
+            &[("group", group)],
+        );
         self.event(
             "Normal",
             "ControllerReplaced",
@@ -904,6 +927,120 @@ impl Scaler {
                 "{group}: {node} is replaced: its etcd member removed, {}its Node deleted",
                 match server {
                     Some(s) => format!("its server deleted at {}, ", s.provider),
+                    None => String::new(),
+                }
+            ),
+        )
+        .await;
+        Ok(())
+    }
+
+    /// Marks an out-of-date node to be replaced (#102): its successor
+    /// comes up first.
+    async fn mark(&self, group: &str, node: &str, why: &str) -> Result<()> {
+        let api: Api<Node> = Api::all(self.client.clone());
+        let n = serde_json::to_value(api.get(node).await?)?;
+        if n["metadata"]["annotations"][groups::REPLACE_ANNOTATION].is_string() {
+            return Ok(());
+        }
+        let now = chrono::Utc::now().timestamp();
+        let patch = json!({"metadata": {
+            "resourceVersion": n["metadata"]["resourceVersion"],
+            "annotations": {groups::REPLACE_ANNOTATION: now.to_string()},
+        }});
+        api.patch(node, &PatchParams::default(), &Patch::Merge(&patch))
+            .await
+            .context("marking it to be replaced")?;
+        self.metrics
+            .add("uz_autoscaler_rotations_started_total", &[("group", group)]);
+        let how = if n["metadata"]["labels"][groups::CONTROL_PLANE_LABEL].is_string() {
+            "a new controller joins etcd first, then it's drained and its member removed"
+        } else {
+            "its successor comes up first, then it's drained and deleted"
+        };
+        self.event(
+            "Normal",
+            "RotationStarted",
+            &format!("{group}: {node} is out of date ({why}): {how}"),
+        )
+        .await;
+        Ok(())
+    }
+
+    /// Rotates a node out now that its successor is Ready: cordons it and
+    /// marks it rotating (once), then evicts `pods` as their budgets allow.
+    async fn rotate(
+        &self,
+        group: &str,
+        node: &str,
+        successor: &str,
+        pods: &[String],
+    ) -> Result<()> {
+        let api: Api<Node> = Api::all(self.client.clone());
+        let n = serde_json::to_value(api.get(node).await?)?;
+        if n["metadata"]["annotations"][crate::rotate::ROTATING_ANNOTATION].is_null() {
+            let now = chrono::Utc::now().timestamp();
+            let patch = json!({
+                "metadata": {
+                    "resourceVersion": n["metadata"]["resourceVersion"],
+                    "annotations": {crate::rotate::ROTATING_ANNOTATION: now.to_string()},
+                },
+                "spec": {"unschedulable": true},
+            });
+            api.patch(node, &PatchParams::default(), &Patch::Merge(&patch))
+                .await
+                .context("cordoning it")?;
+            self.event(
+                "Normal",
+                "Rotating",
+                &format!(
+                    "{group}: {successor} is Ready, so {node} is cordoned and drained \
+                     (disruption budgets respected); it's deleted once it's empty"
+                ),
+            )
+            .await;
+        }
+        self.drain(group, node, pods).await;
+        Ok(())
+    }
+
+    /// Deletes a rotated-out node's server, then its Node.
+    async fn rotated(
+        &self,
+        group: &str,
+        node: &str,
+        server: Option<&ServerRef>,
+        took: Option<i64>,
+    ) -> Result<()> {
+        if let Some(s) = server {
+            self.delete_server(s).await?;
+            self.metrics.add(
+                "uz_autoscaler_servers_deleted_total",
+                &[("group", group), ("why", "rotated")],
+            );
+        }
+        self.leading()?;
+        self.delete_node(node).await?;
+        self.metrics
+            .add("uz_autoscaler_nodes_rotated_total", &[("group", group)]);
+        if let Some(secs) = took {
+            self.metrics.set(
+                "uz_autoscaler_rotation_seconds",
+                &[("group", group)],
+                secs as f64,
+            );
+        }
+        self.event(
+            "Normal",
+            "NodeRotated",
+            &format!(
+                "{group}: {node} is rotated out: {}its Node deleted{}",
+                match server {
+                    Some(s) => format!("its server deleted at {}, ", s.provider),
+                    None => String::new(),
+                },
+                match took {
+                    Some(secs) => format!(", {}m{:02}s after it was marked", secs / 60, secs % 60),
                     None => String::new(),
                 }
             ),

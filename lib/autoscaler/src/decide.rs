@@ -28,9 +28,11 @@
 //! node removed that way isn't dead and isn't replaced.
 //!
 //! Controllers are replaced on purpose, add first and one at a time,
-//! keeping etcd's quorum ([`controller_changes`]).
+//! keeping etcd's quorum ([`controller_changes`]). Out-of-date nodes are
+//! rotated, one per group at a time, new before old ([`rotate`]).
 
 use crate::placement::{self, Labels, Need, Place};
+use crate::rotate;
 use crate::scaledown;
 use crate::scaleup::{self, Size};
 use serde_json::Value;
@@ -213,6 +215,29 @@ pub enum Action {
         node: String,
         server: Option<ServerRef>,
     },
+    /// Mark an out-of-date node to be replaced ([`REPLACE_ANNOTATION`]):
+    /// its successor comes up first ([`rotate`]).
+    MarkReplace {
+        group: String,
+        node: String,
+        why: String,
+    },
+    /// Rotate a node out now that its successor is Ready: cordon it, mark
+    /// it [`rotate::ROTATING_ANNOTATION`] and evict these pods.
+    Rotate {
+        group: String,
+        node: String,
+        successor: String,
+        pods: Vec<String>,
+    },
+    /// Delete a rotated-out node's server, then its Node; `took` is how
+    /// long since it was marked.
+    Rotated {
+        group: String,
+        node: String,
+        server: Option<ServerRef>,
+        took: Option<i64>,
+    },
     /// Say something on the group's events, with no change.
     Report {
         group: String,
@@ -314,21 +339,21 @@ fn member_removed(node: &Value) -> bool {
         .is_some_and(|n| !n.is_empty())
 }
 
-fn text<'a>(v: &'a Value, path: &[&str]) -> Option<&'a str> {
+pub(crate) fn text<'a>(v: &'a Value, path: &[&str]) -> Option<&'a str> {
     path.iter().try_fold(v, |v, k| v.get(*k))?.as_str()
 }
 
-fn epoch(time: &str) -> Option<i64> {
+pub(crate) fn epoch(time: &str) -> Option<i64> {
     chrono::DateTime::parse_from_rfc3339(time)
         .ok()
         .map(|t| t.timestamp())
 }
 
-fn name(node: &Value) -> &str {
+pub(crate) fn name(node: &Value) -> &str {
     text(node, &["metadata", "name"]).unwrap_or_default()
 }
 
-fn label<'a>(node: &'a Value, key: &str) -> Option<&'a str> {
+pub(crate) fn label<'a>(node: &'a Value, key: &str) -> Option<&'a str> {
     node["metadata"]["labels"][key].as_str()
 }
 
@@ -363,7 +388,7 @@ fn fenced_at(node: &Value) -> Option<i64> {
         .ok()
 }
 
-fn deleting(node: &Value) -> bool {
+pub(crate) fn deleting(node: &Value) -> bool {
     node["metadata"]["deletionTimestamp"].is_string()
 }
 
@@ -413,7 +438,7 @@ pub(crate) fn finished(pod: &Value) -> bool {
 
 /// What a node's server looks like at its provider.
 #[derive(Debug, Clone, PartialEq)]
-enum Lookup {
+pub(crate) enum Lookup {
     Found(ServerRef),
     Gone,
     Unknown,
@@ -439,11 +464,14 @@ fn trusted_servers(world: &World) -> BTreeMap<String, Option<Vec<cloud::Server>>
     out
 }
 
-fn provider_of(node: &Value) -> Option<&str> {
+pub(crate) fn provider_of(node: &Value) -> Option<&str> {
     label(node, PROVIDER_LABEL).or(label(node, OLD_PROVIDER_LABEL))
 }
 
-fn lookup(node: &Value, servers: &BTreeMap<String, Option<Vec<cloud::Server>>>) -> Lookup {
+pub(crate) fn lookup(
+    node: &Value,
+    servers: &BTreeMap<String, Option<Vec<cloud::Server>>>,
+) -> Lookup {
     let node_name = name(node);
     let find =
         |list: &Vec<cloud::Server>| list.iter().find(|s| s.name == node_name).map(ServerRef::of);
@@ -474,7 +502,13 @@ fn lookup(node: &Value, servers: &BTreeMap<String, Option<Vec<cloud::Server>>>) 
 }
 
 /// Whether a node of `group` is dead, and why.
-fn death(node: &Value, group: &Group, server: &Lookup, pods: &[&Value], now: i64) -> Option<Death> {
+pub(crate) fn death(
+    node: &Value,
+    group: &Group,
+    server: &Lookup,
+    pods: &[&Value],
+    now: i64,
+) -> Option<Death> {
     if deleting(node) {
         return Some(Death::Deleted);
     }
@@ -693,7 +727,7 @@ pub fn pressures(world: &World) -> BTreeMap<String, String> {
 }
 
 /// The group's Floating IPs (addresses) a node's server holds now.
-fn held_by(world: &World, group: &Group, server: &ServerRef) -> Vec<String> {
+pub(crate) fn held_by(world: &World, group: &Group, server: &ServerRef) -> Vec<String> {
     let Some(Some(list)) = world.floating_ips.get(&server.provider) else {
         return Vec::new();
     };
@@ -894,6 +928,7 @@ pub fn decide(world: &World) -> Vec<Action> {
 
     let mut releases = Vec::new();
     let mut removals = Vec::new();
+    let mut rotations = Vec::new();
     // Groups with a node dying, dead or being removed: none of theirs is
     // removed for being idle meanwhile.
     let mut busy: BTreeSet<&str> = BTreeSet::new();
@@ -951,6 +986,17 @@ pub fn decide(world: &World) -> Vec<Action> {
                 }
             }
             continue;
+        }
+        if rotate::rotating(node).is_some() {
+            // Being rotated out, its successor Ready: never counted, and
+            // fenced only if it dies on the way.
+            let server = lookup(node, &servers);
+            let dead = death(node, group, &server, &pods, world.now);
+            if dead.is_none() || dead == Some(Death::Drained) {
+                busy.insert(group_name);
+                rotations.extend(rotate::step(world, group_name, node, &pods, &server));
+                continue;
+            }
         }
         if scaledown::removing(node).is_some() {
             // Leaving on purpose, not dead: never fenced, never counted.
@@ -1299,6 +1345,19 @@ pub fn decide(world: &World) -> Vec<Action> {
             .cloned()
             .collect();
         let wanted = group.floor() as usize;
+        let (turn, under_way) = rotate::plan(
+            world,
+            &servers,
+            &pods_on,
+            group_name,
+            group,
+            &mine,
+            busy.contains(group_name.as_str()),
+        );
+        if under_way {
+            busy.insert(group_name);
+        }
+        rotations.extend(turn);
         let count = |location: &str| mine.iter().filter(|m| m.location == location).count();
         if mine.len() >= wanted {
             if scaleup::scalable(group) {
@@ -1428,6 +1487,7 @@ pub fn decide(world: &World) -> Vec<Action> {
         .chain(removals)
         .chain(fence_actions)
         .chain(creates)
+        .chain(rotations)
         .chain(controllers)
         .chain(scale_downs)
         .chain(orphans)
@@ -1700,9 +1760,10 @@ fn controller_group(
     }
 
     // The new one is in: once it's settled and the old one serves none of
-    // the group's IPs, the old one is retired.
+    // the group's IPs, the old one is retired. With none being replaced,
+    // the next one out of date is marked (#102).
     let Some(cur) = current else {
-        return Vec::new();
+        return rotate::controllers(world, group_name, group, &nodes);
     };
     let newest = others
         .iter()
@@ -1853,7 +1914,9 @@ mod tests {
                 Action::Undo { node, .. } => format!("undo {node}"),
                 Action::Assign { ip, node, from, .. } => format!(
                     "assign {ip} {node}{}",
-                    from.as_ref().map(|f| format!(" from {f}")).unwrap_or_default()
+                    from.as_ref()
+                        .map(|f| format!(" from {f}"))
+                        .unwrap_or_default()
                 ),
                 Action::Retire {
                     node,
@@ -1869,6 +1932,12 @@ mod tests {
                 ),
                 Action::Replaced { node, server, .. } => format!(
                     "replaced {node}{}",
+                    if server.is_some() { " +server" } else { "" }
+                ),
+                Action::MarkReplace { node, .. } => format!("mark {node}"),
+                Action::Rotate { node, pods, .. } => format!("rotate {node} {}", pods.join(",")),
+                Action::Rotated { node, server, .. } => format!(
+                    "rotated {node}{}",
                     if server.is_some() { " +server" } else { "" }
                 ),
                 Action::Report { reason, .. } => format!("report {reason}"),
@@ -1900,11 +1969,7 @@ mod tests {
             server("w-2", "fsn1", "running"),
         ];
         for c in &cps {
-            servers.push(server(
-                name(c),
-                label(c, REGION_LABEL).unwrap(),
-                "running",
-            ));
+            servers.push(server(name(c), label(c, REGION_LABEL).unwrap(), "running"));
         }
         let mut nodes = cps;
         nodes.push(node("w-1", "workers", "nbg1", true, 999));
@@ -1935,14 +2000,22 @@ mod tests {
     fn a_controller_to_replace_gets_its_successor_where_none_is() {
         let mut cp2 = cp("cp-2", "nbg1", 9999);
         mark(&mut cp2, REPLACE_ANNOTATION, "100");
-        let w = core(vec![cp("cp-1", "nbg1", 9999), cp2, cp("cp-3", "hel1", 9999)]);
+        let w = core(vec![
+            cp("cp-1", "nbg1", 9999),
+            cp2,
+            cp("cp-3", "hel1", 9999),
+        ]);
         // nbg1 keeps cp-1, so the new one goes to fsn1.
         assert_eq!(kinds(&decide(&w)), ["create controllers hetzner:fsn1"]);
 
         // Leaving hel1, the new one goes there first.
         let mut cp3 = cp("cp-3", "hel1", 9999);
         mark(&mut cp3, REPLACE_ANNOTATION, "100");
-        let w = core(vec![cp("cp-1", "nbg1", 9999), cp("cp-2", "fsn1", 9999), cp3]);
+        let w = core(vec![
+            cp("cp-1", "nbg1", 9999),
+            cp("cp-2", "fsn1", 9999),
+            cp3,
+        ]);
         assert_eq!(kinds(&decide(&w)), ["create controllers hetzner:hel1"]);
     }
 
@@ -2002,17 +2075,15 @@ mod tests {
         // Settling first.
         assert!(decide(&w).is_empty(), "{:?}", kinds(&decide(&w)));
         w.nodes[3] = cp("controllers-abc", "fsn1", 120);
-        assert_eq!(
-            kinds(&decide(&w)),
-            ["retire cp-2 kube-system/coredns-1"]
-        );
+        assert_eq!(kinds(&decide(&w)), ["retire cp-2 kube-system/coredns-1"]);
 
         // Draining: evicted again until it's empty or the time's up.
-        mark(&mut w.nodes[1], RETIRING_ANNOTATION, &(NOW - 60).to_string());
-        assert_eq!(
-            kinds(&decide(&w)),
-            ["retire cp-2 kube-system/coredns-1"]
+        mark(
+            &mut w.nodes[1],
+            RETIRING_ANNOTATION,
+            &(NOW - 60).to_string(),
         );
+        assert_eq!(kinds(&decide(&w)), ["retire cp-2 kube-system/coredns-1"]);
         mark(
             &mut w.nodes[1],
             RETIRING_ANNOTATION,
@@ -2903,7 +2974,10 @@ mod tests {
         w.nodes[1] = node("i-2", "ingress-a", "fsn1", true, 999);
         assert_eq!(
             kinds(&decide(&w)),
-            [format!("assign {FIP} i-2 from i-1"), "report Handover".into()]
+            [
+                format!("assign {FIP} i-2 from i-1"),
+                "report Handover".into()
+            ]
         );
         // Moved: now the old one goes.
         w.floating_ips = [("hetzner".to_string(), Some(vec![fip(Some("i-2"))]))].into();
@@ -2938,5 +3012,385 @@ mod tests {
         // The provider couldn't be asked: nothing either way.
         w.floating_ips = [("hetzner".to_string(), None)].into();
         assert!(decide(&w).is_empty());
+    }
+
+    /// A node of `group` made from its template (`fresh`) or another one,
+    /// `age` seconds ago, Ready since then.
+    fn made(name: &str, group: &str, location: &str, fresh: bool, age: i64) -> Value {
+        let mut n = node(name, group, location, true, age);
+        let template = if fresh {
+            groups()[group].template()
+        } else {
+            "0000000000".to_string()
+        };
+        n["metadata"]["labels"][uz::kube::groups::TEMPLATE_LABEL] = json!(template);
+        n["metadata"]["creationTimestamp"] = json!(at(age));
+        n
+    }
+
+    fn workers_made(w1: Value, w2: Value) -> World {
+        world(
+            vec![w1, w2],
+            vec![
+                server("w-1", "nbg1", "running"),
+                server("w-2", "fsn1", "running"),
+            ],
+        )
+    }
+
+    fn job_pod(node: &str) -> Value {
+        json!({
+            "metadata": {"namespace": "ci", "name": "build-1",
+                "ownerReferences": [{"kind": "Job", "controller": true}]},
+            "spec": {"nodeName": node},
+            "status": {"phase": "Running"},
+        })
+    }
+
+    #[test]
+    fn a_template_change_marks_one_node_at_a_time_oldest_first() {
+        let w = workers_made(
+            made("w-1", "workers", "nbg1", false, 5 * 86400),
+            made("w-2", "workers", "fsn1", false, 9 * 86400),
+        );
+        assert_eq!(kinds(&decide(&w)), ["mark w-2"]);
+        let Action::MarkReplace { why, .. } = &decide(&w)[0] else {
+            panic!()
+        };
+        assert!(why.starts_with("made from template 0000000000"), "{why}");
+        // Up to date and young: nothing.
+        let w = workers_made(
+            made("w-1", "workers", "nbg1", true, 5 * 86400),
+            made("w-2", "workers", "fsn1", true, 9 * 86400),
+        );
+        assert!(decide(&w).is_empty(), "{:?}", kinds(&decide(&w)));
+        // Past max_age.
+        let w = workers_made(
+            made("w-1", "workers", "nbg1", true, 31 * 86400),
+            made("w-2", "workers", "fsn1", true, 9 * 86400),
+        );
+        assert_eq!(kinds(&decide(&w)), ["mark w-1"]);
+    }
+
+    #[test]
+    fn nodes_made_by_hand_rotate_only_when_marked() {
+        // node() carries no template, and is a day old: made by hand.
+        let mut w = workers_made(
+            node("w-1", "workers", "nbg1", true, 999),
+            node("w-2", "workers", "fsn1", true, 999),
+        );
+        w.groups.get_mut("workers").unwrap().max_age = "1h".into();
+        assert!(decide(&w).is_empty(), "{:?}", kinds(&decide(&w)));
+        mark(
+            &mut w.nodes[0],
+            REPLACE_ANNOTATION,
+            &(NOW - 100).to_string(),
+        );
+        assert_eq!(
+            kinds(&decide(&w)),
+            ["create workers hetzner:nbg1,hetzner:fsn1"]
+        );
+    }
+
+    #[test]
+    fn a_marked_node_is_replaced_new_before_old_where_its_volume_is() {
+        let (pod, pvc, pv) = forgejo("w-1");
+        let mut w = workers_made(
+            made("w-1", "workers", "nbg1", false, 86400),
+            made("w-2", "workers", "nbg1", true, 86400),
+        );
+        w.pods = vec![pod, system_pod("w-1")];
+        w.pvcs = vec![pvc];
+        w.pvs = vec![pv];
+        mark(
+            &mut w.nodes[0],
+            REPLACE_ANNOTATION,
+            &(NOW - 100).to_string(),
+        );
+        // w-2 reaches the volume too: nbg1 is preferred, fsn1 allowed.
+        assert_eq!(
+            kinds(&decide(&w)),
+            ["create workers hetzner:nbg1,hetzner:fsn1"]
+        );
+        // Alone in nbg1, only nbg1 will do.
+        w.nodes[1] = made("w-2", "workers", "fsn1", true, 86400);
+        assert_eq!(kinds(&decide(&w)), ["create workers hetzner:nbg1"]);
+        let Action::Create { cause, why, .. } = &decide(&w)[0] else {
+            panic!()
+        };
+        assert_eq!(*cause, "rotate");
+        assert!(why.starts_with("w-1 is out of date"), "{why}");
+
+        // Its successor's server is joining: nothing more is made.
+        let mut joining = server("workers-abc", "nbg1", "running");
+        joining.labels = [
+            (SERVER_CLUSTER_LABEL.to_string(), "uid-1".to_string()),
+            (SERVER_GROUP_LABEL.to_string(), "workers".to_string()),
+        ]
+        .into();
+        joining.created = Some(at(30));
+        w.servers
+            .get_mut("hetzner")
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .push(joining);
+        assert!(decide(&w).is_empty(), "{:?}", kinds(&decide(&w)));
+
+        // Its Node is Ready, but not settled yet.
+        w.nodes
+            .push(made("workers-abc", "workers", "nbg1", true, 30));
+        assert!(decide(&w).is_empty(), "{:?}", kinds(&decide(&w)));
+
+        // Settled: the old one is cordoned and what moves is evicted.
+        w.nodes[2] = made("workers-abc", "workers", "nbg1", true, 30);
+        w.nodes[2]["status"]["conditions"][0]["lastTransitionTime"] = json!(at(61));
+        assert_eq!(kinds(&decide(&w)), ["rotate w-1 kube-system/coredns-1"]);
+        // forgejo-0 has no owner: it's waited for, not evicted.
+        mark(
+            &mut w.nodes[0],
+            rotate::ROTATING_ANNOTATION,
+            &(NOW - 10).to_string(),
+        );
+        w.nodes[0]["spec"]["unschedulable"] = json!(true);
+        assert_eq!(
+            kinds(&decide(&w)),
+            ["drain w-1 kube-system/coredns-1", "report RotationWaits"]
+        );
+
+        // Empty, its volume detached: its server and Node go.
+        w.pods.clear();
+        let w1_gone = decide(&w);
+        assert_eq!(kinds(&w1_gone), ["rotated w-1 +server"]);
+        let Action::Rotated { took, .. } = &w1_gone[0] else {
+            panic!()
+        };
+        assert_eq!(*took, Some(100));
+        // A volume still attached is waited for, for a while.
+        w.attachments = vec![json!({"spec": {"nodeName": "w-1"}})];
+        assert!(decide(&w).is_empty(), "{:?}", kinds(&decide(&w)));
+        mark(
+            &mut w.nodes[0],
+            rotate::ROTATING_ANNOTATION,
+            &(NOW - rotate::DETACH_FOR - 1).to_string(),
+        );
+        assert_eq!(kinds(&decide(&w)), ["rotated w-1 +server"]);
+    }
+
+    #[test]
+    fn a_jobs_pod_gets_its_time_then_goes_too() {
+        let mut w = workers_made(
+            made("w-1", "workers", "nbg1", false, 86400),
+            made("w-2", "workers", "fsn1", true, 86400),
+        );
+        mark(
+            &mut w.nodes[0],
+            REPLACE_ANNOTATION,
+            &(NOW - 100).to_string(),
+        );
+        mark(
+            &mut w.nodes[0],
+            rotate::ROTATING_ANNOTATION,
+            &(NOW - 60).to_string(),
+        );
+        w.nodes[0]["spec"]["unschedulable"] = json!(true);
+        w.nodes
+            .push(made("workers-abc", "workers", "nbg1", true, 90));
+        w.servers
+            .get_mut("hetzner")
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .push(server("workers-abc", "nbg1", "running"));
+        w.pods = vec![job_pod("w-1")];
+        assert_eq!(kinds(&decide(&w)), ["report RotationWaits"]);
+        mark(
+            &mut w.nodes[0],
+            rotate::ROTATING_ANNOTATION,
+            &(NOW - rotate::ROTATE_WAIT - 1).to_string(),
+        );
+        assert_eq!(kinds(&decide(&w)), ["drain w-1 ci/build-1"]);
+    }
+
+    #[test]
+    fn a_rotating_node_that_dies_is_fenced() {
+        let mut w = workers_made(
+            made("w-1", "workers", "nbg1", false, 86400),
+            made("w-2", "workers", "fsn1", true, 86400),
+        );
+        mark(
+            &mut w.nodes[0],
+            REPLACE_ANNOTATION,
+            &(NOW - 100).to_string(),
+        );
+        mark(
+            &mut w.nodes[0],
+            rotate::ROTATING_ANNOTATION,
+            &(NOW - 60).to_string(),
+        );
+        w.servers = [(
+            "hetzner".to_string(),
+            Some(vec![server("w-2", "fsn1", "running")]),
+        )]
+        .into();
+        let k = kinds(&decide(&w));
+        assert_eq!(k[0], "fence w-1 server-gone", "{k:?}");
+    }
+
+    #[test]
+    fn a_volume_outside_the_template_keeps_its_node_where_it_is() {
+        let (pod, pvc, pv) = forgejo("w-1");
+        let mut w = workers_made(
+            made("w-1", "workers", "nbg1", false, 86400),
+            made("w-2", "workers", "fsn1", false, 86400),
+        );
+        w.pods = vec![pod];
+        w.pvcs = vec![pvc];
+        w.pvs = vec![pv];
+        // The template leaves nbg1 for hel1; forgejo's volume stays in nbg1.
+        w.groups.get_mut("workers").unwrap().providers[0].locations =
+            vec!["fsn1".into(), "hel1".into()];
+        mark(
+            &mut w.nodes[0],
+            REPLACE_ANNOTATION,
+            &(NOW - 100).to_string(),
+        );
+        assert_eq!(kinds(&decide(&w)), ["create workers hetzner:nbg1"]);
+
+        // Off to another provider: its volume can't follow, so it's said,
+        // and the next node out of date goes instead.
+        w.groups.get_mut("workers").unwrap().providers = serde_json::from_value(json!([
+            {"name": "upcloud", "server_type": "2xCPU-4GB", "locations": ["de-fra1"]}
+        ]))
+        .unwrap();
+        assert_eq!(kinds(&decide(&w)), ["mark w-2", "report RotationBlocked"]);
+        // w-2 is on its way: w-1 waits, said each round.
+        mark(&mut w.nodes[1], REPLACE_ANNOTATION, &(NOW - 50).to_string());
+        assert_eq!(
+            kinds(&decide(&w)),
+            ["create workers upcloud:de-fra1", "report RotationBlocked"]
+        );
+    }
+
+    #[test]
+    fn a_local_volume_keeps_its_node() {
+        let mut w = workers_made(
+            made("w-1", "workers", "nbg1", false, 86400),
+            made("w-2", "workers", "fsn1", true, 86400),
+        );
+        w.pvs = vec![json!({
+            "metadata": {"name": "pvc-local"},
+            "spec": {"nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [
+                {"key": "kubernetes.io/hostname", "operator": "In", "values": ["w-1"]}
+            ]}]}}},
+        })];
+        assert_eq!(kinds(&decide(&w)), ["report RotationBlocked"]);
+        let Action::Report { message, .. } = &decide(&w)[0] else {
+            panic!()
+        };
+        assert!(message.contains("local volume pvc-local"), "{message}");
+    }
+
+    #[test]
+    fn single_pod_services_wait_for_the_rotate_window() {
+        let (pod, pvc, pv) = forgejo("w-1");
+        let mut w = workers_made(
+            made("w-1", "workers", "nbg1", false, 86400),
+            made("w-2", "workers", "fsn1", true, 86400),
+        );
+        w.pods = vec![pod];
+        w.pvcs = vec![pvc];
+        w.pvs = vec![pv];
+        // NOW is 08:00 UTC.
+        assert_eq!((NOW % 86400) / 3600, 8);
+        w.groups.get_mut("workers").unwrap().rotate_window = Some("02:00-05:00".into());
+        assert_eq!(kinds(&decide(&w)), ["report RotationWaits"]);
+        w.groups.get_mut("workers").unwrap().rotate_window = Some("07:30-09:00".into());
+        assert_eq!(kinds(&decide(&w)), ["mark w-1"]);
+    }
+
+    #[test]
+    fn no_rotation_while_the_group_is_short_or_busy() {
+        let mut w = workers_made(
+            made("w-1", "workers", "nbg1", false, 86400),
+            node("w-2", "workers", "fsn1", false, 400),
+        );
+        // w-2 is dead: it's dealt with first.
+        let k = kinds(&decide(&w));
+        assert!(!k.iter().any(|a| a.starts_with("mark")), "{k:?}");
+        // A provider that doesn't answer: nothing new.
+        w.nodes[1] = made("w-2", "workers", "fsn1", true, 86400);
+        w.servers = [("hetzner".to_string(), None)].into();
+        assert!(decide(&w).is_empty(), "{:?}", kinds(&decide(&w)));
+    }
+
+    #[test]
+    fn no_idle_node_goes_while_one_is_rotated() {
+        let mut w = after_burst(&[("ci-1", "nbg1", IDLE * 3), ("ci-2", "fsn1", IDLE * 3)]);
+        assert_eq!(kinds(&decide(&w)), ["scale-down ci-1"]);
+        mark(
+            &mut w.nodes[3],
+            REPLACE_ANNOTATION,
+            &(NOW - 100).to_string(),
+        );
+        // ci-2 leaves fsn1 with none: its successor goes there first.
+        assert_eq!(kinds(&decide(&w)), ["create ci hetzner:fsn1,hetzner:nbg1"]);
+    }
+
+    #[test]
+    fn a_rotated_ingress_hands_its_ip_over_first() {
+        let mut fresh = made("i-1", "workers", "fsn1", false, 86400);
+        fresh["metadata"]["labels"][GROUP_LABEL] = json!("ingress-a");
+        let mut w = edge(
+            vec![fresh],
+            vec![
+                server("i-1", "fsn1", "running"),
+                server("i-2", "fsn1", "running"),
+            ],
+            Some("i-1"),
+        );
+        assert_eq!(kinds(&decide(&w)), ["mark i-1"]);
+        mark(
+            &mut w.nodes[0],
+            REPLACE_ANNOTATION,
+            &(NOW - 200).to_string(),
+        );
+        // Its own location first, then the rest of its IP's network zone.
+        assert_eq!(
+            kinds(&decide(&w)),
+            ["create ingress-a hetzner:fsn1,hetzner:hel1,hetzner:nbg1"]
+        );
+        let mut new = made("i-2", "workers", "fsn1", true, 100);
+        new["metadata"]["labels"][GROUP_LABEL] = json!("ingress-a");
+        new["metadata"]["labels"][uz::kube::groups::TEMPLATE_LABEL] = json!(ingress().template());
+        w.nodes.push(new);
+        // Settled: the IP moves first, and the old one waits for it.
+        assert_eq!(
+            kinds(&decide(&w)),
+            [
+                format!("assign {FIP} i-2 from i-1"),
+                "report Handover".into()
+            ]
+        );
+        w.floating_ips = [("hetzner".to_string(), Some(vec![fip(Some("i-2"))]))].into();
+        assert_eq!(kinds(&decide(&w)), ["rotate i-1 "]);
+    }
+
+    #[test]
+    fn an_out_of_date_controller_is_marked_when_the_others_are_calm() {
+        let mut cp1 = cp("controllers-a", "nbg1", 9999);
+        cp1["metadata"]["labels"][uz::kube::groups::TEMPLATE_LABEL] = json!("0000000000");
+        let mut cp2 = cp("controllers-b", "fsn1", 9999);
+        cp2["metadata"]["labels"][uz::kube::groups::TEMPLATE_LABEL] =
+            json!(groups()["controllers"].template());
+        let w = core(vec![cp1, cp2, cp("cp-3", "hel1", 9999)]);
+        assert_eq!(kinds(&decide(&w)), ["mark controllers-a"]);
+        // cp-3 was made by hand: never by itself.
+        let w = core(vec![
+            cp("cp-1", "nbg1", 9999),
+            cp("cp-2", "fsn1", 9999),
+            cp("cp-3", "hel1", 9999),
+        ]);
+        assert!(decide(&w).is_empty(), "{:?}", kinds(&decide(&w)));
     }
 }

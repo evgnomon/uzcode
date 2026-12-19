@@ -110,6 +110,19 @@ enum Command {
         #[arg(long)]
         no_drain: bool,
     },
+    /// Mark nodes of GROUP out of date, so they're rotated: the
+    /// autoscaler replaces them one at a time, the new node Ready (where
+    /// the old one's volumes are) before the old one is drained, PDBs
+    /// respected, and deleted; a controller joins etcd first. It does the
+    /// same by itself when the group's template changes (image, server
+    /// types, providers, locations) or a node is older than max_age. A
+    /// node with a local volume isn't rotated until its data moves.
+    Rotate {
+        /// The group, as in groups.yaml.
+        group: String,
+        /// Only this node [default: every node of the group].
+        node: Option<String>,
+    },
     /// The end-to-end heal test (#98): kill nodes the ways they die and
     /// check the groups bring everything back by themselves. A worker's
     /// server deleted and its Node deleted, an ingress node (the edge
@@ -148,6 +161,8 @@ Examples:
   uz kube group add workers --provider upcloud --location de-fra1
   uz kube group remove ci-3f9a1c   drain it, delete its node and server
   uz kube group remove cp-2     replace a controller: a new one joins etcd first
+  uz kube group rotate workers  replace every worker, one at a time, new first
+  uz kube group rotate ci ci-3f9a1c   just that one
   uz kube group adopt           put the nodes made by hand into their groups
   uz kube group verify --dry-run   what the heal test would kill, or why not yet
   uz kube group verify          kill nodes and check everything comes back
@@ -169,6 +184,7 @@ A group in groups.yaml:
       size: 2                   # or min: and max: for workers that scale
       dead_after: 5m            # NotReady this long is dead (10m for controllers)
       max_age: 30d              # older nodes are rotated
+      rotate_window: 02:00-05:00   # when nodes running pods on volumes rotate (UTC)
       floating_ips:             # every address advertised outside
         - {ip: 203.0.113.7, for: egress, provider: hetzner, location: fsn1}
         - {for: egress}         # apply makes it, and writes its ip, provider and location
@@ -225,6 +241,7 @@ async fn run(cli: Cli) -> Result<()> {
             add(&context, &group, at, release.as_deref(), !no_wait).await
         }
         Command::Remove { node, no_drain } => remove(&context, &node, !no_drain).await,
+        Command::Rotate { group, node } => rotate(&context, &group, node.as_deref()).await,
         Command::Adopt {
             nodes,
             group,
@@ -491,9 +508,7 @@ async fn make_floating_ips(context: &str, groups: &mut Groups) -> Result<bool> {
                 return Err(e.context(format!("making the {provider_name} Floating IPs")));
             }
             Err(e) => {
-                eprintln!(
-                    "warning: can't check the {provider_name} Floating IPs are there: {e:#}"
-                );
+                eprintln!("warning: can't check the {provider_name} Floating IPs are there: {e:#}");
                 continue;
             }
         };
@@ -866,6 +881,72 @@ async fn adopt(context: &str, names: &[String], group: Option<&str>, dry_run: bo
     Ok(())
 }
 
+/// Marks nodes of a group to be replaced ([`groups::REPLACE_ANNOTATION`]):
+/// the autoscaler rotates them one at a time, new before old (#102).
+async fn rotate(context: &str, group: &str, only: Option<&str>) -> Result<()> {
+    let Some(groups) = cluster_groups(context).await? else {
+        bail!("{context} has no node groups yet: `uz kube group apply` first");
+    };
+    let Some(g) = groups.get(group) else {
+        bail!("{context} has no group {group}");
+    };
+    if g.role == groups::Role::Bastion {
+        bail!("the bastion is replaced on its own, without the cluster (#111)");
+    }
+    let nodes: Value =
+        serde_json::from_str(&kubectl(context, &["get", "nodes", "-o", "json"]).await?)
+            .context("reading the cluster's nodes")?;
+    let members: Vec<&Value> = nodes["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|n| n["metadata"]["labels"][groups::GROUP_LABEL] == group)
+        .collect();
+    let chosen: Vec<&Value> = match only {
+        Some(name) => {
+            let n = members
+                .iter()
+                .copied()
+                .find(|n| n["metadata"]["name"] == name)
+                .with_context(|| format!("{name} is no node of {group}"))?;
+            vec![n]
+        }
+        None => members,
+    };
+    if chosen.is_empty() {
+        bail!("{group} has no nodes");
+    }
+    let note = format!("{}={}", groups::REPLACE_ANNOTATION, epoch());
+    let mut marked = 0;
+    for n in chosen {
+        let name = n["metadata"]["name"].as_str().unwrap_or_default();
+        if n["metadata"]["annotations"][groups::REPLACE_ANNOTATION].is_string() {
+            println!("{name} is being rotated already");
+            continue;
+        }
+        kubectl(context, &["annotate", "node", name, &note]).await?;
+        println!("{name} is marked out of date");
+        marked += 1;
+    }
+    if marked > 0 {
+        println!(
+            "the autoscaler replaces {} one at a time: {}. Follow it with `uz kube group` and \
+             the events of {}/{}",
+            if marked == 1 { "it" } else { "them" },
+            if g.role == groups::Role::Controller {
+                "a new controller joins etcd first, then the old one is drained and its member \
+                 removed"
+            } else {
+                "a new node comes up where the old one's volumes are, and once it's Ready the old \
+                 one is drained (disruption budgets respected) and deleted"
+            },
+            groups::NAMESPACE,
+            groups::CONFIG
+        );
+    }
+    Ok(())
+}
+
 /// A controller isn't deleted here: etcd would lose a member before a new
 /// one joins. It's marked for replacement instead, and the autoscaler
 /// replaces it add first (#101): a new controller joins etcd in a
@@ -878,7 +959,9 @@ async fn replace_controller(context: &str, name: &str, node: &Value) -> Result<(
             format!("{name} is a controller in no group; `uz kube group adopt {name}` first")
         })?;
     if let Some(since) = node["metadata"]["annotations"][groups::REPLACE_ANNOTATION].as_str() {
-        println!("{name} is being replaced already (marked at {since}); follow it with `uz kube group`");
+        println!(
+            "{name} is being replaced already (marked at {since}); follow it with `uz kube group`"
+        );
         return Ok(());
     }
     let note = format!("{}={}", groups::REPLACE_ANNOTATION, epoch());
@@ -963,7 +1046,10 @@ async fn remove(context: &str, name: &str, drain: bool) -> Result<()> {
                     .unassign_floating_ip(&credentials, &ip.id)
                     .await
                     .map_err(|e| anyhow::anyhow!("taking Floating IP {} off {name}: {e}", ip.ip))?;
-                println!("{name}: Floating IP {} taken off it; it stays at {p}", ip.ip);
+                println!(
+                    "{name}: Floating IP {} taken off it; it stays at {p}",
+                    ip.ip
+                );
             }
             // UpCloud deletes a server only once it's stopped: it asks for
             // the stop and says so (409); the delete is tried again.

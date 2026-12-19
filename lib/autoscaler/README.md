@@ -67,6 +67,24 @@ that runs on the controllers and keeps every node group
   removes its etcd member and its server and Node go. One controller
   change at a time: nothing moves while one is joining, a learner or
   dead.
+- **Rotates, new before old.** Change a group's image, server type,
+  providers or locations in `groups.yaml` and `uz kube group apply`:
+  every node made from the old template is out of date, and so is any
+  node older than the group's `max_age` (30 days by default).
+  `uz kube group rotate GROUP [NODE]` marks nodes by hand. One node per
+  group at a time, its successor comes up first, where the old node's
+  volumes are (in that location even when the template has left it, as
+  long as the group still has the provider). Once the successor has been
+  Ready a minute and the old node holds none of the group's Floating IPs,
+  the old one is cordoned, drained through the Eviction API so
+  PodDisruptionBudgets hold (a Job's pod gets an hour to finish), and its
+  server and Node deleted. Controllers are marked the same way and
+  replaced as below, keeping etcd's quorum. Pods on volumes, which can't
+  run twice, only move in the group's `rotate_window` if it has one. A
+  node holding a local volume isn't rotated, and neither is one whose
+  volumes the group can't reach any more (another provider): each is
+  said on the events until its data moves. Nodes made by hand carry no
+  template and rotate only when marked.
 - **Tidy.** A server with a group's labels that never became a node is
   deleted after 10 minutes.
 - **Says what it does.** Every decision is an Event on

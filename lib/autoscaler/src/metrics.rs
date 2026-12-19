@@ -43,7 +43,7 @@ const METRICS: &[(&str, &str, &str)] = &[
     (
         "uz_autoscaler_servers_deleted_total",
         "counter",
-        "Servers deleted, by why: a released dead node's, an idle node's, a replaced controller's, or an orphan's",
+        "Servers deleted, by why: a released dead node's, an idle node's, a replaced controller's, a rotated-out node's, or an orphan's",
     ),
     (
         "uz_autoscaler_group_max",
@@ -109,6 +109,21 @@ const METRICS: &[(&str, &str, &str)] = &[
         "uz_autoscaler_controllers_replaced_total",
         "counter",
         "Controllers replaced add first: a new one joined etcd, then the old member was removed and its server deleted",
+    ),
+    (
+        "uz_autoscaler_rotations_started_total",
+        "counter",
+        "Out-of-date nodes marked to be replaced, new before old",
+    ),
+    (
+        "uz_autoscaler_nodes_rotated_total",
+        "counter",
+        "Out-of-date nodes rotated out, server and Node, once their successor was Ready",
+    ),
+    (
+        "uz_autoscaler_rotation_seconds",
+        "gauge",
+        "How long the last rotation of a group's node took, marked to deleted",
     ),
     (
         "uz_autoscaler_ticks_total",

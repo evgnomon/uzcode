@@ -808,6 +808,8 @@ pub struct GroupNode {
     /// Seconds since the Node was made.
     pub age: Option<u64>,
     pub template: Option<String>,
+    /// Marked to be replaced ([`REPLACE_ANNOTATION`]): rotating.
+    pub rotating: bool,
 }
 
 /// The nodes in `kubectl get nodes -o json`, at `now` (seconds since the
@@ -840,6 +842,7 @@ pub fn parse_group_nodes(nodes: &Value, now: i64) -> Vec<GroupNode> {
                 ready,
                 age,
                 template: label(TEMPLATE_LABEL),
+                rotating: node["metadata"]["annotations"][REPLACE_ANNOTATION].is_string(),
             }
         })
         .collect()
@@ -856,15 +859,50 @@ pub fn age_text(seconds: u64) -> String {
 }
 
 /// Why a node of `group` is out of date, if it is: made from another
-/// template, or older than `max_age`.
+/// template, or older than `max_age` (#102). A node made by hand carries
+/// no template and is never out of date by itself: it's rotated only when
+/// marked (`uz kube group rotate`), since moving it may change what the
+/// world outside knows (#96).
 pub fn out_of_date(group: &Group, node: &GroupNode) -> Option<String> {
-    if node.template.as_deref() != Some(group.template().as_str()) {
-        return Some("template".into());
+    stale(group, node.template.as_deref()?, node.age?)
+}
+
+/// Why a node made from `template`, `age` seconds old, is out of date in
+/// `group`, if it is: the autoscaler rotates it (#102).
+pub fn stale(group: &Group, template: &str, age: u64) -> Option<String> {
+    if template != group.template() {
+        return Some(format!(
+            "made from template {template}, the group's is {}",
+            group.template()
+        ));
     }
     let max_age = parse_duration(&group.max_age).ok()?;
-    node.age
-        .filter(|age| *age > max_age)
-        .map(|_| format!("older than {}", group.max_age))
+    (age > max_age).then(|| format!("{} old, past max_age {}", age_text(age), group.max_age))
+}
+
+/// Whether `now` (seconds since the epoch) is in a `rotate_window`
+/// (`HH:MM-HH:MM`, UTC); one that ends before it starts goes past
+/// midnight. No window, or one that can't be read: any time.
+pub fn in_window(window: Option<&str>, now: i64) -> bool {
+    let Some(window) = window else {
+        return true;
+    };
+    let minutes = |t: &str| -> Option<i64> {
+        let (h, m) = t.trim().split_once(':')?;
+        Some(h.parse::<i64>().ok()? * 60 + m.parse::<i64>().ok()?)
+    };
+    let Some((from, to)) = window
+        .split_once('-')
+        .and_then(|(a, b)| Some((minutes(a)?, minutes(b)?)))
+    else {
+        return true;
+    };
+    let at = now.rem_euclid(86400) / 60;
+    if from <= to {
+        (from..to).contains(&at)
+    } else {
+        at >= from || at < to
+    }
 }
 
 /// The lines of `uz kube group`: each group with its nodes, then the nodes
@@ -914,9 +952,15 @@ pub fn report(groups: &Groups, nodes: &[GroupNode]) -> Vec<String> {
                 node.provider.as_deref().unwrap_or("-"),
                 node.location.as_deref().unwrap_or("-"),
                 node.age.map(age_text).unwrap_or_else(|| "-".into()),
-                out_of_date(group, node)
-                    .map(|why| format!("out of date ({why})"))
-                    .unwrap_or_else(|| "up to date".into()),
+                if node.rotating {
+                    "rotating: a new node comes first".to_string()
+                } else if let Some(why) = out_of_date(group, node) {
+                    format!("out of date ({why})")
+                } else if node.template.is_none() {
+                    "made by hand (rotated by `uz kube group rotate`)".into()
+                } else {
+                    "up to date".into()
+                },
             ));
         }
     }
@@ -1164,13 +1208,27 @@ mod tests {
         };
         let have = [made.clone()];
         let find = |groups: &Groups, location: &str| {
-            reusable_ip(&have, groups, "uid-1", "ingress-a", Purpose::Ingress, location)
-                .map(|ip| ip.ip.clone())
+            reusable_ip(
+                &have,
+                groups,
+                "uid-1",
+                "ingress-a",
+                Purpose::Ingress,
+                location,
+            )
+            .map(|ip| ip.ip.clone())
         };
         assert_eq!(find(&groups, "nbg1").as_deref(), Some("203.0.113.7"));
         assert_eq!(find(&groups, "ash"), None, "another network zone");
         assert_eq!(
-            reusable_ip(&have, &groups, "uid-2", "ingress-a", Purpose::Ingress, "fsn1"),
+            reusable_ip(
+                &have,
+                &groups,
+                "uid-2",
+                "ingress-a",
+                Purpose::Ingress,
+                "fsn1"
+            ),
             None,
             "another cluster's"
         );
@@ -1313,8 +1371,52 @@ mod tests {
             "{lines:?}"
         );
         assert!(lines[1].contains("workers-a1") && lines[1].ends_with("up to date"));
-        assert!(lines[2].contains("NotReady") && lines[2].ends_with("out of date (template)"));
+        assert!(
+            lines[2].contains("NotReady")
+                && lines[2].contains("out of date (made from template 0000000000"),
+            "{lines:?}"
+        );
         assert_eq!(lines[3], "in no group: cp-1");
+    }
+
+    #[test]
+    fn out_of_date_by_template_or_age_never_by_hand() {
+        let mut workers = group(Role::Worker, 1, vec![offer("hetzner", &["fsn1"])]);
+        let t = workers.template();
+        assert_eq!(stale(&workers, &t, 29 * 86400), None);
+        assert_eq!(
+            stale(&workers, &t, 31 * 86400).as_deref(),
+            Some("31d old, past max_age 30d")
+        );
+        workers.image = "debian-14".into();
+        assert!(
+            stale(&workers, &t, 60)
+                .unwrap()
+                .starts_with("made from template")
+        );
+        let by_hand = GroupNode {
+            name: "worker-1".into(),
+            group: Some("workers".into()),
+            provider: None,
+            location: None,
+            ready: true,
+            age: Some(90 * 86400),
+            template: None,
+            rotating: false,
+        };
+        assert_eq!(out_of_date(&workers, &by_hand), None);
+    }
+
+    #[test]
+    fn rotate_windows_in_utc_past_midnight_too() {
+        let at = |h: i64, m: i64| 1_800_000_000 / 86400 * 86400 + h * 3600 + m * 60;
+        assert!(in_window(None, at(12, 0)));
+        assert!(in_window(Some("02:00-05:00"), at(2, 0)));
+        assert!(in_window(Some("02:00-05:00"), at(4, 59)));
+        assert!(!in_window(Some("02:00-05:00"), at(5, 0)));
+        assert!(in_window(Some("23:00-01:30"), at(23, 30)));
+        assert!(in_window(Some("23:00-01:30"), at(1, 0)));
+        assert!(!in_window(Some("23:00-01:30"), at(12, 0)));
     }
 
     #[test]

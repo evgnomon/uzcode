@@ -335,7 +335,10 @@ fn unreachable(group_name: &str, group: &Group) -> String {
                 .map(|p| p.network_zone(&location))
                 .unwrap_or_default();
             let addr = if ip.ip.is_empty() { "-" } else { &ip.ip };
-            format!("{addr} for {} reaches {provider} servers in {zone}", ip.purpose.name())
+            format!(
+                "{addr} for {} reaches {provider} servers in {zone}",
+                ip.purpose.name()
+            )
         })
         .collect();
     let own: Vec<String> = group
@@ -561,7 +564,10 @@ mod tests {
         g.providers.retain(|o| o.name == "hetzner");
         let why = choose("ingress-a", &g, |_| 0, &[], &[]).unwrap_err();
         assert!(why.contains("can hold its Floating IPs"), "{why}");
-        assert!(why.contains("203.0.113.7 for ingress reaches upcloud servers in fi-hel2"), "{why}");
+        assert!(
+            why.contains("203.0.113.7 for ingress reaches upcloud servers in fi-hel2"),
+            "{why}"
+        );
     }
 
     #[test]
