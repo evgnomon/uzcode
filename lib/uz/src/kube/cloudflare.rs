@@ -14,7 +14,11 @@ use std::time::Duration;
 
 const API: &str = "https://api.cloudflare.com/client/v4";
 const DOH: &str = "https://cloudflare-dns.com/dns-query";
-pub const HINT: &str = "source ~/.bashrc.d/cloudflare.sh; the token needs Zone:Read and DNS:Edit";
+pub const HINT: &str = "set CLOUDFLARE_API_TOKEN, or `cloudflare.api_token` in the default \
+                        `uz secret` store; the token needs Zone:Read and DNS:Edit";
+/// Where the token is in the default `uz secret` store, when the
+/// environment doesn't have it.
+pub const VAULT_FIELD: &str = "cloudflare.api_token";
 /// Tries per request; transport errors, 429 and 5xx are tried again.
 const TRIES: u32 = 3;
 
@@ -59,14 +63,32 @@ pub struct Cloudflare {
 }
 
 impl Cloudflare {
-    /// Takes the token from `CLOUDFLARE_API_TOKEN`.
+    /// Takes the token from `CLOUDFLARE_API_TOKEN`, else from
+    /// [`VAULT_FIELD`] in the default store (through the keyring with
+    /// nobody there, see [`crate::secret`]).
     pub fn from_env() -> Result<Cloudflare> {
-        let token = std::env::var("CLOUDFLARE_API_TOKEN")
+        if let Some(token) = std::env::var("CLOUDFLARE_API_TOKEN")
             .ok()
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty())
-            .ok_or_else(|| anyhow!("CLOUDFLARE_API_TOKEN is not set\n{HINT}"))?;
-        Ok(Cloudflare { token })
+        {
+            return Ok(Cloudflare { token });
+        }
+        // Only a store that opens without a prompt: the token is no reason
+        // to ask for the GPG key.
+        let store = crate::secret::Store::open("")?;
+        if !store.secret_file.is_file() || !store.unattended()? {
+            bail!("CLOUDFLARE_API_TOKEN is not set\n{HINT}");
+        }
+        let all = store.get().map_err(|e| {
+            anyhow!("CLOUDFLARE_API_TOKEN is not set, and the default store can't be read: {e:#}")
+        })?;
+        match crate::secret::field(&all, VAULT_FIELD).and_then(Value::as_str) {
+            Some(token) if !token.trim().is_empty() => Ok(Cloudflare {
+                token: token.trim().to_string(),
+            }),
+            _ => bail!("CLOUDFLARE_API_TOKEN is not set, nor {VAULT_FIELD} in the default store\n{HINT}"),
+        }
     }
 
     /// Calls the API and returns its `result`.

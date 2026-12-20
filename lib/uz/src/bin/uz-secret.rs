@@ -31,6 +31,10 @@ const SUMMARY: &str =
 ///
 /// With a profile active (see `uz profile`), the stores are the profile's
 /// own, in secrets/<profile>, encrypted to its own GPG key.
+///
+/// A vault password in the desktop keyring is read from there first, with
+/// no YubiKey: `uz secret keyring sync` copies them in once, and `uz secret
+/// keyring check` says what uz's commands need that is still missing.
 #[derive(Parser)]
 #[command(name = "uz secret", bin_name = "uz secret", version = env!("UZCODE_VERSION"))]
 struct Cli {
@@ -41,6 +45,13 @@ struct Cli {
     /// still in a `.asc` file is found either way.
     #[arg(long, global = true, value_name = "STORE")]
     password_store: Option<String>,
+
+    /// Let gpg ask for the GPG key's PIN (and the keyring to be unlocked)
+    /// even without a terminal, as a desktop pinentry can. Without it, and
+    /// without a terminal, a vault password only gpg has is an error that
+    /// names it, never a wait. Also UZ_PINENTRY=1, or `pinentry: true`.
+    #[arg(long, global = true)]
+    pinentry: bool,
 
     #[command(subcommand)]
     command: Cmd,
@@ -112,6 +123,13 @@ enum Cmd {
         #[command(flatten)]
         name: Name,
     },
+    /// The desktop keyring (GNOME Keyring, through the Secret Service):
+    /// where the stores' vault passwords are read from first, so they open
+    /// with nobody there, no YubiKey.
+    Keyring {
+        #[command(subcommand)]
+        command: KeyringCmd,
+    },
     /// Save your ~/.ssh, ~/.gnupg and ~/.kube to a password encrypted tar.gz,
     /// with their modes. Under sudo they are the sudo user's.
     Backup {
@@ -180,6 +198,23 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<OsString>,
     },
+}
+
+#[derive(Subcommand)]
+enum KeyringCmd {
+    /// Copy the stores' vault passwords into the keyring, keeping them
+    /// where they are (the GPG key's PIN is asked once, a desktop pinentry
+    /// does without a terminal), then say which secrets uz's commands need
+    /// that still can't be had without the GPG key.
+    Sync {
+        /// Only these stores [default: all of them].
+        names: Vec<String>,
+    },
+    /// Say which secrets uz's commands need (mail accounts, provider
+    /// tokens, the Cloudflare token, S3 keys) and where each comes from with
+    /// nobody there: the environment, or a store the keyring opens. Never
+    /// asks for anything; fails when one is missing.
+    Check,
 }
 
 #[derive(Args)]
@@ -336,6 +371,7 @@ fn run(cmd: Cmd) -> anyhow::Result<ExitCode> {
             let store = name.store()?;
             println!("{}: {}", store.vault_name, store.password_location()?);
         }
+        Cmd::Keyring { command } => return keyring(command),
         Cmd::Backup {
             file,
             kinds,
@@ -397,6 +433,52 @@ fn run(cmd: Cmd) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn keyring(command: KeyringCmd) -> anyhow::Result<ExitCode> {
+    if let KeyringCmd::Sync { names } = command {
+        // Run by the user, who is there to touch the key.
+        secret::password_store::allow_prompts();
+        let names = match names.is_empty() {
+            true => secret::store_names()?,
+            false => names,
+        };
+        let mut failed = 0;
+        for name in names {
+            let store = Store::open(&name)?;
+            match store.copy_to_keyring() {
+                Ok(secret::Copied::Already) => {
+                    println!("{}: in the keyring already", store.vault_name)
+                }
+                Ok(secret::Copied::From(from)) => {
+                    println!("{}: copied from {from}", store.vault_name)
+                }
+                Ok(secret::Copied::Nowhere) => {
+                    println!("{}: no vault password anywhere", store.vault_name)
+                }
+                Err(err) => {
+                    failed += 1;
+                    eprintln!("uz-secret: {}: {err:#}", store.vault_name);
+                }
+            }
+        }
+        if failed > 0 {
+            eprintln!("uz-secret: {failed} store(s) not copied");
+        }
+        println!();
+    }
+    let needs = secret::needs::needs();
+    let found = secret::needs::check(&needs);
+    let (text, missing) = secret::needs::report(&needs, &found);
+    print!("{text}");
+    if missing == 0 {
+        return Ok(ExitCode::SUCCESS);
+    }
+    eprintln!(
+        "uz-secret: {missing} secret(s) can't be had without the GPG key or aren't anywhere \
+         yet; `uz secret keyring sync` copies the vault passwords into the keyring"
+    );
+    Ok(ExitCode::FAILURE)
+}
+
 fn main() -> ExitCode {
     if std::env::args().nth(1).as_deref() == Some("--summary") {
         println!("{SUMMARY}");
@@ -412,6 +494,9 @@ fn main() -> ExitCode {
     if let Some(store) = &cli.password_store {
         // SAFETY: still no other threads.
         unsafe { std::env::set_var("UZ_PASSWORD_STORE", store) };
+    }
+    if cli.pinentry {
+        secret::password_store::allow_prompts();
     }
     match run(cli.command) {
         Ok(code) => code,

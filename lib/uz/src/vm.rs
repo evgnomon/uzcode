@@ -666,36 +666,49 @@ enum Auth {
 }
 
 /// Credentials from the environment, else from the current repository's
-/// secret store. The store is read once, on the first credential the
+/// secret store, else from the default one; a store that isn't there is
+/// passed over. Each store is read once, on the first credential the
 /// environment does not have.
 #[derive(Default)]
 struct Credentials {
-    secrets: Option<Value>,
+    secrets: std::collections::HashMap<String, Option<Value>>,
 }
 
 impl Credentials {
     fn get(&mut self, env: &str, key: &str) -> Result<String> {
-        self.find(env, key)?
-            .with_context(|| format!("no {key} in the {} secrets (or set {env})", repofqn::fqn()))
+        self.find(env, key)?.with_context(|| {
+            format!(
+                "no {key} in the {} secrets or the default ones (or set {env})",
+                repofqn::fqn()
+            )
+        })
     }
 
     fn find(&mut self, env: &str, key: &str) -> Result<Option<String>> {
         if let Some(value) = std::env::var(env).ok().filter(|value| !value.is_empty()) {
             return Ok(Some(value));
         }
-        if self.secrets.is_none() {
-            let repo = repofqn::fqn();
-            let secrets = crate::secret::Store::open(&repo)
-                .and_then(|store| store.get())
-                .with_context(|| format!("reading the {repo} secrets (or set {env})"))?;
-            self.secrets = Some(secrets);
+        for name in [repofqn::fqn(), String::new()] {
+            if !self.secrets.contains_key(&name) {
+                let store = crate::secret::Store::open(&name)?;
+                let secrets = match store.secret_file.is_file() {
+                    false => None,
+                    true => Some(store.get().with_context(|| {
+                        format!("reading {} for {key} (or set {env})", store.label())
+                    })?),
+                };
+                self.secrets.insert(name.clone(), secrets);
+            }
+            let found = self.secrets[&name]
+                .as_ref()
+                .and_then(|secrets| crate::secret::field(secrets, key))
+                .filter(|value| value.is_string())
+                .map(crate::secret::raw);
+            if found.is_some() {
+                return Ok(found);
+            }
         }
-        Ok(self
-            .secrets
-            .as_ref()
-            .and_then(|secrets| crate::secret::field(secrets, key))
-            .filter(|value| value.is_string())
-            .map(crate::secret::raw))
+        Ok(None)
     }
 }
 

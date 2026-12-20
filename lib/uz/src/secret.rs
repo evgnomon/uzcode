@@ -65,8 +65,44 @@ pub fn dir() -> PathBuf {
     user_config("secrets")
 }
 
+pub mod needs;
 pub mod password_store;
 pub use password_store::PasswordStore;
+
+/// The desktop keyring, read first wherever it has a password.
+static KEYRING: PasswordStore = PasswordStore::Keyring;
+
+/// What [`Store::copy_to_keyring`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Copied {
+    /// The keyring had it already.
+    Already,
+    /// Copied from there.
+    From(String),
+    /// No password store has one.
+    Nowhere,
+}
+
+/// The names of the stores the active profile sees, as [`Store::open`]
+/// takes them: one per `<name>.yaml` in [`dir`] (or the profile's own
+/// `<profile>/`), `secrets.yaml` being the default store, `""`.
+pub fn store_names() -> Result<Vec<String>> {
+    let profile = Profile::load()?;
+    let dir = match &profile.name {
+        Some(name) => dir().join(name),
+        None => dir(),
+    };
+    let mut names: Vec<String> = fs::read_dir(&dir)
+        .with_context(|| format!("reading {}", dir.display()))?
+        .filter_map(|entry| {
+            let name = entry.ok()?.file_name().into_string().ok()?;
+            let stem = name.strip_suffix(".yaml")?;
+            Some(if stem == "secrets" { String::new() } else { stem.to_string() })
+        })
+        .collect();
+    names.sort();
+    Ok(names)
+}
 
 /// The files making up one store.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,29 +157,92 @@ impl Store {
         }
     }
 
-    /// The password store that has this store's password: the configured
-    /// one, or else gpg's `.asc` (from before another was configured), or
-    /// else the keyring, where `uz secret move` may have put it. `None` when
-    /// none has it. A keyring that isn't there only matters when it is the
-    /// one configured.
+    /// The password store that has this store's password, the first of
+    /// [`Store::holders`]. `None` when none has it.
     fn holder(&self) -> Result<Option<&PasswordStore>> {
-        static KEYRING: PasswordStore = PasswordStore::Keyring;
-        if self.passwords.has(&self.vault_name)? {
-            return Ok(Some(&self.passwords));
+        Ok(self.holders()?.into_iter().next())
+    }
+
+    /// Every password store that has this store's password, the one to read
+    /// it from first: the keyring, which opens without a prompt once you're
+    /// logged in (`uz secret keyring sync` puts copies there); then the
+    /// configured one; then gpg's `.asc` (from before another was
+    /// configured), which needs the GPG key. A keyring that isn't there only
+    /// matters when it is the one configured.
+    fn holders(&self) -> Result<Vec<&PasswordStore>> {
+        let mut found = Vec::new();
+        if self.passwords == KEYRING {
+            if self.passwords.has(&self.vault_name)? {
+                found.push(&self.passwords);
+            }
+        } else {
+            if self.in_keyring() {
+                found.push(&KEYRING);
+            }
+            if self.passwords.has(&self.vault_name)? {
+                found.push(&self.passwords);
+            }
         }
         if self.passwords != self.gpg && self.gpg.has(&self.vault_name)? {
-            return Ok(Some(&self.gpg));
+            found.push(&self.gpg);
         }
-        if self.passwords != KEYRING && KEYRING.has(&self.vault_name).unwrap_or(false) {
-            return Ok(Some(&KEYRING));
+        Ok(found)
+    }
+
+    /// Whether the keyring has this store's password: it opens with no
+    /// prompt, no YubiKey. False where there is no keyring.
+    pub fn in_keyring(&self) -> bool {
+        // The tests leave the desktop's keyring alone.
+        !cfg!(test) && KEYRING.has(&self.vault_name).unwrap_or(false)
+    }
+
+    /// Whether the store opens with nobody there: its password is read
+    /// from the keyring or a password command, not from gpg, which may need
+    /// the GPG key's PIN.
+    pub fn unattended(&self) -> Result<bool> {
+        Ok(self.holder()?.is_some_and(|h| h.kind() != "gpg"))
+    }
+
+    /// The store's name for messages: `the default store`, `store 'x'`.
+    pub fn label(&self) -> String {
+        match self.vault_name.strip_suffix(".vault") {
+            Some(name) => format!("store '{name}'"),
+            None => match self.vault_name.strip_suffix("vault") {
+                Some("") => "the default store".to_string(),
+                Some(profile) => format!("the default store of {}", profile.trim_end_matches('/')),
+                None => format!("store '{}'", self.vault_name),
+            },
         }
-        Ok(None)
+    }
+
+    /// Puts a copy of the store's password in the keyring, keeping it where
+    /// it is, so the store opens without the GPG key from now on. Reading it
+    /// from gpg may ask for the key's PIN, so this is for when the user is
+    /// there.
+    pub fn copy_to_keyring(&self) -> Result<Copied> {
+        if KEYRING.has(&self.vault_name)? {
+            return Ok(Copied::Already);
+        }
+        let Some(from) = self.holder()?.cloned() else {
+            return Ok(Copied::Nowhere);
+        };
+        let password = self.password()?;
+        KEYRING.put(&self.vault_name, &password)?;
+        match KEYRING.get(&self.vault_name)? {
+            Some(back) if *back == *password => {}
+            _ => bail!(
+                "{} didn't give the password back",
+                KEYRING.describe(&self.vault_name)
+            ),
+        }
+        Ok(Copied::From(from.describe(&self.vault_name)))
     }
 
     fn require(&self) -> Result<()> {
         if self.holder()?.is_none() {
             bail!(
-                "no vault password in {}",
+                "no vault password for {} in {}",
+                self.label(),
                 self.passwords.describe(&self.vault_name)
             );
         }
@@ -156,14 +255,18 @@ impl Store {
     fn password(&self) -> Result<Zeroizing<Vec<u8>>> {
         let holder = self.holder()?.ok_or_else(|| {
             anyhow::anyhow!(
-                "no vault password in {}",
+                "no vault password for {} in {}",
+                self.label(),
                 self.passwords.describe(&self.vault_name)
             )
         })?;
-        let password = holder.get(&self.vault_name).and_then(|p| {
-            p.ok_or_else(|| anyhow::anyhow!("the vault password went away while reading it"))
-        });
-        if self.profiled || holder.kind() != "gpg" {
+        let password = holder
+            .get(&self.vault_name)
+            .and_then(|p| {
+                p.ok_or_else(|| anyhow::anyhow!("the vault password went away while reading it"))
+            })
+            .with_context(|| format!("reading the vault password of {}", self.label()));
+        if self.profiled || holder.kind() != "gpg" || !password_store::may_prompt() {
             return password;
         }
         password.context(
@@ -201,10 +304,18 @@ impl Store {
         ))
     }
 
-    /// Where the store's password is kept, or would be.
+    /// Where the store's password is kept, or would be: the one it is read
+    /// from, then any copies.
     pub fn password_location(&self) -> Result<String> {
-        Ok(match self.holder()? {
-            Some(holder) => holder.describe(&self.vault_name),
+        let holders = self.holders()?;
+        Ok(match holders.split_first() {
+            Some((first, rest)) => {
+                let mut text = first.describe(&self.vault_name);
+                for copy in rest {
+                    text.push_str(&format!("; a copy in {}", copy.describe(&self.vault_name)));
+                }
+                text
+            }
             None => format!("none yet; {}", self.passwords.describe(&self.vault_name)),
         })
     }
@@ -340,9 +451,16 @@ impl Store {
         Ok(())
     }
 
+    /// Makes a password when no store has one. It goes in the configured
+    /// store, and a copy in the keyring when there is one, so the new store
+    /// opens without the GPG key too.
     fn ensure_password(&self) -> Result<()> {
         if self.holder()?.is_none() {
-            self.passwords.put(&self.vault_name, &new_password()?)?;
+            let password = new_password()?;
+            self.passwords.put(&self.vault_name, &password)?;
+            if !cfg!(test) && self.passwords != KEYRING && KEYRING.has(&self.vault_name).is_ok() {
+                let _ = KEYRING.put(&self.vault_name, &password);
+            }
         }
         Ok(())
     }
@@ -362,17 +480,24 @@ impl Store {
                 .with_context(|| format!("moving {} aside", self.secret_file.display()))?;
         }
 
-        // The new password stays where the old one is.
-        let holder = self.holder()?.unwrap_or(&self.passwords).clone();
+        // The new password goes wherever the old one is, copies too.
+        let mut holders: Vec<PasswordStore> = self.holders()?.into_iter().cloned().collect();
+        if holders.is_empty() {
+            holders.push(self.passwords.clone());
+        }
         let new_name = format!("{}_new", self.vault_name);
         let new = new_password()?;
-        holder.put(&new_name, &new)?;
+        for holder in &holders {
+            holder.put(&new_name, &new)?;
+        }
 
         let plain = self.decrypt(&bak)?;
         ansible_vault::encrypt_file(&self.secret_file, &plain, key(&new))?;
 
-        holder.put(&self.vault_name, &new)?;
-        holder.delete(&new_name)?;
+        for holder in &holders {
+            holder.put(&self.vault_name, &new)?;
+            holder.delete(&new_name)?;
+        }
         fs::remove_file(&bak).with_context(|| format!("removing {}", bak.display()))
     }
 }
@@ -481,6 +606,8 @@ mod tests {
         let n = Store::new(Path::new("/s"), "evgnomon_uzcode");
         assert_eq!(n.secret_file, PathBuf::from("/s/evgnomon_uzcode.yaml"));
         assert_eq!(n.vault_name, "evgnomon_uzcode.vault");
+        assert_eq!(d.label(), "the default store");
+        assert_eq!(n.label(), "store 'evgnomon_uzcode'");
 
         let profile = Profile {
             name: Some("wsl".into()),
@@ -490,6 +617,7 @@ mod tests {
         let m = Store::on(&profile, Path::new("/s"), "", gpg.clone());
         assert_eq!(m.secret_file, PathBuf::from("/s/wsl/secrets.yaml"));
         assert_eq!(m.vault_name, "wsl/vault");
+        assert_eq!(m.label(), "the default store of wsl");
         assert_eq!(m.gpg.describe(&m.vault_name), "/s/wsl/vault.asc");
         assert_eq!(
             m.gpg,

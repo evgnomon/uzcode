@@ -36,7 +36,10 @@
 //!   every few minutes. A digest says what was closed, decided and parked,
 //!   when the loop ends or waits, and the next suggestion starts with it.
 //!   Nothing a command runs waits on a terminal either: no editor, no
-//!   password prompt, gpg never asks for a PIN (see [`quiet_env`]).
+//!   password prompt, gpg never asks for a PIN (see [`quiet_env`]). The
+//!   secrets the commands need come from the desktop keyring; the ones it
+//!   lacks (`uz secret keyring check`) go in the "what next" question while
+//!   the user is there, and on the issues in the runway turn.
 //!
 //! Where milestones come from is `--drive-repo` (`UZ_DRIVE_REPO`,
 //! `drive_repo:`): a whole forge (`git.clusterlean.com`, every repo the
@@ -334,7 +337,13 @@ impl Drive {
             f.planned = true;
             f.last = Last::Other;
             note(&format!("runway: the questions \"{}\" needs go on its issues", f.title));
-            return Ok(Some(Step::turn(runway_prompt(forge.host(), f, &open))));
+            let secrets = missing_secrets().await;
+            return Ok(Some(Step::turn(runway_prompt(
+                forge.host(),
+                f,
+                &open,
+                secrets.as_deref(),
+            ))));
         }
         if stuck(&f.counts, f.triaged) {
             f.triaged = f.counts.len();
@@ -1010,6 +1019,17 @@ async fn suggest_prompt(first: bool) -> String {
         k if k.is_empty() => "Nothing yet: this is the first time.".to_string(),
         k => k,
     };
+    let secrets = match missing_secrets().await {
+        Some(missing) => format!(
+            "\n\nThese secrets uz's commands read can't be had with nobody there: the keyring \
+             lacks them (`uz secret keyring check`):\n{missing}\nA milestone run would stall \
+             on them. The user is here now, so make them part of your one question: offer to \
+             copy them into the keyring now. On a yes, run `uz secret keyring sync` yourself \
+             before calling drive follow: a desktop dialog asks for the YubiKey's PIN, once. \
+             For one that isn't in any store yet, ask for it in the same question."
+        ),
+        None => String::new(),
+    };
     let mut when = if first {
         "The session just started; the user hasn't said anything yet.".to_string()
     } else {
@@ -1026,7 +1046,7 @@ async fn suggest_prompt(first: bool) -> String {
     format!(
         "[uz --drive] What next? You drive this session: read the user and suggest what they \
          most likely want to do now, so all they have to do is say yes.\n\n{when}\n\n\
-         {milestones}\n\nWhat uz has learned about the user, the newest last:\n{known}\n\n\
+         {milestones}{secrets}\n\nWhat uz has learned about the user, the newest last:\n{known}\n\n\
          First work out what makes sense, quietly: the milestone the last task touched, the \
          one closest to its goal, what the user picked and turned down before, what has been \
          left too long. Look around if it helps (git log, the issues), but briefly. Then call \
@@ -1135,7 +1155,7 @@ fn issue_prompt(host: &str, f: &Follow, issue: &Value, comments: &[Value]) -> St
 
 /// The first turn on a milestone: the questions its issues will need go on
 /// them now, so the answers are in by the time uz gets there.
-fn runway_prompt(host: &str, f: &Follow, open: &[Value]) -> String {
+fn runway_prompt(host: &str, f: &Follow, open: &[Value], secrets: Option<&str>) -> String {
     let mut list = String::new();
     for issue in open {
         let labels: Vec<&str> = issue["labels"]
@@ -1164,6 +1184,16 @@ fn runway_prompt(host: &str, f: &Follow, open: &[Value]) -> String {
     if list.is_empty() {
         list = "\n(none)\n".into();
     }
+    let secrets = match secrets {
+        Some(missing) => format!(
+            "\n\nThese secrets uz's commands read can't be had with nobody there (`uz secret \
+             keyring check`):\n{missing}\nA command that needs one fails at once, naming it. \
+             For each issue that will need one, park it now with that question: the user, \
+             back at the desktop with the YubiKey, has them copied into the keyring once \
+             (`uz secret keyring sync`), or gives the one that isn't anywhere yet."
+        ),
+        None => String::new(),
+    };
     format!(
         "{}uz now works through this milestone on its own, for as long as it takes, a night \
          or a few days. Nobody is at the terminal: the user drives with you through the \
@@ -1180,10 +1210,32 @@ fn runway_prompt(host: &str, f: &Follow, open: &[Value]) -> String {
          parked already (label parked), read their question in the comments (fj -H {host} \
          issue view {}#N comments): if it's no longer the right one or unclear, park it \
          again with a better one. Work on no issue in this turn; end it with a line on what \
-         you parked.\n\nThe open issues:\n{list}",
+         you parked.{secrets}\n\nThe open issues:\n{list}",
         milestone_head(host, f),
         f.repo
     )
+}
+
+/// The `missing` lines of `uz secret keyring check`: the secrets uz's
+/// commands need that can't be had with nobody there. `None` when none is
+/// missing, or the check can't run. It never prompts: no terminal, and it
+/// never runs gpg.
+async fn missing_secrets() -> Option<String> {
+    let run = tokio::process::Command::new("uz")
+        .args(["secret", "keyring", "check"])
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(Duration::from_secs(60), run)
+        .await
+        .ok()?
+        .ok()?;
+    let missing: Vec<&str> = std::str::from_utf8(&out.stdout)
+        .ok()?
+        .lines()
+        .filter(|l| l.starts_with("missing"))
+        .collect();
+    (!out.status.success() && !missing.is_empty()).then(|| missing.join("\n"))
 }
 
 fn triage_prompt(host: &str, f: &Follow) -> String {

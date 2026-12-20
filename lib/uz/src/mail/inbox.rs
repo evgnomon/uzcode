@@ -124,6 +124,18 @@ accounts:
     # smtp_port: 465                 # 587 for STARTTLS
     # sent_mailbox: Sent";
 
+impl Account {
+    /// `UZ_MAIL_PASSWORD_<NAME>`, which stands for the account's password.
+    pub fn password_env(&self) -> String {
+        format!(
+            "UZ_MAIL_PASSWORD_{}",
+            self.name
+                .to_ascii_uppercase()
+                .replace(|c: char| !c.is_ascii_alphanumeric(), "_")
+        )
+    }
+}
+
 impl Config {
     pub fn load() -> Result<Config> {
         let path = config_path();
@@ -242,13 +254,7 @@ impl Secrets {
     /// `UZ_MAIL_PASSWORD_<NAME>`, else the account's `password_secret`, else
     /// asked for on the terminal.
     pub(crate) fn password(&mut self, account: &Account) -> Result<zeroize::Zeroizing<String>> {
-        let env = format!(
-            "UZ_MAIL_PASSWORD_{}",
-            account
-                .name
-                .to_ascii_uppercase()
-                .replace(|c: char| !c.is_ascii_alphanumeric(), "_")
-        );
+        let env = account.password_env();
         if let Some(password) = std::env::var(&env).ok().filter(|p| !p.is_empty()) {
             return Ok(password.into());
         }

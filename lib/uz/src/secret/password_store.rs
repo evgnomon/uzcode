@@ -17,14 +17,64 @@
 //! `password_store:` under `uz:` in the config (and so in a profile). A
 //! password already in `<name>.asc` is still found when another store is
 //! configured, so stores can move over one at a time (`uz secret move`).
+//!
+//! Nothing here waits on a prompt nobody will answer: without a terminal
+//! (an agent's command, a cron job) gpg runs with `--pinentry-mode error`
+//! and a locked keyring isn't unlocked, so a password only gpg has fails at
+//! once, naming it, instead of a YubiKey PIN dialog waiting for the night.
+//! `--pinentry` (`UZ_PINENTRY=1`, `pinentry: true`) lets them ask anyway,
+//! as `uz secret keyring sync` does.
 
 use super::{feed, output};
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
 use std::fs;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use zeroize::Zeroizing;
+
+/// Set by commands that are only run with the user there.
+static PROMPT: AtomicBool = AtomicBool::new(false);
+
+/// Lets gpg and the keyring ask (a PIN, an unlock) for the rest of the run,
+/// terminal or not: for a command the user runs themselves, like `uz secret
+/// keyring sync`, whose desktop pinentry needs no terminal.
+pub fn allow_prompts() {
+    PROMPT.store(true, Ordering::Relaxed);
+}
+
+/// Whether gpg may start pinentry and the keyring an unlock dialog:
+/// allowed, `--pinentry`, or someone at a terminal.
+pub fn may_prompt() -> bool {
+    PROMPT.load(Ordering::Relaxed)
+        || crate::flag::on(&[], "--pinentry")
+        || std::io::stdin().is_terminal()
+        || std::io::stderr().is_terminal()
+}
+
+/// `gpg --decrypt asc` that never starts pinentry: a key that needs a PIN
+/// or passphrase is an error saying so, at once.
+fn decrypt_quietly(asc: &Path) -> Result<Zeroizing<Vec<u8>>> {
+    let out = Command::new("gpg")
+        .args(["--batch", "--quiet", "--pinentry-mode", "error", "--decrypt"])
+        .arg(asc)
+        .stdin(Stdio::null())
+        .output()
+        .context("running gpg --decrypt")?;
+    if out.status.success() {
+        return Ok(Zeroizing::new(out.stdout));
+    }
+    let why = String::from_utf8_lossy(&out.stderr);
+    let why = why.lines().last().unwrap_or("").trim();
+    bail!(
+        "{} needs the GPG key (YubiKey PIN), and nothing can ask for it here, without a \
+         terminal ({why}); `uz secret keyring sync` copies it into the keyring once, while \
+         you're there",
+        asc.display()
+    )
+}
 
 /// The application attribute every keyring item of ours carries.
 const KEYRING_APP: &str = "uzcode";
@@ -91,6 +141,9 @@ impl PasswordStore {
                 let asc = asc(dir, name);
                 if !asc.is_file() {
                     return Ok(None);
+                }
+                if !may_prompt() {
+                    return decrypt_quietly(&asc).map(Some);
                 }
                 let mut cmd = Command::new("gpg");
                 cmd.args(["--quiet", "--decrypt"]).arg(&asc);
@@ -232,6 +285,14 @@ mod keyring {
         let item = match (found.unlocked.first(), found.locked.first()) {
             (Some(item), _) => item,
             (None, Some(item)) => {
+                if !may_prompt() {
+                    bail!(
+                        "'{}' is in the keyring, but the keyring is locked, and nothing can \
+                         unlock it here, without a terminal; it unlocks when you log in to \
+                         the desktop",
+                        label(name)
+                    );
+                }
                 item.unlock().context("unlocking the keyring")?;
                 item
             }
@@ -247,6 +308,12 @@ mod keyring {
             .get_default_collection()
             .context("opening the keyring's default collection")?;
         if collection.is_locked().unwrap_or(false) {
+            if !may_prompt() {
+                bail!(
+                    "the keyring is locked, and nothing can unlock it here, without a \
+                     terminal; it unlocks when you log in to the desktop"
+                );
+            }
             collection.unlock().context("unlocking the keyring")?;
         }
         collection
