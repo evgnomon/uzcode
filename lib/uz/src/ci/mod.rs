@@ -90,6 +90,9 @@ const TOKEN_DIR: &str = "/etc/uz-ci";
 pub const DEFAULT_TIMEOUT: &str = "3h";
 /// The prefix of every runner the controller registers.
 pub const RUNNER_PREFIX: &str = "uz-ci-";
+/// The RustFS bucket the pools' compile caches are in, each under a prefix
+/// of the pool's name.
+pub const CACHE_BUCKET: &str = "ci-cache";
 
 /// A pool of runners: who it serves, with what, and how many at once.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -111,6 +114,11 @@ pub struct Pool {
     /// How long a job may take, e.g. 90m or 3h.
     #[serde(default = "default_timeout")]
     pub timeout: String,
+    /// Whether the pool's jobs share a compile cache: sccache's settings
+    /// and a key to the pool's own prefix of the [`CACHE_BUCKET`] bucket on
+    /// the cluster's RustFS, in their environment (see [`cache_secret`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cache: bool,
 }
 
 fn default_timeout() -> String {
@@ -196,6 +204,56 @@ pub fn check_pool(name: &str, pool: &Pool) -> Result<()> {
     }
     parse_duration(&pool.timeout)?;
     Ok(())
+}
+
+/// The name of a pool's cache: its RustFS user and policy, and the secret
+/// in `ci` its jobs take their environment from.
+pub fn cache_name(pool: &str) -> String {
+    format!("{CACHE_BUCKET}-{pool}")
+}
+
+/// What a pool's cache user may do: read, write and list its own prefix of
+/// [`CACHE_BUCKET`], so one pool's jobs can't plant objects another pool's
+/// build picks up.
+pub fn cache_policy(pool: &str) -> Value {
+    json!({
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Allow",
+            "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+            "Resource": [format!("arn:aws:s3:::{CACHE_BUCKET}/{pool}/*")],
+        }, {
+            "Effect": "Allow",
+            "Action": ["s3:ListBucket"],
+            "Resource": [format!("arn:aws:s3:::{CACHE_BUCKET}")],
+            "Condition": {"StringLike": {"s3:prefix": [format!("{pool}/*")]}},
+        }],
+    })
+}
+
+/// The secret a pool's jobs take their environment from: sccache's S3
+/// settings for the pool's prefix of [`CACHE_BUCKET`] at `host` (RustFS,
+/// as the edge serves it), and the pool's key. `scripts/ci_dist_setup.sh`
+/// turns sccache on when it finds them.
+pub fn cache_secret(pool: &str, host: &str, secret_key: &str) -> Value {
+    json!({
+        "apiVersion": "v1",
+        "kind": "Secret",
+        // No managed-by: the controller sweeps its own secrets.
+        "metadata": {"name": cache_name(pool), "namespace": NAMESPACE, "labels": {
+            "app.kubernetes.io/name": "ci-cache",
+            POOL_LABEL: pool,
+        }},
+        "stringData": {
+            "SCCACHE_BUCKET": CACHE_BUCKET,
+            "SCCACHE_ENDPOINT": host,
+            "SCCACHE_S3_USE_SSL": "true",
+            "SCCACHE_REGION": "us-east-1",
+            "SCCACHE_S3_KEY_PREFIX": pool,
+            "AWS_ACCESS_KEY_ID": cache_name(pool),
+            "AWS_SECRET_ACCESS_KEY": secret_key,
+        },
+    })
 }
 
 /// The pools' file in the user config for `context`.
@@ -586,6 +644,11 @@ pub fn job_objects(
     if setup.pull_secret {
         spec["imagePullSecrets"] = json!([{"name": PULL_SECRET}]);
     }
+    if pool.cache {
+        // Optional: a pool whose cache isn't made yet still runs, uncached.
+        spec["containers"][0]["envFrom"] =
+            json!([{"secretRef": {"name": cache_name(pool_name), "optional": true}}]);
+    }
     if setup.zoned {
         spec["nodeSelector"] = json!({ZONE_LABEL: ZONE});
         spec["tolerations"] = json!([{
@@ -834,6 +897,7 @@ mod tests {
             cpu: Some("2".into()),
             memory: Some("4Gi".into()),
             timeout: "1h".into(),
+            cache: false,
         }
     }
 
@@ -970,6 +1034,43 @@ mod tests {
         let (_, pod) = job_objects(&open, "uzcode", &pool(), &j, &runner, 0);
         assert!(pod["spec"].get("nodeSelector").is_none());
         assert!(pod["spec"].get("imagePullSecrets").is_none());
+        assert!(pod["spec"]["containers"][0].get("envFrom").is_none());
+    }
+
+    #[test]
+    fn a_cached_pool_gets_its_own_prefix_and_key() {
+        let runner = Runner {
+            id: 5,
+            uuid: "u-1".into(),
+            token: "t".into(),
+        };
+        let cached = Pool {
+            cache: true,
+            ..pool()
+        };
+        let j = job(301, "h-301", "waiting", &["debian"]);
+        let (_, pod) = job_objects(&setup(), "uzcode", &cached, &j, &runner, 0);
+        let from = &pod["spec"]["containers"][0]["envFrom"][0]["secretRef"];
+        assert_eq!(from["name"], "ci-cache-uzcode");
+        assert_eq!(from["optional"], true);
+
+        let secret = cache_secret("uzcode", "s3.example.com", "k");
+        assert_eq!(secret["metadata"]["namespace"], NAMESPACE);
+        // The controller's sweep of its own secrets leaves it alone.
+        assert!(secret["metadata"]["labels"].get(MANAGED_BY).is_none());
+        let env = &secret["stringData"];
+        assert_eq!(env["SCCACHE_S3_KEY_PREFIX"], "uzcode");
+        assert_eq!(env["AWS_ACCESS_KEY_ID"], "ci-cache-uzcode");
+        assert_eq!(env["SCCACHE_ENDPOINT"], "s3.example.com");
+
+        let policy = cache_policy("uzcode").to_string();
+        assert!(policy.contains("arn:aws:s3:::ci-cache/uzcode/*"));
+        assert!(!policy.contains("ci-cache/*"));
+
+        // Off unless asked for, and left out of the file then.
+        let p: Pool = serde_yaml::from_str("scope: a\nlabels: {x: y}\nmax: 1\n").unwrap();
+        assert!(!p.cache);
+        assert!(!serde_yaml::to_string(&p).unwrap().contains("cache"));
     }
 
     #[test]

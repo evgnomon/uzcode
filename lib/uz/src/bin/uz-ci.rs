@@ -12,14 +12,19 @@ use std::process::ExitCode;
 use std::time::Duration;
 use uz::ci::forgejo::Forgejo;
 use uz::ci::{
-    self, BOT, CONTROLLER, IMAGE_NAME, MANAGED_BY, NAMESPACE, POLICY, POOL_LABEL, POOLS_CONFIG,
-    PULL_SECRET, Pool, Pools, SYSTEM_NAMESPACE, Setup, TOKEN_SECRET, ZONE,
+    self, BOT, CACHE_BUCKET, CONTROLLER, IMAGE_NAME, MANAGED_BY, NAMESPACE, POLICY, POOL_LABEL,
+    POOLS_CONFIG, PULL_SECRET, Pool, Pools, SYSTEM_NAMESPACE, Setup, TOKEN_SECRET, ZONE,
 };
 use uz::configure::vars::{LoadOptions, Vars};
 use uz::flag;
+use uz::fs::{self, Store};
 use uz::kube::cluster::{Node, ZONE_LABEL, current_context, parse_nodes};
-use uz::kube::remote::{kubectl, kubectl_json, kubectl_stdin, pull_secret, put_secret};
+use uz::kube::remote::{
+    Forward, kubectl, kubectl_json, kubectl_stdin, port_forward, pull_secret, put_secret,
+};
+use uz::kube::roles::rustfs;
 use uz::kube::{probe, var};
+use uz::password::{self, Charset};
 use uz::workspace::edge_ports;
 
 /// Forgejo Actions on your own cluster, one throwaway pod per job.
@@ -90,6 +95,12 @@ enum Command {
         /// How long a job may take, e.g. 90m [default: 3h].
         #[arg(long)]
         timeout: Option<String>,
+        /// Give the jobs a compile cache shared by the pool, true or false:
+        /// sccache's settings and a key to the pool's own prefix of the
+        /// ci-cache bucket on the cluster's RustFS, in their environment
+        /// [default: false].
+        #[arg(long, value_name = "BOOL")]
+        cache: Option<bool>,
         #[command(flatten)]
         vars: VarArgs,
     },
@@ -152,6 +163,9 @@ Examples:
   uz ci up uzcode                   a pool for the uzcode organization's jobs
   uz ci up ci-test --scope uzcode/ci-test --label debian=debian:trixie --max 1
   uz ci up uzcode --max 4 --cpu 2 --memory 4Gi --timeout 90m
+  uz ci up uzcode --cache true      a compile cache (sccache on RustFS) for its jobs
+  uz ci up uzcode --label debian=R/uzcode-base:latest --label build=R/uzcode-build:latest
+                                    two labels; --label replaces them all
   uz ci ls                          the pools, and the jobs running now
   uz ci logs 301 -f                 follow job 301's runner
   uz ci check                       prove the jobs can't reach the nodes
@@ -206,6 +220,7 @@ async fn run(cli: Cli) -> Result<()> {
             cpu,
             memory,
             timeout,
+            cache,
             vars,
         } => {
             let vars = load_vars(&context, vars)?;
@@ -218,6 +233,9 @@ async fn run(cli: Cli) -> Result<()> {
                 cpu: flag::value(cpu, "--cpu"),
                 memory: flag::value(memory, "--memory"),
                 timeout: flag::value(timeout, "--timeout"),
+                cache: flag::value(cache.map(|c| c.to_string()), "--cache")
+                    .map(|c| c.parse::<bool>().context("--cache: want true or false"))
+                    .transpose()?,
             };
             up(&context, &vars, &pool, flags).await
         }
@@ -333,6 +351,127 @@ async fn base(context: &str, vars: &Vars) -> Result<bool> {
     items.extend(ci::rbac());
     apply_list(context, items).await?;
     Ok(nodes.iter().any(|n| n.label(ZONE_LABEL) == Some(ZONE)))
+}
+
+/// The cluster's RustFS with its root keys, through a port-forward that
+/// lasts as long as the first half.
+async fn rustfs_root(context: &str) -> Result<(Forward, Store)> {
+    let secret = kubectl_json(
+        context,
+        &[
+            "-n",
+            rustfs::NAMESPACE,
+            "get",
+            "secret",
+            rustfs::ROOT_SECRET,
+        ],
+    )
+    .await
+    .context("reading the RustFS root keys: a compile cache needs `uz kube sync -t rustfs`")?;
+    let forward = port_forward(
+        context,
+        rustfs::NAMESPACE,
+        &format!("svc/{}", rustfs::NAME),
+        rustfs::PORT,
+    )
+    .await?;
+    let root = Store::new(
+        &forward.url,
+        &fs::secret_field(&secret, "access-key")?,
+        &fs::secret_field(&secret, "secret-key")?,
+    );
+    Ok((forward, root))
+}
+
+/// The compile caches of the pools that have one: the ci-cache bucket on
+/// the cluster's RustFS, a user for each pool that may touch only the
+/// pool's prefix of it, and the secret in `ci` the pool's jobs take
+/// sccache's settings and that user's key from. The key is made once and
+/// kept in that secret, the one place it lives.
+async fn caches(context: &str, pools: &Pools) -> Result<()> {
+    let cached: Vec<&String> = pools
+        .iter()
+        .filter(|(_, p)| p.cache)
+        .map(|(n, _)| n)
+        .collect();
+    if cached.is_empty() {
+        return Ok(());
+    }
+    let host = fs::public_host(context).await?;
+    let (forward, root) = rustfs_root(context).await?;
+    if !root.buckets().await?.iter().any(|(b, _)| b == CACHE_BUCKET) {
+        root.make_bucket(CACHE_BUCKET).await?;
+    }
+    let users = root.users().await?;
+    for name in cached {
+        let user = ci::cache_name(name);
+        let have = kubectl(
+            context,
+            &[
+                "-n",
+                NAMESPACE,
+                "get",
+                "secret",
+                &user,
+                "--ignore-not-found",
+                "-o",
+                "json",
+            ],
+        )
+        .await?;
+        let kept = if have.trim().is_empty() {
+            None
+        } else {
+            fs::secret_field(&serde_json::from_str(&have)?, "AWS_SECRET_ACCESS_KEY").ok()
+        };
+        let key = match kept {
+            Some(key) => key,
+            None => password::generate(
+                40,
+                Charset {
+                    letters: true,
+                    digits: true,
+                    symbols: false,
+                },
+            )?,
+        };
+        root.add_policy(&user, &ci::cache_policy(name)).await?;
+        // The user is right when its key writes the pool's prefix under its
+        // policy, and nothing outside it.
+        let cache = Store::new(&forward.url, &user, &key);
+        let probe = format!("{name}/.uz-ci-check");
+        let attached = users[&user]["policyName"].as_str() == Some(user.as_str());
+        if !attached
+            || cache
+                .put(CACHE_BUCKET, &probe, b"ok".to_vec())
+                .await
+                .is_err()
+        {
+            root.add_user(&user, &key).await?;
+            root.set_user_policy(&user, &user).await?;
+            cache
+                .put(CACHE_BUCKET, &probe, b"ok".to_vec())
+                .await
+                .with_context(|| format!("{user} can't write {CACHE_BUCKET}:{name}/"))?;
+        }
+        if cache
+            .put(CACHE_BUCKET, ".uz-ci-check", b"no".to_vec())
+            .await
+            .is_ok()
+        {
+            let _ = root.remove(CACHE_BUCKET, ".uz-ci-check").await;
+            bail!("{user} may write outside {CACHE_BUCKET}:{name}/; its policy isn't enforced");
+        }
+        put_secret(
+            context,
+            NAMESPACE,
+            &user,
+            &ci::cache_secret(name, &host, &key),
+        )
+        .await?;
+        eprintln!("pool {name} has a compile cache in {CACHE_BUCKET}:{name}/ on {host}");
+    }
+    Ok(())
 }
 
 /// Runs `forgejo ARGS` in the Forgejo pod.
@@ -479,6 +618,7 @@ async fn enable(context: &str, vars: &Vars, image: Option<String>) -> Result<()>
     }
     ensure_token(context, &host).await?;
     let pools = ci::read_pools(&pools_path(vars, context))?;
+    caches(context, &pools).await?;
     let setup = Setup {
         image: image.clone(),
         forgejo_url: url.clone(),
@@ -540,6 +680,7 @@ struct PoolFlags {
     cpu: Option<String>,
     memory: Option<String>,
     timeout: Option<String>,
+    cache: Option<bool>,
 }
 
 /// The `--label`s, else `UZ_LABEL` or `label:` in the config, separated
@@ -591,6 +732,7 @@ fn pool_from(
             .timeout
             .or_else(|| old.map(|o| o.timeout.clone()))
             .unwrap_or_else(|| ci::DEFAULT_TIMEOUT.into()),
+        cache: flags.cache.or(old.map(|o| o.cache)).unwrap_or(false),
     };
     ci::check_pool(name, &pool)?;
     Ok(pool)
@@ -605,6 +747,7 @@ async fn up(context: &str, vars: &Vars, name: &str, flags: PoolFlags) -> Result<
     pools.insert(name.to_string(), pool.clone());
     ci::write_pools(&path, &pools)?;
     if enabled(context).await? {
+        caches(context, &Pools::from([(name.to_string(), pool.clone())])).await?;
         apply_list(context, vec![ci::pools_config(&pools)]).await?;
         println!(
             "pool {name} runs the jobs of {} on {context}: runs-on {}",
@@ -651,10 +794,11 @@ fn print_pools(pools: &Pools, jobs: &[ci::JobRow]) {
         let running = jobs.iter().filter(|j| &j.pool == name).count();
         let labels: Vec<String> = p.labels.iter().map(|(l, i)| format!("{l}={i}")).collect();
         println!(
-            "{name:width$}  {:5}  {running:7}  {} / {}",
+            "{name:width$}  {:5}  {running:7}  {} / {}{}",
             p.max,
             p.scope,
-            labels.join(", ")
+            labels.join(", "),
+            if p.cache { " (compile cache)" } else { "" }
         );
     }
 }
@@ -800,6 +944,11 @@ async fn down(context: &str, vars: &Vars, name: &str) -> Result<()> {
         tokio::time::sleep(Duration::from_secs(6)).await;
     }
     clear_pool(context, &forgejo_url(context, vars)?, name, &pool).await?;
+    if pool.cache {
+        // The secret went with the pool's; its key stops working too.
+        let (_forward, root) = rustfs_root(context).await?;
+        root.remove_user(&ci::cache_name(name)).await?;
+    }
     println!("pool {name} is gone from {context}");
     Ok(())
 }
@@ -810,6 +959,7 @@ async fn apply(context: &str, vars: &Vars) -> Result<()> {
     }
     let pools = ci::read_pools(&pools_path(vars, context))?;
     base(context, vars).await?;
+    caches(context, &pools).await?;
     apply_list(context, vec![ci::pools_config(&pools)]).await?;
     println!("delivered {} pool(s) to {context}", pools.len());
     print_pools(&pools, &[]);
@@ -992,6 +1142,7 @@ mod tests {
             cpu: None,
             memory: None,
             timeout: None,
+            cache: None,
         }
     }
 

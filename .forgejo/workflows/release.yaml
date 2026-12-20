@@ -7,7 +7,8 @@
 # their SHA256SUMS, to the tag's release on git.clusterlean.com
 # (scripts/ci_release.sh). alacritty, python and vim aren't released.
 #
-# Runs on core's `uzcode` pool (`uz ci up uzcode`), x86_64 only for now.
+# Runs on core's `uzcode` pool (`uz ci up uzcode`) in the uzcode-build
+# image, with the compile cache the build fills, x86_64 only for now.
 name: Release
 on:
   workflow_dispatch:
@@ -21,7 +22,7 @@ defaults:
 
 jobs:
   release:
-    runs-on: debian
+    runs-on: build
     permissions:
       contents: write
     env:
@@ -37,6 +38,9 @@ jobs:
         run: make dist
       - name: Checksums
         run: cd dist && sha256sum *.deb uzcoded-* uz-*.tar.gz > SHA256SUMS
+      - name: Cache stats
+        if: always()
+        run: '! command -v sccache >/dev/null || sccache --show-stats'
       - name: Release
         env:
           TOKEN: ${{ github.token }}

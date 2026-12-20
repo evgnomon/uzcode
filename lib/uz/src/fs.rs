@@ -7,7 +7,8 @@
 //! Requests are signed here (AWS Signature Version 4, path-style), so no
 //! `aws`, `mc` or `rclone` is needed. The endpoint and the keys come from
 //! `UZ_FS_ENDPOINT`, `UZ_FS_ACCESS_KEY` and `UZ_FS_SECRET_KEY` when they are
-//! set, else from the cluster: the rustfs Ingress's name and the
+//! set, else from the cluster: the rustfs HTTPRoute's (or Ingress's) name
+//! and the
 //! rustfs/rustfs-root secret.
 
 use crate::kube::remote::kubectl_json;
@@ -85,14 +86,7 @@ impl Store {
         let context = context()?;
         let endpoint = match endpoint {
             Some(e) => e,
-            None => {
-                let ingress =
-                    kubectl_json(&context, &["-n", NAMESPACE, "get", "ingress", INGRESS]).await?;
-                let host = ingress["spec"]["rules"][0]["host"]
-                    .as_str()
-                    .ok_or_else(|| anyhow!("{NAMESPACE}/{INGRESS} has no host"))?;
-                format!("https://{host}")
-            }
+            None => format!("https://{}", public_host(&context).await?),
         };
         let (access_key, secret_key) = match (access, secret) {
             (Some(a), Some(s)) => (a, s),
@@ -390,6 +384,18 @@ impl Store {
         Ok(())
     }
 
+    /// Removes the user `access_key`; its key stops working.
+    pub async fn remove_user(&self, access_key: &str) -> Result<()> {
+        self.admin(
+            Method::DELETE,
+            "remove-user",
+            &[("accessKey", access_key)],
+            Vec::new(),
+        )
+        .await?;
+        Ok(())
+    }
+
     /// Gives `user` the policy `policy`, in place of the one it had.
     pub async fn set_user_policy(&self, user: &str, policy: &str) -> Result<()> {
         let query = [
@@ -401,6 +407,33 @@ impl Store {
             .await?;
         Ok(())
     }
+}
+
+/// The name the edge serves the cluster's RustFS under: the rustfs
+/// HTTPRoute's (Envoy Gateway), else the rustfs Ingress's.
+pub async fn public_host(context: &str) -> Result<String> {
+    let routes = kubectl_json(
+        context,
+        &["-n", NAMESPACE, "get", "httproute", "--ignore-not-found"],
+    )
+    .await
+    .unwrap_or(Value::Null);
+    let route = routes["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["metadata"]["name"] == INGRESS)
+        .find_map(|r| r["spec"]["hostnames"][0].as_str());
+    if let Some(host) = route {
+        return Ok(host.to_string());
+    }
+    let ingress = kubectl_json(context, &["-n", NAMESPACE, "get", "ingress", INGRESS])
+        .await
+        .context("finding RustFS's name: no rustfs HTTPRoute or Ingress; is `uz kube sync -t rustfs` done?")?;
+    ingress["spec"]["rules"][0]["host"]
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| anyhow!("{NAMESPACE}/{INGRESS} has no host"))
 }
 
 /// The bucket and the key of `<bucket>:<key>` (or `s3://<bucket>/<key>`),

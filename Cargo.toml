@@ -67,8 +67,14 @@ uuid = "1"
 
 [profile.release]
 strip = true
-lto = true
-codegen-units = 1
+# What releases ship, so CI builds it on every tag: Rust's default
+# thin-local LTO with 16 codegen units. uz has ~40 binaries, and fat LTO
+# with one codegen unit optimizes each of them on its own: after a change to
+# lib/uz that took 186s on 4 cores against 37s now, for binaries about 28%
+# bigger (198 MB against 155 MB for all of uz, uzcode/uzcode#131). For the
+# smallest binaries instead, set lto = true and codegen-units = 1 again.
+lto = false
+codegen-units = 16
 
 # Quick to rebuild, for the local compose stack (see lib/api/Containerfile).
 [profile.local]

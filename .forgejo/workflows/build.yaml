@@ -7,8 +7,11 @@
 # released, so they're left out here too.
 #
 # Runs on core's `uzcode` pool (`uz ci up uzcode`): a throwaway pod in the
-# uzcode-base image, x86_64 only for now. A newer push to the same branch
-# cancels the build it replaces.
+# uzcode-build image (lib/base/build.Containerfile, the toolchains baked
+# in), x86_64 only for now, with the pool's compile cache (sccache on the
+# cluster's RustFS) shared with the release. The pool runs two jobs at once,
+# so a tag's release doesn't wait for its commit's build. A newer push to
+# the same branch cancels the build it replaces.
 name: Build
 on:
   workflow_dispatch:
@@ -26,7 +29,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: debian
+    runs-on: build
     env:
       SKIP: alacritty python vim
     steps:
@@ -43,3 +46,6 @@ jobs:
         run: make dist
       - name: Checksums
         run: cd dist && sha256sum *.deb uzcoded-* uz-*.tar.gz > SHA256SUMS
+      - name: Cache stats
+        if: always()
+        run: '! command -v sccache >/dev/null || sccache --show-stats'

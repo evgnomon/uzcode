@@ -39,6 +39,25 @@ Another image of your own? `uz ws up --image ...` or `workspace_image` in
 your config; anything with sshd on port 22 that starts the way
 `entrypoint.sh` does will do.
 
+## The build image
+
+`uzcode-build` is this image with everything a uzcode CI job would
+otherwise install first: the Rust toolchain `rust-toolchain.toml` names
+(with the musl targets), musl-tools and the C libraries the crates link
+against, sccache, uv, pnpm and Go. The build and release workflows run on
+it (the `build` label of the `uzcode` pool), so a job goes straight to
+compiling, and `scripts/ci_dist_setup.sh` only adds what's newer than the
+image.
+
+```sh
+make build-image                  # localhost/uzcode-build:<commit>, on a fresh base
+make build-push                   # to registry_host, as <commit> and latest
+```
+
+Pair it with the pool's compile cache, `uz ci up uzcode --cache true`:
+the jobs get sccache's settings and a key to the pool's own corner of the
+cluster's RustFS, and each job picks up what the last one compiled.
+
 ## What's inside
 
 * `Containerfile`: the packages, `forgejo-runner`, mise and uz; no users.
