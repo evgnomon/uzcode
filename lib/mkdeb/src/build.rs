@@ -218,7 +218,11 @@ pub fn fix_permissions(path: &Path) {
     }
 }
 
-pub fn build_deb(build: &str, deb_file: &str, tmp_dir_set: bool) {
+/// Builds `deb_file` from the tree in `build`. `compression` is dpkg-deb's
+/// `-Z` (`xz`, its default, `zstd`, `gzip` or `none`): `none` for what is
+/// compressed already, like a qcow2 image, which xz takes long to shrink
+/// by a few percent.
+pub fn build_deb(build: &str, deb_file: &str, tmp_dir_set: bool, compression: Option<&str>) {
     log::info("Building .deb package...");
     fix_permissions(Path::new(build));
 
@@ -233,7 +237,11 @@ pub fn build_deb(build: &str, deb_file: &str, tmp_dir_set: bool) {
     let dpkg =
         |args: &[&str]| sys::run(Command::new("dpkg-deb").args(args).env("TMPDIR", &dpkg_tmp));
 
-    dpkg(&["--build", "--root-owner-group", build, deb_file]);
+    let z = compression.map(|c| format!("-Z{c}"));
+    let mut args = vec!["--build", "--root-owner-group"];
+    args.extend(z.as_deref());
+    args.extend([build, deb_file]);
+    dpkg(&args);
     log::success(&format!("Package created: {deb_file}"));
 
     println!();

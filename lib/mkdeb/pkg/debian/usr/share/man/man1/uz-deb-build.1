@@ -149,6 +149,12 @@ and a file at
 the resulting package installs
 .IR /usr/bin/myapp .
 Symbolic links are dereferenced when copying.
+.PP
+The
+.B compression
+key picks how dpkg\-deb compresses the contents:
+.BR xz " (the default), " zstd ", " gzip " or " none ,
+the quick one for contents compressed already, like a disk image.
 .SH EXAMPLE
 .PP
 A minimal layout:

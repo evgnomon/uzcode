@@ -8,5 +8,6 @@
   "priority": "optional",
   "homepage": "https://cloud.debian.org/images/cloud/",
   "license": "HGL",
-  "root": "pkg/debian"
+  "root": "pkg/debian",
+  "compression": "none"
 }

@@ -116,7 +116,18 @@ fn main() {
     build::create_copyright(&build_dir, &prefix, &m, &sys::logical_abs(&source));
 
     let deb_file = format!("{output}/{}_{}_{}.deb", m.name, m.version, m.arch);
-    build::build_deb(&build_dir, &deb_file, tmp_dir.is_some());
+    let compression = j.get("compression");
+    if let Some(c) = &compression
+        && !["xz", "zstd", "gzip", "none"].contains(&c.as_str())
+    {
+        log::die(&format!("compression {c:?}: want xz, zstd, gzip or none"));
+    }
+    build::build_deb(
+        &build_dir,
+        &deb_file,
+        tmp_dir.is_some(),
+        compression.as_deref(),
+    );
 
     println!();
     log::success(&format!("Done! Install with: sudo dpkg -i {deb_file}"));

@@ -41,6 +41,8 @@ Options:
   "root" specifies a directory whose contents are copied into the package
   root. E.g. if root is "./pkg-root" and it contains
   usr/bin/myapp, the .deb will install /usr/bin/myapp.
+  "compression" is dpkg-deb's: xz (the default), zstd, gzip or none, the
+  quick one for contents compressed already, like a disk image.
 "#;
 
 /// Values given on the command line. `None` means "not given".

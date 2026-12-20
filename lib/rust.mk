@@ -31,6 +31,9 @@ LINK_ALIASES := $(addprefix $(dir $(LINK_BIN)),$(ALIASES))
 # The old ALIASES names stay out of it.
 DEB_ROOT ?= $(ROOT_DIR)/lib/uz/pkg/debian
 DEB_BINS := $(filter uz-%,$(BINS))
+# Only those are built for it: a crate with none (the autoscaler, which
+# ships as an image) builds nothing for the deb.
+DEB_OUTPUTS := $(addprefix $(ROOT_DIR)/target/$(PROFILE)/,$(DEB_BINS))
 CARGO_ARGS ?=
 
 .PHONY: all build check install uninstall link unlink deb-stage test lint fmt clean
@@ -61,7 +64,7 @@ unlink:
 	@rm -f $(LINK_BINS) $(LINK_ALIASES)
 
 # Double-colon so a crate can add its own files (see lib/mkdeb).
-deb-stage:: $(OUTPUTS)
+deb-stage:: $(DEB_OUTPUTS)
 	@install -d $(DEB_ROOT)/usr/bin
 	@$(foreach bin,$(DEB_BINS),install -m 0755 $(ROOT_DIR)/target/$(PROFILE)/$(bin) $(DEB_ROOT)/usr/bin;)
 

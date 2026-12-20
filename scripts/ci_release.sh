@@ -34,7 +34,9 @@ if [[ -z "$release" ]]; then
 fi
 id=$(jq -r .id <<<"$release")
 
-for file in dist/*.deb dist/uzcoded-* dist/uz-*.tar.gz dist/SHA256SUMS; do
+# Smallest first: uzcoded and uz are on the release before the vm image's
+# minute of upload starts.
+for file in $(ls -Sr dist/*.deb dist/uzcoded-* dist/uz-*.tar.gz dist/SHA256SUMS); do
     name=$(basename "$file")
     old=$(jq -r --arg name "$name" '.assets[] | select(.name == $name) | .id' <<<"$release")
     [[ -z "$old" ]] || curl -fsS -X DELETE -H "$auth" "$api/releases/$id/assets/$old"
