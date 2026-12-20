@@ -537,6 +537,9 @@ impl Settings {
 
 /// rclone copying the dashboards bucket to where vmui reads them, every
 /// minute. vmui reads the folder on every request, so no restart is needed.
+/// A shell as PID 1 ignores SIGTERM, so it says how to stop, and waits for
+/// its sleep where the trap can run: otherwise the pod takes its whole
+/// grace period to go, and vmsingle's volume moves (#108) that much later.
 fn dashboards_sidecar() -> Value {
     let key = |key: &str| json!({"secretKeyRef": {"name": DASHBOARDS_SECRET, "key": key}});
     let env = |name: &str, value: String| json!({"name": format!("RCLONE_CONFIG_RUSTFS_{name}"), "value": value});
@@ -544,7 +547,7 @@ fn dashboards_sidecar() -> Value {
         "name": "dashboards",
         "image": RCLONE_IMAGE,
         "command": ["/bin/sh", "-c", format!(
-            "while true; do rclone sync --log-level NOTICE rustfs:{DASHBOARDS} {DASHBOARDS_PATH}; sleep 60; done"
+            "trap 'exit 0' TERM INT; while true; do rclone sync --log-level NOTICE rustfs:{DASHBOARDS} {DASHBOARDS_PATH}; sleep 60 & wait $!; done"
         )],
         "env": [
             env("TYPE", "s3".into()),
