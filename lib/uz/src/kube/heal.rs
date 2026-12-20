@@ -596,7 +596,7 @@ impl Snapshot {
         let Some((name, g)) = groups.first() else {
             return (None, vec!["no controllers group (#90)".into()]);
         };
-        let mut out = self.whole(name, "(#123, needs #101 and #124)");
+        let mut out = self.whole(name, "(#123, needs #124)");
         let members = self.members(name);
         let places: BTreeSet<&str> = members.iter().filter_map(|n| location(n)).collect();
         if (places.len() as u32) < g.floor() || places.len() < members.len() {
@@ -847,7 +847,7 @@ fn holds_ip(snap: &Snapshot, group: &str, purpose: Purpose, issue: &str) -> Vec<
     let ips = snap.ips(group, purpose);
     let Some(ip) = ips.first() else {
         return vec![format!(
-            "{group} has no {} Floating IP (#100, {issue})",
+            "{group} has no {} Floating IP ({issue})",
             purpose.name()
         )];
     };
@@ -862,7 +862,7 @@ fn ingress_plan(snap: &Snapshot, blocked: &mut Vec<String>) -> Option<Plan> {
     let groups = snap.groups_of(Role::Ingress);
     if groups.len() < 2 {
         blocked.push(format!(
-            "{} ingress group(s); the edge needs two to stay up (#100)",
+            "{} ingress group(s); the edge needs two to stay up (#121)",
             groups.len()
         ));
         return None;
