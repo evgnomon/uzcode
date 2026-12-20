@@ -96,7 +96,7 @@ pub struct Kube {
     /// does: whether its SSH takes the internet
     /// ([`kube::SSH_FROM_ANNOTATION`]) and, on a controller, its API
     /// ([`kube::API_FROM_ANNOTATION`]).
-    to_note: Vec<(&'static str, &'static str)>,
+    to_note: Vec<(&'static str, String)>,
     /// Whether waiting for k3s to note it was logged already.
     waiting: bool,
     /// The node's name, once its settings are read.
@@ -149,17 +149,23 @@ impl Module for Kube {
                 let firewall_on = firewall.as_ref().is_some_and(|f| f.enabled);
                 self.to_note.push((
                     kube::SSH_FROM_ANNOTATION,
-                    kube::ssh_state(firewall.as_ref()),
+                    kube::ssh_state(firewall.as_ref()).into(),
                 ));
                 if !settings.agent {
                     self.to_note.push((
                         kube::API_FROM_ANNOTATION,
-                        kube::api_state(&settings, firewall_on),
+                        kube::api_state(&settings, firewall_on).into(),
                     ));
                 }
                 if settings.runs_etcd() {
-                    self.to_note.push((quorum::ANNOTATION, "on"));
+                    self.to_note.push((quorum::ANNOTATION, "on".into()));
                 }
+                // What it answers on, so a Floating IP only goes where it's
+                // heard (#112).
+                let floating = crate::address::Settings::load(crate::address::SETTINGS_PATH)
+                    .map(|a| a.floating_ips.join(","))
+                    .unwrap_or_default();
+                self.to_note.push((kube::FLOATING_IPS_ANNOTATION, floating));
                 self.waiting = false;
             } else {
                 off(&settings, force)?;
@@ -314,7 +320,7 @@ fn harden(settings: &Settings) -> Result<bool> {
 /// Put the annotations `notes` on this host's node; its name, as k3s
 /// names it, on success. With the kubelet's own credentials, which a
 /// worker has too and which may change its own Node and no other.
-fn note(node: &str, notes: &[(&str, &str)]) -> Result<String> {
+fn note(node: &str, notes: &[(&str, String)]) -> Result<String> {
     let mut args = vec!["annotate".to_string(), "--overwrite".into(), "node".into()];
     args.push(node.to_string());
     args.extend(notes.iter().map(|(key, state)| format!("{key}={state}")));
@@ -580,13 +586,19 @@ fn admit() -> Result<()> {
 }
 
 /// What `notes` say, for the log: "its SSH is locked, its API is open".
-fn said(notes: &[(&str, &str)]) -> String {
+fn said(notes: &[(&str, String)]) -> String {
     notes
         .iter()
         .map(|(key, state)| {
             let what = match *key {
                 kube::API_FROM_ANNOTATION => "API",
                 quorum::ANNOTATION => "quorum recovery",
+                kube::FLOATING_IPS_ANNOTATION if state.is_empty() => {
+                    return "it answers on no Floating IP".to_string();
+                }
+                kube::FLOATING_IPS_ANNOTATION => {
+                    return format!("it answers on {}", state.replace(',', ", "));
+                }
                 _ => "SSH",
             };
             format!("its {what} is {state}")
@@ -732,7 +744,7 @@ fn systemctl_ok(args: &[&str]) -> bool {
 /// next tick. The firewall's settings decide whether SSH and the API are
 /// locked, which the node says.
 #[derive(PartialEq, Eq)]
-struct Stamp([Option<SystemTime>; 3], bool);
+struct Stamp([Option<SystemTime>; 4], bool);
 
 impl Stamp {
     fn now() -> Stamp {
@@ -742,6 +754,7 @@ impl Stamp {
                 mtime(kube::SETTINGS_PATH),
                 mtime(config::DEFAULT_PATH),
                 mtime(crate::firewall::SETTINGS_PATH),
+                mtime(crate::address::SETTINGS_PATH),
             ],
             SERVER.active() || AGENT.active(),
         )
@@ -775,13 +788,22 @@ mod tests {
     #[test]
     fn the_log_says_what_the_node_notes() {
         let notes = [
-            (kube::SSH_FROM_ANNOTATION, kube::API_LOCKED),
-            (kube::API_FROM_ANNOTATION, kube::API_OPEN),
-            (quorum::ANNOTATION, "on"),
+            (kube::SSH_FROM_ANNOTATION, kube::API_LOCKED.to_string()),
+            (kube::API_FROM_ANNOTATION, kube::API_OPEN.to_string()),
+            (quorum::ANNOTATION, "on".to_string()),
+            (
+                kube::FLOATING_IPS_ANNOTATION,
+                "203.0.113.9,203.0.113.10".to_string(),
+            ),
         ];
         assert_eq!(
             said(&notes),
-            "its SSH is locked, its API is open, its quorum recovery is on"
+            "its SSH is locked, its API is open, its quorum recovery is on, it answers on \
+             203.0.113.9, 203.0.113.10"
+        );
+        assert_eq!(
+            said(&[(kube::FLOATING_IPS_ANNOTATION, String::new())]),
+            "it answers on no Floating IP"
         );
     }
 }

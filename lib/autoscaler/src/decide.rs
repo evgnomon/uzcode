@@ -42,8 +42,9 @@ use crate::scaleup::{self, Size};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use uz::kube::groups::{
-    CheckIn, FINALIZER, GROUP_LABEL, Group, Groups, PROVIDER_LABEL, Purpose, REGION_LABEL,
-    REPLACE_ANNOTATION, Role, SERVER_CLUSTER_LABEL, SERVER_GROUP_LABEL, parse_duration,
+    CheckIn, FINALIZER, FLOATING_IPS_ANNOTATION, GROUP_LABEL, Group, Groups, PROVIDER_LABEL,
+    Purpose, REGION_LABEL, REPLACE_ANNOTATION, Role, SERVER_CLUSTER_LABEL, SERVER_GROUP_LABEL,
+    parse_duration,
 };
 
 /// The taint that lets a dead node's pods and volumes go at once.
@@ -824,6 +825,17 @@ fn reaches(ip: &cloud::FloatingIp, server: &ServerRef) -> bool {
             .is_ok_and(|p| p.network_zone(&server.location) == ip.network_zone)
 }
 
+/// Whether a node's host answers on a group's Floating IP, as its uzcoded
+/// says ([`FLOATING_IPS_ANNOTATION`]). A node that says nothing (an
+/// older uzcoded) is taken at its word for the edge's IPs, never for the
+/// API's: kubectl through it would just time out (#112).
+fn answers_on(node: &Value, ip: &uz::kube::groups::FloatingIp) -> bool {
+    match node["metadata"]["annotations"][FLOATING_IPS_ANNOTATION].as_str() {
+        Some(list) => list.split(',').any(|a| a.trim() == ip.ip),
+        None => ip.purpose != Purpose::Api,
+    }
+}
+
 /// What [`ip_moves`] decided: the IPs to give, what to say, and whether an
 /// IP waits for a node coming up (so the next round comes sooner).
 #[derive(Debug, Default)]
@@ -865,6 +877,7 @@ pub fn ip_moves(world: &World) -> IpMoves {
         }
         struct Holder<'a> {
             node: &'a str,
+            value: &'a Value,
             server: ServerRef,
             /// Ready, its server on, not fenced: it answers on what it holds.
             serving: bool,
@@ -894,6 +907,7 @@ pub fn ip_moves(world: &World) -> IpMoves {
             let settled = takes && since.is_none_or(|t| world.now - t >= scaleup::SETTLE);
             holders.push(Holder {
                 node: name(node),
+                value: node,
                 server,
                 serving,
                 takes,
@@ -935,9 +949,13 @@ pub fn ip_moves(world: &World) -> IpMoves {
             match holder {
                 Some(h)
                     if holders[h].takes
+                        && answers_on(holders[h].value, ip)
                         && !(on_leader(&holders[h])
                             && holders.iter().any(|o| {
-                                !on_leader(o) && o.settled && reaches(found, &o.server)
+                                !on_leader(o)
+                                    && o.settled
+                                    && reaches(found, &o.server)
+                                    && answers_on(o.value, ip)
                             })) =>
                 {
                     holders[h].holds += 1;
@@ -952,7 +970,12 @@ pub fn ip_moves(world: &World) -> IpMoves {
             let taker = holders
                 .iter()
                 .enumerate()
-                .filter(|(i, h)| h.takes && reaches(found, &h.server) && Some(*i) != holder)
+                .filter(|(i, h)| {
+                    h.takes
+                        && reaches(found, &h.server)
+                        && answers_on(h.value, ip)
+                        && Some(*i) != holder
+                })
                 .filter(|(_, h)| h.settled || !still_serving)
                 .min_by_key(|(_, h)| (api && Some(h.node) == leader, h.holds))
                 .map(|(i, _)| i);
@@ -3551,13 +3574,22 @@ mod tests {
         assert_eq!(kinds(&decide(&w)), ["rotate i-1 "]);
     }
 
-    /// core with the controllers' API on [`FIP`], held by `on`.
+    /// core with the controllers' API on [`FIP`], held by `on`, every
+    /// controller answering on it.
     fn api(on: Option<&str>) -> World {
-        let mut w = core(vec![
-            cp("cp-1", "nbg1", 9999),
-            cp("cp-2", "fsn1", 9999),
-            cp("cp-3", "hel1", 9999),
-        ]);
+        let mut w = core(
+            [
+                cp("cp-1", "nbg1", 9999),
+                cp("cp-2", "fsn1", 9999),
+                cp("cp-3", "hel1", 9999),
+            ]
+            .into_iter()
+            .map(|mut n| {
+                mark(&mut n, FLOATING_IPS_ANNOTATION, FIP);
+                n
+            })
+            .collect(),
+        );
         w.groups.get_mut("controllers").unwrap().floating_ips = serde_json::from_value(
             json!([{"ip": FIP, "for": "api", "provider": "hetzner", "location": "fsn1"}]),
         )
@@ -3599,11 +3631,30 @@ mod tests {
         assert_eq!(kinds(&decide(&w)), [format!("assign {FIP} cp-2 from cp-1")]);
         for n in [1, 2] {
             w.nodes[n] = cp(name(&w.nodes[n].clone()), "fsn1", 10);
+            mark(&mut w.nodes[n], FLOATING_IPS_ANNOTATION, FIP);
         }
         assert!(decide(&w).is_empty(), "{:?}", kinds(&decide(&w)));
         // Elsewhere: it stays.
         let mut w = api(Some("cp-3"));
         w.leader_node = Some("cp-1".into());
+        assert!(decide(&w).is_empty(), "{:?}", kinds(&decide(&w)));
+    }
+
+    #[test]
+    fn the_apis_ip_only_goes_to_a_controller_that_answers_on_it() {
+        // cp-1 says nothing (an older uzcoded), cp-2 answers on others.
+        let mut w = api(None);
+        w.nodes[0]["metadata"]["annotations"] = json!({});
+        mark(&mut w.nodes[1], FLOATING_IPS_ANNOTATION, "198.51.100.1");
+        assert_eq!(kinds(&decide(&w)), [format!("assign {FIP} cp-3")]);
+        // Held by one that doesn't: it moves.
+        let mut w = api(Some("cp-1"));
+        w.nodes[0]["metadata"]["annotations"] = json!({});
+        assert_eq!(kinds(&decide(&w)), [format!("assign {FIP} cp-2 from cp-1")]);
+        // None does: it stays where it is.
+        for n in 0..3 {
+            w.nodes[n]["metadata"]["annotations"] = json!({});
+        }
         assert!(decide(&w).is_empty(), "{:?}", kinds(&decide(&w)));
     }
 

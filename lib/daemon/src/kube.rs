@@ -78,6 +78,12 @@ pub fn api_state(settings: &Settings, firewall_on: bool) -> &'static str {
 /// probe proves nothing.
 pub const SSH_FROM_ANNOTATION: &str = "uzcode.ai/ssh-from";
 
+/// On a node: the Floating IPs its host answers on (its address
+/// settings), comma-separated, so the autoscaler only gives the API's
+/// IP to a controller that answers on it (#112).
+/// `uz::kube::groups::FLOATING_IPS_ANNOTATION`, the same.
+pub const FLOATING_IPS_ANNOTATION: &str = "uzcode.ai/floating-ips";
+
 /// What [`SSH_FROM_ANNOTATION`] says of a host with these firewall
 /// settings (`None` when they can't be read): SSH is locked only while the
 /// firewall is on and lets SSH in from a list.

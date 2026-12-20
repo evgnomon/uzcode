@@ -118,6 +118,10 @@ fn public_key(line: &str) -> String {
 /// `uz kube group remove` puts it on a controller, and rotation (#102) on
 /// an out-of-date one; the autoscaler then brings a new one in first.
 pub const REPLACE_ANNOTATION: &str = "uzcode.ai/replace";
+/// On a node: the Floating IPs its host answers on, comma-separated, as
+/// its uzcoded says (`uz_daemon::kube::FLOATING_IPS_ANNOTATION`). The
+/// API's IP (#112) only goes to a controller that lists it.
+pub const FLOATING_IPS_ANNOTATION: &str = "uzcode.ai/floating-ips";
 /// What every object `uz kube group` makes carries.
 pub const MANAGED_BY: &str = "app.kubernetes.io/managed-by";
 pub const MANAGER: &str = "uz-kube-group";

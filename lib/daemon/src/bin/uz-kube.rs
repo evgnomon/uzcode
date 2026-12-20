@@ -1216,8 +1216,28 @@ fn controllers_take(context: &str, ips: &[String]) -> Result<()> {
 /// into the tunnel.
 fn mesh_carries(ip: &str) -> Result<()> {
     through_bastion(ip)?;
-    let route = Command::new("ip")
-        .args(["route", "get", ip])
+    if tunnelled(ip) {
+        return Ok(());
+    }
+    println!("\nThe bastion passes the API's Floating IP {ip} on: uz net mesh apply");
+    let applied = uz_daemon::apply::run(&[]);
+    // Hosts that are gone don't matter, as long as this machine and the
+    // bastion have it now.
+    match applied {
+        Err(e) if tunnelled(ip) => {
+            eprintln!("note: {e}");
+            Ok(())
+        }
+        other => other.ctx("carrying the API's Floating IP through the mesh"),
+    }
+}
+
+/// Whether this machine sends `ip` into the mesh's tunnel: the daemon
+/// routes the bastions' destinations into it in a table of their own,
+/// for the traffic it marks.
+fn tunnelled(ip: &str) -> bool {
+    let routes = Command::new("ip")
+        .args(["route", "show", "table", "all"])
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
         .unwrap_or_default();
@@ -1227,11 +1247,11 @@ fn mesh_carries(ip: &str) -> Result<()> {
         .map(|inv| inv.settings.interface)
         .filter(|i| !i.is_empty())
         .unwrap_or_else(|| "wg-uzcode".into());
-    if route.split_whitespace().any(|w| w == iface) {
-        return Ok(());
-    }
-    println!("\nThe bastion passes the API's Floating IP {ip} on: uz net mesh apply");
-    uz_daemon::apply::run(&[]).ctx("carrying the API's Floating IP through the mesh")
+    routes.lines().any(|line| {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let to = words.first().map(|w| w.trim_end_matches("/32"));
+        to == Some(ip) && words.windows(2).any(|w| w == ["dev", iface.as_str()])
+    })
 }
 
 /// Wait for k3s on `target` to write its admin kubeconfig, then merge it
