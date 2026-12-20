@@ -82,6 +82,10 @@ pub struct Scaler {
     /// When each bastion group last had a new bastion that never checked
     /// in ([`crate::bastion::RETRY_AFTER`]).
     bastion_misses: BTreeMap<String, i64>,
+    /// Asks the controllers' APIs for `/readyz` (#112).
+    probe: Option<crate::api::Probe>,
+    /// The API's holder, for [`crate::api::watch`] between rounds.
+    pub watched: crate::api::Watched,
 }
 
 fn log(line: &str) {
@@ -126,7 +130,15 @@ impl Scaler {
             pending: Vec::new(),
             hurry: false,
             bastion_misses: BTreeMap::new(),
+            probe: None,
+            watched: crate::api::Watched::default(),
         }
+    }
+
+    /// Ask the controllers' APIs with `probe` each round.
+    pub fn with_probe(mut self, probe: crate::api::Probe) -> Scaler {
+        self.probe = Some(probe);
+        self
     }
 
     fn leading(&self) -> Result<()> {
@@ -366,7 +378,42 @@ impl Scaler {
             bastion_bundles,
             checkins,
             bastion_misses: self.bastion_misses.clone(),
+            api_ready: BTreeMap::new(),
+            leader_node: None,
         };
+        // Where this copy runs, and which controllers' APIs answer (#112).
+        world.leader_node = world
+            .pods
+            .iter()
+            .find(|p| {
+                p["metadata"]["namespace"] == NAMESPACE
+                    && p["metadata"]["name"] == self.identity.as_str()
+            })
+            .and_then(|p| p["spec"]["nodeName"].as_str())
+            .map(str::to_string);
+        if let Some(probe) = &self.probe {
+            world.api_ready = probe.ready_all(&world).await;
+            let failing: Vec<String> = world
+                .api_ready
+                .iter()
+                .filter(|(_, ready)| !**ready)
+                .map(|(node, _)| node.clone())
+                .collect();
+            if !failing.is_empty() {
+                self.report(
+                    "",
+                    "ApiNotReady",
+                    &format!(
+                        "/readyz fails on {}: the API's Floating IP doesn't stay there",
+                        failing.join(", ")
+                    ),
+                )
+                .await;
+            }
+        }
+        if let Ok(mut holder) = self.watched.holder.lock() {
+            *holder = crate::api::holder(&world);
+        }
         let now_pressed = decide::pressures(&world);
         self.pressure_since
             .retain(|g, _| now_pressed.contains_key(g));

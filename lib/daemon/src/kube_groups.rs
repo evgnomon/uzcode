@@ -83,6 +83,71 @@ pub struct Controllers {
     pub name: String,
     /// Its `api_from`.
     pub api_from: Option<Vec<String>>,
+    /// The addresses of its `api` Floating IPs (#112): what kubeconfigs
+    /// point at, in every controller's TLS names and allow-list.
+    pub api_ips: Vec<String>,
+}
+
+impl Controllers {
+    /// `others` (the bastions that pass the API on) and the API's own
+    /// Floating IPs: the sources every controller lets in on top of the
+    /// group's `api_from`. The one holding the IP reaches itself from it.
+    pub fn with_api_ips(&self, others: &[String]) -> Vec<String> {
+        let mut all = others.to_vec();
+        for ip in &self.api_ips {
+            if !all.contains(ip) {
+                all.push(ip.clone());
+            }
+        }
+        all
+    }
+}
+
+/// The addresses of a group's Floating IPs for `purpose`.
+fn ips_of(group: &Value, purpose: &str) -> Vec<String> {
+    group
+        .get("floating_ips")
+        .and_then(Value::as_sequence)
+        .into_iter()
+        .flatten()
+        .filter(|ip| ip.get("for").and_then(Value::as_str) == Some(purpose))
+        .filter_map(|ip| ip.get("ip").and_then(Value::as_str))
+        .filter(|ip| !ip.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// [`all_api_ips`] of your user config (`$HOME`).
+pub fn user_api_ips() -> Vec<String> {
+    std::env::var_os("HOME")
+        .map(|home| all_api_ips(Path::new(&home)))
+        .unwrap_or_default()
+}
+
+/// The API's Floating IPs of every cluster with a groups file under
+/// `home`'s user config: the addresses a bastion passing the API on to
+/// `kube-controllers` passes it on to as well (#112).
+pub fn all_api_ips(home: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(dirs) = fs::read_dir(home.join(".config/uzcode/kube")) else {
+        return out;
+    };
+    let mut paths: Vec<PathBuf> = dirs
+        .flatten()
+        .map(|d| d.path().join("groups.yaml"))
+        .filter(|p| p.is_file())
+        .collect();
+    paths.sort();
+    for path in paths {
+        if let Ok(Some(c)) = read(&path) {
+            for ip in c.api_ips {
+                if !out.contains(&ip) {
+                    out.push(ip);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The groups' mapping of a groups file's text.
@@ -123,8 +188,14 @@ pub fn parse(text: &str) -> Result<Option<Controllers>> {
     let Some(name) = controllers_name(groups) else {
         return Ok(None);
     };
-    let api_from = api_from_of(&groups[name.as_str()]).with_ctx(|| format!("group {name}"))?;
-    Ok(Some(Controllers { name, api_from }))
+    let group = &groups[name.as_str()];
+    let api_from = api_from_of(group).with_ctx(|| format!("group {name}"))?;
+    let api_ips = ips_of(group, "api");
+    Ok(Some(Controllers {
+        name,
+        api_from,
+        api_ips,
+    }))
 }
 
 /// The controllers' group in the groups file at `path`; none when there is
@@ -335,12 +406,34 @@ mod tests {
     }
 
     #[test]
+    fn the_apis_floating_ip_is_read_and_let_in() {
+        let text = format!(
+            "{GROUPS}    floating_ips:\n    - {{ip: 203.0.113.9, for: api}}\n    - {{for: api}}\n"
+        );
+        let c = parse(&text).unwrap().unwrap();
+        assert_eq!(c.api_ips, ["203.0.113.9"]);
+        let bastions = strings(&["81.27.109.188"]);
+        let sources = c.with_api_ips(&bastions);
+        assert_eq!(sources, ["81.27.109.188", "203.0.113.9"]);
+        // Delivered with the rest, and never stored.
+        assert_eq!(deliverable(None, &sources), Some(sources.clone()));
+        assert_eq!(storable(Some(&sources), &sources), None);
+        // Every cluster's, from the user config.
+        let home = tempfile::tempdir().unwrap();
+        let path = groups_path(home.path(), "prod");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, &text).unwrap();
+        assert_eq!(all_api_ips(home.path()), ["203.0.113.9"]);
+    }
+
+    #[test]
     fn the_controllers_group_keeps_the_list() {
         assert_eq!(
             parse(GROUPS).unwrap(),
             Some(Controllers {
                 name: "controllers".into(),
-                api_from: None
+                api_from: None,
+                api_ips: Vec::new(),
             })
         );
         let from = strings(&["198.51.100.9"]);

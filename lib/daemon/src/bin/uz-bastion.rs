@@ -186,7 +186,10 @@ fn apply(context: &str) -> Result<()> {
     }
     let mut inv = Inventory::load(&inventory::find()?)?;
     inv.check_addresses()?;
-    inv.expand_gateways(uz_daemon::apply::public_ipv4)?;
+    inv.expand_gateways(
+        uz_daemon::apply::public_ipv4,
+        &uz_daemon::kube_groups::user_api_ips(),
+    )?;
     let vault = Vault::new(&inv, "");
     let private_keys = vault.private_keys()?;
     let mut data = BTreeMap::new();

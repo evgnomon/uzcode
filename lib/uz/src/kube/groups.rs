@@ -704,9 +704,18 @@ pub fn warnings(groups: &Groups) -> Vec<String> {
         let wanted = match group.role {
             Role::Ingress => Purpose::Ingress,
             Role::Bastion => Purpose::Bastion,
+            Role::Controller => Purpose::Api,
             _ => continue,
         };
-        if !group.floating_ips.iter().any(|ip| ip.purpose == wanted) {
+        if group.floating_ips.iter().any(|ip| ip.purpose == wanted) {
+            continue;
+        }
+        if wanted == Purpose::Api {
+            found.push(format!(
+                "group {name} has no Floating IP for api: kubeconfigs point at one controller, \
+                 whose address goes when it's replaced (#112)"
+            ));
+        } else {
             found.push(format!(
                 "group {name} has no Floating IP for {}: replacing its node changes its address",
                 wanted.name()

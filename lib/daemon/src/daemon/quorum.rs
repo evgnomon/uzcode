@@ -6,7 +6,10 @@
 //! resets the cluster on its own data (`k3s server --cluster-reset`); if
 //! its data is gone, from the newest snapshot (its own on disk, else the
 //! newest in the bucket outside the cluster, #103). Once the API is back
-//! the autoscaler drops the dead controllers and brings new ones (#124).
+//! the autoscaler drops the dead controllers and brings new ones (#124),
+//! and moves the API's Floating IP to this controller (#112): its pods on
+//! the dead controllers are deleted here ([`revive`]), so it starts on
+//! this one at once instead of when the dead ones' pods time out.
 //!
 //! When a majority of controllers is gone the API is gone with them, so
 //! nothing in the cluster can be asked then. While the API answers, a
@@ -258,6 +261,9 @@ pub struct Watch {
     kept: Option<Instant>,
     /// A reset under way.
     reset: Option<JoinHandle<Result<()>>>,
+    /// A reset done, and the autoscaler not brought back to this
+    /// controller yet ([`revive`]).
+    revive: bool,
 }
 
 impl Watch {
@@ -271,10 +277,13 @@ impl Watch {
             }
             Some(job) => {
                 match job.join() {
-                    Ok(Ok(())) => eprintln!(
-                        "kube: etcd reset, k3s starting as the only member; the autoscaler \
-                         brings the other controllers back once the API answers"
-                    ),
+                    Ok(Ok(())) => {
+                        eprintln!(
+                            "kube: etcd reset, k3s starting as the only member; the autoscaler \
+                             brings the other controllers back once the API answers"
+                        );
+                        self.revive = true;
+                    }
                     Ok(Err(e)) => eprintln!("kube: the reset failed ({e}); trying again later"),
                     Err(_) => eprintln!("kube: the reset panicked; trying again later"),
                 }
@@ -295,6 +304,12 @@ impl Watch {
                 eprintln!("kube: etcd has its quorum again");
             }
             self.said = None;
+            if self.revive {
+                match revive(node) {
+                    Ok(()) => self.revive = false,
+                    Err(e) => self.say(format!("can't bring the autoscaler back here yet ({e})")),
+                }
+            }
             if self.kept.is_none_or(|at| at.elapsed() > KEEP_EVERY) {
                 match keep(node) {
                     Ok(()) => self.kept = Some(Instant::now()),
@@ -379,6 +394,80 @@ fn answers(addr: &str, port: u16) -> bool {
         Ok(_) => true,
         Err(e) => e.kind() == std::io::ErrorKind::ConnectionRefused,
     }
+}
+
+/// The autoscaler's namespace, its pods' label and its Lease
+/// (`uz::kube::groups::{NAMESPACE, LEASE}`, the `autoscaler` role's labels).
+const AUTOSCALER_NAMESPACE: &str = crate::kube_groups::NAMESPACE;
+const AUTOSCALER_PODS: &str = "app.kubernetes.io/name=uz-autoscaler";
+const AUTOSCALER_LEASE: &str = "uz-autoscaler";
+
+/// After a reset, once the API answers: delete the autoscaler's pods on
+/// the dead controllers, and the Lease one of them held, so it starts
+/// again on this controller now and moves the API's Floating IP here
+/// (#112). Left alone, its pods there would wait out the Node's
+/// tolerations, minutes with `kubectl` through the IP down.
+fn revive(node: &str) -> Result<()> {
+    let admin = |args: &[&str]| kubectl(kube::KUBECONFIG_PATH, args);
+    let elsewhere = format!("spec.nodeName!={node}");
+    admin(&[
+        "-n",
+        AUTOSCALER_NAMESPACE,
+        "delete",
+        "pod",
+        "-l",
+        AUTOSCALER_PODS,
+        "--field-selector",
+        &elsewhere,
+        "--force",
+        "--grace-period=0",
+        "--ignore-not-found",
+        "--wait=false",
+    ])?;
+    let lease = admin(&[
+        "-n",
+        AUTOSCALER_NAMESPACE,
+        "get",
+        "lease",
+        AUTOSCALER_LEASE,
+        "--ignore-not-found",
+        "-o",
+        "json",
+    ])?;
+    // Only a Lease held from another node goes: a copy here holds it now.
+    if let Ok(lease) = serde_json::from_str::<Value>(&lease)
+        && let Some(holder) = lease["spec"]["holderIdentity"].as_str()
+        && !pod_on(&admin, holder, node)
+    {
+        admin(&[
+            "-n",
+            AUTOSCALER_NAMESPACE,
+            "delete",
+            "lease",
+            AUTOSCALER_LEASE,
+            "--ignore-not-found",
+        ])?;
+    }
+    eprintln!(
+        "kube: the autoscaler starts again on {node}, the only controller, and moves the API's \
+         Floating IP here"
+    );
+    Ok(())
+}
+
+/// Whether the autoscaler's pod `pod` runs on `node`.
+fn pod_on(admin: &impl Fn(&[&str]) -> Result<String>, pod: &str, node: &str) -> bool {
+    admin(&[
+        "-n",
+        AUTOSCALER_NAMESPACE,
+        "get",
+        "pod",
+        pod,
+        "--ignore-not-found",
+        "-o",
+        "jsonpath={.spec.nodeName}",
+    ])
+    .is_ok_and(|on| on.trim() == node)
 }
 
 /// Keep what a recovery needs ([`Kept`]), read with the admin's

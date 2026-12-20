@@ -236,8 +236,14 @@ impl Inventory {
     /// [`KUBE_CONTROLLERS`] into one entry per such host, by its public
     /// address (`public` tells it). So a bastion follows the cluster as
     /// `uz kube` adds and takes out nodes. Mesh members are left out:
-    /// they are reached over the mesh itself.
-    pub fn expand_gateways(&mut self, public: impl Fn(&Host) -> Option<Ipv4Addr>) -> Result<()> {
+    /// they are reached over the mesh itself. An entry covering the API's
+    /// port also gets the API's Floating IPs (`api_ips`, #112), the
+    /// address kubeconfigs point at whichever controller holds it.
+    pub fn expand_gateways(
+        &mut self,
+        public: impl Fn(&Host) -> Option<Ipv4Addr>,
+        api_ips: &[String],
+    ) -> Result<()> {
         if !self.follows_kube() {
             return Ok(());
         }
@@ -267,11 +273,22 @@ impl Inventory {
             for spec in &h.gateway {
                 let parts: Vec<&str> = spec.splitn(3, ':').collect();
                 let expanded: Vec<String> = match parts.as_slice() {
-                    [proto, port, dest] if symbolic(spec) => nodes
-                        .iter()
-                        .filter(|(controller, _)| *dest == KUBE_NODES || *controller)
-                        .map(|(_, ip)| format!("{proto}:{port}:{ip}"))
-                        .collect(),
+                    [proto, port, dest] if symbolic(spec) => {
+                        let api = *proto == "tcp"
+                            && port_covers(&port.replace('-', ":"), crate::kube::API_PORT);
+                        nodes
+                            .iter()
+                            .filter(|(controller, _)| *dest == KUBE_NODES || *controller)
+                            .map(|(_, ip)| ip.to_string())
+                            .chain(
+                                api_ips
+                                    .iter()
+                                    .filter(|ip| api && ip.parse::<Ipv4Addr>().is_ok())
+                                    .cloned(),
+                            )
+                            .map(|ip| format!("{proto}:{port}:{ip}"))
+                            .collect()
+                    }
                     _ => vec![spec.clone()],
                 };
                 for e in expanded {
@@ -566,16 +583,21 @@ mod tests {
             ("other", "ansible_user: root\n".to_string()),
         ]);
         let (_tmp, mut inv) = new_inventory(SETTINGS, &vars);
-        inv.expand_gateways(|h| match h.name.as_str() {
-            "cp-1" => Some("203.0.113.1".parse().unwrap()),
-            "worker-1" => Some("203.0.113.2".parse().unwrap()),
-            _ => None,
-        })
+        // The API's Floating IP goes with the API's port only (#112).
+        inv.expand_gateways(
+            |h| match h.name.as_str() {
+                "cp-1" => Some("203.0.113.1".parse().unwrap()),
+                "worker-1" => Some("203.0.113.2".parse().unwrap()),
+                _ => None,
+            },
+            &["203.0.113.50".to_string()],
+        )
         .unwrap();
         assert_eq!(
             inv.host("bastion").unwrap().gateway,
             [
                 "tcp:6443:203.0.113.1",
+                "tcp:6443:203.0.113.50",
                 "tcp:22:203.0.113.1",
                 "tcp:22:203.0.113.2",
                 "tcp:443:192.0.2.9"
@@ -583,7 +605,7 @@ mod tests {
         );
 
         let (_tmp, mut inv) = new_inventory(SETTINGS, &vars);
-        let err = inv.expand_gateways(|_| None).unwrap_err().to_string();
+        let err = inv.expand_gateways(|_| None, &[]).unwrap_err().to_string();
         assert!(err.contains("public address"), "{err}");
     }
 

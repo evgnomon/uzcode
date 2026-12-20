@@ -13,6 +13,7 @@
 //! `uzcode-autoscaler --dry-run` looks once, with your kubeconfig, and
 //! prints what it would do, changing nothing.
 
+mod api;
 mod bastion;
 mod decide;
 mod lease;
@@ -61,9 +62,14 @@ async fn main() -> ExitCode {
 async fn run() -> Result<()> {
     // The API, the providers and the releases all go over rustls.
     let _ = rustls_graviola::default_provider().install_default();
-    let client = kube::Client::try_default()
-        .await
-        .context("connecting to the cluster")?;
+    // Short timeouts: a controller that's gone may still be behind the
+    // `kubernetes` Service for a moment, and a round mustn't hang on it.
+    let mut config = kube::Config::infer().await.context("finding the cluster")?;
+    config.connect_timeout = Some(Duration::from_secs(5));
+    config.read_timeout = Some(Duration::from_secs(30));
+    config.reset_reader_on_write = true;
+    let client = kube::Client::try_from(config.clone()).context("connecting to the cluster")?;
+    let probe = api::Probe::new(&config);
     let identity = std::env::var("POD_NAME")
         .ok()
         .filter(|n| !n.is_empty())
@@ -71,7 +77,7 @@ async fn run() -> Result<()> {
     let metrics = Arc::new(Metrics::default());
     let leader = Arc::new(AtomicBool::new(false));
     if std::env::args().any(|a| a == "--dry-run") {
-        let mut scaler = scaler::Scaler::new(client, metrics, leader, &identity);
+        let mut scaler = scaler::Scaler::new(client, metrics, leader, &identity).with_probe(probe);
         for line in scaler.dry_run().await? {
             println!("{line}");
         }
@@ -124,7 +130,12 @@ async fn run() -> Result<()> {
     tokio::spawn(snapshots::watch(client.clone(), metrics.clone()));
 
     println!("{identity}: watching the node groups in {NAMESPACE}");
-    let mut scaler = scaler::Scaler::new(client, metrics, leader.clone(), &identity);
+    let mut scaler =
+        scaler::Scaler::new(client, metrics, leader.clone(), &identity).with_probe(probe.clone());
+    // Between rounds, the API's holder is watched: when it stops
+    // answering, the next round comes at once (#112).
+    let wake = scaler.watched.wake.clone();
+    tokio::spawn(api::watch(probe, scaler.watched.clone()));
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     loop {
         if leader.load(Ordering::SeqCst)
@@ -135,6 +146,7 @@ async fn run() -> Result<()> {
         let pause = if scaler.hurry { HURRY_TICK } else { TICK };
         tokio::select! {
             _ = tokio::time::sleep(pause) => {}
+            _ = wake.notified() => {}
             _ = term.recv() => break,
             _ = tokio::signal::ctrl_c() => break,
         }

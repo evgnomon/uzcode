@@ -86,8 +86,23 @@ starts it, and keeps it running.
                               machine has to be in the mesh, and a
                               bastion has to pass 6443 on to HOST
       --name NAME             the context's name (default: HOST)
-      --server ADDRESS        the address kubectl uses (default: the one
-                              ssh reaches HOST by)
+      --server ADDRESS        the address kubectl uses (default: the
+                              API's Floating IP when the controllers'
+                              group has one, else the one ssh reaches
+                              HOST by)
+  config [CONTEXT...]         point kubectl at the cluster's API Floating
+                              IP (#112), which a healthy controller holds
+                              and which stays put as controllers are
+                              replaced: the controllers' group's
+                              floating_ips entry for api in groups.yaml
+                              (`uz kube group apply` makes it). First
+                              every controller gets it in its certificate,
+                              its allow-list and on its interface, one at
+                              a time, and a bastion passing the API on to
+                              kube-controllers passes it on too; then the
+                              kubeconfig's cluster points at it. Default:
+                              every context with one. connect and enable
+                              --control use it by themselves
   replace OLD NEW             swap OLD for NEW in its cluster, in the same
                               role: NEW joins at the release the cluster
                               runs, and once it's ready OLD is removed
@@ -206,8 +221,8 @@ fn run(args: &[String]) -> Result<()> {
             Ok(())
         }
         // sync, logs, usage, group and snapshot answer -h themselves.
-        "enable" | "connect" | "status" | "disable" | "lock" | "unlock" | "remove" | "replace"
-        | "traefik"
+        "enable" | "connect" | "config" | "status" | "disable" | "lock" | "unlock" | "remove"
+        | "replace" | "traefik"
             if wants_help(rest) =>
         {
             let section = usage_of(USAGE, &format!("  {cmd} "));
@@ -217,6 +232,7 @@ fn run(args: &[String]) -> Result<()> {
         }
         "enable" => enable(rest),
         "connect" => connect_cmd(rest),
+        "config" => config_cmd(rest),
         "status" => status(rest),
         "disable" => disable(rest),
         "lock" => lock(rest, false),
@@ -401,12 +417,19 @@ fn enable_control(names: &[&str], flags: &[(&str, &str)]) -> Result<()> {
     };
     let publics: Vec<&str> = nodes.iter().map(|n| n.public.as_str()).collect();
     let api_from = match &stored {
-        Some(group) => {
-            kube_groups::deliverable(group.api_from.as_deref(), &api_bastions_of(&publics)?)
-        }
+        Some(group) => kube_groups::deliverable(
+            group.api_from.as_deref(),
+            &group.with_api_ips(&api_bastions_of(&publics)?),
+        ),
         None if founded => nodes[0].settings.api_from.clone(),
         None => Some(api_bastions_of(&publics)?),
     };
+
+    // The API's Floating IPs (#112), which every controller answers on.
+    let api_ips: Vec<String> = stored
+        .as_ref()
+        .map(|g| g.api_ips.clone())
+        .unwrap_or_default();
 
     let ha = nodes.len() > 1;
     // The token every controller shares: the one the founder already has
@@ -444,6 +467,7 @@ fn enable_control(names: &[&str], flags: &[(&str, &str)]) -> Result<()> {
         if !s.tls_san.contains(&node.public) {
             s.tls_san.push(node.public.clone());
         }
+        take_api_ips(s, &api_ips);
         if ha {
             s.cluster_init = i == 0;
             s.server = if i == 0 {
@@ -464,6 +488,7 @@ fn enable_control(names: &[&str], flags: &[(&str, &str)]) -> Result<()> {
     // The founder first, so the others have someone to join.
     for node in &nodes {
         deliver(&node.target, &node.name, &node.settings)?;
+        deliver_api_addresses(&node.target, &node.name, &api_ips)?;
         println!(
             "{}: Kubernetes controller{}",
             node.name,
@@ -516,14 +541,20 @@ fn enable_control(names: &[&str], flags: &[(&str, &str)]) -> Result<()> {
         return Ok(());
     }
     let first = &nodes[0];
-    if let Err(e) = through_bastion(&first.public) {
+    let address = api_ips.first().unwrap_or(&first.public);
+    if let Err(e) = through_bastion(address) {
         println!(
             "\nNot connecting kubectl: {e}\n\nWhen there's a way: uz kube connect {}",
             first.name
         );
         return Ok(());
     }
-    connect(&first.target, &first.name, &first.name, &first.public)
+    // At the API's Floating IP, the context whose groups gave it.
+    let context = api_store(&nodes.iter().collect::<Vec<_>>())
+        .filter(|_| !api_ips.is_empty())
+        .map(|s| s.context)
+        .unwrap_or_else(|| first.name.clone());
+    connect(&first.target, &first.name, &context, address)
 }
 
 /// Hand the rest of the cluster - the nodes the controllers know as peers
@@ -925,9 +956,14 @@ fn connect_cmd(args: &[String]) -> Result<()> {
         bail!("{usage}");
     };
     let target = Target::reach(name)?;
-    let address = match flag(&flags, "--server") {
-        Some(a) => a.to_string(),
-        None => public_address(name)?,
+    let context = flag(&flags, "--name").unwrap_or(name);
+    // The API's Floating IP when the controllers' group has one (#112):
+    // it stays put as controllers come and go.
+    let api_ips = api_ips_of(context);
+    let address = match (flag(&flags, "--server"), api_ips.first()) {
+        (Some(a), _) => a.to_string(),
+        (None, Some(ip)) => ip.clone(),
+        (None, None) => public_address(name)?,
     };
 
     // The API certificate has to be valid for the address kubectl uses.
@@ -938,17 +974,264 @@ fn connect_cmd(args: &[String]) -> Result<()> {
         );
     }
     through_bastion(&address)?;
-    if !settings.tls_san.contains(&address) {
+    let before = settings.clone();
+    if !settings.tls_san.contains(&address) && !api_ips.contains(&address) {
         settings.tls_san.push(address.clone());
+    }
+    take_api_ips(&mut settings, &api_ips);
+    if settings != before {
         deliver(&target, name, &settings)?;
     }
+    deliver_api_addresses(&target, name, &api_ips)?;
 
-    connect(
-        &target,
+    connect(&target, name, context, &address)
+}
+
+/// The API's Floating IPs (#112) of the kubeconfig context `context`:
+/// the `api` ones of its controllers' group in groups.yaml.
+fn api_ips_of(context: &str) -> Vec<String> {
+    let Some(home) = std::env::var_os("HOME") else {
+        return Vec::new();
+    };
+    let path = kube_groups::groups_path(std::path::Path::new(&home), context);
+    match kube_groups::read(&path) {
+        Ok(group) => group.map(|g| g.api_ips).unwrap_or_default(),
+        Err(e) => {
+            eprintln!("note: {e}");
+            Vec::new()
+        }
+    }
+}
+
+/// Give a controller's settings the API's Floating IPs (#112): in its
+/// certificate's names, so a kubeconfig pointing at them trusts whichever
+/// controller holds them, and in its allow-list unless that's open (#60).
+fn take_api_ips(settings: &mut Settings, ips: &[String]) {
+    for ip in ips {
+        if !settings.tls_san.contains(ip) {
+            settings.tls_san.push(ip.clone());
+        }
+        if let Some(from) = settings.api_from.as_mut()
+            && !from.contains(ip)
+        {
+            from.push(ip.clone());
+        }
+    }
+}
+
+/// Put the API's Floating IPs on a controller's interface (the daemon's
+/// address module), so the one the provider sends them to answers;
+/// whether anything changed.
+fn deliver_api_addresses(target: &Target, name: &str, ips: &[String]) -> Result<bool> {
+    if ips.is_empty() {
+        return Ok(false);
+    }
+    let body = target
+        .output_as_root(&sh(&format!(
+            "cat {} 2>/dev/null || true",
+            uz_daemon::address::SETTINGS_PATH
+        )))
+        .ctx("read the addresses (root, through sudo -n)")?;
+    let mut settings: uz_daemon::address::Settings = if body.trim().is_empty() {
+        Default::default()
+    } else {
+        toml::from_str(&body).ctx("parse the host's addresses")?
+    };
+    let before = settings.clone();
+    for ip in ips {
+        if !settings.floating_ips.contains(ip) {
+            settings.floating_ips.push(ip.clone());
+        }
+    }
+    if settings == before {
+        return Ok(false);
+    }
+    deliver_bundle(
+        target,
         name,
-        flag(&flags, "--name").unwrap_or(name),
-        &address,
-    )
+        &Bundle {
+            host: name.to_string(),
+            address: Some(settings),
+            ..Bundle::default()
+        },
+    )?;
+    println!(
+        "{name}: answers on the API's Floating IP {}",
+        ips.join(", ")
+    );
+    Ok(true)
+}
+
+const CONFIG_USAGE: &str = "usage: uz kube config [CONTEXT...]";
+
+/// `uz kube config`: point each context at its cluster's API Floating IP
+/// (#112), once every controller answers on it and the bastion passes it
+/// on.
+fn config_cmd(args: &[String]) -> Result<()> {
+    let (words, _) = parse(args, &[], &[])?;
+    let path = local_kubeconfig()?;
+    let body = fs::read_to_string(&path).with_ctx(|| format!("read {}", path.display()))?;
+    let mut config: Value =
+        serde_yaml::from_str(&body).with_ctx(|| format!("parse {}", path.display()))?;
+    let contexts: Vec<String> = if words.is_empty() {
+        context_names(&config)
+            .into_iter()
+            .filter(|c| !api_ips_of(c).is_empty())
+            .collect()
+    } else {
+        words.iter().map(|w| w.to_string()).collect()
+    };
+    if contexts.is_empty() {
+        println!(
+            "No context in {} has an API Floating IP. Give the controllers' group one in its \
+             groups.yaml (floating_ips: [{{for: api}}]) and `uz kube group apply` makes it.\n\n\
+             {CONFIG_USAGE}",
+            path.display()
+        );
+        return Ok(());
+    }
+    let mut changed = false;
+    for context in &contexts {
+        let ips = api_ips_of(context);
+        let Some(ip) = ips.first() else {
+            bail!(
+                "{context} has no API Floating IP: give its controllers' group one in groups.yaml \
+                 (floating_ips: [{{for: api}}]), and `uz kube group apply` makes it"
+            );
+        };
+        controllers_take(context, &ips)?;
+        mesh_carries(ip)?;
+        let server = api_url(ip);
+        match point_context(&mut config, context, &server) {
+            Some(true) => {
+                changed = true;
+                println!("kubectl: {context} talks to {server} now");
+            }
+            Some(false) => println!("kubectl: {context} talks to {server} already"),
+            None => bail!("{} has no context {context}", path.display()),
+        }
+    }
+    if changed {
+        write_private(
+            &path,
+            &serde_yaml::to_string(&config).ctx("encode kubeconfig")?,
+        )?;
+    }
+    Ok(())
+}
+
+/// The names of a kubeconfig's contexts.
+fn context_names(config: &Value) -> Vec<String> {
+    config
+        .get("contexts")
+        .and_then(Value::as_sequence)
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c.get("name")?.as_str().map(str::to_string))
+        .collect()
+}
+
+/// Point the cluster of `context` at `server`: whether it changed, `None`
+/// when there's no such context.
+fn point_context(config: &mut Value, context: &str, server: &str) -> Option<bool> {
+    let cluster = config
+        .get("contexts")?
+        .as_sequence()?
+        .iter()
+        .find(|c| c.get("name").and_then(Value::as_str) == Some(context))?
+        .get("context")?
+        .get("cluster")?
+        .as_str()?
+        .to_string();
+    let entry = config
+        .get_mut("clusters")?
+        .as_sequence_mut()?
+        .iter_mut()
+        .find(|c| c.get("name").and_then(Value::as_str) == Some(cluster.as_str()))?;
+    let slot = entry.get_mut("cluster")?.get_mut("server")?;
+    if slot.as_str() == Some(server) {
+        return Some(false);
+    }
+    *slot = server.into();
+    Some(true)
+}
+
+/// Every controller of `context`'s cluster that `uz kube` reaches gets the
+/// API's Floating IPs (certificate, allow-list, interface), one at a
+/// time: a new certificate restarts k3s, and each is back before the
+/// next. The ones the autoscaler made have them from their join bundle.
+fn controllers_take(context: &str, ips: &[String]) -> Result<()> {
+    let out = Command::new("kubectl")
+        .args([
+            "--context",
+            context,
+            "--request-timeout=20s",
+            "get",
+            "nodes",
+            "-l",
+            "node-role.kubernetes.io/control-plane=true",
+            "-o",
+            "jsonpath={.items[*].metadata.name}",
+        ])
+        .output()
+        .ctx("run kubectl")?;
+    if !out.status.success() {
+        bail!(
+            "kubectl --context {context} get nodes: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let names = String::from_utf8_lossy(&out.stdout).into_owned();
+    for name in names.split_whitespace() {
+        let mut node = match node_for(name) {
+            Ok(n) => n,
+            Err(e) => {
+                eprintln!(
+                    "note: {name}: {e}; a controller the autoscaler made has the API's IP from \
+                     its join bundle"
+                );
+                continue;
+            }
+        };
+        if !node.settings.enabled || node.settings.agent {
+            continue;
+        }
+        let before = node.settings.clone();
+        take_api_ips(&mut node.settings, ips);
+        deliver_api_addresses(&node.target, name, ips)?;
+        if node.settings != before {
+            redeliver(&node, &before)?;
+            println!(
+                "{name}: its certificate and allow-list name {}",
+                ips.join(", ")
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Make sure the mesh carries kubectl to the API's Floating IP `ip`: a
+/// bastion passing the API on to `kube-controllers` passes it on to `ip`
+/// too once `uz net mesh apply` ran with it, and this machine sends it
+/// into the tunnel.
+fn mesh_carries(ip: &str) -> Result<()> {
+    through_bastion(ip)?;
+    let route = Command::new("ip")
+        .args(["route", "get", ip])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let iface = inventory::find()
+        .ok()
+        .and_then(|dir| Inventory::load(&dir).ok())
+        .map(|inv| inv.settings.interface)
+        .filter(|i| !i.is_empty())
+        .unwrap_or_else(|| "wg-uzcode".into());
+    if route.split_whitespace().any(|w| w == iface) {
+        return Ok(());
+    }
+    println!("\nThe bastion passes the API's Floating IP {ip} on: uz net mesh apply");
+    uz_daemon::apply::run(&[]).ctx("carrying the API's Floating IP through the mesh")
 }
 
 /// Wait for k3s on `target` to write its admin kubeconfig, then merge it
@@ -1268,13 +1551,18 @@ fn lock(args: &[String], open: bool) -> Result<()> {
         nodes.push(node);
     }
     let publics: Vec<&str> = nodes.iter().map(|n| n.public.as_str()).collect();
-    // The bastions are always let in: they're the way to the API.
-    let bastions = api_bastions_of(&publics)?;
+    // The bastions are always let in: they're the way to the API. And
+    // the API's Floating IPs (#112).
+    let passing = api_bastions_of(&publics)?;
     let store = api_store(&nodes.iter().collect::<Vec<_>>());
+    let bastions = match store.as_ref().and_then(|s| s.group.as_ref()) {
+        Some(group) => group.with_api_ips(&passing),
+        None => passing.clone(),
+    };
     if save {
         return save_api_from(&nodes, &bastions, store);
     }
-    if !open && bastions.is_empty() {
+    if !open && passing.is_empty() {
         eprintln!("note: {NO_BASTION}");
     }
     let mut from = Vec::new();
@@ -1934,22 +2222,27 @@ fn replace(args: &[String]) -> Result<()> {
 
     // A new controller is locked the way the controllers' group says
     // (#60), else the way the one it joins through is.
-    let api_from = if control {
+    let group = if control {
         let members: Vec<&Node> = rest
             .iter()
             .filter(|n| !n.settings.agent)
             .chain(old.node.as_ref())
             .collect();
-        match api_store(&members).and_then(|s| s.group) {
-            Some(group) => {
-                let bastions = api_bastions(&new.public)?;
-                kube_groups::deliverable(group.api_from.as_deref(), &bastions)
-            }
-            None => via.settings.api_from.clone(),
-        }
+        api_store(&members).and_then(|s| s.group)
     } else {
         None
     };
+    let api_from = match &group {
+        Some(group) => {
+            let bastions = group.with_api_ips(&api_bastions(&new.public)?);
+            kube_groups::deliverable(group.api_from.as_deref(), &bastions)
+        }
+        None if control => via.settings.api_from.clone(),
+        None => None,
+    };
+    // The API's Floating IPs (#112): in the new controller's certificate
+    // and on its interface.
+    let api_ips: Vec<String> = group.map(|g| g.api_ips).unwrap_or_default();
 
     let mut everyone: Vec<String> = rest.iter().map(|n| n.cluster.clone()).collect();
     everyone.push(old.cluster.clone());
@@ -1984,6 +2277,12 @@ fn replace(args: &[String]) -> Result<()> {
         ..Settings::default()
     };
     add_peers(&mut new.settings, &everyone, &new.cluster);
+    if control {
+        let api_from = new.settings.api_from.clone();
+        take_api_ips(&mut new.settings, &api_ips);
+        // Its allow-list has them already, as the group says.
+        new.settings.api_from = api_from;
+    }
     // In an untrusted zone, everyone lets it in on the API and flannel only.
     let untrusted = if kube::UNTRUSTED_ZONES.contains(&new.settings.zone.as_str()) {
         vec![new.cluster.clone()]
@@ -2022,6 +2321,7 @@ fn replace(args: &[String]) -> Result<()> {
         redeliver(node, &before)?;
     }
     deliver(&new.target, &new.name, &new.settings)?;
+    deliver_api_addresses(&new.target, &new.name, &api_ips)?;
     let role = if control { "controller" } else { "worker" };
     println!(
         "{}: Kubernetes {role} (joins {}, k3s {})",
@@ -2952,7 +3252,11 @@ fn deliver(target: &Target, name: &str, settings: &Settings) -> Result<()> {
         kube: Some(settings.clone()),
         ..Bundle::default()
     };
+    deliver_bundle(target, name, &bundle)
+}
 
+/// Hand `bundle` to the host's daemon through `uzcoded join`.
+fn deliver_bundle(target: &Target, name: &str, bundle: &Bundle) -> Result<()> {
     let local = tempfile::Builder::new()
         .prefix("uz-kube-")
         .tempdir()
@@ -3127,6 +3431,42 @@ users:
             peers: peers.iter().map(|p| p.to_string()).collect(),
             ..Settings::default()
         }
+    }
+
+    #[test]
+    fn a_context_is_pointed_at_the_apis_floating_ip() {
+        let mut config: Value = serde_yaml::from_str(
+            "contexts:\n- {name: prod, context: {cluster: prod-c, user: u}}\n\
+             - {name: work, context: {cluster: work, user: u}}\n\
+             clusters:\n- {name: prod-c, cluster: {server: 'https://203.0.113.3:6443'}}\n\
+             - {name: work, cluster: {server: 'https://w:6443'}}\n",
+        )
+        .unwrap();
+        let server = api_url("203.0.113.50");
+        assert_eq!(point_context(&mut config, "prod", &server), Some(true));
+        assert_eq!(point_context(&mut config, "prod", &server), Some(false));
+        assert_eq!(point_context(&mut config, "nope", &server), None);
+        assert_eq!(config["clusters"][0]["cluster"]["server"], server.as_str());
+        assert_eq!(config["clusters"][1]["cluster"]["server"], "https://w:6443");
+        assert_eq!(context_names(&config), ["prod", "work"]);
+    }
+
+    #[test]
+    fn a_controller_takes_the_apis_ip_in_its_names_and_a_closed_allow_list() {
+        let ips = vec!["203.0.113.50".to_string()];
+        let mut s = controller("", true, &[]);
+        s.api_from = Some(vec!["81.27.109.188".into()]);
+        take_api_ips(&mut s, &ips);
+        take_api_ips(&mut s, &ips);
+        assert_eq!(s.tls_san, ips);
+        assert_eq!(
+            s.api_from.as_deref().unwrap(),
+            ["81.27.109.188", "203.0.113.50"]
+        );
+        // Open stays open.
+        let mut s = controller("", true, &[]);
+        take_api_ips(&mut s, &ips);
+        assert_eq!(s.api_from, None);
     }
 
     #[test]

@@ -395,6 +395,13 @@ impl ControllerJoin {
             if !join.tls_san.contains(&ip.ip) {
                 join.tls_san.push(ip.ip.clone());
             }
+            // In a closed allow-list too (#60): the one holding it
+            // reaches itself from it.
+            if let Some(from) = join.api_from.as_mut()
+                && !from.contains(&ip.ip)
+            {
+                from.push(ip.ip.clone());
+            }
         }
         Ok(join)
     }
@@ -949,7 +956,10 @@ floating_ips:
         .unwrap();
         assert_eq!(kept, entries["cp-1"]);
         let join = ControllerJoin::of(&g, &entries, &["cp-2", "cp-1", "cp-3"]).unwrap();
-        assert_eq!(join.api_from, Some(vec!["81.27.109.188".to_string()]));
+        assert_eq!(
+            join.api_from,
+            Some(vec!["81.27.109.188".to_string(), "203.0.113.9".to_string()])
+        );
         assert_eq!(
             join.tls_san,
             ["api.example.com", "kube.example.com", "203.0.113.9"]
@@ -968,7 +978,7 @@ floating_ips:
         assert_eq!(kube["agent"].as_bool(), Some(false));
         assert_eq!(kube["token"].as_str(), Some("K10ca::server:secret"));
         assert_eq!(kube["server"].as_str(), Some("https://2.31.7.49:6443"));
-        assert_eq!(kube["api_from"].as_array().unwrap().len(), 1);
+        assert_eq!(kube["api_from"].as_array().unwrap().len(), 2);
         assert_eq!(kube["tls_san"].as_array().unwrap().len(), 3);
         assert_eq!(kube["no_traefik"].as_bool(), Some(true));
         assert!(kube.get("zone").is_none());

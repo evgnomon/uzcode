@@ -172,11 +172,22 @@ from the others never does this, so you don't end up with two clusters.
 Every controller that watches says so on its Node
 (`uzcode.ai/quorum-recovery`).
 
+Your kubeconfig doesn't have to care which controllers you have, either.
+Give the controllers' group a Floating IP for the API (`floating_ips:
+[{for: api}]` in its groups.yaml; `uz kube group apply` makes it) and run
+`uz kube config`: every controller answers on that address, the bastion
+passes it on, and kubectl talks to it from then on. The autoscaler keeps
+it on a controller whose API answers `/readyz`, and moves it the moment
+that one stops, so killing the controller holding it costs `kubectl` a
+few seconds, with no change to your kubeconfig. After a quorum reset the
+controller left takes it as soon as its API is back.
+
 A few more things you can do:
 
 ```sh
 uz kube connect edge                 # (re)add the cluster to your kubeconfig
 uz kube connect edge --server k8s.example.com --name prod
+uz kube config prod                  # point prod at its API's Floating IP
 uz kube status edge                  # settings, k3s, and the nodes
 uz kube enable edge --control --version v1.31.4+k3s1   # pin (or upgrade to) a release
 uz kube disable edge                 # stop k3s, keep its data

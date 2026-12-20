@@ -42,7 +42,7 @@ use crate::scaleup::{self, Size};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use uz::kube::groups::{
-    CheckIn, FINALIZER, GROUP_LABEL, Group, Groups, PROVIDER_LABEL, REGION_LABEL,
+    CheckIn, FINALIZER, GROUP_LABEL, Group, Groups, PROVIDER_LABEL, Purpose, REGION_LABEL,
     REPLACE_ANNOTATION, Role, SERVER_CLUSTER_LABEL, SERVER_GROUP_LABEL, parse_duration,
 };
 
@@ -317,6 +317,19 @@ pub struct World {
     /// When each bastion group last had a new bastion that never checked
     /// in, which the autoscaler remembers.
     pub bastion_misses: BTreeMap<String, i64>,
+    /// Whether each controller's API answered `/readyz` this round, by
+    /// node name; a controller not asked isn't in it (#112).
+    pub api_ready: BTreeMap<String, bool>,
+    /// The node the autoscaler acting now runs on: the API's Floating IP
+    /// goes elsewhere, so the controller holding it never takes the Lease
+    /// down with it (#112).
+    pub leader_node: Option<String>,
+}
+
+/// Whether a controller's API answers, as far as this round knows: one
+/// that failed `/readyz` doesn't, whatever its Node says.
+pub(crate) fn api_answers(world: &World, node: &str) -> bool {
+    world.api_ready.get(node) != Some(&false)
 }
 
 /// A group whose nodes the autoscaler makes, fences and replaces as
@@ -829,11 +842,15 @@ pub struct IpMoves {
 /// other IP is free, and goes to such a node that holds the fewest of the
 /// group's IPs, in its network zone. One taken from a node that still
 /// serves (going on purpose, or cordoned) only goes to a node Ready for
-/// [`scaleup::SETTLE`], so its pods are up first. Nothing here frees or
+/// [`scaleup::SETTLE`], so its pods are up first. The API's IP (#112) is
+/// held by a controller whose API answers `/readyz` ([`World::api_ready`])
+/// and not the one the autoscaler runs on, while another can take it, so a
+/// controller retiring or failing moves it at once. Nothing here frees or
 /// deletes an IP: a node that goes leaves it on its server until it's
 /// moved, and its server is deleted only after it's taken off.
 pub fn ip_moves(world: &World) -> IpMoves {
     let servers = trusted_servers(world);
+    let leader = world.leader_node.as_deref();
     let mut out = IpMoves::default();
     // The bastion's IP goes to a new bastion once it checked in
     // ([`bastion`]): no node holds it.
@@ -866,7 +883,9 @@ pub fn ip_moves(world: &World) -> IpMoves {
                 continue;
             };
             let (ready, since) = readiness(node);
-            let serving = ready && !server.off && !fenced(node);
+            // A controller whose API fails `/readyz` serves no API, Ready
+            // or not: its IP moves at once, not after `dead_after` (#112).
+            let serving = ready && !server.off && !fenced(node) && api_answers(world, name(node));
             let takes = serving
                 && !deleting(node)
                 && node["spec"]["unschedulable"] != true
@@ -909,8 +928,18 @@ pub fn ip_moves(world: &World) -> IpMoves {
                     .iter()
                     .position(|h| h.server.id == id && h.server.provider == found.provider)
             });
+            // The API's IP leaves the autoscaler's own node once another
+            // controller is settled to take it, so killing the one holding
+            // it never also waits out the Lease (#112).
+            let on_leader = |h: &Holder| ip.purpose == Purpose::Api && Some(h.node) == leader;
             match holder {
-                Some(h) if holders[h].takes => {
+                Some(h)
+                    if holders[h].takes
+                        && !(on_leader(&holders[h])
+                            && holders.iter().any(|o| {
+                                !on_leader(o) && o.settled && reaches(found, &o.server)
+                            })) =>
+                {
                     holders[h].holds += 1;
                     *out.held.entry(group_name.clone()).or_default() += 1;
                 }
@@ -919,12 +948,13 @@ pub fn ip_moves(world: &World) -> IpMoves {
         }
         for (ip, found, holder) in free {
             let still_serving = holder.is_some_and(|h| holders[h].serving);
+            let api = ip.purpose == Purpose::Api;
             let taker = holders
                 .iter()
                 .enumerate()
-                .filter(|(_, h)| h.takes && reaches(found, &h.server))
+                .filter(|(i, h)| h.takes && reaches(found, &h.server) && Some(*i) != holder)
                 .filter(|(_, h)| h.settled || !still_serving)
-                .min_by_key(|(_, h)| h.holds)
+                .min_by_key(|(_, h)| (api && Some(h.node) == leader, h.holds))
                 .map(|(i, _)| i);
             let Some(t) = taker else {
                 // A node of the group coming up will take it.
@@ -3519,6 +3549,73 @@ mod tests {
         );
         w.floating_ips = [("hetzner".to_string(), Some(vec![fip(Some("i-2"))]))].into();
         assert_eq!(kinds(&decide(&w)), ["rotate i-1 "]);
+    }
+
+    /// core with the controllers' API on [`FIP`], held by `on`.
+    fn api(on: Option<&str>) -> World {
+        let mut w = core(vec![
+            cp("cp-1", "nbg1", 9999),
+            cp("cp-2", "fsn1", 9999),
+            cp("cp-3", "hel1", 9999),
+        ]);
+        w.groups.get_mut("controllers").unwrap().floating_ips = serde_json::from_value(
+            json!([{"ip": FIP, "for": "api", "provider": "hetzner", "location": "fsn1"}]),
+        )
+        .unwrap();
+        w.floating_ips = [("hetzner".to_string(), Some(vec![fip(on)]))].into();
+        w
+    }
+
+    #[test]
+    fn the_apis_ip_leaves_a_controller_failing_readyz_at_once() {
+        let mut w = api(Some("cp-1"));
+        assert!(decide(&w).is_empty(), "{:?}", kinds(&decide(&w)));
+        // Its Node still says Ready: /readyz is what counts.
+        w.api_ready = [("cp-1".to_string(), false), ("cp-2".to_string(), true)].into();
+        assert_eq!(kinds(&decide(&w)), [format!("assign {FIP} cp-2 from cp-1")]);
+        // NotReady, just now: no waiting for dead_after either.
+        let mut w = api(Some("cp-1"));
+        w.nodes[0]["status"]["conditions"][0] =
+            json!({"type": "Ready", "status": "Unknown", "lastTransitionTime": at(5)});
+        assert_eq!(
+            kinds(&decide(&w))[0],
+            format!("assign {FIP} cp-2 from cp-1")
+        );
+        // Its server deleted: the IP is on none, and a live one takes it.
+        let mut w = api(None);
+        w.api_ready = [("cp-2".to_string(), false)].into();
+        assert_eq!(kinds(&decide(&w))[0], format!("assign {FIP} cp-1"));
+    }
+
+    #[test]
+    fn the_apis_ip_stays_off_the_autoscalers_own_controller() {
+        // Free: it goes to a controller the autoscaler doesn't run on.
+        let mut w = api(None);
+        w.leader_node = Some("cp-1".into());
+        assert_eq!(kinds(&decide(&w)), [format!("assign {FIP} cp-2")]);
+        // Held there: it moves off once another is settled.
+        let mut w = api(Some("cp-1"));
+        w.leader_node = Some("cp-1".into());
+        assert_eq!(kinds(&decide(&w)), [format!("assign {FIP} cp-2 from cp-1")]);
+        for n in [1, 2] {
+            w.nodes[n] = cp(name(&w.nodes[n].clone()), "fsn1", 10);
+        }
+        assert!(decide(&w).is_empty(), "{:?}", kinds(&decide(&w)));
+        // Elsewhere: it stays.
+        let mut w = api(Some("cp-3"));
+        w.leader_node = Some("cp-1".into());
+        assert!(decide(&w).is_empty(), "{:?}", kinds(&decide(&w)));
+    }
+
+    #[test]
+    fn a_controller_being_replaced_hands_the_apis_ip_over_first() {
+        let mut w = api(Some("cp-1"));
+        mark(&mut w.nodes[0], REPLACE_ANNOTATION, &(NOW - 60).to_string());
+        assert!(
+            kinds(&decide(&w)).contains(&format!("assign {FIP} cp-2 from cp-1")),
+            "{:?}",
+            kinds(&decide(&w))
+        );
     }
 
     #[test]
