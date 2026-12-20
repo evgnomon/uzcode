@@ -17,9 +17,12 @@
 //! etcd member for good; the plan is what keeps the test from doing that.
 
 use super::groups::{
-    CONFIG, GROUP_LABEL, Group, Groups, LEASE, NAMESPACE, PROVIDER_LABEL, Purpose, REGION_LABEL,
-    REPLACE_ANNOTATION, Role, TEMPLATE_LABEL, groups_from_config, in_window, providers_used,
+    CONFIG, GROUP_LABEL, Group, Groups, LEASE, NAMESPACE, Offer, PROVIDER_LABEL, Purpose,
+    REGION_LABEL, REPLACE_ANNOTATION, Role, TEMPLATE_LABEL, groups_from_config, in_window,
+    providers_used,
 };
+
+mod change;
 use super::remote::kubectl;
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
@@ -107,6 +110,9 @@ pub fn served(pods: &[Value], single: &Single, not_on: Option<&str>) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Drill {
     WorkerRotate,
+    Image,
+    Provider,
+    Scale,
     WorkerForced,
     WorkerGraceful,
     Ingress,
@@ -119,8 +125,11 @@ pub enum Drill {
 
 impl Drill {
     /// In the order they run: the cheapest first, losing a location last.
-    pub const ALL: [Drill; 9] = [
+    pub const ALL: [Drill; 12] = [
         Drill::WorkerRotate,
+        Drill::Image,
+        Drill::Provider,
+        Drill::Scale,
         Drill::WorkerForced,
         Drill::WorkerGraceful,
         Drill::Ingress,
@@ -134,6 +143,9 @@ impl Drill {
     pub fn name(self) -> &'static str {
         match self {
             Drill::WorkerRotate => "worker-rotate",
+            Drill::Image => "image",
+            Drill::Provider => "provider",
+            Drill::Scale => "scale",
             Drill::WorkerForced => "worker-forced",
             Drill::WorkerGraceful => "worker-graceful",
             Drill::Ingress => "ingress",
@@ -149,6 +161,11 @@ impl Drill {
         match self {
             Drill::WorkerRotate => {
                 "the worker running single-pod services rotated (uz kube group rotate)"
+            }
+            Drill::Image => "the workers' image changed: every worker rotated, then back",
+            Drill::Provider => "the ci group moved to the other provider, node by node, then back",
+            Drill::Scale => {
+                "20 CI jobs and a workspace: the groups grow for them, then back to min"
             }
             Drill::WorkerForced => "a worker's server deleted",
             Drill::WorkerGraceful => "a worker's Node deleted (kubectl delete node)",
@@ -739,6 +756,14 @@ pub struct Plan {
     /// The single-pod services on the node, each timed until it's served
     /// again (#108).
     pub singles: Vec<Single>,
+    /// For the provider drill, where the group goes: the other provider
+    /// and its locations; the server type is picked when it runs.
+    pub to: Option<Offer>,
+    /// For the scale drill, the groups that grow: `ci`, then `workspace`.
+    pub groups: Vec<String>,
+    /// For the scale drill, a workspace's image, and whether it pulls
+    /// with the registry's secret.
+    pub workspace: Option<(String, bool)>,
 }
 
 impl Plan {
@@ -754,21 +779,27 @@ impl Plan {
             spread: BTreeSet::new(),
             unchecked: Vec::new(),
             singles: Vec::new(),
+            to: None,
+            groups: Vec::new(),
+            workspace: None,
         }
     }
 
     /// What it'll do, for people.
     pub fn describe(&self) -> String {
-        let mut text = match &self.place {
-            Some((p, l)) => format!("power off every node in {p} {l}: {}", self.nodes.join(", ")),
-            None => format!("{} of {}", self.nodes.join(" and "), self.group),
+        let mut text = match (&self.place, self.drill) {
+            (Some((p, l)), _) => {
+                format!("power off every node in {p} {l}: {}", self.nodes.join(", "))
+            }
+            (None, Drill::Image | Drill::Provider | Drill::Scale) => change::describe(self),
+            (None, _) => format!("{} of {}", self.nodes.join(" and "), self.group),
         };
         if let Some(l) = &self.needs {
             text.push_str(&format!(", its volumes in {l}"));
         }
         if !self.singles.is_empty() {
             let limit = match self.drill {
-                Drill::WorkerRotate => PLANNED_GAP,
+                Drill::WorkerRotate | Drill::Image | Drill::Provider => PLANNED_GAP,
                 _ => UNPLANNED_GAP,
             };
             text.push_str(&format!(
@@ -805,6 +836,9 @@ pub fn plan(snap: &Snapshot, drill: Drill, place: Option<&str>) -> Result<Plan, 
     let mut blocked: Vec<String> = snap.autoscaler_down().into_iter().collect();
     let plan = match drill {
         Drill::WorkerRotate => rotate_plan(snap, &mut blocked),
+        Drill::Image => change::image_plan(snap, &mut blocked),
+        Drill::Provider => change::provider_plan(snap, &mut blocked),
+        Drill::Scale => change::scale_plan(snap, &mut blocked),
         Drill::WorkerForced | Drill::WorkerGraceful => worker_plan(snap, drill, &mut blocked),
         Drill::Ingress => ingress_plan(snap, &mut blocked),
         Drill::Bastion => bastion_plan(snap, &mut blocked),
@@ -1771,6 +1805,8 @@ async fn drill(
                 bail!("{}", over.join("; "));
             }
         }
+        Drill::Image | Drill::Provider => change::rotate_group(t, plan, out, seen).await?,
+        Drill::Scale => change::load(t, plan, out, seen).await?,
         Drill::WorkerForced | Drill::WorkerGraceful => {
             let node = &plan.nodes[0];
             // Timed from the kill: a dead node's pods still look Ready.

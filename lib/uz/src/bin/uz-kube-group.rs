@@ -138,6 +138,14 @@ enum Command {
     /// (quorum lost and recovered), and every node in one location powered
     /// off (what's already spread across locations staying served; app
     /// pods with both copies in one place are listed, not checked, #114).
+    /// And what changes nodes on purpose or by load (#125): the workers'
+    /// image changed (every worker rotated, then back), the ci group moved
+    /// to the other provider (and back), each without an outage of a
+    /// workload of two copies and with single-pod services down under
+    /// 2 min; 20 CI jobs queued (new ci nodes Ready within 5 min) and a
+    /// workspace needing a node of its own (running within 3 min), both
+    /// groups back to min within 45 min of idle. A change goes on the
+    /// groups' ConfigMap only, and is taken back.
     /// Each check first looks, touching nothing: one whose
     /// preconditions don't hold (a hand-made node nothing replaces, a
     /// Floating IP not there yet, a role with one copy) is blocked, says
@@ -147,8 +155,8 @@ enum Command {
         /// Only say what each check would kill, or why it's blocked.
         #[arg(long)]
         dry_run: bool,
-        /// Only these checks, comma-separated: worker-rotate,
-        /// worker-forced, worker-graceful, ingress, bastion, api-holder, controller,
+        /// Only these checks, comma-separated: worker-rotate, image,
+        /// provider, scale, worker-forced, worker-graceful, ingress, bastion, api-holder, controller,
         /// two-controllers, location.
         #[arg(long, value_delimiter = ',', value_name = "CHECK")]
         only: Vec<String>,
@@ -174,6 +182,7 @@ Examples:
   uz kube group adopt           put the nodes made by hand into their groups
   uz kube group verify --dry-run   what the heal test would kill, or why not yet
   uz kube group verify          kill nodes and check everything comes back
+  uz kube group verify --only image,provider,scale   rotate and scale (#125)
 
 A group in groups.yaml:
 

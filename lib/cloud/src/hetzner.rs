@@ -317,6 +317,8 @@ pub async fn list_server_types(credentials: &Value) -> ProviderResult<Vec<Value>
             "cpu": field(PROVIDER, &server_type, "cores")?,
             "memory_gb": field(PROVIDER, &server_type, "memory")?,
             "disk_gb": field(PROVIDER, &server_type, "disk")?,
+            // `x86` or `arm`: an arm type runs none of the x86 images.
+            "architecture": server_type.get("architecture").cloned().unwrap_or(Value::Null),
             "cities": cities,
         }));
     }
