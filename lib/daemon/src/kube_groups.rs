@@ -207,6 +207,32 @@ pub fn config_with_api_from(json: &str, from: Option<&[String]>) -> Result<Optio
     ))
 }
 
+/// Where `uz bastion apply` delivers each bastion group's keys and
+/// settings (#111): a Secret beside the groups, `<group>.toml` the
+/// group's bastion bundle ([`crate::bundle::Bundle::bastion`]). And the
+/// ConfigMap a new bastion checks in to
+/// ([`crate::daemon::checkin`]). `uz::kube::groups::{BASTION_KEYS,
+/// BASTION_READY}`, the same.
+pub const BASTION_KEYS: &str = "bastion-keys";
+pub const BASTION_READY: &str = "bastion-ready";
+
+/// The data key of `group`'s bundle in [`BASTION_KEYS`].
+pub fn bastion_key(group: &str) -> String {
+    format!("{group}.toml")
+}
+
+/// The names of the groups whose role is bastion, in the groups file's
+/// `text`.
+pub fn bastion_groups(text: &str) -> Result<Vec<String>> {
+    let doc: Value = serde_yaml::from_str(text).ctx("parse the groups")?;
+    Ok(groups_of(&doc)
+        .into_iter()
+        .flatten()
+        .filter(|(_, g)| g.get("role").and_then(Value::as_str) == Some("bastion"))
+        .filter_map(|(n, _)| n.as_str().map(str::to_string))
+        .collect())
+}
+
 /// The address in an API URL like `https://[2001:db8::1]:6443`.
 fn server_host(url: &str) -> Option<&str> {
     let rest = url.strip_prefix("https://")?;
@@ -262,6 +288,13 @@ mod tests {
 
     const GROUPS: &str = "# a comment\ngroups:\n  bastion:\n    role: bastion\n    size: 1\n  \
                           controllers:\n    role: controller\n    size: 3\n    max_age: 30d\n";
+
+    #[test]
+    fn the_bastion_groups_are_found_by_role() {
+        assert_eq!(bastion_groups(GROUPS).unwrap(), ["bastion"]);
+        assert!(bastion_groups("groups: {}\n").unwrap().is_empty());
+        assert_eq!(bastion_key("bastion"), "bastion.toml");
+    }
 
     #[test]
     fn the_bastions_are_always_in_and_open_is_anyone() {

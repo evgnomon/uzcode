@@ -32,7 +32,7 @@
 //! for it once `uz net mesh add` sets `uzcode_mesh_enabled`.
 
 mod render;
-mod vault;
+pub mod vault;
 mod yamledit;
 
 pub use vault::Vault;
@@ -798,4 +798,4 @@ fn valid_name(name: &str) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -84,6 +84,12 @@ pub fn join(bundle_path: &str) -> Result<()> {
     if let Some(s) = &bundle.address {
         changed |= crate::address::accept(s).ctx("address")?;
     }
+    if let Some(s) = &bundle.ssh {
+        changed |= crate::daemon::ssh::accept(s).ctx("ssh")?;
+    }
+    if let Some(s) = &bundle.checkin {
+        changed |= crate::daemon::checkin::accept(s).ctx("checkin")?;
+    }
 
     if !changed {
         println!("{}: already up to date", bundle.host);

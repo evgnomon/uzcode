@@ -12,7 +12,7 @@ use super::*;
 /// Writes a minimal inventory to a temp dir and loads it. `host_vars`
 /// maps a host name to the body of its host_vars file; every one of them
 /// is also put in the uzcode group.
-pub(super) fn new_inventory(
+pub(crate) fn new_inventory(
     settings: &str,
     host_vars: &BTreeMap<&str, String>,
 ) -> (TempDir, Inventory) {

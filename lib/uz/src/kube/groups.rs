@@ -31,6 +31,89 @@ pub const TOKENS: &str = "provider-tokens";
 /// name, holding a [`crate::kube::join::ControllerJoin`] as JSON (the
 /// cluster's server token, the API's allow-list, the shared TLS names).
 pub const CONTROLLER_JOIN: &str = "controller-join";
+/// The Secret in [`NAMESPACE`] with each bastion group's keys and
+/// settings (#111), `<group>.toml` ([`bastion_key`]): the bundle its
+/// bastion comes up with (`uz_daemon::bundle::Bundle::bastion`: its mesh
+/// key and config, its firewall and its SSH host keys, from the vault).
+/// `uz bastion apply` delivers it (`uz kube group apply` runs it).
+pub const BASTION_KEYS: &str = "bastion-keys";
+/// The ConfigMap in [`NAMESPACE`] a new bastion checks in to, once it's up,
+/// under its server's name ([`CheckIn`]): the only thing it may change,
+/// with its one-hour join token, whose group is [`BASTION_CHECKIN_GROUP`].
+pub const BASTION_READY: &str = "bastion-ready";
+pub const BASTION_CHECKIN_GROUP: &str = "system:bootstrappers:uzcode:bastion";
+
+/// The data key of `group`'s bundle in [`BASTION_KEYS`].
+pub fn bastion_key(group: &str) -> String {
+    format!("{group}.toml")
+}
+
+/// What a new bastion says when it checks in (`uz_daemon::daemon::
+/// checkin::Report`, the same shape): its tunnel's public key and sshd's
+/// public host keys (`<type> <base64>`, sorted).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckIn {
+    pub wireguard: String,
+    pub ssh: Vec<String>,
+    #[serde(default)]
+    pub at: u64,
+}
+
+impl CheckIn {
+    /// What a bastion that came up with the bundle `stored` (what `uz
+    /// bastion apply` delivered) says: its mesh public key and the public
+    /// halves of its SSH host keys.
+    pub fn expected(stored: &str) -> Result<CheckIn> {
+        let bundle: toml::Table = toml::from_str(stored).context("parse the stored bundle")?;
+        let wireguard = bundle
+            .get("mesh")
+            .and_then(|m| m.get("public_key"))
+            .and_then(|k| k.as_str())
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty())
+            .context("the stored bundle has no mesh public key")?;
+        let mut ssh: Vec<String> = bundle
+            .get("ssh")
+            .and_then(|s| s.get("host_keys"))
+            .and_then(|k| k.as_table())
+            .into_iter()
+            .flatten()
+            .filter(|(name, _)| name.ends_with(".pub"))
+            .filter_map(|(_, key)| key.as_str())
+            .map(public_key)
+            .filter(|k| !k.is_empty())
+            .collect();
+        ssh.sort();
+        if ssh.is_empty() {
+            bail!("the stored bundle has no SSH host keys");
+        }
+        Ok(CheckIn {
+            wireguard,
+            ssh,
+            at: 0,
+        })
+    }
+
+    /// Whether a bastion that says `self` came up as `expected` says: the
+    /// same tunnel key, and every host key your machines know (an image
+    /// may make more of its own).
+    pub fn matches(&self, expected: &CheckIn) -> bool {
+        self.wireguard.trim() == expected.wireguard
+            && expected
+                .ssh
+                .iter()
+                .all(|k| self.ssh.iter().any(|s| public_key(s) == *k))
+    }
+}
+
+/// A public key line as `<type> <base64>`, without its comment.
+fn public_key(line: &str) -> String {
+    line.split_whitespace()
+        .take(2)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// On a node: it's to be replaced, since when (seconds since the epoch).
 /// `uz kube group remove` puts it on a controller, and rotation (#102) on
 /// an out-of-date one; the autoscaler then brings a new one in first.
@@ -1431,5 +1514,32 @@ mod tests {
             .decode(secret["data"]["hetzner"].as_str().unwrap())
             .unwrap();
         assert_eq!(String::from_utf8(data).unwrap(), r#"{"apiKey":"x"}"#);
+    }
+
+    #[test]
+    fn a_bastion_checks_in_with_the_keys_it_was_given() {
+        let stored = "host = \"bastion\"\n[mesh]\nprivate_key = \"priv\"\npublic_key = \
+                      \"wgpub=\"\nconfig = \"\"\n[ssh.host_keys]\nssh_host_ed25519_key = \"x\"\n\
+                      \"ssh_host_ed25519_key.pub\" = \"ssh-ed25519 AAAA root@bastion\\n\"\n";
+        let want = CheckIn::expected(stored).unwrap();
+        assert_eq!(want.wireguard, "wgpub=");
+        assert_eq!(want.ssh, ["ssh-ed25519 AAAA"]);
+        let said = CheckIn {
+            wireguard: "wgpub=".into(),
+            ssh: vec!["ecdsa-sha2-nistp256 BBBB".into(), "ssh-ed25519 AAAA".into()],
+            at: 5,
+        };
+        assert!(said.matches(&want));
+        let other_key = CheckIn {
+            wireguard: "other=".into(),
+            ..said.clone()
+        };
+        assert!(!other_key.matches(&want));
+        let fresh_host_keys = CheckIn {
+            ssh: vec!["ssh-ed25519 CCCC".into()],
+            ..said
+        };
+        assert!(!fresh_host_keys.matches(&want));
+        assert!(CheckIn::expected("host = \"bastion\"\n").is_err());
     }
 }

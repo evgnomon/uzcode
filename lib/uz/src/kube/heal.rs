@@ -323,6 +323,18 @@ impl Snapshot {
             .map(|s| s.name.as_str())
     }
 
+    /// Whether `server` is a server `group` made: a bastion's (#111),
+    /// which is no node.
+    fn group_server(&self, group: &str, server: &str) -> bool {
+        self.servers.iter().any(|s| {
+            s.name == server
+                && s.labels
+                    .get(super::groups::SERVER_GROUP_LABEL)
+                    .map(String::as_str)
+                    == Some(group)
+        })
+    }
+
     /// The group's Floating IPs for `purpose`.
     fn ips(&self, group: &str, purpose: Purpose) -> Vec<String> {
         self.groups
@@ -891,11 +903,26 @@ fn bastion_plan(snap: &Snapshot, blocked: &mut Vec<String>) -> Option<Plan> {
         blocked.push("no bastion group (#90)".into());
         return None;
     };
-    blocked.extend(snap.whole(group, "(#122, needs #111)"));
-    blocked.extend(holds_ip(snap, group, Purpose::Bastion, "#122"));
-    let target = snap.members(group).first().map(|n| name(n).to_string())?;
+    // The bastion is no node: it's the server of the group holding the
+    // group's IP (#111).
+    let ips = snap.ips(group, Purpose::Bastion);
+    let Some(ip) = ips.first() else {
+        blocked.push(format!("{group} has no bastion Floating IP (#122)"));
+        return None;
+    };
+    let target = match snap.holder(ip) {
+        Some(h) if snap.group_server(group, h) => h.to_string(),
+        Some(h) => {
+            blocked.push(format!("{ip} is on {h}, not a server {group} made (#122)"));
+            return None;
+        }
+        None => {
+            blocked.push(format!("{ip} is on no server (#122)"));
+            return None;
+        }
+    };
     let mut plan = Plan::new(Drill::Bastion, group, vec![target]);
-    plan.ips = snap.ips(group, Purpose::Bastion);
+    plan.ips = ips;
     Some(plan)
 }
 
@@ -1747,23 +1774,22 @@ pub async fn run(t: &Target, plan: &Plan, out: &mut dyn FnMut(&str)) -> Result<V
                 "  deleted {}'s server; kubectl is gone until a new one holds its IP",
                 plan.nodes[0]
             ));
+            // A new server of the group, up with the bastion's keys,
+            // holds its IP (#111).
             let ip = plan.ips.first().cloned().unwrap_or_default();
+            let killed = &plan.nodes[0];
             let (took, snap) = t
-                .until(NODE_BACK, out, &|s| {
-                    group_back(s, &plan.group, &plan.nodes, &members, None).or_else(|| {
-                        match s.holder(&ip) {
-                            Some(h) if !members.contains(h) => None,
-                            _ => Some(format!("{ip} not on a new bastion yet")),
-                        }
-                    })
+                .until(NODE_BACK, out, &|s| match s.holder(&ip) {
+                    Some(h) if h != killed && s.group_server(&plan.group, h) => None,
+                    _ => Some(format!("{ip} not on a new bastion yet")),
                 })
                 .await?;
             seen.push(format!(
-                "{} back on {ip} after {}, kubectl through it",
+                "{} back on {ip} after {}, on {}, kubectl through it",
                 plan.group,
-                secs(took)
+                secs(took),
+                snap.holder(&ip).unwrap_or("?")
             ));
-            seen.push(new_nodes(&snap, &plan.group, &members));
         }
         Drill::ApiHolder => {
             let kubeconfig = t.kubectl(&["config", "view", "--raw"]).await?;
@@ -2206,7 +2232,10 @@ mod tests {
         assert!(why.iter().any(|w| w.contains("#123")));
         assert!(why.iter().any(|w| w.contains("one per location")));
         let why = plan(&snap, Drill::Bastion, None).unwrap_err();
-        assert!(why.iter().any(|w| w.contains("bastion has 0 Ready")));
+        assert!(
+            why.iter()
+                .any(|w| w.contains("no bastion Floating IP (#122)"))
+        );
         let why = plan(&snap, Drill::ApiHolder, None).unwrap_err();
         assert!(why.iter().any(|w| w.contains("#112")));
         let why = plan(&snap, Drill::Location, Some("nbg1")).unwrap_err();
@@ -2541,5 +2570,36 @@ mod tests {
         snap.nodes.remove(0);
         // worker-2 is still hand-made, and counts.
         assert_eq!(wait(&snap), None);
+    }
+
+    #[test]
+    fn the_bastion_drill_deletes_the_group_server_holding_its_ip() {
+        let mut snap = healed();
+        let b = snap.groups.get_mut("bastion").unwrap();
+        b.floating_ips.push(FloatingIp {
+            ip: "198.51.100.7".into(),
+            purpose: Purpose::Bastion,
+            provider: "hetzner".into(),
+            location: "nbg1".into(),
+        });
+        // Held by the hand-made bastion: blocked on #122.
+        snap.servers.push(server("bastion", "9", "nbg1"));
+        snap.floating_ips.push(fip("198.51.100.7", Some("9")));
+        let why = plan(&snap, Drill::Bastion, None).unwrap_err();
+        assert!(
+            why.iter().any(|w| w.contains("not a server bastion made")),
+            "{why:?}"
+        );
+        // Held by the group's own server, no node: that's the target.
+        let mut own = server("bastion-x1y2z3", "8", "nbg1");
+        own.labels.insert(
+            super::super::groups::SERVER_GROUP_LABEL.into(),
+            "bastion".into(),
+        );
+        snap.servers.push(own);
+        snap.floating_ips.last_mut().unwrap().server = Some("8".into());
+        let p = plan(&snap, Drill::Bastion, None).unwrap();
+        assert_eq!(p.nodes, ["bastion-x1y2z3"]);
+        assert_eq!(p.ips, ["198.51.100.7"]);
     }
 }

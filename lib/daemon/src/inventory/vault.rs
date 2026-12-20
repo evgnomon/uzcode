@@ -20,6 +20,28 @@ use crate::inventory::Inventory;
 /// host's key by name.
 pub const PRIVATE_KEYS_VAR: &str = "uzcode_private_keys";
 
+/// Beside them, host name -> its SSH host keys, file name under /etc/ssh
+/// (`ssh_host_ed25519_key`, `ssh_host_ed25519_key.pub`, ...) -> content:
+/// the bastion's, so a replacement comes up with the keys your machines
+/// know (ADR-0002, #111). `uz bastion save` takes them in.
+pub const SSH_HOST_KEYS_VAR: &str = "uzcode_ssh_host_keys";
+
+/// A host's SSH host keys: file name under /etc/ssh -> content.
+pub type HostKeys = BTreeMap<String, String>;
+
+/// What the vault file holds.
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct Secrets {
+    #[serde(rename = "uzcode_private_keys", default)]
+    private_keys: BTreeMap<String, String>,
+    #[serde(
+        rename = "uzcode_ssh_host_keys",
+        default,
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    ssh_host_keys: BTreeMap<String, HostKeys>,
+}
+
 /// uz net mesh reads and writes the ansible-vault format itself, so
 /// ansible doesn't have to be installed, but the file is still exactly
 /// what `ansible-vault edit` expects, and the password comes from
@@ -64,28 +86,66 @@ impl Vault {
     /// If the file doesn't exist yet it is created and encrypted.
     pub fn put(&self, host: &str, private_key: &str) -> Result<()> {
         let mut secrets = self.load()?;
-        if secrets.contains_key(host) {
+        if secrets.private_keys.contains_key(host) {
             bail!(
                 "{host} already has a private key in {}",
                 self.path.display()
             );
         }
-        secrets.insert(host.to_string(), private_key.to_string());
+        secrets
+            .private_keys
+            .insert(host.to_string(), private_key.to_string());
         self.save(&secrets)
+    }
+
+    /// Store one host's private key, replacing the one it has: what a
+    /// host has now, taken back (`uz bastion save`). Says whether it
+    /// changed.
+    pub fn replace(&self, host: &str, private_key: &str) -> Result<bool> {
+        let mut secrets = self.load()?;
+        if secrets.private_keys.get(host).map(String::as_str) == Some(private_key) {
+            return Ok(false);
+        }
+        secrets
+            .private_keys
+            .insert(host.to_string(), private_key.to_string());
+        self.save(&secrets)?;
+        Ok(true)
     }
 
     /// Every host's private key, by host name. Decrypting needs the
     /// vault password, but only once there is a secrets file at all.
     pub fn private_keys(&self) -> Result<BTreeMap<String, String>> {
-        self.load()
+        Ok(self.load()?.private_keys)
     }
 
-    /// Decrypt the secrets file and return the host -> private key
-    /// mapping, or an empty mapping if the file doesn't exist yet.
-    fn load(&self) -> Result<BTreeMap<String, String>> {
+    /// A host's SSH host keys; empty when the vault has none for it.
+    pub fn ssh_host_keys(&self, host: &str) -> Result<HostKeys> {
+        Ok(self
+            .load()?
+            .ssh_host_keys
+            .get(host)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    /// Store a host's SSH host keys in place of the ones it had. Says
+    /// whether they changed.
+    pub fn put_ssh_host_keys(&self, host: &str, keys: &HostKeys) -> Result<bool> {
+        let mut secrets = self.load()?;
+        if secrets.ssh_host_keys.get(host) == Some(keys) {
+            return Ok(false);
+        }
+        secrets.ssh_host_keys.insert(host.to_string(), keys.clone());
+        self.save(&secrets)?;
+        Ok(true)
+    }
+
+    /// Decrypt the secrets file, or nothing if it doesn't exist yet.
+    fn load(&self) -> Result<Secrets> {
         let raw = match fs::read(&self.path) {
             Ok(raw) => raw,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Secrets::default()),
             Err(e) => bail!("read {}: {e}", self.path.display()),
         };
 
@@ -101,28 +161,37 @@ impl Vault {
             String::from_utf8_lossy(&raw).into_owned()
         };
 
-        let doc: BTreeMap<String, BTreeMap<String, String>> = serde_yaml::from_str(&plaintext)
-            .with_ctx(|| format!("parse {}", self.path.display()))?;
-        Ok(doc.get(PRIVATE_KEYS_VAR).cloned().unwrap_or_default())
+        if plaintext.trim().is_empty() {
+            return Ok(Secrets::default());
+        }
+        serde_yaml::from_str(&plaintext).with_ctx(|| format!("parse {}", self.path.display()))
     }
 
     /// Write `secrets` back, encrypted. The plaintext never touches the
     /// disk, and the file is replaced in one rename.
-    fn save(&self, secrets: &BTreeMap<String, String>) -> Result<()> {
-        let body = serde_yaml::to_string(&BTreeMap::from([(PRIVATE_KEYS_VAR, secrets)]))
-            .ctx("encode secrets")?;
+    fn save(&self, secrets: &Secrets) -> Result<()> {
+        let body = serde_yaml::to_string(secrets).ctx("encode secrets")?;
 
-        let names: Vec<&str> = secrets.keys().map(String::as_str).collect();
-        let header = format!(
+        let names: Vec<&str> = secrets.private_keys.keys().map(String::as_str).collect();
+        let mut header = format!(
             "---\n\
              # ansible-vault encrypted: every mesh host's WireGuard private key, keyed\n\
              # by inventory hostname ({PRIVATE_KEYS_VAR}), so a play can resolve the key for\n\
-             # the host it is running against. Currently: {}.\n\
-             #\n\
-             # Edit with: ansible-vault edit {}\n",
+             # the host it is running against. Currently: {}.\n",
             names.join(", "),
-            base_name(&self.path)
         );
+        if !secrets.ssh_host_keys.is_empty() {
+            let hosts: Vec<&str> = secrets.ssh_host_keys.keys().map(String::as_str).collect();
+            header.push_str(&format!(
+                "# And the SSH host keys of {} ({SSH_HOST_KEYS_VAR}), so a replaced\n\
+                 # bastion comes up with the keys your machines know.\n",
+                hosts.join(", ")
+            ));
+        }
+        header.push_str(&format!(
+            "#\n# Edit with: ansible-vault edit {}\n",
+            base_name(&self.path)
+        ));
 
         let new = !fs::read(&self.path).is_ok_and(|raw| ansible_vault::is_encrypted(&raw));
         let password = self.password(new)?;
@@ -192,5 +261,27 @@ mod tests {
         assert_eq!(keys["edge"], "key-a");
         assert_eq!(keys["phone"], "key-b");
         assert!(vault.put("edge", "again").is_err());
+
+        // SSH host keys sit beside them, and neither touches the other.
+        let keys = HostKeys::from([
+            ("ssh_host_ed25519_key".to_string(), "PRIVATE\n".to_string()),
+            (
+                "ssh_host_ed25519_key.pub".to_string(),
+                "ssh-ed25519 AAA\n".to_string(),
+            ),
+        ]);
+        assert!(fresh.ssh_host_keys("edge").unwrap().is_empty());
+        assert!(fresh.put_ssh_host_keys("edge", &keys).unwrap());
+        assert!(!fresh.put_ssh_host_keys("edge", &keys).unwrap());
+        assert!(fresh.replace("phone", "key-c").unwrap());
+        assert!(!fresh.replace("phone", "key-c").unwrap());
+        let again = Vault {
+            path: vault.path.clone(),
+            password_file: vault.password_file.clone(),
+            ..Vault::default()
+        };
+        assert_eq!(again.ssh_host_keys("edge").unwrap(), keys);
+        assert_eq!(again.private_keys().unwrap()["phone"], "key-c");
+        assert_eq!(again.private_keys().unwrap()["edge"], "key-a");
     }
 }

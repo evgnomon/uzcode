@@ -27,7 +27,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use uz::kube::groups::{
-    self, CONFIG, FINALIZER, GROUP_LABEL, NAMESPACE, TOKENS, groups_from_config,
+    self, BASTION_KEYS, BASTION_READY, CONFIG, FINALIZER, GROUP_LABEL, NAMESPACE, TOKENS,
+    groups_from_config,
 };
 use uz::kube::heal;
 use uz::kube::join::{self, Release, Token};
@@ -78,6 +79,9 @@ pub struct Scaler {
     /// on the node seconds after it's Ready, and the next workload goes as
     /// soon as one is back.
     pub hurry: bool,
+    /// When each bastion group last had a new bastion that never checked
+    /// in ([`crate::bastion::RETRY_AFTER`]).
+    bastion_misses: BTreeMap<String, i64>,
 }
 
 fn log(line: &str) {
@@ -121,6 +125,7 @@ impl Scaler {
             down: BTreeSet::new(),
             pending: Vec::new(),
             hurry: false,
+            bastion_misses: BTreeMap::new(),
         }
     }
 
@@ -144,6 +149,7 @@ impl Scaler {
         self.gauges(&world);
         let moves = decide::ip_moves(&world);
         self.hurry = moves.waiting
+            || crate::bastion::coming(&world)
             || !world.moves.is_empty()
             || world.nodes.iter().any(|n| Moving::of(n).is_some());
         for (name, group) in &world.groups {
@@ -334,6 +340,7 @@ impl Scaler {
             floating_ips.insert(p, listed);
         }
         let usage = self.usage().await;
+        let (bastion_bundles, checkins) = self.bastions(&groups).await;
         let mut world = World {
             now,
             cluster_id: self.cluster_id.clone().unwrap_or_default(),
@@ -356,6 +363,9 @@ impl Scaler {
             idle_since: BTreeMap::new(),
             floating_ips,
             moves: self.pending.clone(),
+            bastion_bundles,
+            checkins,
+            bastion_misses: self.bastion_misses.clone(),
         };
         let now_pressed = decide::pressures(&world);
         self.pressure_since
@@ -406,6 +416,46 @@ impl Scaler {
                 ))
             })
             .collect()
+    }
+
+    /// What each bastion group's new bastion comes up with, from the
+    /// Secret `uz bastion apply` delivered, and what new bastions said once
+    /// they were up (#111). Neither there is none, and said once.
+    async fn bastions(
+        &mut self,
+        groups: &groups::Groups,
+    ) -> (BTreeMap<String, String>, BTreeMap<String, groups::CheckIn>) {
+        if !groups.values().any(|g| g.role == groups::Role::Bastion) {
+            return Default::default();
+        }
+        let mut bundles = BTreeMap::new();
+        match Api::<Secret>::namespaced(self.client.clone(), NAMESPACE)
+            .get_opt(BASTION_KEYS)
+            .await
+        {
+            Ok(secret) => {
+                for (key, value) in secret.and_then(|s| s.data).unwrap_or_default() {
+                    if let Some(group) = key.strip_suffix(".toml") {
+                        bundles.insert(
+                            group.to_string(),
+                            String::from_utf8_lossy(&value.0).into_owned(),
+                        );
+                    }
+                }
+            }
+            Err(e) => log(&format!("reading {NAMESPACE}/{BASTION_KEYS}: {e}")),
+        }
+        let checkins = match Api::<ConfigMap>::namespaced(self.client.clone(), NAMESPACE)
+            .get_opt(BASTION_READY)
+            .await
+        {
+            Ok(cm) => crate::bastion::checkins(&cm.and_then(|c| c.data).unwrap_or_default()),
+            Err(e) => {
+                log(&format!("reading {NAMESPACE}/{BASTION_READY}: {e}"));
+                BTreeMap::new()
+            }
+        };
+        (bundles, checkins)
     }
 
     /// Each provider's credentials, from the Secret `uz kube group apply`
@@ -553,6 +603,19 @@ impl Scaler {
             } => self.rotated(&group, &node, server.as_ref(), took).await,
             Action::Move { moving } => self.move_pod(&moving).await,
             Action::Moved { moving, to, gap } => self.moved(&moving, to.as_deref(), gap).await,
+            Action::DeleteBastion {
+                group,
+                server,
+                why,
+                missed,
+            } => {
+                self.delete_bastion(&group, &server, &why).await?;
+                if missed {
+                    self.bastion_misses
+                        .insert(group, chrono::Utc::now().timestamp());
+                }
+                Ok(())
+            }
             Action::Report {
                 group,
                 reason,
@@ -1313,6 +1376,36 @@ impl Scaler {
         }
     }
 
+    /// Deletes a bastion's server that holds none of its group's IPs, and
+    /// its check-in.
+    async fn delete_bastion(&self, group: &str, s: &ServerRef, why: &str) -> Result<()> {
+        self.delete_server(s).await?;
+        self.metrics.add(
+            "uz_autoscaler_servers_deleted_total",
+            &[("group", group), ("why", "bastion")],
+        );
+        let gone = json!({"data": {s.name.clone(): null}});
+        if let Err(e) = Api::<ConfigMap>::namespaced(self.client.clone(), NAMESPACE)
+            .patch(BASTION_READY, &PatchParams::default(), &Patch::Merge(&gone))
+            .await
+        {
+            log(&format!(
+                "taking {}'s check-in out of {BASTION_READY}: {e}",
+                s.name
+            ));
+        }
+        self.event(
+            "Normal",
+            "BastionDeleted",
+            &format!(
+                "{group}: deleted {} at {} {}: {why}",
+                s.name, s.provider, s.location
+            ),
+        )
+        .await;
+        Ok(())
+    }
+
     /// Deletes a fenced node's server, then its Node.
     async fn release_node(
         &self,
@@ -1378,8 +1471,20 @@ impl Scaler {
             .groups
             .get(group_name)
             .with_context(|| format!("no group {group_name}"))?;
-        join::joins(group_name, group)?;
         let cluster = join::cluster(&json!({"items": world.nodes}))?;
+        // A bastion comes up with what `uz bastion apply` delivered, and
+        // checks in once it's up (#111).
+        let bastion = match group.role {
+            groups::Role::Bastion => {
+                Some(world.bastion_bundles.get(group_name).with_context(|| {
+                    format!(
+                        "{NAMESPACE}/{BASTION_KEYS} has nothing for {group_name}; `uz kube group \
+                     apply` delivers it"
+                    )
+                })?)
+            }
+            _ => None,
+        };
         // A controller joins etcd with the server token, as the live
         // controllers keep it; any other node with a bootstrap token of
         // its own.
@@ -1387,7 +1492,8 @@ impl Scaler {
             groups::Role::Controller => Some(self.controller_join(world, group_name, group).await?),
             _ => None,
         };
-        let ca_hash = join::ca_hash(self.cacerts().await?.as_bytes());
+        let cacerts = self.cacerts().await?;
+        let ca_hash = join::ca_hash(cacerts.as_bytes());
         let release = self.uzcoded().await?;
         let records: Api<Secret> = Api::namespaced(self.client.clone(), "kube-system");
         let mut full = Vec::new();
@@ -1413,9 +1519,13 @@ impl Scaler {
                 location,
             };
             let token = Token::new()?;
-            let bundle = match &controller {
-                Some(c) => join::controller_bundle(&node, &cluster, c)?,
-                None => join::bundle(&node, &cluster, &token.k3s(&ca_hash))?,
+            let bundle = match (&controller, bastion) {
+                (Some(c), _) => join::controller_bundle(&node, &cluster, c)?,
+                (None, Some(stored)) => {
+                    let now = chrono::Utc::now().timestamp() as u64;
+                    join::bastion_bundle(stored, &node, &cluster, &token, &cacerts, now)?
+                }
+                (None, None) => join::bundle(&node, &cluster, &token.k3s(&ca_hash))?,
             };
             let spec = cloud::ServerSpec {
                 provider: provider_name.clone(),
@@ -1491,8 +1601,13 @@ impl Scaler {
                 "Normal",
                 "NodeCreated",
                 &format!(
-                    "{group_name}: making {name} at {provider_name} {location}{fallback}, \
-                     joining on first boot: {why}"
+                    "{group_name}: making {name} at {provider_name} {location}{fallback}, {}: \
+                     {why}",
+                    if bastion.is_some() {
+                        "checking in once it's up"
+                    } else {
+                        "joining on first boot"
+                    }
                 ),
             )
             .await;

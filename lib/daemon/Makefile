@@ -8,8 +8,9 @@
 NAME := uz-daemon
 BIN := uz-daemon-ctl
 # The control-node tools the same package builds: uz-net-mesh is `uz net
-# mesh`, uz-net-firewall is `uz net firewall`, uz-kube is `uz kube`.
-EXTRA_BINS := uz-net-mesh uz-net-firewall uz-kube
+# mesh`, uz-net-firewall is `uz net firewall`, uz-kube is `uz kube`,
+# uz-bastion is `uz bastion`.
+EXTRA_BINS := uz-net-mesh uz-net-firewall uz-kube uz-bastion
 EXTRA_SOURCES := init/systemd/uzcode.service
 # uzcoded is left out of the control-node build, see below.
 CARGO_ARGS := $(addprefix --bin ,$(BIN) $(EXTRA_BINS))

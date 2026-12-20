@@ -26,6 +26,10 @@ name = "uz-kube"
 path = "src/bin/uz-kube.rs"
 
 [[bin]]
+name = "uz-bastion"
+path = "src/bin/uz-bastion.rs"
+
+[[bin]]
 name = "uzcoded"
 path = "src/bin/uzcoded.rs"
 

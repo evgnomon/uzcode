@@ -13,6 +13,7 @@
 //! `uzcode-autoscaler --dry-run` looks once, with your kubeconfig, and
 //! prints what it would do, changing nothing.
 
+mod bastion;
 mod decide;
 mod lease;
 mod metrics;

@@ -238,7 +238,7 @@ fn release_ssh(host: &Host) -> Result<()> {
 
 /// A host's public IPv4 address: its `ansible_host`, else what ssh
 /// connects to for its name, resolved.
-fn public_ipv4(host: &Host) -> Option<Ipv4Addr> {
+pub fn public_ipv4(host: &Host) -> Option<Ipv4Addr> {
     let addr = match host.ansible_host.as_str() {
         "" => ssh_hostname(&host.name).unwrap_or_else(|| host.name.clone()),
         a => a.to_string(),

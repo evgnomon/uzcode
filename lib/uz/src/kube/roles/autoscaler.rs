@@ -14,9 +14,13 @@
 //! its finalizer, delete), read and delete Pods (a fenced node's), read
 //! PVs, PVCs and VolumeAttachments (where volumes are bound), create join
 //! tokens in kube-system (create only: it can't read any Secret there),
-//! read its own ConfigMap and Secret by name, hold its Lease and write
+//! read its own ConfigMap and Secrets by name, hold its Lease and write
 //! Events. Whoever holds its Secret can make and delete servers, so it
 //! runs next to etcd and nowhere else.
+//!
+//! A new bastion (#111) checks in to [`BASTION_READY`] with its one-hour
+//! join token: patching that one ConfigMap is all the token's group
+//! ([`BASTION_CHECKIN_GROUP`]) may do.
 //!
 //! Variables (`-e` or the user config):
 //!
@@ -30,7 +34,10 @@ use crate::configure::ctx::Ctx;
 use crate::configure::engine::{Outcome, Plan, Task};
 use crate::configure::vars::Vars;
 use crate::kube::cluster::Cluster;
-use crate::kube::groups::{CONFIG, CONTROL_PLANE_LABEL, CONTROLLER_JOIN, LEASE, NAMESPACE, TOKENS};
+use crate::kube::groups::{
+    BASTION_CHECKIN_GROUP, BASTION_KEYS, BASTION_READY, CONFIG, CONTROL_PLANE_LABEL,
+    CONTROLLER_JOIN, LEASE, NAMESPACE, TOKENS,
+};
 use crate::kube::roles::console::registry_login;
 use crate::kube::roles::ha::{HOST_KEY, REGION_KEY, pdb};
 use crate::kube::{apply, kubectl, restricted_container, restricted_pod, var};
@@ -45,6 +52,8 @@ pub const METRICS_PORT: u16 = 9090;
 const PULL_SECRET: &str = "registry";
 /// The image's user: distroless's `nonroot`.
 const UID: u32 = 65532;
+/// The Role a new bastion's token checks in with (#111).
+const CHECKIN: &str = "uz-bastion-checkin";
 /// The taint of a hardened controller, which it tolerates.
 const CONTROLLER_TAINT_KEY: &str = "CriticalAddonsOnly";
 
@@ -140,9 +149,13 @@ pub fn rbac() -> Value {
             "metadata": {"name": NAME, "namespace": NAMESPACE, "labels": labels()},
             "rules": [
                 named(&[""], &["configmaps"], &[CONFIG], &["get", "watch"]),
-                // The providers' tokens, and what a new controller joins with
-                // (#101), which the controllers keep.
-                named(&[""], &["secrets"], &[TOKENS, CONTROLLER_JOIN], &["get"]),
+                // What new bastions say once they're up, and taking out the
+                // ones that are gone (#111).
+                named(&[""], &["configmaps"], &[BASTION_READY], &["get", "patch"]),
+                // The providers' tokens, what a new controller joins with
+                // (#101), which the controllers keep, and the bastion's keys
+                // (#111).
+                named(&[""], &["secrets"], &[TOKENS, CONTROLLER_JOIN, BASTION_KEYS], &["get"]),
                 rule(&["coordination.k8s.io"], &["leases"], &["create"]),
                 named(&["coordination.k8s.io"], &["leases"], &[LEASE], &["get", "update", "patch"]),
                 rule(&["", "events.k8s.io"], &["events"], &["create", "patch"]),
@@ -158,6 +171,29 @@ pub fn rbac() -> Value {
             "rules": [rule(&[""], &["secrets"], &["create"])],
         }),
         binding("Role", NAME, Some("kube-system")),
+        // Where a new bastion checks in, and all its token may do there.
+        json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": BASTION_READY, "namespace": NAMESPACE, "labels": labels()},
+        }),
+        json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "Role",
+            "metadata": {"name": CHECKIN, "namespace": NAMESPACE, "labels": labels()},
+            "rules": [named(&[""], &["configmaps"], &[BASTION_READY], &["patch"])],
+        }),
+        json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "RoleBinding",
+            "metadata": {"name": CHECKIN, "namespace": NAMESPACE, "labels": labels()},
+            "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": CHECKIN},
+            "subjects": [{
+                "apiGroup": "rbac.authorization.k8s.io",
+                "kind": "Group",
+                "name": BASTION_CHECKIN_GROUP,
+            }],
+        }),
     ];
     json!({"apiVersion": "v1", "kind": "List", "items": items})
 }
@@ -394,7 +430,28 @@ mod tests {
             .iter()
             .find(|r| r["resources"] == json!(["secrets"]))
             .unwrap();
-        assert_eq!(secrets["resourceNames"], json!([TOKENS, CONTROLLER_JOIN]));
+        assert_eq!(
+            secrets["resourceNames"],
+            json!([TOKENS, CONTROLLER_JOIN, BASTION_KEYS])
+        );
+        // A new bastion's token may patch where it checks in, nothing more.
+        let checkin = items
+            .iter()
+            .find(|i| i["kind"] == "Role" && i["metadata"]["name"] == CHECKIN)
+            .unwrap();
+        assert_eq!(checkin["rules"].as_array().unwrap().len(), 1);
+        assert_eq!(checkin["rules"][0]["verbs"], json!(["patch"]));
+        assert_eq!(checkin["rules"][0]["resourceNames"], json!([BASTION_READY]));
+        let bound = items
+            .iter()
+            .find(|i| i["kind"] == "RoleBinding" && i["metadata"]["name"] == CHECKIN)
+            .unwrap();
+        assert_eq!(bound["subjects"][0]["name"], BASTION_CHECKIN_GROUP);
+        assert!(
+            items
+                .iter()
+                .any(|i| i["kind"] == "ConfigMap" && i["metadata"]["name"] == BASTION_READY)
+        );
     }
 
     #[test]

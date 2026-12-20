@@ -29,8 +29,11 @@
 //!
 //! Controllers are replaced on purpose, add first and one at a time,
 //! keeping etcd's quorum ([`controller_changes`]). Out-of-date nodes are
-//! rotated, one per group at a time, new before old ([`rotate`]).
+//! rotated, one per group at a time, new before old ([`rotate`]). The
+//! bastion, no node, is replaced add first by its server and Floating IP
+//! ([`bastion`]).
 
+use crate::bastion;
 use crate::moves::{self, Moving};
 use crate::placement::{self, Labels, Need, Place};
 use crate::rotate;
@@ -39,8 +42,8 @@ use crate::scaleup::{self, Size};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use uz::kube::groups::{
-    FINALIZER, GROUP_LABEL, Group, Groups, PROVIDER_LABEL, REGION_LABEL, REPLACE_ANNOTATION, Role,
-    SERVER_CLUSTER_LABEL, SERVER_GROUP_LABEL, parse_duration,
+    CheckIn, FINALIZER, GROUP_LABEL, Group, Groups, PROVIDER_LABEL, REGION_LABEL,
+    REPLACE_ANNOTATION, Role, SERVER_CLUSTER_LABEL, SERVER_GROUP_LABEL, parse_duration,
 };
 
 /// The taint that lets a dead node's pods and volumes go at once.
@@ -112,7 +115,7 @@ pub struct ServerRef {
 }
 
 impl ServerRef {
-    fn of(s: &cloud::Server) -> ServerRef {
+    pub(crate) fn of(s: &cloud::Server) -> ServerRef {
         ServerRef {
             provider: s.provider.clone(),
             id: s.id.clone(),
@@ -254,6 +257,16 @@ pub enum Action {
         to: Option<String>,
         gap: Option<i64>,
     },
+    /// Delete a bastion's server that holds none of its group's IPs any
+    /// more: the one a new bastion replaced, or a new one that never
+    /// checked in ([`bastion`]). Its check-in goes with it.
+    DeleteBastion {
+        group: String,
+        server: ServerRef,
+        why: String,
+        /// A new one that never checked in (with the vault's keys).
+        missed: bool,
+    },
     /// Say something on the group's events, with no change.
     Report {
         group: String,
@@ -296,11 +309,20 @@ pub struct World {
     /// The single-pod workloads a dead node's fencing moved that aren't
     /// back yet, which the autoscaler remembers ([`moves::unplanned`]).
     pub moves: Vec<Moving>,
+    /// What each bastion group's new bastion comes up with, as `uz
+    /// bastion apply` delivered it (the bundle, TOML), by group.
+    pub bastion_bundles: BTreeMap<String, String>,
+    /// What new bastions said once they were up, by server name.
+    pub checkins: BTreeMap<String, CheckIn>,
+    /// When each bastion group last had a new bastion that never checked
+    /// in, which the autoscaler remembers.
+    pub bastion_misses: BTreeMap<String, i64>,
 }
 
 /// A group whose nodes the autoscaler makes, fences and replaces as
 /// [`decide`] says. Controllers are replaced one at a time, keeping etcd's
-/// quorum ([`controller_changes`]), and the bastion another way (#111).
+/// quorum ([`controller_changes`]), and the bastion, no node, by its
+/// server and Floating IP ([`bastion`]).
 pub fn managed(group: &Group) -> bool {
     matches!(group.role, Role::Worker | Role::Ingress)
 }
@@ -813,7 +835,9 @@ pub struct IpMoves {
 pub fn ip_moves(world: &World) -> IpMoves {
     let servers = trusted_servers(world);
     let mut out = IpMoves::default();
-    for (group_name, group) in &world.groups {
+    // The bastion's IP goes to a new bastion once it checked in
+    // ([`bastion`]): no node holds it.
+    for (group_name, group) in world.groups.iter().filter(|(_, g)| g.role != Role::Bastion) {
         let wanted: Vec<_> = group
             .floating_ips
             .iter()
@@ -1215,6 +1239,8 @@ pub fn decide(world: &World) -> Vec<Action> {
                 .unwrap_or(world.now);
             let age = world.now - made;
             match world.groups.get_key_value(group_name) {
+                // A bastion is never a node ([`bastion`]).
+                Some((_, group)) if group.role == Role::Bastion => {}
                 Some((g, group)) if age <= ORPHAN_AFTER && managed(group) => {
                     members.entry(g).or_default().push(Member {
                         name: String::new(),
@@ -1476,29 +1502,8 @@ pub fn decide(world: &World) -> Vec<Action> {
     // The controllers, one change at a time.
     let controllers = controller_changes(world, &servers, &pods_on);
 
-    // The bastion isn't replaced here: say when it's dead.
-    for node in &world.nodes {
-        let Some((group_name, group)) =
-            label(node, GROUP_LABEL).and_then(|g| world.groups.get_key_value(g))
-        else {
-            continue;
-        };
-        if group.role != Role::Bastion {
-            continue;
-        }
-        let pods = pods_on.get(name(node)).cloned().unwrap_or_default();
-        if let Some(why) = death(node, group, &lookup(node, &servers), &pods, world.now) {
-            reports.push(Action::Report {
-                group: group_name.clone(),
-                reason: "NotReplaced",
-                message: format!(
-                    "{} is dead ({}); the bastion is replaced on its own (#111)",
-                    name(node),
-                    why.text()
-                ),
-            });
-        }
-    }
+    // The bastion, by its server and Floating IP.
+    let bastions = bastion::changes(world);
 
     reports.extend(ip.reports);
     ip.assigns
@@ -1510,6 +1515,7 @@ pub fn decide(world: &World) -> Vec<Action> {
         .chain(rotations)
         .chain(moves::unplanned(world))
         .chain(controllers)
+        .chain(bastions)
         .chain(scale_downs)
         .chain(orphans)
         .chain(finalizers)
@@ -1924,6 +1930,7 @@ mod tests {
                         .join(",")
                 ),
                 Action::DeleteOrphan { server, .. } => format!("orphan {}", server.name),
+                Action::DeleteBastion { server, .. } => format!("delete-bastion {}", server.name),
                 Action::ScaleDown { node, .. } => format!("scale-down {node}"),
                 Action::Drain { node, pods, .. } => format!("drain {node} {}", pods.join(",")),
                 Action::Remove { node, server, .. } => {

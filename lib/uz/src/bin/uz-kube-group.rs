@@ -45,13 +45,16 @@ enum Command {
     /// cluster, with the providers' credentials (from HCLOUD_TOKEN,
     /// UPCLOUD_TOKEN or the vault, as `uz vm` finds them; never printed).
     /// A Floating IP listed without its address is made at its provider
-    /// first and written back into groups.yaml.
+    /// first and written back into groups.yaml. With a bastion group, the
+    /// bastion's keys and settings go too (`uz bastion apply`), so the
+    /// autoscaler can bring up a new one your machines know.
     Apply {
         /// Deliver the groups only, keeping the credentials the cluster has.
         #[arg(long)]
         no_tokens: bool,
     },
-    /// Write the groups the cluster has into the user config.
+    /// Write the groups the cluster has into the user config, and the
+    /// bastion's keys into the vault (`uz bastion save`).
     Save,
     /// Check the groups in the user config, touching nothing.
     Check,
@@ -476,8 +479,37 @@ async fn apply(context: &str, no_tokens: bool) -> Result<()> {
     for note in &notes {
         eprintln!("warning: {note}; the cluster keeps the credentials it had");
     }
+    if has_bastion(&groups)
+        && let Err(e) = bastion(context, "apply")
+    {
+        eprintln!(
+            "warning: the bastion's keys and settings aren't delivered ({e:#}); the autoscaler \
+             can't replace the bastion until they are"
+        );
+    }
     for warning in groups::warnings(&groups) {
         eprintln!("warning: {warning}");
+    }
+    Ok(())
+}
+
+fn has_bastion(groups: &Groups) -> bool {
+    groups.values().any(|g| g.role == groups::Role::Bastion)
+}
+
+/// `uz bastion apply|save` on `context` (#111): the bastion's keys and
+/// settings, from the vault and the inventory, which `uz bastion` (built
+/// with the daemon, which has them) delivers to the cluster or takes back.
+fn bastion(context: &str, command: &str) -> Result<()> {
+    let program = "uz-bastion";
+    let path = uz::dispatch::resolve(program)
+        .with_context(|| format!("{program} isn't installed (next to uz or on PATH)"))?;
+    let status = std::process::Command::new(path)
+        .args([command, "--context", context])
+        .status()
+        .with_context(|| format!("running {program}"))?;
+    if !status.success() {
+        bail!("uz bastion {command} failed");
     }
     Ok(())
 }
@@ -614,6 +646,9 @@ async fn save(context: &str) -> Result<()> {
         groups.len(),
         path.display()
     );
+    if has_bastion(&groups) {
+        bastion(context, "save")?;
+    }
     Ok(())
 }
 

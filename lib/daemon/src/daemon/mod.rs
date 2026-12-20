@@ -21,6 +21,7 @@
 
 pub mod address;
 pub mod callhome;
+pub mod checkin;
 pub mod control;
 pub mod firewall;
 pub mod host;
@@ -63,6 +64,8 @@ fn modules() -> Vec<Box<dyn Module>> {
         Box::new(address::Address::default()),
         Box::new(firewall::Firewall::default()),
         Box::new(ssh::Ssh::default()),
+        // After the mesh and ssh: a new bastion says they're up.
+        Box::new(checkin::CheckIn::default()),
         Box::new(kube::Kube::default()),
         Box::new(relay::Relay::default()),
         // Last, so its heartbeat says how every other module just did.

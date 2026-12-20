@@ -220,8 +220,20 @@ The bastion is a group of one like any other, but admin access must not
 depend on the cluster (ADR-0001). Its WireGuard key, SSH host keys and
 relay settings live in the vault in the user config. The autoscaler
 replaces it add first, and `uz bastion replace` does the same from your
-machine with no cluster at all (#111). A replaced bastion keeps its mesh
-key, its mesh address and its Floating IP.
+machine with no cluster at all (#111, #127). A replaced bastion keeps its
+mesh key, its mesh address and its Floating IP.
+
+It's no node. `uz kube group apply` delivers its bundle (mesh key and
+config, firewall, SSH host keys; `uz bastion apply`) as a Secret, and
+`save` takes the keys back into the vault. The bastion is the group's
+server holding the group's Floating IP; when that server is gone, off or
+out of date, the autoscaler makes another with the bundle and a one-hour
+token whose only right is to check in: once its tunnel and sshd are up,
+the new bastion writes its public keys into a ConfigMap, and only when
+they match the vault's does the IP move to it and the old server go.
+Its endpoint is the Floating IP, and what it passes on leaves from that
+IP (SNAT), so the allow-lists that name it (`api_from`, `ssh_via`) hold
+across a replacement without redelivering any.
 
 ### The autoscaler
 

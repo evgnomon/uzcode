@@ -53,6 +53,9 @@ pub const JOIN_EXPIRES_ANNOTATION: &str = "uzcode.ai/expires";
 /// etcd's ports too while it joins (#101).
 pub const JOIN_ROLE_ANNOTATION: &str = "uzcode.ai/role";
 pub const ROLE_CONTROLLER: &str = "controller";
+/// On a bastion's record (#111): it isn't a node, and only checks in on
+/// the API, so the controllers let it reach the API alone.
+pub const ROLE_BASTION: &str = "bastion";
 /// Where the node is within its region, for placement (#105).
 pub const TOPOLOGY_ZONE_LABEL: &str = "topology.kubernetes.io/zone";
 
@@ -306,9 +309,9 @@ impl Node<'_> {
             .iter()
             .filter(|f| !f.ip.is_empty())
             .filter(|f| {
-                self.group.ip_home(f).is_some_and(|(p, l)| {
-                    p == self.provider && provider.network_zone(&l) == here
-                })
+                self.group
+                    .ip_home(f)
+                    .is_some_and(|(p, l)| p == self.provider && provider.network_zone(&l) == here)
             })
             .map(|f| f.ip.clone())
             .collect()
@@ -317,7 +320,8 @@ impl Node<'_> {
 
 /// A group's role as a node joins by hand (`uz kube group add`): workers
 /// and ingress join as agents; a controller joins etcd, one at a time,
-/// which the autoscaler does (#101); the bastion is no node (#111).
+/// which the autoscaler does (#101); the bastion is no node, and the
+/// autoscaler replaces it add first (#111).
 pub fn joins_as_agent(group_name: &str, group: &Group) -> Result<()> {
     match group.role {
         Role::Worker | Role::Ingress => Ok(()),
@@ -325,16 +329,10 @@ pub fn joins_as_agent(group_name: &str, group: &Group) -> Result<()> {
             "{group_name} is a controllers' group: a controller joins etcd one at a time, \
              which the autoscaler does; `uz kube group remove CONTROLLER` has it replace one"
         ),
-        Role::Bastion => bail!("{group_name} is the bastion's group: it isn't a node (#111)"),
-    }
-}
-
-/// Whether the autoscaler makes nodes of a group: workers, ingress and
-/// controllers; the bastion is replaced another way (#111).
-pub fn joins(group_name: &str, group: &Group) -> Result<()> {
-    match group.role {
-        Role::Bastion => bail!("{group_name} is the bastion's group: it isn't a node (#111)"),
-        _ => Ok(()),
+        Role::Bastion => bail!(
+            "{group_name} is the bastion's group: it isn't a node, and the autoscaler brings a \
+             new bastion up with its keys from the vault, add first (#111)"
+        ),
     }
 }
 
@@ -481,13 +479,78 @@ fn encode(
             hardened: cluster.hardened || controller.is_some_and(|c| c.hardened),
             no_traefik: controller.is_some_and(|c| c.no_traefik),
             // A controller is in no zone: the controllers are one of their own.
-            zone: if controller.is_some() { "" } else { node.zone() },
+            zone: if controller.is_some() {
+                ""
+            } else {
+                node.zone()
+            },
             node_name: &node.name,
             labels: node.labels(),
         },
         address: (!floating_ips.is_empty()).then_some(Address { floating_ips }),
     };
     toml::to_string(&bundle).context("encode the join bundle")
+}
+
+/// Where a new bastion checks in once it's up (`uz_daemon::daemon::
+/// checkin::Settings`, the same shape).
+#[derive(Serialize)]
+struct CheckInAt<'a> {
+    server: &'a str,
+    token: String,
+    ca: &'a str,
+    name: &'a str,
+    namespace: &'a str,
+    configmap: &'a str,
+    expires: u64,
+}
+
+/// The bundle a new bastion `node` comes up with (#111): what `uz bastion
+/// apply` delivered for its group (`stored`: its mesh key and config, its
+/// firewall and SSH host keys), its name, the group's Floating IPs it can
+/// hold, and where it checks in once it's up: `cluster`'s API, trusting
+/// its CA (`cacerts`) only, with `token` (its record's) until `now` +
+/// [`TOKEN_TTL_SECS`].
+pub fn bastion_bundle(
+    stored: &str,
+    node: &Node,
+    cluster: &Cluster,
+    token: &Token,
+    cacerts: &str,
+    now: u64,
+) -> Result<String> {
+    let mut bundle: toml::Table = toml::from_str(stored)
+        .with_context(|| format!("the stored bundle of {}", node.group_name))?;
+    for section in ["mesh", "ssh"] {
+        if !bundle.contains_key(section) {
+            bail!(
+                "the stored bundle of {} has no {section} section; `uz bastion apply` delivers \
+                 the whole of it",
+                node.group_name
+            );
+        }
+    }
+    bundle.remove("kube");
+    bundle.insert("host".into(), toml::Value::String(node.name.clone()));
+    let floating_ips = node.floating_ips();
+    match floating_ips.is_empty() {
+        true => bundle.remove("address"),
+        false => bundle.insert(
+            "address".into(),
+            toml::Value::try_from(Address { floating_ips })?,
+        ),
+    };
+    let checkin = CheckInAt {
+        server: &cluster.server,
+        token: format!("{}.{}", token.id, token.secret),
+        ca: cacerts,
+        name: &node.name,
+        namespace: crate::kube::groups::NAMESPACE,
+        configmap: crate::kube::groups::BASTION_READY,
+        expires: now + TOKEN_TTL_SECS,
+    };
+    bundle.insert("checkin".into(), toml::Value::try_from(checkin)?);
+    toml::to_string(&bundle).context("encode the bastion's bundle")
 }
 
 /// The join record of `node` (the bootstrap token's Secret), made at
@@ -520,10 +583,22 @@ pub fn record(token: &Token, node: &Node, now: u64, made_by: &str) -> Value {
             "auth-extra-groups": NODE_TOKEN_GROUP,
         },
     });
-    if node.group.role == Role::Controller {
-        // It joins with the server token, not this one; the record lets
-        // it through the controllers' firewall, etcd's ports included.
-        record["metadata"]["annotations"][JOIN_ROLE_ANNOTATION] = json!(ROLE_CONTROLLER);
+    match node.group.role {
+        Role::Controller => {
+            // It joins with the server token, not this one; the record
+            // lets it through the controllers' firewall, etcd's ports
+            // included.
+            record["metadata"]["annotations"][JOIN_ROLE_ANNOTATION] = json!(ROLE_CONTROLLER);
+        }
+        Role::Bastion => {
+            // No node: the token only lets it check in (#111), and the
+            // record lets it reach the API to.
+            record["metadata"]["annotations"][JOIN_ROLE_ANNOTATION] = json!(ROLE_BASTION);
+            record["stringData"]["auth-extra-groups"] =
+                json!(crate::kube::groups::BASTION_CHECKIN_GROUP);
+            record["stringData"]["usage-bootstrap-signing"] = json!("false");
+        }
+        Role::Worker | Role::Ingress => {}
     }
     record
 }
@@ -898,7 +973,10 @@ floating_ips:
         assert_eq!(kube["no_traefik"].as_bool(), Some(true));
         assert!(kube.get("zone").is_none());
         // The API's IP is the group's, and reaches fsn1.
-        assert_eq!(parsed["address"]["floating_ips"][0].as_str(), Some("203.0.113.9"));
+        assert_eq!(
+            parsed["address"]["floating_ips"][0].as_str(),
+            Some("203.0.113.9")
+        );
         // Open: the allow-list is left out.
         let open = ControllerJoin {
             api_from: None,
@@ -913,9 +991,92 @@ floating_ips:
         // Its record says it's a controller.
         let token = Token::new().unwrap();
         let r = record(&token, &node, 1_800_000_000, "uz-autoscaler");
-        assert_eq!(r["metadata"]["annotations"][JOIN_ROLE_ANNOTATION], ROLE_CONTROLLER);
-        assert!(joins("controllers", &g).is_ok());
+        assert_eq!(
+            r["metadata"]["annotations"][JOIN_ROLE_ANNOTATION],
+            ROLE_CONTROLLER
+        );
         assert!(joins_as_agent("controllers", &g).is_err());
+    }
+
+    /// A new bastion (#111): what `uz bastion apply` stored, its name, its
+    /// Floating IP and where it checks in (`uz_daemon::bundle`'s test reads
+    /// the same shape).
+    #[test]
+    fn a_bastion_comes_up_with_its_stored_keys_and_checks_in() {
+        let g: Group = serde_yaml::from_str(
+            "role: bastion
+providers:
+- name: upcloud
+  server_type: 1xCPU-1GB
+  locations: [dk-cph1]
+size: 1
+floating_ips:
+- {ip: 198.51.100.7, for: bastion, provider: upcloud, location: dk-cph1}
+",
+        )
+        .unwrap();
+        let node = Node {
+            name: "bastion-x1y2z3".into(),
+            group_name: "bastion",
+            group: &g,
+            provider: "upcloud",
+            location: "dk-cph1",
+        };
+        let stored = r#"host = "bastion"
+
+[mesh]
+private_key = "priv"
+public_key = "pub"
+config = "gateway = []"
+
+[firewall]
+enabled = true
+
+[ssh.host_keys]
+ssh_host_ed25519_key = "PRIVATE"
+"ssh_host_ed25519_key.pub" = "ssh-ed25519 AAAA"
+"#;
+        let c = cluster(&nodes()).unwrap();
+        let token = Token {
+            id: "abcdef".into(),
+            secret: "0123456789abcdef".into(),
+        };
+        let text = bastion_bundle(stored, &node, &c, &token, "PEM", 1_800_000_000).unwrap();
+        let parsed: toml::Value = toml::from_str(&text).unwrap();
+        assert_eq!(parsed["host"].as_str(), Some("bastion-x1y2z3"));
+        assert_eq!(parsed["mesh"]["private_key"].as_str(), Some("priv"));
+        assert_eq!(
+            parsed["ssh"]["host_keys"]["ssh_host_ed25519_key.pub"].as_str(),
+            Some("ssh-ed25519 AAAA")
+        );
+        assert_eq!(
+            parsed["address"]["floating_ips"][0].as_str(),
+            Some("198.51.100.7")
+        );
+        let checkin = &parsed["checkin"];
+        assert_eq!(checkin["server"].as_str(), Some("https://2.31.7.49:6443"));
+        assert_eq!(checkin["token"].as_str(), Some("abcdef.0123456789abcdef"));
+        assert_eq!(checkin["ca"].as_str(), Some("PEM"));
+        assert_eq!(checkin["configmap"].as_str(), Some("bastion-ready"));
+        assert_eq!(checkin["namespace"].as_str(), Some("uz-autoscaler"));
+        assert_eq!(
+            checkin["expires"].as_integer(),
+            Some(1_800_000_000 + TOKEN_TTL_SECS as i64)
+        );
+        assert!(parsed.get("kube").is_none());
+        // Nothing to come up with, no bastion.
+        assert!(bastion_bundle("host = \"bastion\"\n", &node, &c, &token, "PEM", 0).is_err());
+        // Its record lets it check in, and nothing else.
+        let r = record(&token, &node, 1_800_000_000, "uz-autoscaler");
+        assert_eq!(
+            r["metadata"]["annotations"][JOIN_ROLE_ANNOTATION],
+            ROLE_BASTION
+        );
+        assert_eq!(
+            r["stringData"]["auth-extra-groups"],
+            crate::kube::groups::BASTION_CHECKIN_GROUP
+        );
+        assert!(joins_as_agent("bastion", &g).is_err());
     }
 
     #[test]

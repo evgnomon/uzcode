@@ -230,7 +230,8 @@ pub const JOIN_LABEL: &str = "uzcode.ai/join";
 pub const JOIN_ADDRESS_ANNOTATION: &str = "uzcode.ai/address";
 pub const JOIN_ZONE_ANNOTATION: &str = "uzcode.ai/zone";
 pub const JOIN_EXPIRES_ANNOTATION: &str = "uzcode.ai/expires";
-/// On a controller's join record: `controller` ([`JoinRecord::controller`]).
+/// On a controller's join record: `controller` ([`JoinRecord::controller`]);
+/// on a new bastion's, `bastion` ([`JoinRecord::bastion`]).
 pub const JOIN_ROLE_ANNOTATION: &str = "uzcode.ai/role";
 
 /// The label k3s gives a controller's node. A kubelet can't set it on
@@ -255,6 +256,10 @@ pub struct JoinRecord {
     /// A controller on its way in (#101): the controllers let it in on
     /// etcd's ports too, which it joins before it's a Node.
     pub controller: bool,
+    /// A group's new bastion (#111): no node, it only checks in on the
+    /// API, so it's let in as an untrusted zone's node is (the API and
+    /// flannel), never on the rest.
+    pub bastion: bool,
 }
 
 impl JoinRecord {
@@ -285,6 +290,7 @@ pub fn join_records(secrets: &serde_json::Value) -> Vec<JoinRecord> {
                 zone: note(JOIN_ZONE_ANNOTATION).to_string(),
                 expires: note(JOIN_EXPIRES_ANNOTATION).parse().unwrap_or(0),
                 controller: note(JOIN_ROLE_ANNOTATION) == "controller",
+                bastion: note(JOIN_ROLE_ANNOTATION) == "bastion",
             })
         })
         .collect()
@@ -380,7 +386,7 @@ pub fn members(nodes: &serde_json::Value, joins: &[JoinRecord], own: &str, now: 
             if join.controller {
                 push(&mut m.controllers, addr);
             }
-            if UNTRUSTED_ZONES.contains(&join.zone.as_str()) {
+            if join.bastion || UNTRUSTED_ZONES.contains(&join.zone.as_str()) {
                 push(&mut m.untrusted, addr);
             }
         }
@@ -1431,6 +1437,18 @@ mod tests {
                 JOIN_EXPIRES_ANNOTATION: expires.to_string(),
             },
         }})
+    }
+
+    #[test]
+    fn a_new_bastion_is_let_in_as_an_untrusted_node_is() {
+        let mut bastion = record("bastion-x1y2z3", "198.51.100.8", "", 2000);
+        bastion["metadata"]["annotations"][JOIN_ROLE_ANNOTATION] = "bastion".into();
+        let joins = join_records(&serde_json::json!({"items": [bastion]}));
+        assert!(joins[0].bastion && !joins[0].controller);
+        let m = members(&serde_json::json!({"items": []}), &joins, "cp-1", 1000);
+        assert_eq!(m.peers, ["198.51.100.8"]);
+        assert_eq!(m.untrusted, ["198.51.100.8"]);
+        assert!(m.controllers.is_empty());
     }
 
     #[test]
