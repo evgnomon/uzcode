@@ -2677,7 +2677,10 @@ mod tests {
             ]}
         }});
         let why = plan(&snap, Drill::WorkerRotate, None).unwrap_err();
-        assert!(why.iter().any(|w| w.contains("pinned by hostname")), "{why:?}");
+        assert!(
+            why.iter().any(|w| w.contains("pinned by hostname")),
+            "{why:?}"
+        );
 
         // Nothing single-pod on the workers: nothing to show.
         let why = plan(&today(), Drill::WorkerRotate, None).unwrap_err();
@@ -2691,7 +2694,11 @@ mod tests {
         assert_eq!(settled(&snap, &BTreeSet::new()), None);
         let mut short = healed();
         short.nodes.retain(|n| name(n) != "workers-a");
-        assert!(settled(&short, &BTreeSet::new()).unwrap().contains("workers"));
+        assert!(
+            settled(&short, &BTreeSet::new())
+                .unwrap()
+                .contains("workers")
+        );
     }
 
     #[test]
