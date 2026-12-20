@@ -256,6 +256,11 @@ pub static DAEMON: Group = Group {
             &["uz-daemon-ctl", "install"],
         ),
         exec(
+            "publish",
+            "give a cluster's new nodes this checkout's uzcoded, without a release",
+            &["uz-daemon-ctl", "publish"],
+        ),
+        exec(
             "reload",
             "have the daemon on hosts converge every module now",
             &["uz-daemon-ctl", "reload"],

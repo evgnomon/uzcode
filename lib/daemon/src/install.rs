@@ -15,6 +15,15 @@
 //! ssh. Running it again for a host that is already installed just
 //! reinstalls, and `--all` does that for every host - e.g. to roll out
 //! a new version of the daemon.
+//!
+//! `--group G` does it for the nodes of a node group (ADR-0002), which
+//! aren't in the inventory: it rolls out the build the cluster's new nodes
+//! get (the one `uz daemon publish` gave it, else the latest release), one
+//! node at a time, each reached over ssh as root at its address with its
+//! host key kept under `uzcode-node-<name>` (autoscaled servers reuse
+//! addresses). It goes on to the next node once this one's uzcoded says
+//! it runs the build and its node is Ready, and stops at one that doesn't
+//! (#132).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -23,14 +32,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use sha2::{Digest, Sha256};
-
 use crate::error::{Context, Result};
 use crate::inventory::{self, Host, Inventory, NewHost};
+use crate::publish::{Published, kubectl, sha256, sum_of};
 use crate::remote::Target;
 
 const USAGE: &str = "usage: uz daemon install NAME [[USER@]SSH_HOST]
        uz daemon install --all
+       uz daemon install --group GROUP [--context CONTEXT]
 
 Install the uzcode daemon (binary and systemd service) on a host with
 systemd. That is all it does: the daemon starts with the mesh off, and
@@ -43,6 +52,12 @@ sets the mesh up itself once `uz net mesh add NAME` and
             by uz vm / uz-agent-mcp)
   --all     reinstall every host in the inventory, e.g. to roll out a
             new version of the daemon
+  --group   roll the cluster's uzcoded out to the running nodes of a
+            node group, one at a time: the build `uz daemon publish`
+            gave the cluster, else the latest release. A node that runs
+            it already is left alone; the rollout stops at a node whose
+            uzcoded doesn't come back with it, or whose node isn't Ready
+  --context the kubeconfig context, with --group [default: the current]
 
 uzcoded comes from the release of this uz on git.clusterlean.com, checked against the
 release's SHA256SUMS. Run from inside a uzcode checkout, it is built
@@ -66,6 +81,10 @@ pub fn run(args: &[String]) -> Result<()> {
             return Ok(());
         }
         _ => {}
+    }
+
+    if args.first().is_some_and(|a| a == "--group") {
+        return group(&args[1..]);
     }
 
     let dir = inventory::find()?;
@@ -144,9 +163,10 @@ fn install(root: &Path, builds: &mut Builds, host: &Host) -> Result<()> {
 }
 
 /// uzcoded binaries, one per target architecture, so installing on
-/// twenty hosts doesn't mean twenty downloads or compiles.
+/// twenty hosts doesn't mean twenty downloads or compiles. With a build
+/// the cluster published, they are that one's.
 #[derive(Default)]
-struct Builds(BTreeMap<String, PathBuf>);
+struct Builds(BTreeMap<String, PathBuf>, Option<Published>);
 
 impl Builds {
     /// A static (musl) uzcoded for `arch` as `uname -m` reports it, so
@@ -160,9 +180,16 @@ impl Builds {
         if !matches!(arch, "x86_64" | "aarch64") {
             bail!("no uzcoded for a {arch} host (x86_64 and aarch64 are supported)");
         }
-        let home = std::env::var_os("HOME").ok_or_else(|| err!("HOME is not set"))?;
-        let cache = Path::new(&home).join(".cache/uz-daemon");
-        let path = if root.as_os_str().is_empty() {
+        let cache = cache()?;
+        let path = if let Some(published) = &self.1 {
+            fetch(
+                &cache.join("published").join(&published.version),
+                &published.base,
+                &published.sums,
+                &published.version,
+                arch,
+            )?
+        } else if root.as_os_str().is_empty() {
             download(&cache.join("release"), arch)?
         } else {
             build(root, &cache.join("build").join(arch), arch)?
@@ -170,6 +197,20 @@ impl Builds {
         self.0.insert(arch.to_string(), path.clone());
         Ok(path)
     }
+}
+
+fn cache() -> Result<PathBuf> {
+    let home = std::env::var_os("HOME").ok_or_else(|| err!("HOME is not set"))?;
+    Ok(Path::new(&home).join(".cache/uz-daemon"))
+}
+
+/// A static uzcoded for `arch` built from the checkout at `root`, in the
+/// same cache `install` builds in.
+pub fn build_for(root: &Path, arch: &str) -> Result<PathBuf> {
+    if !matches!(arch, "x86_64" | "aarch64") {
+        bail!("no uzcoded for {arch} (x86_64 and aarch64 are supported)");
+    }
+    build(root, &cache()?.join("build").join(arch), arch)
 }
 
 /// Build uzcoded for `arch` from the checkout at `root`. Cargo's own
@@ -221,44 +262,214 @@ fn download(dir: &Path, arch: &str) -> Result<PathBuf> {
         None => latest(&client)?,
     };
     let base = format!("{RELEASES}/download/{tag}");
+    let sums = get(&client, &format!("{base}/SHA256SUMS"))?;
+    fetch(
+        dir,
+        &base,
+        &String::from_utf8_lossy(&sums),
+        &format!("the {tag} release"),
+        arch,
+    )
+}
+
+fn get(client: &reqwest::blocking::Client, url: &str) -> Result<Vec<u8>> {
+    let response = client
+        .get(url)
+        .send()
+        .and_then(|r| r.error_for_status())
+        .with_ctx(|| format!("download {url}"))?;
+    Ok(response
+        .bytes()
+        .with_ctx(|| format!("download {url}"))?
+        .to_vec())
+}
+
+/// Download `uzcoded-ARCH` from under `base` into `dir`, checked against
+/// its sum in `sums`; `what` names the build. One downloaded before is
+/// taken as it is if it still matches.
+fn fetch(dir: &Path, base: &str, sums: &str, what: &str, arch: &str) -> Result<PathBuf> {
     let name = format!("uzcoded-{arch}");
-    println!("downloading {name} from the {tag} release");
-    let get = |file: &str| -> Result<Vec<u8>> {
-        let url = format!("{base}/{file}");
-        let response = client
-            .get(&url)
-            .send()
-            .and_then(|r| r.error_for_status())
-            .with_ctx(|| format!("download {url}"))?;
-        Ok(response
-            .bytes()
-            .with_ctx(|| format!("download {url}"))?
-            .to_vec())
-    };
-
-    let sums = String::from_utf8_lossy(&get("SHA256SUMS")?).into_owned();
-    let want = sums
-        .lines()
-        .find_map(|l| {
-            let (sum, file) = l.split_once(char::is_whitespace)?;
-            (file.trim_start_matches([' ', '*']) == name).then_some(sum)
-        })
-        .ok_or_else(|| err!("the {tag} release has no {name} in its SHA256SUMS"))?;
-    let binary = get(&name)?;
-    let got: String = Sha256::digest(&binary)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    if got != want {
-        bail!("{name} from the {tag} release does not match its SHA256SUMS");
-    }
-
-    fs::create_dir_all(dir).with_ctx(|| format!("create {}", dir.display()))?;
+    let want = sum_of(sums, &name)
+        .ok_or_else(|| err!("{what} has no {name} in its SHA256SUMS"))?
+        .to_string();
     let path = dir.join(&name);
+    if fs::read(&path).is_ok_and(|b| sha256(&b) == want) {
+        return Ok(path);
+    }
+    crate::tls::install();
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(600))
+        .build()
+        .ctx("make an HTTP client")?;
+    println!("downloading {name} of {what}");
+    let binary = get(&client, &format!("{base}/{name}"))?;
+    if sha256(&binary) != want {
+        bail!("{name} of {what} does not match its SHA256SUMS");
+    }
+    fs::create_dir_all(dir).with_ctx(|| format!("create {}", dir.display()))?;
     fs::write(&path, &binary).with_ctx(|| format!("write {}", path.display()))?;
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
         .with_ctx(|| format!("chmod {}", path.display()))?;
     Ok(path)
+}
+
+/// `uz daemon install --group G [--context C]`.
+fn group(args: &[String]) -> Result<()> {
+    let (name, context) = match args {
+        [g] => (g, None),
+        [g, flag, c] | [flag, c, g] if flag == "--context" => (g, Some(c.as_str())),
+        _ => bail!("{USAGE}"),
+    };
+    let context = match context {
+        Some(c) => c.to_string(),
+        None => kubectl(None, &["config", "current-context"], None)?
+            .trim()
+            .to_string(),
+    };
+    let context = Some(context.as_str());
+    let published = Published::read(context)?;
+    match &published {
+        Some(p) => println!("rolling out uzcoded {}, the cluster's own build", p.version),
+        None => println!(
+            "rolling out the latest uzcoded release (`uz daemon publish` gives the cluster a \
+             build of its own)"
+        ),
+    }
+    let mut builds = Builds(BTreeMap::new(), published);
+    let selector = format!("uzcode.ai/group={name}");
+    let nodes: serde_json::Value = serde_json::from_str(&kubectl(
+        context,
+        &["get", "nodes", "-l", &selector, "-o", "json"],
+        None,
+    )?)
+    .ctx("parse the group's nodes")?;
+    let mut nodes: Vec<Node> = nodes["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Node::parse)
+        .collect();
+    if nodes.is_empty() {
+        bail!("no node of the cluster is in a group {name}");
+    }
+    nodes.sort_by(|a, b| a.name.cmp(&b.name));
+    let (mut done, mut had) = (0, 0);
+    for node in &nodes {
+        let binary = builds.get(Path::new(""), &node.arch)?;
+        let sum = sha256(&fs::read(&binary).with_ctx(|| format!("read {}", binary.display()))?);
+        if node.runs(&sum) {
+            println!("{}: runs it already", node.name);
+            had += 1;
+            continue;
+        }
+        println!(
+            "\n== {} ({}, uzcoded {}) ==",
+            node.name,
+            node.address,
+            node.uzcoded.as_deref().unwrap_or("?")
+        );
+        let target = Target::ssh_unattended(
+            &format!("root@{}", node.address),
+            &[
+                format!("HostKeyAlias=uzcode-node-{}", node.name),
+                "StrictHostKeyChecking=accept-new".into(),
+            ],
+            Duration::from_secs(30),
+        )
+        .with_ctx(|| format!("ssh to {} at {}", node.name, node.address))?;
+        let dir = target.stage(&[("uzcoded", binary.as_path())])?;
+        let result = target.run_as_root(&[format!("{dir}/uzcoded"), "setup".to_string()]);
+        target.remove_all(&dir);
+        result.with_ctx(|| format!("install on {}", node.name))?;
+        wait_for(context, &node.name, &sum)?;
+        done += 1;
+    }
+    println!("{name}: {done} node(s) updated, {had} had it already");
+    Ok(())
+}
+
+/// How long a node gets to come back with the new uzcoded, Ready.
+const ROLLOUT_WAIT: Duration = Duration::from_secs(300);
+
+/// Wait until `node`'s uzcoded says it runs the build with `sum`, and
+/// the node is Ready.
+fn wait_for(context: Option<&str>, node: &str, sum: &str) -> Result<()> {
+    let started = std::time::Instant::now();
+    let mut last = String::new();
+    while started.elapsed() < ROLLOUT_WAIT {
+        let read = kubectl(context, &["get", "node", node, "-o", "json"], None)
+            .and_then(|out| serde_json::from_str::<serde_json::Value>(&out).ctx("parse the node"));
+        match read.map(|n| Node::parse(&n)) {
+            Ok(Some(n)) if n.runs(sum) && n.ready => {
+                println!(
+                    "{node}: runs uzcoded {}, Ready",
+                    n.uzcoded.unwrap_or_default()
+                );
+                return Ok(());
+            }
+            Ok(Some(n)) if n.runs(sum) => last = "not Ready".into(),
+            Ok(Some(n)) => {
+                last = format!("it says uzcoded {}", n.uzcoded.as_deref().unwrap_or("?"))
+            }
+            Ok(None) => last = "the node can't be read".into(),
+            Err(e) => last = e.to_string(),
+        }
+        std::thread::sleep(Duration::from_secs(5));
+    }
+    bail!(
+        "{node} didn't come back with the new uzcoded within {}s ({last}); the rollout stops \
+         here: see `journalctl -u uzcode` on it",
+        ROLLOUT_WAIT.as_secs()
+    )
+}
+
+/// A node of a group, as the rollout needs it.
+struct Node {
+    name: String,
+    address: String,
+    arch: String,
+    ready: bool,
+    uzcoded: Option<String>,
+}
+
+impl Node {
+    fn parse(node: &serde_json::Value) -> Option<Node> {
+        let addresses = node["status"]["addresses"].as_array()?;
+        let address = |v4: bool| {
+            addresses
+                .iter()
+                .filter(|a| a["type"] == "InternalIP" || a["type"] == "ExternalIP")
+                .filter_map(|a| a["address"].as_str())
+                .find(|a| a.contains(':') != v4)
+                .map(str::to_string)
+        };
+        Some(Node {
+            name: node["metadata"]["name"].as_str()?.to_string(),
+            address: address(true).or_else(|| address(false))?,
+            arch: crate::publish::arch_of(
+                node["metadata"]["labels"]["kubernetes.io/arch"]
+                    .as_str()
+                    .unwrap_or("amd64"),
+            ),
+            ready: node["status"]["conditions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|c| c["type"] == "Ready" && c["status"] == "True"),
+            uzcoded: node["metadata"]["annotations"][crate::kube::UZCODED_ANNOTATION]
+                .as_str()
+                .map(str::to_string),
+        })
+    }
+
+    /// Whether its uzcoded says it is the build with `sum`.
+    fn runs(&self, sum: &str) -> bool {
+        self.uzcoded
+            .as_deref()
+            .and_then(|u| u.rsplit(' ').next())
+            .is_some_and(|short| short.len() == 12 && sum.starts_with(short))
+    }
 }
 
 /// The latest release's tag: Forgejo has no `latest/download/FILE`.
@@ -278,3 +489,33 @@ fn latest(client: &reqwest::blocking::Client) -> Result<String> {
 
 const RELEASES: &str = "https://git.clusterlean.com/uzcode/uzcode/releases";
 const API: &str = "https://git.clusterlean.com/api/v1/repos/uzcode/uzcode";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_node_runs_a_build_when_its_uzcoded_says_so() {
+        let node = serde_json::json!({
+            "metadata": {
+                "name": "workers-899dpw",
+                "labels": {"kubernetes.io/arch": "amd64"},
+                "annotations": {"uzcode.ai/uzcoded": "0.4.8-3-gabc 1dcb14f25916"},
+            },
+            "status": {
+                "addresses": [
+                    {"type": "InternalIP", "address": "2a01:4f8::1"},
+                    {"type": "InternalIP", "address": "168.119.246.116"},
+                    {"type": "Hostname", "address": "workers-899dpw"},
+                ],
+                "conditions": [{"type": "Ready", "status": "True"}],
+            },
+        });
+        let n = Node::parse(&node).unwrap();
+        assert_eq!(n.address, "168.119.246.116");
+        assert_eq!(n.arch, "x86_64");
+        assert!(n.ready);
+        assert!(n.runs("1dcb14f25916f93d88ad8b8fc767be85935c09d3f4ea5ee28071c213397d8708"));
+        assert!(!n.runs("2dcb14f25916f93d88ad8b8fc767be85935c09d3f4ea5ee28071c213397d8708"));
+    }
+}

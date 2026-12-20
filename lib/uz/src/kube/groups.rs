@@ -122,6 +122,9 @@ pub const REPLACE_ANNOTATION: &str = "uzcode.ai/replace";
 /// its uzcoded says (`uz_daemon::kube::FLOATING_IPS_ANNOTATION`). The
 /// API's IP (#112) only goes to a controller that lists it.
 pub const FLOATING_IPS_ANNOTATION: &str = "uzcode.ai/floating-ips";
+/// On a node: the uzcoded it runs, `<version> <first 12 of its SHA-256>`,
+/// as it says itself (`uz_daemon::kube::UZCODED_ANNOTATION`, #132).
+pub const UZCODED_ANNOTATION: &str = "uzcode.ai/uzcoded";
 /// What every object `uz kube group` makes carries.
 pub const MANAGED_BY: &str = "app.kubernetes.io/managed-by";
 pub const MANAGER: &str = "uz-kube-group";
@@ -1069,6 +1072,9 @@ pub struct GroupNode {
     pub template: Option<String>,
     /// Marked to be replaced ([`REPLACE_ANNOTATION`]): rotating.
     pub rotating: bool,
+    /// The uzcoded it runs ([`UZCODED_ANNOTATION`]); `None` from one too
+    /// old to say.
+    pub uzcoded: Option<String>,
 }
 
 /// The nodes in `kubectl get nodes -o json`, at `now` (seconds since the
@@ -1102,6 +1108,9 @@ pub fn parse_group_nodes(nodes: &Value, now: i64) -> Vec<GroupNode> {
                 age,
                 template: label(TEMPLATE_LABEL),
                 rotating: node["metadata"]["annotations"][REPLACE_ANNOTATION].is_string(),
+                uzcoded: node["metadata"]["annotations"][UZCODED_ANNOTATION]
+                    .as_str()
+                    .map(str::to_string),
             }
         })
         .collect()
@@ -1205,12 +1214,13 @@ pub fn report(groups: &Groups, nodes: &[GroupNode]) -> Vec<String> {
         lines.push(head);
         for node in members {
             lines.push(format!(
-                "  {:20} {:8} {:9} {:10} {:>5}  {}",
+                "  {:20} {:8} {:9} {:10} {:>5}  uzcoded {:32}  {}",
                 node.name,
                 if node.ready { "Ready" } else { "NotReady" },
                 node.provider.as_deref().unwrap_or("-"),
                 node.location.as_deref().unwrap_or("-"),
                 node.age.map(age_text).unwrap_or_else(|| "-".into()),
+                node.uzcoded.as_deref().unwrap_or("?"),
                 if node.rotating {
                     "rotating: a new node comes first".to_string()
                 } else if let Some(why) = out_of_date(group, node) {
@@ -1610,7 +1620,8 @@ mod tests {
         let nodes = json!({"items": [
             {"metadata": {"name": "workers-a1", "creationTimestamp": "2026-12-01T00:00:00Z",
               "labels": {GROUP_LABEL: "workers", TEMPLATE_LABEL: template,
-                         PROVIDER_LABEL: "hetzner", REGION_LABEL: "fsn1"}},
+                         PROVIDER_LABEL: "hetzner", REGION_LABEL: "fsn1"},
+              "annotations": {UZCODED_ANNOTATION: "0.4.8-3-gabc1234 1dcb14f25916"}},
              "status": {"conditions": [{"type": "Ready", "status": "True"}]}},
             {"metadata": {"name": "workers-b2", "creationTimestamp": "2026-12-18T00:00:00Z",
               "labels": {GROUP_LABEL: "workers", TEMPLATE_LABEL: "0000000000"}},
@@ -1631,6 +1642,11 @@ mod tests {
             "{lines:?}"
         );
         assert!(lines[1].contains("workers-a1") && lines[1].ends_with("up to date"));
+        assert!(
+            lines[1].contains("uzcoded 0.4.8-3-gabc1234 1dcb14f25916"),
+            "{lines:?}"
+        );
+        assert!(lines[2].contains("uzcoded ?"), "{lines:?}");
         assert!(
             lines[2].contains("NotReady")
                 && lines[2].contains("out of date (made from template 0000000000"),
@@ -1663,6 +1679,7 @@ mod tests {
             age: Some(90 * 86400),
             template: None,
             rotating: false,
+            uzcoded: None,
         };
         assert_eq!(out_of_date(&workers, &by_hand), None);
     }

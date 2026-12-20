@@ -38,6 +38,7 @@ use crate::kube::groups::{
     BASTION_CHECKIN_GROUP, BASTION_KEYS, BASTION_READY, CONFIG, CONTROL_PLANE_LABEL,
     CONTROLLER_JOIN, LEASE, NAMESPACE, TOKENS,
 };
+use crate::kube::join::PUBLISHED;
 use crate::kube::roles::console::registry_login;
 use crate::kube::roles::ha::{HOST_KEY, REGION_KEY, pdb};
 use crate::kube::{apply, kubectl, restricted_container, restricted_pod, var};
@@ -149,6 +150,9 @@ pub fn rbac() -> Value {
             "metadata": {"name": NAME, "namespace": NAMESPACE, "labels": labels()},
             "rules": [
                 named(&[""], &["configmaps"], &[CONFIG], &["get", "watch"]),
+                // The uzcoded build new nodes get, when the cluster has one
+                // of its own (#132).
+                named(&[""], &["configmaps"], &[PUBLISHED], &["get"]),
                 // What new bastions say once they're up, and taking out the
                 // ones that are gone (#111).
                 named(&[""], &["configmaps"], &[BASTION_READY], &["get", "patch"]),

@@ -1529,7 +1529,28 @@ impl Scaler {
             .context("reading the cluster's CA (/cacerts)")
     }
 
+    /// The uzcoded a new node installs: the cluster's own build, read
+    /// each time so a `uz daemon publish` counts at once (#132), else the
+    /// latest release.
     async fn uzcoded(&mut self) -> Result<Release> {
+        match Api::<ConfigMap>::namespaced(self.client.clone(), NAMESPACE)
+            .get_opt(join::PUBLISHED)
+            .await
+        {
+            Ok(Some(cm)) => match Release::published(&serde_json::to_value(&cm)?) {
+                Ok(Some(build)) => return Ok(build),
+                Ok(None) => {}
+                Err(e) => log(&format!(
+                    "{NAMESPACE}/{}: {e:#}; a release instead",
+                    join::PUBLISHED
+                )),
+            },
+            Ok(None) => {}
+            Err(e) => log(&format!(
+                "reading {NAMESPACE}/{}: {e}; a release instead",
+                join::PUBLISHED
+            )),
+        }
         if let Some((at, release)) = &self.release
             && at.elapsed() < RELEASE_TTL
         {

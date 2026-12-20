@@ -28,6 +28,7 @@ pub mod keys;
 pub mod kube;
 pub mod kube_groups;
 pub mod net;
+pub mod publish;
 pub mod register;
 pub mod relay;
 pub mod reload;

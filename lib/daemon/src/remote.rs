@@ -72,7 +72,7 @@ impl Target {
     fn reach_within(name: &str, deadline: Option<Duration>) -> Result<Target> {
         match inventory_host(name) {
             Some(host) => Target::for_host_within(&host, deadline),
-            None => Target::ssh_within(name, deadline),
+            None => Target::ssh_within(name, &[], deadline),
         }
     }
 
@@ -91,8 +91,8 @@ impl Target {
             a => a,
         };
         match host.ansible_user.as_str() {
-            "" => Target::ssh_within(addr, deadline),
-            user => Target::ssh_within(&format!("{user}@{addr}"), deadline),
+            "" => Target::ssh_within(addr, &[], deadline),
+            user => Target::ssh_within(&format!("{user}@{addr}"), &[], deadline),
         }
     }
 
@@ -102,12 +102,19 @@ impl Target {
     /// terminal), then puts itself in the background with no remote
     /// command (-N -f) and waits for commands to be multiplexed onto it.
     pub fn ssh(host: &str) -> Result<Target> {
-        Target::ssh_within(host, None)
+        Target::ssh_within(host, &[], None)
+    }
+
+    /// [`Target::ssh`] unattended (see [`Target::reach_unattended`]),
+    /// with ssh options (`-o` values) for the connection, e.g. the
+    /// `HostKeyAlias` a node of a group is known by.
+    pub fn ssh_unattended(host: &str, options: &[String], deadline: Duration) -> Result<Target> {
+        Target::ssh_within(host, options, Some(deadline))
     }
 
     /// [`Target::ssh`], unattended within `deadline` when there is one
     /// (see [`Target::reach_unattended`]).
-    fn ssh_within(host: &str, deadline: Option<Duration>) -> Result<Target> {
+    fn ssh_within(host: &str, options: &[String], deadline: Option<Duration>) -> Result<Target> {
         let dir = tempfile::Builder::new()
             .prefix("uz-net-mesh-ssh-")
             .tempdir()
@@ -123,6 +130,9 @@ impl Target {
             "-o",
             "ControlPersist=60",
         ]);
+        for option in options {
+            cmd.args(["-o", option]);
+        }
         let Some(deadline) = deadline else {
             let status = cmd
                 .args(["-N", "-f", host])

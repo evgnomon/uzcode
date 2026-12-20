@@ -166,6 +166,8 @@ impl Module for Kube {
                     .map(|a| a.floating_ips.join(","))
                     .unwrap_or_default();
                 self.to_note.push((kube::FLOATING_IPS_ANNOTATION, floating));
+                self.to_note
+                    .push((kube::UZCODED_ANNOTATION, kube::uzcoded_running()));
                 self.waiting = false;
             } else {
                 off(&settings, force)?;

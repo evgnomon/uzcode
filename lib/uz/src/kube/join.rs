@@ -79,6 +79,14 @@ const API_PORT: u16 = 6443;
 pub const RELEASES: &str = "https://git.clusterlean.com/uzcode/uzcode/releases";
 const API: &str = "https://git.clusterlean.com/api/v1/repos/uzcode/uzcode";
 
+/// The ConfigMap, in [`crate::kube::groups::NAMESPACE`], naming the
+/// uzcoded build of the cluster's own that new nodes install instead of a
+/// release (#132): `uz daemon publish` writes it
+/// (`uz_daemon::publish::CONFIG`), and takes it out to go back to
+/// releases. Its `version`, `base` (the URL `uzcoded-ARCH` is under) and
+/// `SHA256SUMS`.
+pub const PUBLISHED: &str = "uzcoded";
+
 /// A bootstrap token: `<id>.<secret>`, 6 and 16 of `[a-z0-9]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Token {
@@ -661,10 +669,13 @@ fn rfc3339(secs: u64) -> String {
         .to_string()
 }
 
-/// A release of uzcoded: its tag and the SHA-256 of each `uzcoded-ARCH`.
+/// A build of uzcoded new nodes install: a release, or one `uz daemon
+/// publish` gave the cluster (#132). Its tag or version, the URL its
+/// `uzcoded-ARCH` are under, and the SHA-256 of each.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Release {
     pub tag: String,
+    pub base: String,
     pub sums: BTreeMap<String, String>,
 }
 
@@ -686,8 +697,29 @@ impl Release {
         }
         Ok(Release {
             tag: tag.to_string(),
+            base: format!("{RELEASES}/download/{tag}"),
             sums,
         })
+    }
+
+    /// The build the [`PUBLISHED`] ConfigMap `config` names, if it names
+    /// one.
+    pub fn published(config: &Value) -> Result<Option<Release>> {
+        let data = &config["data"];
+        let (Some(version), Some(base), Some(sums)) = (
+            data["version"].as_str(),
+            data["base"].as_str(),
+            data["SHA256SUMS"].as_str(),
+        ) else {
+            return Ok(None);
+        };
+        if !base.starts_with("https://") {
+            bail!("the cluster's uzcoded build {version} isn't on https: {base}");
+        }
+        let mut release = Release::parse(version, sums)
+            .with_context(|| format!("the cluster's uzcoded build {version}"))?;
+        release.base = base.trim_end_matches('/').to_string();
+        Ok(Some(release))
     }
 
     /// The release `tag` (`v0.4.5`), or this uz's own, or the latest.
@@ -731,7 +763,7 @@ impl Release {
 
 /// The user-data a new server boots with: a shell script (cloud-init runs
 /// it once, on Hetzner and UpCloud alike) that downloads uzcoded for its
-/// arch from `release`, checks it against the sum pinned here, installs
+/// arch from `release` (or the cluster's own build), checks it against the sum pinned here, installs
 /// it and hands it the bundle. The bundle holds the join token, so it's
 /// root-only and deleted once uzcoded took it in.
 pub fn user_data(bundle: &str, release: &Release) -> String {
@@ -753,7 +785,7 @@ arch=$(uname -m)
 case "$arch" in
 {sums}  *) echo "uzcoded: no build for $arch" >&2; exit 1 ;;
 esac
-url={RELEASES}/download/{tag}/uzcoded-$arch
+url={base}/uzcoded-$arch
 command -v curl >/dev/null || {{ apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -yq curl; }}
 for try in 1 2 3 4 5 6 7 8 9 10; do
   curl -fsSL --retry 3 -o /tmp/uzcoded "$url" && break
@@ -766,7 +798,7 @@ rm -f /tmp/uzcoded
 /usr/local/bin/uzcoded join /etc/uz/join.toml
 rm -f /etc/uz/join.toml
 "#,
-        tag = release.tag,
+        base = release.base,
     )
 }
 
@@ -1161,5 +1193,25 @@ ssh_host_ed25519_key = "PRIVATE"
         assert!(script.contains("/releases/download/v0.4.5/uzcoded-$arch"));
         assert!(script.contains("uzcoded join /etc/uz/join.toml"));
         assert!(Release::parse("v1", "aa  uz.deb\n").is_err());
+    }
+
+    #[test]
+    fn a_published_build_comes_from_where_it_was_put() {
+        let config = json!({"data": {
+            "version": "0.4.8-3-gabc-1dcb14f25916",
+            "base": "https://git.example/api/packages/o/generic/uzcoded/0.4.8-3-gabc-1dcb14f25916/",
+            "SHA256SUMS": "1dcb  uzcoded-x86_64\n",
+        }});
+        let release = Release::published(&config).unwrap().unwrap();
+        assert_eq!(release.tag, "0.4.8-3-gabc-1dcb14f25916");
+        let script = user_data("host = \"x\"\n", &release);
+        assert!(script.contains(
+            "url=https://git.example/api/packages/o/generic/uzcoded/0.4.8-3-gabc-1dcb14f25916/uzcoded-$arch\n"
+        ));
+        assert!(script.contains("  x86_64) sum=1dcb ;;"));
+        assert_eq!(Release::published(&json!({})).unwrap(), None);
+        let mut http = config.clone();
+        http["data"]["base"] = json!("http://git.example/x");
+        assert!(Release::published(&http).is_err());
     }
 }

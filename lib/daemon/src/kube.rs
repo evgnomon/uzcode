@@ -83,6 +83,29 @@ pub const SSH_FROM_ANNOTATION: &str = "uzcode.ai/ssh-from";
 /// IP to a controller that answers on it (#112).
 /// `uz::kube::groups::FLOATING_IPS_ANNOTATION`, the same.
 pub const FLOATING_IPS_ANNOTATION: &str = "uzcode.ai/floating-ips";
+/// The uzcoded a node runs, `<version> <first 12 of its SHA-256>`, so
+/// `uz kube group ls` shows it and `uz daemon install --group` knows
+/// which nodes have a build (#132). `uz::kube::groups::UZCODED_ANNOTATION`,
+/// the same.
+pub const UZCODED_ANNOTATION: &str = "uzcode.ai/uzcoded";
+
+/// What [`UZCODED_ANNOTATION`] says of the uzcoded running this.
+pub fn uzcoded_running() -> String {
+    use sha2::{Digest, Sha256};
+    let sum: String = std::fs::read("/proc/self/exe")
+        .map(|b| {
+            Sha256::digest(&b)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect()
+        })
+        .unwrap_or_default();
+    format!(
+        "{} {}",
+        env!("UZCODE_VERSION"),
+        sum.get(..12).unwrap_or("unknown")
+    )
+}
 
 /// What [`SSH_FROM_ANNOTATION`] says of a host with these firewall
 /// settings (`None` when they can't be read): SSH is locked only while the

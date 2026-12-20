@@ -79,7 +79,8 @@ enum Command {
         #[arg(long)]
         name: Option<String>,
         /// The uzcoded release the server installs, e.g. v0.4.5 [default:
-        /// this uz's, else the latest].
+        /// the cluster's own build if `uz daemon publish` gave it one, else
+        /// this uz's release, else the latest].
         #[arg(long, value_name = "TAG")]
         release: Option<String>,
         /// Return once the server is made, without waiting for its node.
@@ -404,6 +405,29 @@ async fn cluster_groups(context: &str) -> Result<Option<Groups>> {
     groups_from_config(&serde_json::from_str(&out)?).map(Some)
 }
 
+/// The uzcoded build `uz daemon publish` gave `context`'s new nodes, if
+/// it gave them one (#132).
+async fn published(context: &str) -> Result<Option<Release>> {
+    let out = kubectl(
+        context,
+        &[
+            "-n",
+            NAMESPACE,
+            "get",
+            "configmap",
+            join::PUBLISHED,
+            "--ignore-not-found",
+            "-o",
+            "json",
+        ],
+    )
+    .await?;
+    if out.trim().is_empty() {
+        return Ok(None);
+    }
+    Release::published(&serde_json::from_str(&out)?)
+}
+
 async fn ls(context: &str) -> Result<()> {
     let groups = match cluster_groups(context).await? {
         Some(groups) => groups,
@@ -429,6 +453,15 @@ async fn ls(context: &str) -> Result<()> {
     let nodes: Value =
         serde_json::from_str(&kubectl(context, &["get", "nodes", "-o", "json"]).await?)
             .context("reading the cluster's nodes")?;
+    match published(context).await {
+        Ok(Some(build)) => println!(
+            "new nodes get uzcoded {} (`uz daemon publish`; `uz daemon publish release` goes \
+             back to releases)",
+            build.tag
+        ),
+        Ok(None) => println!("new nodes get the latest uzcoded release"),
+        Err(e) => println!("new nodes get the latest uzcoded release: {e:#}"),
+    }
     let now = chrono::Utc::now().timestamp();
     for line in report(&groups, &parse_group_nodes(&nodes, now)) {
         println!("{line}");
@@ -719,7 +752,13 @@ async fn add(
     let cluster = join::cluster(&nodes)?;
     let cacerts = kubectl(context, &["get", "--raw", "/cacerts"]).await?;
     let ca_hash = join::ca_hash(cacerts.as_bytes());
-    let release = Release::fetch(release).await?;
+    let release = match release {
+        Some(tag) => Release::fetch(Some(tag)).await?,
+        None => match published(context).await? {
+            Some(build) => build,
+            None => Release::fetch(None).await?,
+        },
+    };
     let credentials = uz::vm::cloud_credentials(&offer.name)?;
     let provider = cloud::Provider::parse(&offer.name).map_err(|e| anyhow::anyhow!("{e}"))?;
 
