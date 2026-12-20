@@ -474,6 +474,25 @@ async fn caches(context: &str, pools: &Pools) -> Result<()> {
     Ok(())
 }
 
+/// Removes the RustFS users of the pools' caches. Their secrets went with
+/// the pools' (clear_pool), and a key nobody holds any more shouldn't work
+/// either. What they cached stays, for a pool made again.
+async fn drop_caches(context: &str, pools: &Pools) -> Result<()> {
+    let cached: Vec<&String> = pools
+        .iter()
+        .filter(|(_, p)| p.cache)
+        .map(|(n, _)| n)
+        .collect();
+    if cached.is_empty() {
+        return Ok(());
+    }
+    let (_forward, root) = rustfs_root(context).await?;
+    for name in cached {
+        root.remove_user(&ci::cache_name(name)).await?;
+    }
+    Ok(())
+}
+
 /// Runs `forgejo ARGS` in the Forgejo pod.
 async fn forgejo_cli(context: &str, args: &[&str]) -> Result<String> {
     let mut all = vec![
@@ -944,11 +963,7 @@ async fn down(context: &str, vars: &Vars, name: &str) -> Result<()> {
         tokio::time::sleep(Duration::from_secs(6)).await;
     }
     clear_pool(context, &forgejo_url(context, vars)?, name, &pool).await?;
-    if pool.cache {
-        // The secret went with the pool's; its key stops working too.
-        let (_forward, root) = rustfs_root(context).await?;
-        root.remove_user(&ci::cache_name(name)).await?;
-    }
+    drop_caches(context, &Pools::from([(name.to_string(), pool)])).await?;
     println!("pool {name} is gone from {context}");
     Ok(())
 }
@@ -1034,6 +1049,7 @@ async fn disable(context: &str, vars: &Vars, purge: bool) -> Result<()> {
     for (name, pool) in &pools {
         clear_pool(context, &url, name, pool).await?;
     }
+    drop_caches(context, &pools).await?;
     kubectl(
         context,
         &[
