@@ -31,6 +31,14 @@ that runs on the controllers and keeps every node group
   itself. New nodes only go where all the group's IPs reach, and with a
   Hetzner IP the rest of its network zone (`fsn1`, `nbg1`, `hel1`) is the
   fallback when the group's own locations are full.
+- **One address to send from.** An egress Floating IP (`for: egress`,
+  with its `traffic`: pods by namespace or labels, to ports or
+  destinations) moves the same way, and the node holding it carries what
+  goes out through it (`uzcode.ai/egress`: the IP and the addresses of
+  the pods each rule picks now). Every node's uzcoded sends that traffic
+  through a tunnel on the pod network to the holder, which sends it from
+  the IP. `uz mail configure` puts Stalwart's outgoing mail on one, and
+  `uz kube egress` shows who holds what.
 - **Follows the load.** Groups with `min` and `max` (workers, `ci`,
   `workspace`) grow when pods can't be scheduled: each pending pod is
   matched to the group whose new node would take it (zone, node

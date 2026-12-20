@@ -203,7 +203,12 @@ impl Scaler {
     /// off the rest ([`crate::egress`], #113).
     async fn egress(&self, world: &World, moved: &BTreeMap<String, String>) {
         let api: Api<Node> = Api::all(self.client.clone());
-        for (node, value) in crate::egress::annotations(world, moved) {
+        // The new holder first, so no node goes a moment without a route.
+        let mut changes: Vec<_> = crate::egress::annotations(world, moved)
+            .into_iter()
+            .collect();
+        changes.sort_by_key(|(_, value)| value.is_none());
+        for (node, value) in changes {
             let patch = json!({"metadata": {"annotations": {groups::EGRESS_ANNOTATION: value}}});
             match api
                 .patch(&node, &PatchParams::default(), &Patch::Merge(&patch))

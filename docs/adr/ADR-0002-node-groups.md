@@ -208,7 +208,13 @@ Nobody outside has to change anything when a node is replaced:
 - **api**: the address in kubeconfigs, held by a healthy controller and
   moved at once when it isn't (#112);
 - **egress**: the address chosen traffic leaves from: mail's PTR, HELO
-  and SPF, and third parties' allow-lists (#113).
+  and SPF, and third parties' allow-lists (#113). It's on no interface:
+  the node holding it sends the IP's `traffic` (pods by namespace or
+  labels, to ports or destinations) with it as the source, and every
+  other node routes that traffic to the holder through an IPIP tunnel on
+  the pod network, the replies coming back the same way. The autoscaler
+  says on the holder's Node what goes out through it; uzcoded does the
+  rest.
 
 A new node takes its group's free IP once it's Ready; the IP is freed,
 never deleted, when the node goes. Nodes only known inside the cluster
