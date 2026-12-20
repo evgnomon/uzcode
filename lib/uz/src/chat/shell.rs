@@ -198,7 +198,17 @@ impl Bash {
             bash.arg("-i");
         }
         bash.arg("-c").arg(RUNNER).arg("uz").args(args);
-        if let Some(env) = &*ENV.lock().unwrap_or_else(|e| e.into_inner()) {
+        let env = ENV.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        // The model's commands wait on no terminal while uz drives alone.
+        let env = match (mode, env) {
+            (Mode::Model, env) => {
+                let mut env = env.unwrap_or_else(|| std::env::vars_os().collect());
+                super::drive::quiet_env(&mut env);
+                Some(env)
+            }
+            (_, env) => env,
+        };
+        if let Some(env) = env {
             bash.env_clear().envs(env.iter().map(|(k, v)| (k, v)));
             if let Some(level) = std::env::var_os("SHLVL") {
                 bash.env("SHLVL", level);

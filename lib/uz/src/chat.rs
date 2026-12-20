@@ -857,11 +857,20 @@ async fn run(
                 session.save();
                 session.forget();
             }
+            if let Some(wait) = step.wait {
+                if !wait_or_stop(wait).await {
+                    note!("stopped");
+                    drive.stopped().await;
+                }
+                continue;
+            }
             drive::suggesting(step.suggesting);
+            drive::set_alone(step.alone);
             let went = send_line(&mut session, &step.line, None, &mut shown).await;
+            drive::set_alone(false);
             drive::suggesting(false);
             if !went {
-                drive.stopped();
+                drive.stopped().await;
             }
             continue;
         }
@@ -971,6 +980,21 @@ async fn run(
             drive.after_task();
         }
     }
+}
+
+/// Waits `wait`, Esc or Ctrl-C ending it early: whether it went the whole way.
+async fn wait_or_stop(wait: Duration) -> bool {
+    let ctrl_c = STOP.notified();
+    tokio::pin!(ctrl_c);
+    ctrl_c.as_mut().enable();
+    BUSY.store(true, Ordering::Relaxed);
+    let waited = tokio::select! {
+        () = tokio::time::sleep(wait) => true,
+        () = escape() => false,
+        () = ctrl_c => false,
+    };
+    BUSY.store(false, Ordering::Relaxed);
+    waited
 }
 
 /// Sends a line: a prompt to the model, or `command` to run straight away;
@@ -3750,11 +3774,16 @@ impl Session {
                     .filter_map(|o| o.as_str().map(|o| o.trim().to_string()))
                     .filter(|o| !o.is_empty())
                     .collect();
-                let answer = ask_user(&arg("question"), &options);
-                if let Ok(answer) = &answer {
-                    drive::asked(&arg("question"), &options, answer);
+                if drive::alone() {
+                    note!("nobody is at the terminal: the model decides or parks the issue");
+                    Ok(drive::unattended(&arg("question"), &options))
+                } else {
+                    let answer = ask_user(&arg("question"), &options);
+                    if let Ok(answer) = &answer {
+                        drive::asked(&arg("question"), &options, answer);
+                    }
+                    answer
                 }
-                answer
             }
             "drive" => drive::tool(&args).await,
             "web_search" | "fetch_url" | "src" | "read_file" | "grep" | "glob" => {
@@ -3828,6 +3857,14 @@ impl Session {
         }
         self.confirm("run it?", asks)?;
         if on_terminal(command) {
+            if drive::alone() {
+                bail!(
+                    "nobody is at the terminal to type a passphrase: uz drives on its own. \
+                     Take a way that needs none (an https remote with the forge's token, a \
+                     key already in the agent, a secret from the keyring), or drive park the \
+                     issue with what it needs"
+                );
+            }
             return self.run_on_terminal(command).await;
         }
         let id = self.start(command, !background && self.show_output)?;
@@ -4109,6 +4146,13 @@ impl Session {
     fn confirm(&self, question: &str, risky: bool) -> Result<()> {
         if !(self.ask && risky) {
             return Ok(());
+        }
+        if drive::alone() {
+            bail!(
+                "the user said yes is theirs to give (--ask), and nobody is at the terminal: \
+                 uz drives on its own. If this step can't be undone, drive park the issue with \
+                 the question; else take a way that deletes nothing"
+            );
         }
         let answer = read_line(&format!("{question} [y/N] "))?.unwrap_or_default();
         match answer.trim().to_lowercase().as_str() {

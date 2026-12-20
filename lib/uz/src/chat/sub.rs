@@ -1028,9 +1028,13 @@ impl<'a> Tree<'a> {
             "edit: {}",
             if title.is_empty() { command } else { title }
         ));
+        let mut env: Vec<_> = std::env::vars_os().collect();
+        super::drive::quiet_env(&mut env);
         let spawned = tokio::process::Command::new("bash")
             .arg("-c")
             .arg(command)
+            .env_clear()
+            .envs(env)
             .current_dir(&self.dir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

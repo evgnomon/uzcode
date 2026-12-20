@@ -21,6 +21,22 @@
 //!   down in three issues, a triage turn trims the milestone. Once nothing
 //!   is open, a review turn closes the milestone or adds what's missing.
 //!   Esc stops the loop.
+//! - It doesn't wait on the user while it follows. The user and uz drive
+//!   together through the tickets: uz asks there, the user answers there
+//!   when they come by (twice a day, every other day), and has the last
+//!   word. A turn on a milestone runs alone: `ask_user` doesn't wait. What
+//!   can be undone, the model decides itself and writes on the issue
+//!   (`drive decide`); the user vetoes by replying. What can't (deleting
+//!   data, an outside party, money, something only the user has) parks the
+//!   issue: `drive park` puts the question on it and the `parked` label, and
+//!   the loop goes on with the others. A reply to the question unparks it.
+//!   Following starts with a runway turn: the questions the coming issues
+//!   will need go on their tickets before uz gets to them, so the answers
+//!   are in by then. When only parked issues are left, uz looks for answers
+//!   every few minutes. A digest says what was closed, decided and parked,
+//!   when the loop ends or waits, and the next suggestion starts with it.
+//!   Nothing a command runs waits on a terminal either: no editor, no
+//!   password prompt, gpg never asks for a PIN (see [`quiet_env`]).
 //!
 //! Where milestones come from is `--drive-repo` (`UZ_DRIVE_REPO`,
 //! `drive_repo:`): a whole forge (`git.clusterlean.com`, every repo the
@@ -31,9 +47,11 @@
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use super::out;
 
@@ -42,6 +60,37 @@ pub static DRIVE: AtomicBool = AtomicBool::new(false);
 
 /// A "what next" turn is running, so its questions and answers are kept.
 static SUGGESTING: AtomicBool = AtomicBool::new(false);
+
+/// A turn on a milestone is running: nobody is at the terminal.
+static ALONE: AtomicBool = AtomicBool::new(false);
+
+/// The issue the loop is on, for `decide` and `park` without one.
+static CURRENT: Mutex<Option<u64>> = Mutex::new(None);
+
+/// What the model decided and parked since following began, for the digest.
+static LOG: Mutex<Vec<Logged>> = Mutex::new(Vec::new());
+
+/// The last digest, for the next suggestion to start with.
+static DIGEST: Mutex<Option<String>> = Mutex::new(None);
+
+/// The label of an issue that waits for the user's answer.
+const PARKED: &str = "parked";
+/// What marks uz's own comments, so a reply after them can be told apart.
+const MARK: &str = "<!-- uz:";
+const MARK_PARK: &str = "<!-- uz:park -->";
+const MARK_DECIDED: &str = "<!-- uz:decided -->";
+/// How long uz waits between looks for answers, when only parked issues
+/// are left.
+const POLL: Duration = Duration::from_secs(600);
+
+/// A decision or a question the model left on an issue.
+struct Logged {
+    repo: String,
+    issue: u64,
+    parked: bool,
+    text: String,
+    url: String,
+}
 
 /// The milestone `drive follow` picked, its repo and number, for the loop
 /// to start on once the turn is over.
@@ -74,6 +123,22 @@ pub(super) struct Step {
     pub fresh: bool,
     /// It is a "what next" turn.
     pub suggesting: bool,
+    /// Nobody is at the terminal for it: a turn on a milestone.
+    pub alone: bool,
+    /// Nothing to send: wait this long (Esc stops it), then ask again.
+    pub wait: Option<Duration>,
+}
+
+impl Step {
+    fn turn(line: String) -> Self {
+        Step {
+            line,
+            fresh: true,
+            suggesting: false,
+            alone: true,
+            wait: None,
+        }
+    }
 }
 
 /// What the loop knows about the milestone it follows.
@@ -83,14 +148,22 @@ struct Follow {
     id: u64,
     title: String,
     goal: String,
+    started: chrono::DateTime<chrono::Local>,
     last: Last,
     tries: BTreeMap<u64, u32>,
     skipped: BTreeSet<u64>,
-    /// The open count when following began and after each issue.
+    /// The issues it saw closed.
+    closed: BTreeSet<u64>,
+    /// The workable count (open, not parked) when following began and
+    /// after each issue.
     counts: Vec<usize>,
     /// `counts.len()` at the last triage.
     triaged: usize,
     reviewed: bool,
+    /// The runway turn went out.
+    planned: bool,
+    /// Only parked issues are left; uz looks for answers.
+    waiting: bool,
 }
 
 /// What the loop sent last.
@@ -127,12 +200,13 @@ impl Drive {
     }
 
     /// The user stopped what uz sent, or it failed: the prompt is theirs.
-    pub(super) fn stopped(&mut self) {
+    pub(super) async fn stopped(&mut self) {
         take_want();
         self.suggest = false;
         set_following(None);
         if let Some(follow) = self.follow.take() {
             note(&format!("stopped following \"{}\"", follow.title));
+            digest(&follow).await;
         }
     }
 
@@ -144,19 +218,20 @@ impl Drive {
             note(&format!("can't follow milestone {id} of {repo}: {err:#}"));
         }
         if self.follow.is_some() {
-            match self.follow_step().await {
-                Ok(Some(step)) => return Some(step),
-                Ok(None) => {
-                    self.follow = None;
-                    set_following(None);
-                    self.suggest = true;
-                }
+            let step = self.follow_step().await;
+            if let Ok(Some(step)) = step {
+                return Some(step);
+            }
+            set_following(None);
+            if let Some(follow) = self.follow.take() {
+                digest(&follow).await;
+            }
+            match step {
                 Err(err) => {
                     note(&format!("{err:#}"));
-                    self.follow = None;
-                    set_following(None);
                     return None;
                 }
+                _ => self.suggest = true,
             }
         }
         if !std::mem::take(&mut self.suggest) {
@@ -168,16 +243,24 @@ impl Drive {
             line: suggest_prompt(first).await,
             fresh: false,
             suggesting: true,
+            alone: false,
+            wait: None,
         })
     }
 
     async fn begin(&mut self, repo: &str, id: u64) -> Result<()> {
         let forge = forge()?;
         let milestone = forge.get(&format!("/repos/{repo}/milestones/{id}")).await?;
-        let open = forge.open_issues(repo, id).await?.len();
+        let open = forge.open_issues(repo, id).await?;
+        let workable = open.iter().filter(|i| !parked(i)).count();
         let title = milestone["title"].as_str().unwrap_or_default().to_string();
-        note(&format!("following \"{title}\" of {repo}, {open} open"));
+        note(&format!(
+            "following \"{title}\" of {repo}, {} open, {} parked",
+            open.len(),
+            open.len() - workable
+        ));
         set_following(Some(repo.to_string()));
+        LOG.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.follow = Some(Follow {
             repo: repo.to_string(),
             id,
@@ -186,12 +269,16 @@ impl Drive {
                 .as_str()
                 .unwrap_or_default()
                 .to_string(),
+            started: chrono::Local::now(),
             last: Last::Nothing,
             tries: BTreeMap::new(),
             skipped: BTreeSet::new(),
-            counts: vec![open],
+            closed: BTreeSet::new(),
+            counts: vec![workable],
             triaged: 1,
             reviewed: false,
+            planned: false,
+            waiting: false,
         });
         Ok(())
     }
@@ -203,10 +290,14 @@ impl Drive {
         let Some(f) = self.follow.as_mut() else {
             return Ok(None);
         };
+        set_current(None);
         if let Last::Issue(n) = f.last {
             let issue = forge.issue(&f.repo, n).await?;
             if issue["state"] == "closed" {
+                f.closed.insert(n);
                 note(&format!("#{n} closed"));
+            } else if parked(&issue) {
+                note(&format!("#{n} parked: it waits for your answer on the issue"));
             } else {
                 let tries = f.tries.entry(n).or_default();
                 *tries += 1;
@@ -219,18 +310,37 @@ impl Drive {
             }
         }
         let mut open = forge.open_issues(&f.repo, f.id).await?;
+        open.sort_by_key(|i| i["number"].as_u64().unwrap_or(u64::MAX));
+        // A parked issue the user answered goes back in the loop.
+        let mut waits = Vec::new();
+        for issue in open.iter_mut().filter(|i| parked(i)) {
+            let n = issue["number"].as_u64().unwrap_or_default();
+            let comments = forge.comments(&f.repo, n).await.unwrap_or_default();
+            if answered(&comments) {
+                forge.unpark(&f.repo, n).await?;
+                issue["labels"] = json!([]);
+                f.skipped.remove(&n);
+                f.tries.remove(&n);
+                note(&format!("#{n} has your answer; back in the loop"));
+            } else {
+                waits.push(n);
+            }
+        }
+        let workable: Vec<&Value> = open.iter().filter(|i| !parked(i)).collect();
         if matches!(f.last, Last::Issue(_)) {
-            f.counts.push(open.len());
+            f.counts.push(workable.len());
+        }
+        if !f.planned {
+            f.planned = true;
+            f.last = Last::Other;
+            note(&format!("runway: the questions \"{}\" needs go on its issues", f.title));
+            return Ok(Some(Step::turn(runway_prompt(forge.host(), f, &open))));
         }
         if stuck(&f.counts, f.triaged) {
             f.triaged = f.counts.len();
             f.last = Last::Other;
             note(&format!("\"{}\" isn't getting smaller; triage", f.title));
-            return Ok(Some(Step {
-                line: triage_prompt(forge.host(), f),
-                fresh: true,
-                suggesting: false,
-            }));
+            return Ok(Some(Step::turn(triage_prompt(forge.host(), f))));
         }
         if open.is_empty() {
             if f.reviewed {
@@ -240,51 +350,72 @@ impl Drive {
             f.reviewed = true;
             f.last = Last::Other;
             note(&format!("nothing open in \"{}\"; review", f.title));
-            return Ok(Some(Step {
-                line: review_prompt(forge.host(), f),
-                fresh: true,
-                suggesting: false,
-            }));
+            return Ok(Some(Step::turn(review_prompt(forge.host(), f))));
         }
-        open.sort_by_key(|i| i["number"].as_u64().unwrap_or(u64::MAX));
         let mut pick = None;
-        for issue in open.iter() {
+        for issue in workable.iter() {
             let n = issue["number"].as_u64().unwrap_or_default();
             if f.skipped.contains(&n) {
                 continue;
             }
             if !forge.blocked(&f.repo, n).await {
-                pick = Some(issue.clone());
+                pick = Some((*issue).clone());
                 break;
             }
         }
         let Some(issue) = pick else {
-            let left: Vec<String> = open
-                .iter()
-                .filter_map(|i| i["number"].as_u64())
-                .map(|n| format!("#{n}"))
-                .collect();
-            note(&format!(
-                "what's left in \"{}\" needs you or is blocked: {}",
-                f.title,
-                left.join(" ")
-            ));
-            return Ok(None);
+            let left = |list: Vec<u64>| {
+                list.iter()
+                    .map(|n| format!("#{n}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            let rest: Vec<u64> = workable.iter().filter_map(|i| i["number"].as_u64()).collect();
+            if waits.is_empty() {
+                note(&format!(
+                    "what's left in \"{}\" is blocked or was skipped: {}",
+                    f.title,
+                    left(rest)
+                ));
+                return Ok(None);
+            }
+            if !std::mem::replace(&mut f.waiting, true) {
+                note(&format!(
+                    "\"{}\" waits for your answers on {}; uz looks again every {} \
+                     minutes (Esc stops)",
+                    f.title,
+                    left(waits),
+                    POLL.as_secs() / 60
+                ));
+                digest(f).await;
+            }
+            f.last = Last::Nothing;
+            return Ok(Some(Step {
+                line: String::new(),
+                fresh: false,
+                suggesting: false,
+                alone: true,
+                wait: Some(POLL),
+            }));
         };
+        f.waiting = false;
         let n = issue["number"].as_u64().unwrap_or_default();
         let comments = forge.comments(&f.repo, n).await.unwrap_or_default();
         f.last = Last::Issue(n);
+        set_current(Some(n));
         note(&format!(
-            "#{n} {} ({} open in \"{}\")",
+            "#{n} {} ({} open, {} parked, in \"{}\")",
             issue["title"].as_str().unwrap_or_default(),
             open.len(),
+            waits.len(),
             f.title
         ));
-        Ok(Some(Step {
-            line: issue_prompt(forge.host(), f, &issue, &comments),
-            fresh: true,
-            suggesting: false,
-        }))
+        Ok(Some(Step::turn(issue_prompt(
+            forge.host(),
+            f,
+            &issue,
+            &comments,
+        ))))
     }
 }
 
@@ -293,6 +424,272 @@ impl Drive {
 fn stuck(counts: &[usize], triaged: usize) -> bool {
     let n = counts.len();
     n >= triaged + STUCK_AFTER && n > STUCK_AFTER && counts[n - 1] >= counts[n - 1 - STUCK_AFTER]
+}
+
+/// Whether an issue has the `parked` label: it waits for the user.
+fn parked(issue: &Value) -> bool {
+    issue["labels"]
+        .as_array()
+        .is_some_and(|l| l.iter().any(|l| l["name"] == PARKED))
+}
+
+/// Whether someone replied after uz's last question on the issue. With no
+/// question of uz's on it, the user parked it themselves: it waits until
+/// they take the label off.
+fn answered(comments: &[Value]) -> bool {
+    let body = |c: &Value| c["body"].as_str().unwrap_or_default().to_string();
+    match comments.iter().rposition(|c| body(c).contains(MARK_PARK)) {
+        Some(asked) => comments[asked + 1..]
+            .iter()
+            .any(|c| !body(c).contains(MARK)),
+        None => false,
+    }
+}
+
+fn set_current(n: Option<u64>) {
+    *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = n;
+}
+
+fn current() -> Option<u64> {
+    *CURRENT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A turn on a milestone is starting (true) or over: nobody is at the
+/// terminal while it runs.
+pub(super) fn set_alone(on: bool) {
+    ALONE.store(on, Ordering::Relaxed);
+}
+
+/// Nobody is at the terminal: nothing may wait on the user.
+pub(super) fn alone() -> bool {
+    ALONE.load(Ordering::Relaxed)
+}
+
+/// What `ask_user` gives back when nobody is at the terminal, straight away.
+pub(super) fn unattended(question: &str, options: &[String]) -> String {
+    let pick = match options.first() {
+        Some(first) => format!("Your own pick stands: \"{first}\", unless you said another \
+                                option is best."),
+        None => "Answer it yourself.".to_string(),
+    };
+    format!(
+        "Nobody is at the terminal to answer \"{}\": uz drives this milestone on its own, \
+         and the user works with you through the issues, when they come by, with the last \
+         word on anything you decide. {pick} If the choice can be undone later, go ahead \
+         with it and write it on the issue with drive decide (what you chose, why, and how \
+         to change it), then carry on: forgiveness, not permission. If it can't be undone \
+         (deleting data, an outside party, money, something only the user has, like a \
+         credential or a hardware key), don't do it: call drive park with the question and \
+         its options, finish what can be done without it, and end your turn; uz goes on \
+         with the next issue and comes back once they answer.",
+        one_line(question)
+    )
+}
+
+/// What a command gets while nobody is at the terminal, so nothing waits on
+/// one: git asks no password and opens no editor, ssh no askpass, gpg's
+/// pinentry and sudo's askpass aren't pointed at the user's terminal. The
+/// commands already run in a session of their own, with no terminal to read
+/// a passphrase from (see `start` in chat.rs).
+const QUIET: &[(&str, Option<&str>)] = &[
+    ("GIT_TERMINAL_PROMPT", Some("0")),
+    ("GIT_ASKPASS", Some("false")),
+    ("SSH_ASKPASS_REQUIRE", Some("never")),
+    ("GIT_EDITOR", Some("true")),
+    ("GIT_SEQUENCE_EDITOR", Some("true")),
+    ("EDITOR", Some("true")),
+    ("VISUAL", Some("true")),
+    ("GPG_TTY", None),
+    ("SUDO_ASKPASS", None),
+];
+
+/// Where the gpg that never asks lives, first on a lone command's PATH.
+fn shim_dir() -> Option<PathBuf> {
+    super::state_dir().map(|d| d.join("drive-bin"))
+}
+
+/// Writes `gpg` and `gpg2` into `dir`, each the real one found on `path`
+/// with `--pinentry-mode error`: a key that needs a passphrase or a card's
+/// PIN fails straight away instead of a pinentry waiting for the night.
+/// Whether at least one is there.
+fn write_shims(dir: &Path, path: &[PathBuf]) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let mut any = false;
+    for name in ["gpg", "gpg2"] {
+        let Some(real) = path
+            .iter()
+            .map(|d| d.join(name))
+            .find(|p| p.is_file() && !p.starts_with(dir))
+        else {
+            continue;
+        };
+        let real = real.to_string_lossy();
+        if real.contains('\'') {
+            continue;
+        }
+        let script = format!(
+            "#!/bin/sh\n# uz --drive: nobody is at the terminal, so gpg asks no passphrase \
+             or PIN.\nexec '{real}' --pinentry-mode error \"$@\"\n"
+        );
+        let file = dir.join(name);
+        if std::fs::read_to_string(&file).ok().as_deref() != Some(script.as_str())
+            && (std::fs::create_dir_all(dir).is_err()
+                || std::fs::write(&file, &script).is_err()
+                || std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755))
+                    .is_err())
+        {
+            continue;
+        }
+        any = true;
+    }
+    any
+}
+
+/// Sets a command's environment for whether anyone is at the terminal:
+/// alone, [`QUIET`] and the gpg shim go in; else what they changed goes back
+/// to uz's own, as the commands' environment carries over from one to the
+/// next.
+pub(super) fn quiet_env(env: &mut Vec<(OsString, OsString)>) {
+    quiet_env_in(env, alone(), shim_dir().as_deref(), |k| std::env::var_os(k));
+}
+
+fn quiet_env_in(
+    env: &mut Vec<(OsString, OsString)>,
+    alone: bool,
+    shims: Option<&Path>,
+    own: impl Fn(&str) -> Option<OsString>,
+) {
+    let set = |env: &mut Vec<(OsString, OsString)>, key: &str, value: Option<OsString>| {
+        env.retain(|(k, _)| k != key);
+        if let Some(value) = value {
+            env.push((key.into(), value));
+        }
+    };
+    let get = |env: &[(OsString, OsString)], key: &str| {
+        env.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+    };
+    for (key, ours) in QUIET {
+        let ours = ours.map(OsString::from);
+        if alone {
+            set(env, key, ours);
+        } else if get(env, key) == ours && own(key) != ours {
+            set(env, key, own(key));
+        }
+    }
+    let path: Vec<PathBuf> = get(env, "PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    let mut rest: Vec<PathBuf> = path
+        .iter()
+        .filter(|d| shims.is_none_or(|s| d.as_path() != s))
+        .cloned()
+        .collect();
+    if let Some(shims) = shims
+        && alone
+        && write_shims(shims, &rest)
+    {
+        rest.insert(0, shims.to_path_buf());
+    }
+    if rest != path
+        && let Ok(joined) = std::env::join_paths(&rest)
+    {
+        set(env, "PATH", Some(joined));
+    }
+}
+
+/// Says what was closed, decided and parked since following began: printed,
+/// kept in the state directory, and handed to the next suggestion.
+async fn digest(f: &Follow) {
+    let forge = match forge() {
+        Ok(forge) => forge,
+        Err(_) => return,
+    };
+    let url = |n: u64| format!("{}/{}/issues/{n}", forge.base, f.repo);
+    let mut closed: BTreeMap<u64, String> = f
+        .closed
+        .iter()
+        .map(|&n| (n, String::new()))
+        .collect();
+    let since = f.started.to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
+    let path = format!(
+        "/repos/{}/issues?state=closed&type=issues&milestones={}&since={}&limit=50",
+        f.repo,
+        f.id,
+        since.replace('+', "%2B")
+    );
+    for issue in forge.list(&path).await.unwrap_or_default() {
+        let at = issue["closed_at"].as_str().unwrap_or_default();
+        let after = chrono::DateTime::parse_from_rfc3339(at).is_ok_and(|at| at >= f.started);
+        if let (true, Some(n)) = (after, issue["number"].as_u64()) {
+            closed.insert(n, issue["title"].as_str().unwrap_or_default().to_string());
+        }
+    }
+    let mine = |parked: bool| {
+        LOG.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|l| l.repo == f.repo && l.parked == parked)
+            .map(|l| format!("- #{}: {} {}", l.issue, l.text, l.url))
+            .collect::<Vec<_>>()
+    };
+    let (decided, asked) = (mine(false), mine(true));
+    let waiting: Vec<String> = forge
+        .open_issues(&f.repo, f.id)
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|i| parked(i))
+        .filter_map(|i| {
+            let n = i["number"].as_u64()?;
+            Some(format!("- #{n} {} {}", i["title"].as_str().unwrap_or_default(), url(n)))
+        })
+        .collect();
+    let section = |title: &str, lines: Vec<String>| {
+        if lines.is_empty() {
+            format!("{title}: none\n")
+        } else {
+            format!("{title}:\n{}\n", lines.join("\n"))
+        }
+    };
+    let mut text = format!(
+        "Drive digest of \"{}\" ({}), {} to {}\n\n",
+        f.title,
+        f.repo,
+        f.started.format("%Y-%m-%d %H:%M"),
+        chrono::Local::now().format("%Y-%m-%d %H:%M")
+    );
+    text.push_str(&section(
+        "Closed",
+        closed
+            .iter()
+            .map(|(n, title)| format!("- #{n} {title} {}", url(*n)))
+            .collect(),
+    ));
+    let counts = format!(
+        "{} closed, {} decided, {} parked",
+        closed.len(),
+        decided.len(),
+        asked.len()
+    );
+    text.push_str(&section(
+        "Decided on its own (reply on the issue to veto)",
+        decided,
+    ));
+    text.push_str(&section("Parked with a question for you", asked));
+    text.push_str(&section("Waiting for your answer", waiting));
+    text.push_str(&section(
+        "Skipped, still open after two tries",
+        f.skipped.iter().map(|&n| format!("- #{n} {}", url(n))).collect(),
+    ));
+    eprintln!("\n{text}");
+    if let Some(dir) = super::state_dir().map(|d| d.join("drive-digest")) {
+        let file = dir.join(format!("{}.md", chrono::Local::now().format("%Y-%m-%d-%H%M")));
+        if std::fs::create_dir_all(&dir).is_ok() && std::fs::write(&file, &text).is_ok() {
+            note(&format!("digest kept in {}", file.display()));
+        }
+    }
+    keep(&format!("digest of \"{}\": {counts}", f.title));
+    *DIGEST.lock().unwrap_or_else(|e| e.into_inner()) = Some(text);
 }
 
 fn take_want() -> Option<(String, u64)> {
@@ -448,11 +845,101 @@ pub(super) async fn tool(args: &Value) -> Result<String> {
             note(&format!("closed milestone \"{title}\" of {repo}"));
             Ok(format!("\"{title}\" of {repo} closed"))
         }
+        "decide" | "park" => {
+            let parking = arg("action") == "park";
+            let issue = args["issue"]
+                .as_u64()
+                .or_else(|| arg("issue").trim_start_matches('#').parse().ok())
+                .or_else(current)
+                .context("which issue? give issue")?;
+            let forge = forge()?;
+            let repo = forge.repo_for(repo).await?;
+            let options: Vec<String> = args["options"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|o| o.as_str().map(|o| o.trim().to_string()))
+                .filter(|o| !o.is_empty())
+                .collect();
+            let (what, body) = if parking {
+                let question = arg("question");
+                if question.is_empty() {
+                    bail!("park needs the question");
+                }
+                (question.clone(), park_comment(&question, &options, &arg("note")))
+            } else {
+                let choice = arg("choice");
+                if choice.is_empty() {
+                    bail!("decide needs the choice");
+                }
+                (choice.clone(), decided_comment(&choice, &arg("note")))
+            };
+            let made = forge.comment(&repo, issue, &body).await?;
+            let url = made["html_url"].as_str().unwrap_or_default().to_string();
+            if parking {
+                forge.park(&repo, issue).await?;
+            }
+            let verb = if parking { "parked" } else { "decided" };
+            note(&format!("#{issue} {verb}: {}", cut(&one_line(&what), 100)));
+            keep(&format!("{verb} on {repo}#{issue}: {what}"));
+            LOG.lock().unwrap_or_else(|e| e.into_inner()).push(Logged {
+                repo: repo.clone(),
+                issue,
+                parked: parking,
+                text: one_line(&what),
+                url: url.clone(),
+            });
+            Ok(if parking {
+                format!(
+                    "{repo}#{issue} is parked with the question ({url}); uz skips it until the \
+                     user replies. Finish what can be done without the answer, then end your \
+                     turn."
+                )
+            } else {
+                format!("written on {repo}#{issue} ({url}); carry on")
+            })
+        }
         other => Err(anyhow!(
             "there is no drive action '{other}'; one of follow, remember, new_milestone, \
-             move_issue, close_milestone"
+             move_issue, close_milestone, decide, park"
         )),
     }
+}
+
+/// What `drive decide` writes on the issue.
+fn decided_comment(choice: &str, why: &str) -> String {
+    let why = match why.trim() {
+        "" => String::new(),
+        why => format!("\n\n{why}"),
+    };
+    format!(
+        "{MARK_DECIDED}\n**Decided** (uz, driving on its own): {}{why}\n\nThis can be changed \
+         later. To veto it, reply here (reopen the issue if it's closed) and uz takes it up \
+         again.",
+        choice.trim()
+    )
+}
+
+/// What `drive park` writes on the issue.
+fn park_comment(question: &str, options: &[String], why: &str) -> String {
+    let mut text = format!(
+        "{MARK_PARK}\n**A question for you** (uz parked this issue until you answer): {}\n",
+        question.trim()
+    );
+    if !options.is_empty() {
+        text.push('\n');
+        for (i, option) in options.iter().enumerate() {
+            text.push_str(&format!("{}. {option}\n", i + 1));
+        }
+    }
+    if !why.trim().is_empty() {
+        text.push_str(&format!("\n{}\n", why.trim()));
+    }
+    text.push_str(
+        "\nReply here (a number is enough) and uz picks the issue up again on its next \
+         pass. Until then it goes on with the other issues.",
+    );
+    text
 }
 
 /// The `drive` tool, for the model when `--drive` is on.
@@ -469,22 +956,39 @@ pub(super) fn tool_spec() -> Value {
                         down, for later suggestions. new_milestone makes a milestone (title, \
                         description with its goal), for work the current goal doesn't need; \
                         move_issue moves an issue to a milestone of its repo; \
-                        close_milestone closes one whose goal is met. Without repo, they act \
-                        on the repo of the milestone being followed.",
+                        close_milestone closes one whose goal is met. While uz follows, \
+                        nobody is at the terminal and the user works with you through the \
+                        issues: decide writes a choice you made yourself on the issue \
+                        (choice, note with why and how to change it), for anything that can \
+                        be undone; park puts a question on the issue (question, options, \
+                        note) and holds it until the user replies, for a step that can't be \
+                        undone or needs something only they have. Both act on the current \
+                        issue without issue. Without repo, they act on the repo of the \
+                        milestone being followed.",
         "parameters": {"type": "object", "properties": {
             "action": {
                 "type": "string",
-                "enum": ["follow", "remember", "new_milestone", "move_issue", "close_milestone"],
+                "enum": ["follow", "remember", "new_milestone", "move_issue", "close_milestone",
+                         "decide", "park"],
                 "description": "what to do",
+            },
+            "choice": string("for decide, what you chose, in a line"),
+            "question": string("for park, the question for the user, in a line"),
+            "options": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "for park, the answers to pick from, the best first",
             },
             "repo": string("owner/name of the repo the milestone or issue is in; needed when \
                             a title is in more than one repo, or nothing is followed"),
             "milestone": string("the milestone's title or number, for follow, move_issue \
                                  and close_milestone"),
-            "note": string("for remember, what to keep, in one line"),
+            "note": string("for remember, what to keep, in one line; for decide, why and how \
+                            to change it later; for park, why it can't go on without them"),
             "title": string("for new_milestone, its title"),
             "description": string("for new_milestone, its goal and what done means"),
-            "issue": {"type": "integer", "description": "for move_issue, the issue's number"},
+            "issue": {"type": "integer", "description": "for move_issue, decide and park, the \
+                                                         issue's number"},
         }, "required": ["action"]},
     }})
 }
@@ -506,11 +1010,19 @@ async fn suggest_prompt(first: bool) -> String {
         k if k.is_empty() => "Nothing yet: this is the first time.".to_string(),
         k => k,
     };
-    let when = if first {
-        "The session just started; the user hasn't said anything yet."
+    let mut when = if first {
+        "The session just started; the user hasn't said anything yet.".to_string()
     } else {
-        "The user's last task (above) is done."
+        "The user's last task (above) is done.".to_string()
     };
+    if let Some(digest) = DIGEST.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        when = format!(
+            "uz just stopped following a milestone on its own. Its digest, which the user \
+             has seen:\n\n{}\n\nWhen issues wait for the user's answer, offer to go through \
+             them first.",
+            cut(&digest, 6000)
+        );
+    }
     format!(
         "[uz --drive] What next? You drive this session: read the user and suggest what they \
          most likely want to do now, so all they have to do is say yes.\n\n{when}\n\n\
@@ -596,20 +1108,82 @@ fn issue_prompt(host: &str, f: &Follow, issue: &Value, comments: &[Value]) -> St
     if f.tries.get(&n).copied().unwrap_or(0) > 0 {
         text.push_str(
             "\nThis is its second try: the last one left it open. If it's too big, split it \
-             into issues in this milestone and do the first; if it needs the user, ask them.\n",
+             into issues in this milestone and do the first; if it can't go on without the \
+             user, park it.\n",
         );
     }
     text.push_str(&format!(
-        "\nFinish it the way a task ends here: build, commit, push, and close the issue \
+        "\nNobody is at the terminal: the user works with you through the issues, when they \
+         come by, and has the last word. ask_user doesn't wait for them, and nothing you run \
+         may wait on a terminal (an editor, a passphrase, a PIN): take another way. Decide \
+         what can be undone yourself and write it on the issue with drive decide, then carry \
+         on. A step that can't be undone (deleting data, an outside party, money) or needs \
+         something only the user has: drive park with the question, finish what you can \
+         without it, and end your turn. When the user answered or vetoed something in the \
+         comments above, that stands.\n\n\
+         Finish it the way a task ends here: build, commit, push, and close the issue \
          (Fixes {}#{n} from another repo, Fixes #{n} from its own), or comment on it what's \
          done and what's left. Open a new issue in this milestone only when its goal needs \
          it, and say which part of the goal; work the goal doesn't need goes in a follow-up \
          milestone (drive new_milestone, then fj issue create -r {} --milestone, or drive \
-         move_issue). Ask the user only for a decision. When this issue is done, end your \
-         turn: uz clears the context and picks the next one.\n",
+         move_issue). When this issue is done, end your turn: uz clears the context and \
+         picks the next one.\n",
         f.repo, f.repo
     ));
     text
+}
+
+/// The first turn on a milestone: the questions its issues will need go on
+/// them now, so the answers are in by the time uz gets there.
+fn runway_prompt(host: &str, f: &Follow, open: &[Value]) -> String {
+    let mut list = String::new();
+    for issue in open {
+        let labels: Vec<&str> = issue["labels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|l| l["name"].as_str())
+            .collect();
+        let entry = format!(
+            "\n### #{} {}{}\n{}\n",
+            issue["number"].as_u64().unwrap_or_default(),
+            issue["title"].as_str().unwrap_or_default(),
+            if labels.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", labels.join(", "))
+            },
+            cut(issue["body"].as_str().unwrap_or_default().trim(), 1500)
+        );
+        if list.len() + entry.len() > 30_000 {
+            list.push_str("\n(more issues; list them with fj)\n");
+            break;
+        }
+        list.push_str(&entry);
+    }
+    if list.is_empty() {
+        list = "\n(none)\n".into();
+    }
+    format!(
+        "{}uz now works through this milestone on its own, for as long as it takes, a night \
+         or a few days. Nobody is at the terminal: the user drives with you through the \
+         issues. They read and answer them when they come by, twice a day or every other \
+         day, and have the last word: they can veto anything you decide by replying. So \
+         what goes ahead is yours to decide, and only what can't be undone waits for them.\n\n\
+         This turn is the runway: make sure no issue stalls on a question when uz gets to it. \
+         Read the open issues (below) and look around briefly where it helps. For each one \
+         that will need the user, because a step can't be undone (deleting data, an outside \
+         party, money) or needs something only they have (a credential, a hardware key, a \
+         physical thing), call drive park on it now: the question, its options (the best \
+         first) and why, so the user gets the right question early. Don't ask about \
+         anything that can be undone: that you decide when you get there. For the issues \
+         parked already (label parked), read their question in the comments (fj -H {host} \
+         issue view {}#N comments): if it's no longer the right one or unclear, park it \
+         again with a better one. Work on no issue in this turn; end it with a line on what \
+         you parked.\n\nThe open issues:\n{list}",
+        milestone_head(host, f),
+        f.repo
+    )
 }
 
 fn triage_prompt(host: &str, f: &Follow) -> String {
@@ -971,6 +1545,68 @@ impl Forge {
         .map(drop)
     }
 
+    async fn comment(&self, repo: &str, n: u64, body: &str) -> Result<Value> {
+        self.call(
+            reqwest::Method::POST,
+            &format!("/repos/{repo}/issues/{n}/comments"),
+            Some(json!({"body": body})),
+        )
+        .await
+    }
+
+    /// The `parked` label's id in `repo`, made when it isn't there yet.
+    async fn parked_label(&self, repo: &str) -> Result<u64> {
+        for page in 1..=10 {
+            let list = self
+                .list(&format!("/repos/{repo}/labels?limit=50&page={page}"))
+                .await?;
+            if let Some(id) = list
+                .iter()
+                .find(|l| l["name"] == PARKED)
+                .and_then(|l| l["id"].as_u64())
+            {
+                return Ok(id);
+            }
+            if list.len() < 50 {
+                break;
+            }
+        }
+        let made = self
+            .call(
+                reqwest::Method::POST,
+                &format!("/repos/{repo}/labels"),
+                Some(json!({
+                    "name": PARKED,
+                    "color": "#d97706",
+                    "description": "uz waits for your answer here: reply on the issue",
+                })),
+            )
+            .await?;
+        made["id"].as_u64().context("the new label has no id")
+    }
+
+    async fn park(&self, repo: &str, n: u64) -> Result<()> {
+        let id = self.parked_label(repo).await?;
+        self.call(
+            reqwest::Method::POST,
+            &format!("/repos/{repo}/issues/{n}/labels"),
+            Some(json!({"labels": [id]})),
+        )
+        .await
+        .map(drop)
+    }
+
+    async fn unpark(&self, repo: &str, n: u64) -> Result<()> {
+        let id = self.parked_label(repo).await?;
+        self.call(
+            reqwest::Method::DELETE,
+            &format!("/repos/{repo}/issues/{n}/labels/{id}"),
+            None,
+        )
+        .await
+        .map(drop)
+    }
+
     async fn close_milestone(&self, repo: &str, id: u64) -> Result<()> {
         let body = json!({"state": "closed"});
         self.call(
@@ -1071,6 +1707,63 @@ mod tests {
         let prompt = suggest_prompt(true).await;
         assert!(prompt.contains(&title), "{prompt}");
         println!("{}", milestone_lines(list));
+    }
+
+    #[test]
+    fn a_parked_issue_waits_for_a_reply_after_the_question() {
+        let c = |body: &str| json!({"body": body});
+        let asked = park_comment("Delete the old bucket?", &["yes".into(), "no".into()], "");
+        assert!(asked.contains("1. yes\n2. no"));
+        // Nothing after the question, or only uz's own comments: it waits.
+        assert!(!answered(&[c("work so far"), c(&asked)]));
+        assert!(!answered(&[c(&asked), c(&decided_comment("x", ""))]));
+        assert!(answered(&[c(&asked), c("1")]));
+        // A new question needs a new answer.
+        assert!(!answered(&[c(&asked), c("1"), c(&asked)]));
+        // Parked by the user, with no question of uz's: until the label goes.
+        assert!(!answered(&[c("hold this"), c("still")]));
+        assert!(parked(&json!({"labels": [{"name": "bug"}, {"name": PARKED}]})));
+        assert!(!parked(&json!({"labels": []})));
+    }
+
+    #[test]
+    fn alone_nothing_a_command_runs_waits_on_a_terminal() {
+        let dir = std::env::temp_dir().join(format!("uz-drive-test-{}", std::process::id()));
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("gpg"), "").unwrap();
+        let shims = dir.join("shims");
+        let s = |v: &str| OsString::from(v);
+        let path = s(&bin.display().to_string());
+        let start = vec![
+            (s("PATH"), path.clone()),
+            (s("EDITOR"), s("vim")),
+            (s("GPG_TTY"), s("/dev/pts/1")),
+        ];
+        let own = |k: &str| match k {
+            "EDITOR" => Some(s("vim")),
+            "GPG_TTY" => Some(s("/dev/pts/1")),
+            _ => None,
+        };
+        let get = |env: &[(OsString, OsString)], k: &str| {
+            env.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone())
+        };
+        let mut env = start.clone();
+        quiet_env_in(&mut env, true, Some(&shims), own);
+        assert_eq!(get(&env, "EDITOR"), Some(s("true")));
+        assert_eq!(get(&env, "GIT_TERMINAL_PROMPT"), Some(s("0")));
+        assert_eq!(get(&env, "GPG_TTY"), None);
+        let first = std::env::split_paths(&get(&env, "PATH").unwrap()).next();
+        assert_eq!(first.as_deref(), Some(shims.as_path()));
+        let shim = std::fs::read_to_string(shims.join("gpg")).unwrap();
+        assert!(shim.contains("--pinentry-mode error"), "{shim}");
+        // Back with the user: what changed goes back to uz's own.
+        quiet_env_in(&mut env, false, Some(&shims), own);
+        assert_eq!(get(&env, "EDITOR"), Some(s("vim")));
+        assert_eq!(get(&env, "GPG_TTY"), Some(s("/dev/pts/1")));
+        assert_eq!(get(&env, "GIT_TERMINAL_PROMPT"), None);
+        assert_eq!(get(&env, "PATH"), Some(path));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
