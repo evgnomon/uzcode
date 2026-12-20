@@ -845,16 +845,25 @@ max: 3
         g.floating_ips = vec![
             FloatingIp {
                 ip: "203.0.113.7".into(),
-                purpose: crate::kube::groups::Purpose::Egress,
+                purpose: crate::kube::groups::Purpose::Ingress,
                 provider: "hetzner".into(),
                 location: "nbg1".into(),
                 traffic: Vec::new(),
             },
             FloatingIp {
                 ip: "203.0.113.8".into(),
-                purpose: crate::kube::groups::Purpose::Egress,
+                purpose: crate::kube::groups::Purpose::Ingress,
                 provider: "upcloud".into(),
                 location: "de-fra1".into(),
+                traffic: Vec::new(),
+            },
+            // Only ever a source the holder SNATs to, never on the
+            // interface (#113).
+            FloatingIp {
+                ip: "203.0.113.9".into(),
+                purpose: crate::kube::groups::Purpose::Egress,
+                provider: "hetzner".into(),
+                location: "nbg1".into(),
                 traffic: Vec::new(),
             },
         ];
@@ -889,10 +898,11 @@ max: 3
         assert!(labels.contains(&"provider=hetzner"));
         assert!(labels.contains(&"hetzner-location=fsn1"));
         assert!(labels.contains(&format!("uzcode.ai/template={}", g.template()).as_str()));
-        // nbg1's IP reaches fsn1 (one network zone); UpCloud's doesn't.
+        // nbg1's IP reaches fsn1 (one network zone); UpCloud's doesn't, and
+        // the egress IP stays off.
         assert_eq!(
-            parsed["address"]["floating_ips"].as_array().unwrap().len(),
-            1
+            parsed["address"]["floating_ips"],
+            toml::Value::Array(vec!["203.0.113.7".into()])
         );
     }
 
