@@ -165,10 +165,15 @@ pub fn requests(pod: &Value) -> Size {
     running.max(init).plus(size_of(&spec["overhead"]))
 }
 
-/// Whether the scheduler found no node for it.
+/// Whether the scheduler found no node for it. One it nominated a node
+/// for has one: it's being bound there (its volumes made first) or waits
+/// for the pods it preempts, and its Unschedulable condition is stale.
 pub fn unschedulable(pod: &Value) -> bool {
     pod["status"]["phase"] == "Pending"
         && pod["spec"]["nodeName"].as_str().is_none_or(str::is_empty)
+        && pod["status"]["nominatedNodeName"]
+            .as_str()
+            .is_none_or(str::is_empty)
         && !pod["metadata"]["deletionTimestamp"].is_string()
         && list(&pod["status"]["conditions"]).iter().any(|c| {
             c["type"] == "PodScheduled" && c["status"] == "False" && c["reason"] == "Unschedulable"
@@ -653,6 +658,10 @@ mod tests {
             }
         );
         assert!(unschedulable(&pod));
+        // Nominated: a node is in hand, its volume being made.
+        let mut bound = pod.clone();
+        bound["status"]["nominatedNodeName"] = json!("ws-1");
+        assert!(!unschedulable(&bound));
     }
 
     #[test]

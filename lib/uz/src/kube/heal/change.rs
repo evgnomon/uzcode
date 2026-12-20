@@ -149,8 +149,55 @@ fn rotation(snap: &Snapshot, drill: Drill, group: &str, members: &[&Value]) -> P
             }
         }
     }
-    plan.spread = doubled_ready(snap);
+    let (riding, spread): (Vec<String>, Vec<String>) = doubled_ready(snap)
+        .into_iter()
+        .partition(|k| rides_single(snap, k, &plan.singles));
+    plan.spread = spread.into_iter().collect();
+    plan.unchecked = riding;
     plan
+}
+
+/// Whether `pod` is one of `single`'s: in its namespace, on its claims.
+fn of_single(pod: &Value, single: &Single) -> bool {
+    namespace(pod) == single.namespace
+        && Snapshot::claims_of(pod).any(|c| single.claims.iter().any(|m| m == c))
+}
+
+/// Whether the workload `key` (`Deployment ns/name`) may only run near
+/// one of `singles`: a required pod affinity to its pod, like a backend
+/// to its database. Two copies of it are down while that one moves, so
+/// it's held to the single-pod limit, not to "never down".
+fn rides_single(snap: &Snapshot, key: &str, singles: &[Single]) -> bool {
+    let Some(w) = snap.workloads.iter().find(|w| workload_key(w) == key) else {
+        return false;
+    };
+    let terms = list(
+        &w["spec"]["template"]["spec"]["affinity"]["podAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"],
+    );
+    terms.iter().any(|term| {
+        let Some(wanted) = term["labelSelector"]["matchLabels"].as_object() else {
+            return false;
+        };
+        let scope: Vec<&str> = list(&term["namespaces"])
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        snap.pods
+            .iter()
+            .filter(|p| {
+                if scope.is_empty() {
+                    namespace(p) == namespace(w)
+                } else {
+                    scope.contains(&namespace(p))
+                }
+            })
+            .filter(|p| {
+                wanted
+                    .iter()
+                    .all(|(k, v)| p["metadata"]["labels"].get(k) == Some(v))
+            })
+            .any(|p| singles.iter().any(|s| of_single(p, s)))
+    })
 }
 
 /// The workers' image changed: the same image by its other name at its
@@ -238,8 +285,9 @@ pub(super) fn provider_plan(snap: &Snapshot, blocked: &mut Vec<String>) -> Optio
     Some(plan)
 }
 
-/// A workspace's image, and whether it pulls with the registry's secret.
-fn workspace_image(snap: &Snapshot) -> Option<(String, bool)> {
+/// How a workspace there was made: its image, whether it pulls with the
+/// registry's secret, and its home volume's storage class.
+fn workspace_image(snap: &Snapshot) -> Option<(String, bool, Option<String>)> {
     snap.workloads
         .iter()
         .filter(|w| w["kind"] == "Deployment" && namespace(w) == workspace::NAMESPACE)
@@ -247,9 +295,22 @@ fn workspace_image(snap: &Snapshot) -> Option<(String, bool)> {
         .find_map(|w| {
             let pod = &w["spec"]["template"]["spec"];
             let image = pod["containers"][0]["image"].as_str()?;
+            // Its home's class: the cluster's default may be one a
+            // workspace node can't provision (local-path).
+            let class = list(&pod["volumes"])
+                .iter()
+                .filter_map(|v| v["persistentVolumeClaim"]["claimName"].as_str())
+                .find_map(|c| {
+                    snap.pvcs
+                        .iter()
+                        .find(|p| namespace(p) == workspace::NAMESPACE && name(p) == c)
+                })
+                .and_then(|p| p["spec"]["storageClassName"].as_str())
+                .map(str::to_string);
             Some((
                 image.to_string(),
                 !list(&pod["imagePullSecrets"]).is_empty(),
+                class,
             ))
         })
 }
@@ -325,6 +386,13 @@ pub(super) fn describe(plan: &Plan) -> String {
         "; {} workload(s) of two copies or more keep one Ready",
         plan.spread.len()
     ));
+    if !plan.unchecked.is_empty() {
+        text.push_str(&format!(
+            "; riding on a single-pod service, so each back within {}m: {}",
+            PLANNED_GAP.as_secs() / 60,
+            plan.unchecked.join(", ")
+        ));
+    }
     text
 }
 
@@ -599,7 +667,8 @@ pub(super) async fn rotate_group(
             to.providers = vec![offer];
         }
     }
-    let watch = Watch::start(&t.context, &plan.spread);
+    let watched: BTreeSet<String> = plan.spread.iter().chain(&plan.unchecked).cloned().collect();
+    let watch = Watch::start(&t.context, &watched);
     let singles = Singles::start(&t.context, &plan.singles, None);
     let result: Result<()> = async {
         change_to(t, plan, out, seen, &to, "there").await?;
@@ -620,19 +689,37 @@ pub(super) async fn rotate_group(
     }
     let over = singles.finish(PLANNED_GAP, seen).await;
     let down = watch.finish().await;
+    let riding = |k: &String| plan.unchecked.contains(k);
     let mut failed: Vec<String> = down
         .iter()
-        .filter(|(_, d)| **d >= BLIP)
+        .filter(|(k, d)| **d >= if riding(k) { PLANNED_GAP } else { BLIP })
         .map(|(k, d)| format!("{k} had no copy Ready for {}", secs(*d)))
         .collect();
+    let longest = |pick: &dyn Fn(&String) -> bool| {
+        down.iter()
+            .filter(|(k, _)| pick(k))
+            .map(|(_, d)| *d)
+            .max()
+            .map(secs)
+            .unwrap_or_else(|| "never".into())
+    };
     seen.push(format!(
         "{} workload(s) of two copies or more watched; longest without a copy: {}",
         plan.spread.len(),
-        down.values()
-            .max()
-            .map(|d| secs(*d))
-            .unwrap_or_else(|| "never".into())
+        longest(&|k| !riding(k))
     ));
+    for k in &plan.unchecked {
+        seen.push(format!(
+            "{k}, riding on a single-pod service: longest without a copy {} (within {}m: {})",
+            longest(&|o| o == k),
+            PLANNED_GAP.as_secs() / 60,
+            if down.get(k).is_none_or(|d| *d < PLANNED_GAP) {
+                "yes"
+            } else {
+                "no"
+            }
+        ));
+    }
     result?;
     failed.extend(over);
     if !failed.is_empty() {
@@ -756,7 +843,7 @@ pub fn ci_job(n: usize, image: &str, cpu: &str, memory: &str, pull_secret: bool)
 
 /// The test's workspace, as `uz ws up` makes one, but needing a node no
 /// other workspace is on: an empty one of the group, else a new one.
-pub fn workspace_objects(image: &str, pull_secret: bool) -> Vec<Value> {
+pub fn workspace_objects(image: &str, pull_secret: bool, class: Option<&str>) -> Vec<Value> {
     let spec = workspace::Spec {
         name: WORKSPACE.into(),
         image: image.into(),
@@ -766,7 +853,7 @@ pub fn workspace_objects(image: &str, pull_secret: bool) -> Vec<Value> {
         },
         pull_secret,
         size: "10Gi".into(),
-        class: None,
+        class: class.map(str::to_string),
         cpu: None,
         memory: None,
         zoned: true,
@@ -897,7 +984,7 @@ async fn grow_and_shrink(
         [ci, ws] => (ci.clone(), ws.clone()),
         _ => bail!("the scale drill needs the ci and workspace groups"),
     };
-    let (ws_image, ws_pull) = plan.workspace.clone().context("no workspace image")?;
+    let (ws_image, ws_pull, ws_class) = plan.workspace.clone().context("no workspace image")?;
     let pools = t
         .json(&[
             "-n",
@@ -977,7 +1064,7 @@ async fn grow_and_shrink(
     kubectl_stdin(
         &t.context,
         &["apply", "-f", "-"],
-        &json!({"apiVersion": "v1", "kind": "List", "items": workspace_objects(&ws_image, ws_pull)})
+        &json!({"apiVersion": "v1", "kind": "List", "items": workspace_objects(&ws_image, ws_pull, ws_class.as_deref())})
             .to_string(),
     )
     .await?;
@@ -1161,8 +1248,13 @@ mod tests {
                 "spec": {"template": {"spec": {
                     "containers": [{"image": "registry.example/base:latest"}],
                     "imagePullSecrets": [{"name": "registry"}],
+                    "volumes": [{"name": "home", "persistentVolumeClaim": {"claimName": "ws-dev"}}],
                 }}},
             })],
+            pvcs: vec![
+                json!({"metadata": {"name": "ws-dev", "namespace": "workspace"},
+                "spec": {"storageClassName": "hcloud-volumes"}}),
+            ],
             ..Snapshot::default()
         }
     }
@@ -1174,6 +1266,46 @@ mod tests {
         assert_eq!(p.group, "workers");
         assert_eq!(p.nodes, ["w-a", "w-b"]);
         assert!(p.describe().contains("then back"));
+    }
+
+    #[test]
+    fn a_backend_bound_to_its_database_rides_on_it() {
+        let mut s = snap();
+        let claim = |name: &str| {
+            json!({"metadata": {"name": name, "namespace": "app"},
+            "spec": {"volumeName": format!("pv-{name}"), "accessModes": ["ReadWriteOnce"]}})
+        };
+        s.pvcs = vec![claim("data")];
+        s.pvs = vec![
+            json!({"metadata": {"name": "pv-data"}, "spec": {"nodeAffinity": {"required":
+            {"nodeSelectorTerms": [{"matchExpressions": [{"key": "csi.hetzner.cloud/location",
+            "operator": "In", "values": ["l1"]}]}]}}}}),
+        ];
+        s.pods.push(json!({"metadata": {"name": "db-0", "namespace": "app",
+            "labels": {"app": "db"},
+            "ownerReferences": [{"kind": "StatefulSet", "name": "db", "controller": true}]},
+            "spec": {"nodeName": "w-a", "volumes": [{"persistentVolumeClaim": {"claimName": "data"}}]},
+            "status": {"phase": "Running"}}));
+        let deploy = |name: &str, affinity: Value| {
+            json!({"kind": "Deployment",
+            "metadata": {"name": name, "namespace": "app"},
+            "spec": {"replicas": 2, "selector": {"matchLabels": {"app": name}},
+                "template": {"spec": {"affinity": affinity}}},
+            "status": {"readyReplicas": 2}})
+        };
+        s.workloads.push(deploy(
+            "backend",
+            json!({"podAffinity": {
+            "requiredDuringSchedulingIgnoredDuringExecution": [{
+                "labelSelector": {"matchLabels": {"app": "db"}},
+                "topologyKey": "csi.hetzner.cloud/location"}]}}),
+        ));
+        s.workloads.push(deploy("frontend", Value::Null));
+        let p = plan(&s, Drill::Image, None).unwrap();
+        assert_eq!(p.singles[0].workload, "app/db");
+        assert_eq!(p.unchecked, ["Deployment app/backend"]);
+        assert!(p.spread.contains("Deployment app/frontend"));
+        assert!(p.describe().contains("riding on a single-pod service"));
     }
 
     #[test]
@@ -1300,7 +1432,11 @@ mod tests {
         assert_eq!(p.groups, ["ci", "workspace"]);
         assert_eq!(
             p.workspace,
-            Some(("registry.example/base:latest".into(), true))
+            Some((
+                "registry.example/base:latest".into(),
+                true,
+                Some("hcloud-volumes".into())
+            ))
         );
         let mut s = snap();
         s.groups.get_mut("ci").unwrap().max = Some(1);
@@ -1344,7 +1480,12 @@ mod tests {
 
     #[test]
     fn the_workspace_keeps_away_from_the_others() {
-        let objects = workspace_objects("img", true);
+        let objects = workspace_objects("img", true, Some("hcloud-volumes"));
+        let claim = objects
+            .iter()
+            .find(|o| o["kind"] == "PersistentVolumeClaim")
+            .unwrap();
+        assert_eq!(claim["spec"]["storageClassName"], "hcloud-volumes");
         let deploy = objects.iter().find(|o| o["kind"] == "Deployment").unwrap();
         let term = &deploy["spec"]["template"]["spec"]["affinity"]["podAntiAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]
             [0];

@@ -150,6 +150,25 @@ on. While a location is off the test marks it down on the groups'
 ConfigMap (`uzcode.ai/down: hetzner:nbg1`), and no new server goes there,
 as in a real outage.
 
+It also changes nodes on purpose and by load (#125), and puts each change
+back afterwards:
+
+```sh
+uz kube group verify --only image,provider,scale
+```
+
+- `image` gives the workers' image the provider's other name for the
+  same image, so every worker is out of date and gets rotated, one at a
+  time. Then it changes the name back and waits for a second rotation.
+- `provider` moves the `ci` group to the other provider and back.
+- For both, every workload with two copies or more must keep one Ready
+  the whole time, and each single-pod service must be back within
+  2 minutes.
+- `scale` queues 20 CI jobs and starts a workspace that won't share a
+  node with any other workspace. New `ci` nodes must be Ready within
+  5 minutes and the workspace running within 3. Once the load is gone,
+  both groups must be back at `min` within 45 minutes.
+
 ## Ship it
 
 ```sh

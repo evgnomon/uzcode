@@ -761,9 +761,10 @@ pub struct Plan {
     pub to: Option<Offer>,
     /// For the scale drill, the groups that grow: `ci`, then `workspace`.
     pub groups: Vec<String>,
-    /// For the scale drill, a workspace's image, and whether it pulls
-    /// with the registry's secret.
-    pub workspace: Option<(String, bool)>,
+    /// For the scale drill, how the workspaces are made: their image,
+    /// whether it pulls with the registry's secret, and their volumes'
+    /// storage class.
+    pub workspace: Option<(String, bool, Option<String>)>,
 }
 
 impl Plan {
