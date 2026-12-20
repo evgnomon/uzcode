@@ -107,14 +107,20 @@ fn summary(cfg: &Config) -> String {
     )
 }
 
-/// When the files the mesh depends on last changed.
+/// When the files the mesh depends on last changed. The host's Floating
+/// IPs count: a bastion's passed-on traffic leaves from its own once it
+/// has it.
 #[derive(PartialEq, Eq)]
-struct Stamp([Option<SystemTime>; 2]);
+struct Stamp([Option<SystemTime>; 3]);
 
 impl Stamp {
     fn now() -> Stamp {
         let mtime = |p: &str| fs::metadata(p).and_then(|m| m.modified()).ok();
-        Stamp([mtime(config::DEFAULT_PATH), mtime(keys::PRIVATE_KEY_PATH)])
+        Stamp([
+            mtime(config::DEFAULT_PATH),
+            mtime(keys::PRIVATE_KEY_PATH),
+            mtime(crate::address::SETTINGS_PATH),
+        ])
     }
 }
 

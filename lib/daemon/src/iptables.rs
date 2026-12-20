@@ -60,7 +60,8 @@ pub fn apply(cfg: &Config) -> Result<()> {
         ],
     )
     .ctx("masquerade")?;
-    for rule in gateway_rules(cfg)? {
+    let source = gateway_source(cfg);
+    for rule in gateway_rules(cfg, source.as_deref())? {
         let argv: Vec<&str> = rule.iter().map(String::as_str).collect();
         run("iptables", &argv).ctx("gateway rule")?;
     }
@@ -73,11 +74,55 @@ pub fn apply(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
+/// The address a bastion's passed-on traffic leaves with
+/// ([`Config::gateway_source`]), when it's one of this host's: on an
+/// interface now, or one of the Floating IPs the address module puts
+/// there (it runs right after the mesh). `None` for the outgoing
+/// interface's own address.
+fn gateway_source(cfg: &Config) -> Option<String> {
+    let source = cfg.gateway_source.as_str();
+    if source.is_empty() {
+        return None;
+    }
+    let floating = crate::address::Settings::load(crate::address::SETTINGS_PATH)
+        .map(|s| s.floating_ips)
+        .unwrap_or_default();
+    let on_interfaces = Command::new("ip")
+        .args(["-o", "-4", "addr", "show"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let mine = floating.iter().any(|ip| ip == source) || has_address(&on_interfaces, source);
+    if !mine {
+        eprintln!(
+            "mesh: gateway_source {source} isn't an address of this host; what it passes on \
+             leaves with the interface's own address"
+        );
+    }
+    mine.then(|| source.to_string())
+}
+
+/// Whether `ip -o -4 addr show` lists `ip`.
+fn has_address(listing: &str, ip: &str) -> bool {
+    listing.lines().any(|line| {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        words
+            .iter()
+            .position(|w| *w == "inet")
+            .and_then(|i| words.get(i + 1))
+            .and_then(|a| a.split('/').next())
+            == Some(ip)
+    })
+}
+
 /// A bastion's rules: what comes in through the tunnel is passed on to
-/// its gateway destinations only, leaving with the host's own address,
-/// and everything else from the tunnel is dropped - so a member can't
-/// use the bastion to reach anywhere else. Empty without a gateway.
-fn gateway_rules(cfg: &Config) -> Result<Vec<Vec<String>>> {
+/// its gateway destinations only, and everything else from the tunnel is
+/// dropped - so a member can't use the bastion to reach anywhere else.
+/// What it passes on leaves with `source` (SNAT), its Floating IP, so the
+/// allow-lists naming that address match whichever server holds it; with
+/// none, with the outgoing interface's own address (MASQUERADE). Empty
+/// without a gateway.
+fn gateway_rules(cfg: &Config, source: Option<&str>) -> Result<Vec<Vec<String>>> {
     let gateways = cfg.gateways()?;
     if gateways.is_empty() {
         return Ok(Vec::new());
@@ -130,13 +175,13 @@ fn gateway_rules(cfg: &Config) -> Result<Vec<Vec<String>>> {
             &g.destination,
             "--dport",
             &g.port,
-            "-j",
-            "MASQUERADE",
-            "-m",
-            "comment",
-            "--comment",
-            &comment,
         ]));
+        let last = rules.last_mut().expect("just pushed");
+        match source {
+            Some(ip) => last.extend(words(&["-j", "SNAT", "--to-source", ip])),
+            None => last.extend(words(&["-j", "MASQUERADE"])),
+        }
+        last.extend(words(&["-m", "comment", "--comment", &comment]));
     }
     rules.push(words(&["-A", FWD_CHAIN, "-i", iface, "-j", "DROP"]));
     Ok(rules)
@@ -226,10 +271,10 @@ mod tests {
         let mut cfg = Config::default();
         cfg.interface.name = "wg-uz".into();
         cfg.interface.address = "10.10.0.1/24".into();
-        assert!(gateway_rules(&cfg).unwrap().is_empty());
+        assert!(gateway_rules(&cfg, None).unwrap().is_empty());
 
         cfg.gateway = vec!["tcp:6443:203.0.113.5".into()];
-        let rules: Vec<String> = gateway_rules(&cfg)
+        let rules: Vec<String> = gateway_rules(&cfg, None)
             .unwrap()
             .iter()
             .map(|r| r.join(" "))
@@ -244,6 +289,34 @@ mod tests {
              MASQUERADE"
         ));
         assert_eq!(rules.last().unwrap(), "-A UZ_DAEMON_FWD -i wg-uz -j DROP");
+
+        // On its Floating IP, what it passes on leaves from that IP, so
+        // the allow-lists naming it match after a replacement (#111).
+        let rules: Vec<String> = gateway_rules(&cfg, Some("198.51.100.7"))
+            .unwrap()
+            .iter()
+            .map(|r| r.join(" "))
+            .collect();
+        assert!(
+            rules[2].starts_with(
+                "-t nat -A UZ_DAEMON_POST -s 10.10.0.1/24 -p tcp -d 203.0.113.5 --dport 6443 -j \
+                 SNAT --to-source 198.51.100.7 -m comment"
+            ),
+            "{rules:?}"
+        );
+    }
+
+    #[test]
+    fn the_source_is_one_of_the_hosts_addresses() {
+        let listing = "\
+1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever
+2: eth0    inet 81.27.109.188/22 brd 81.27.111.255 scope global eth0\\       valid_lft forever
+2: eth0    inet 198.51.100.7/32 scope global eth0\\       valid_lft forever
+";
+        assert!(has_address(listing, "81.27.109.188"));
+        assert!(has_address(listing, "198.51.100.7"));
+        assert!(!has_address(listing, "198.51.100.70"));
+        assert!(!has_address(listing, "81.27.111.255"));
     }
 
     #[test]

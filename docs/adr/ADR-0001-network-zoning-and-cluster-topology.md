@@ -522,8 +522,10 @@ What that sets up:
 - `bastion` is a mesh host with a gateway (`uzcode_gateway`, e.g.
   `tcp:6443:kube-controllers` and `tcp:22:kube-nodes`) and the daemon's
   keys-only ssh module. Mesh members steer just those ports into the
-  tunnel, and the bastion passes them on with its own address, so
-  that's the address the nodes see.
+  tunnel, and the bastion passes them on from its endpoint's address
+  (SNAT to it), so that's the address the nodes see. A group's bastion
+  has its Floating IP as its endpoint (ADR-0002, #111), so the
+  allow-lists naming it hold across a replacement.
 - No internet access to the control plane. A new cluster's API is locked
   from the first boot: `uz kube enable --control` gives every controller
   `api_from` = the bastions that pass 6443 on (none means the nodes only),

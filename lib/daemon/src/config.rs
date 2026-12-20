@@ -112,6 +112,13 @@ pub struct Config {
     /// plain values before tables.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gateway: Vec<String>,
+    /// The address what this host passes on ([`Config::gateway`]) leaves
+    /// with: a bastion's endpoint, which for a group's bastion is its
+    /// Floating IP (ADR-0002, #111), so every allow-list naming it still
+    /// matches after the bastion is replaced. Empty, or not an address of
+    /// this host, it leaves with the outgoing interface's own address.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub gateway_source: String,
     #[serde(rename = "wireguard", default)]
     pub interface: Interface,
     #[serde(rename = "peer", default, skip_serializing_if = "Vec::is_empty")]
@@ -295,6 +302,18 @@ impl Config {
                     self.interface.address
                 )
             })?;
+        }
+
+        if !self.gateway_source.is_empty()
+            && !self
+                .gateway_source
+                .parse::<IpAddr>()
+                .is_ok_and(|ip| ip.is_ipv4())
+        {
+            bail!(
+                "gateway_source {:?} must be an IPv4 address",
+                self.gateway_source
+            );
         }
 
         let mut errs: Vec<String> = Vec::new();

@@ -127,6 +127,11 @@ impl Inventory {
             });
         }
         cfg.gateway = host.gateway.clone();
+        if !cfg.gateway.is_empty() {
+            // What it passes on leaves from the address the allow-lists
+            // name it by; one that can't be told leaves the usual way.
+            cfg.gateway_source = bastion_address(host).unwrap_or_default();
+        }
 
         for (i, value) in host.services.iter().enumerate() {
             let svc: ServiceVars = serde_yaml::from_value(value.clone())
@@ -365,8 +370,10 @@ fn port_covers(spec: &str, port: u16) -> bool {
     }
 }
 
-/// The address a bastion's passed-on traffic leaves with: its endpoint's
-/// (it masquerades out of the interface the endpoint is on).
+/// The address a bastion's passed-on traffic leaves with: its endpoint's.
+/// The bastion SNATs to it ([`Config::gateway_source`]), so for a group's
+/// bastion, whose endpoint is its Floating IP (#111), every allow-list
+/// naming it matches whichever server holds the IP.
 fn bastion_address(h: &Host) -> Result<String> {
     use std::net::ToSocketAddrs;
     let from = match h.endpoint.as_str() {
@@ -488,6 +495,10 @@ mod tests {
         assert_eq!(bastion.gateway.len(), 2);
         assert_eq!(bastion.peers[0].allowed_ips, ["10.10.0.2/32"]);
         assert!(bastion.routes_traffic());
+        // What it passes on leaves from its endpoint, the address the
+        // allow-lists name it by (#111).
+        assert_eq!(bastion.gateway_source, "198.51.100.1");
+        assert!(laptop.gateway_source.is_empty());
     }
 
     #[test]
