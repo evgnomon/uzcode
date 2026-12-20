@@ -45,11 +45,24 @@ impl Module for Address {
         for addr in &wanted {
             let v6 = addr.contains(':');
             let dev = default_dev(v6)?;
-            if !has(&dev, addr)? {
-                ip(&["addr", "add", addr, "dev", &dev])?;
-                eprintln!("address: {addr} on {dev}");
-            } else if force {
-                eprintln!("address: {addr} is on {dev}");
+            // Deprecated (preferred_lft 0, still valid forever): the host
+            // answers on it, but it's never taken as the host's own
+            // address. flannel skips deprecated addresses when it picks
+            // the node's WireGuard endpoint; a permanent one it would
+            // prefer to the DHCP address and give peers an IP another
+            // node may hold (#130).
+            let lifetimes = ["valid_lft", "forever", "preferred_lft", "0"];
+            match state(&dev, addr)? {
+                State::Missing => {
+                    ip(&[&["addr", "add", addr, "dev", &dev][..], &lifetimes].concat())?;
+                    eprintln!("address: {addr} on {dev}");
+                }
+                State::Preferred => {
+                    ip(&[&["addr", "change", addr, "dev", &dev][..], &lifetimes].concat())?;
+                    eprintln!("address: {addr} on {dev} is deprecated now, never the host's own");
+                }
+                State::Deprecated if force => eprintln!("address: {addr} is on {dev}"),
+                State::Deprecated => {}
             }
             if !self.added.iter().any(|(d, a)| *d == dev && a == addr) {
                 self.added.push((dev, addr.clone()));
@@ -96,21 +109,41 @@ fn first_dev(routes: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Whether `addr` (`ip/prefix`) is on `dev`.
-fn has(dev: &str, addr: &str) -> Result<bool> {
+/// Whether an address is on an interface, and how.
+#[derive(Debug, PartialEq, Eq)]
+enum State {
+    Missing,
+    /// On it, and the kernel and flannel may take it as the host's own.
+    Preferred,
+    /// On it, never taken as the host's own.
+    Deprecated,
+}
+
+/// How `addr` (`ip/prefix`) is on `dev`.
+fn state(dev: &str, addr: &str) -> Result<State> {
     let out = ip(&["-j", "addr", "show", "dev", dev])?;
     let links: Value = serde_json::from_str(&out).ctx("parse ip addr")?;
     Ok(on(&links, addr))
 }
 
-fn on(links: &Value, addr: &str) -> bool {
+fn on(links: &Value, addr: &str) -> State {
     let (want, _) = addr.split_once('/').unwrap_or((addr, ""));
-    links
+    let found = links
         .as_array()
         .into_iter()
         .flatten()
         .flat_map(|l| l["addr_info"].as_array().into_iter().flatten())
-        .any(|a| a["local"].as_str() == Some(want))
+        .find(|a| a["local"].as_str() == Some(want));
+    match found {
+        None => State::Missing,
+        Some(a)
+            if a["deprecated"].as_bool() == Some(true)
+                || a["preferred_life_time"].as_u64() == Some(0) =>
+        {
+            State::Deprecated
+        }
+        Some(_) => State::Preferred,
+    }
 }
 
 #[cfg(test)]
@@ -124,9 +157,13 @@ mod tests {
         assert_eq!(first_dev(&routes).as_deref(), Some("eth0"));
         assert_eq!(first_dev(&serde_json::json!([])), None);
         let links = serde_json::json!([{"ifname": "eth0", "addr_info": [
-            {"family": "inet", "local": "203.0.113.7", "prefixlen": 32},
+            {"family": "inet", "local": "203.0.113.7", "prefixlen": 32,
+             "valid_life_time": 4294967295u64, "preferred_life_time": 4294967295u64},
+            {"family": "inet", "local": "203.0.113.9", "prefixlen": 32, "deprecated": true,
+             "valid_life_time": 4294967295u64, "preferred_life_time": 0},
         ]}]);
-        assert!(on(&links, "203.0.113.7/32"));
-        assert!(!on(&links, "203.0.113.8/32"));
+        assert_eq!(on(&links, "203.0.113.7/32"), State::Preferred);
+        assert_eq!(on(&links, "203.0.113.9/32"), State::Deprecated);
+        assert_eq!(on(&links, "203.0.113.8/32"), State::Missing);
     }
 }
