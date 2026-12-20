@@ -6,7 +6,8 @@
 //! resets the cluster on its own data (`k3s server --cluster-reset`); if
 //! its data is gone, from the newest snapshot (its own on disk, else the
 //! newest in the bucket outside the cluster, #103). Once the API is back
-//! the autoscaler drops the dead controllers and brings new ones (#124),
+//! this controller says when on its Node ([`RESET_ANNOTATION`]), the
+//! autoscaler drops the dead controllers and brings new ones (#124),
 //! and moves the API's Floating IP to this controller (#112): its pods on
 //! the dead controllers are deleted here ([`revive`]), so it starts on
 //! this one at once instead of when the dead ones' pods time out.
@@ -44,6 +45,13 @@ use crate::kube;
 /// only takes two controllers down when every controller says so. The
 /// same name as `uz::kube::heal::QUORUM_RECOVERY_ANNOTATION`.
 pub const ANNOTATION: &str = "uzcode.ai/quorum-recovery";
+
+/// On the controller that reset etcd's quorum: when (seconds since the
+/// epoch). The autoscaler takes every controller made before, but this
+/// one, to be no etcd member any more, and drops the dead ones without
+/// asking k3s (#124). The same name as the autoscaler's
+/// `decide::ETCD_RESET_ANNOTATION`.
+pub const RESET_ANNOTATION: &str = "uzcode.ai/etcd-reset";
 
 /// What a controller keeps for a recovery, readable by root alone: it
 /// holds the bucket's keys.
@@ -261,9 +269,9 @@ pub struct Watch {
     kept: Option<Instant>,
     /// A reset under way.
     reset: Option<JoinHandle<Result<()>>>,
-    /// A reset done, and the autoscaler not brought back to this
-    /// controller yet ([`revive`]).
-    revive: bool,
+    /// A reset done (when, in seconds since the epoch), and the autoscaler
+    /// not brought back to this controller yet ([`revive`]).
+    revive: Option<u64>,
 }
 
 impl Watch {
@@ -282,7 +290,11 @@ impl Watch {
                             "kube: etcd reset, k3s starting as the only member; the autoscaler \
                              brings the other controllers back once the API answers"
                         );
-                        self.revive = true;
+                        self.revive = Some(
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map_or(0, |d| d.as_secs()),
+                        );
                     }
                     Ok(Err(e)) => eprintln!("kube: the reset failed ({e}); trying again later"),
                     Err(_) => eprintln!("kube: the reset panicked; trying again later"),
@@ -304,9 +316,9 @@ impl Watch {
                 eprintln!("kube: etcd has its quorum again");
             }
             self.said = None;
-            if self.revive {
-                match revive(node) {
-                    Ok(()) => self.revive = false,
+            if let Some(at) = self.revive {
+                match revive(node, at) {
+                    Ok(()) => self.revive = None,
                     Err(e) => self.say(format!("can't bring the autoscaler back here yet ({e})")),
                 }
             }
@@ -402,13 +414,21 @@ const AUTOSCALER_NAMESPACE: &str = crate::kube_groups::NAMESPACE;
 const AUTOSCALER_PODS: &str = "app.kubernetes.io/name=uz-autoscaler";
 const AUTOSCALER_LEASE: &str = "uz-autoscaler";
 
-/// After a reset, once the API answers: delete the autoscaler's pods on
-/// the dead controllers, and the Lease one of them held, so it starts
-/// again on this controller now and moves the API's Floating IP here
-/// (#112). Left alone, its pods there would wait out the Node's
-/// tolerations, minutes with `kubectl` through the IP down.
-fn revive(node: &str) -> Result<()> {
+/// After a reset at `at`, once the API answers: say so on this Node
+/// ([`RESET_ANNOTATION`]), and delete the autoscaler's pods on the dead
+/// controllers, and the Lease one of them held, so it starts again on
+/// this controller now and moves the API's Floating IP here (#112). Left
+/// alone, its pods there would wait out the Node's tolerations, minutes
+/// with `kubectl` through the IP down.
+fn revive(node: &str, at: u64) -> Result<()> {
     let admin = |args: &[&str]| kubectl(kube::KUBECONFIG_PATH, args);
+    admin(&[
+        "annotate",
+        "--overwrite",
+        "node",
+        node,
+        &format!("{RESET_ANNOTATION}={at}"),
+    ])?;
     let elsewhere = format!("spec.nodeName!={node}");
     admin(&[
         "-n",

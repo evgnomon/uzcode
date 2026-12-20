@@ -164,8 +164,13 @@ Controllers are a group of three, one per location, so one location going
 down never takes quorum (#101). Rotation is add first: a fourth etcd
 member joins and is healthy, then the old member is removed and its
 server deleted. A dead controller's member is removed first, then the new
-one joins. Never two controller changes at once, never one that would
-lose quorum.
+one joins (#124): fenced, its member removed through k3s, its server and
+Node deleted, a new one in the location it left. Never two controller
+changes at once, never one that would lose quorum: no member is powered
+off or removed while the Ready voters left aren't a quorum of etcd's
+members. After a reset, the controller that did it says when on its
+Node, and the controllers made before it, no members any more, go one at
+a time.
 
 Lost quorum recovers by itself (#104): a controller that sees no quorum for
 10 minutes and is the only one left resets the cluster on its own data,

@@ -166,8 +166,10 @@ cluster back by itself. Its daemon watches etcd, and once there's been
 no quorum for 10 minutes, the other controllers are silent and the rest
 of the cluster still answers, it resets etcd on its own data and becomes
 the only member (from its newest snapshot, or the newest in your
-snapshot bucket, if its data is gone too). The API is back, and the
-autoscaler brings new controllers in. A controller that's only cut off
+snapshot bucket, if its data is gone too). The API is back, the
+controller notes when on its Node (`uzcode.ai/etcd-reset`), and the
+autoscaler drops the dead controllers and brings new ones in, one at a
+time. A controller that's only cut off
 from the others never does this, so you don't end up with two clusters.
 Every controller that watches says so on its Node
 (`uzcode.ai/quorum-recovery`).

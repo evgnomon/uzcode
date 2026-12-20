@@ -73,8 +73,21 @@ that runs on the controllers and keeps every node group
   one holds none of the group's IPs, the old one is cordoned and drained,
   and, while the others alone are the group's size in voters, k3s
   removes its etcd member and its server and Node go. One controller
-  change at a time: nothing moves while one is joining, a learner or
-  dead.
+  change at a time: nothing moves while one is joining or a learner.
+- **A dead controller comes back by itself.** One whose server is gone,
+  or NotReady past `dead_after` (10 minutes for controllers), can't be
+  added around: its etcd member still counts toward the quorum. So it
+  goes first: it's fenced (powered off, tainted out-of-service), k3s
+  removes its etcd member, its server and Node are deleted, and a new
+  controller joins in the location it left (or another with none), the
+  same way as above. Planned changes wait meanwhile. Nothing is touched
+  while the Ready voters left aren't etcd's quorum, since powering a
+  member off then could take it; that's when uzcoded's quorum recovery
+  resets etcd on the last controller. After a reset, that controller
+  says so on its Node (`uzcode.ai/etcd-reset`), the controllers made
+  before it are no etcd members any more, and the autoscaler drops them
+  one at a time and brings the group back to its size, one new
+  controller at a time.
 - **Rotates, new before old.** Change a group's image, server type,
   providers or locations in `groups.yaml` and `uz kube group apply`:
   every node made from the old template is out of date, and so is any

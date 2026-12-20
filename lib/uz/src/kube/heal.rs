@@ -675,7 +675,7 @@ impl Snapshot {
         let Some((name, g)) = groups.first() else {
             return (None, vec!["no controllers group (#90)".into()]);
         };
-        let mut out = self.whole(name, "(#123, needs #124)");
+        let mut out = self.whole(name, "(#123)");
         let members = self.members(name);
         let places: BTreeSet<&str> = members.iter().filter_map(|n| location(n)).collect();
         if (places.len() as u32) < g.floor() || places.len() < members.len() {
@@ -1061,7 +1061,7 @@ fn controller_plan(snap: &Snapshot, drill: Drill, blocked: &mut Vec<String>) -> 
             .collect();
         if !unwatched.is_empty() {
             blocked.push(format!(
-                "no quorum recovery on {} ({QUORUM_RECOVERY_ANNOTATION}, #124)",
+                "no quorum recovery on {} ({QUORUM_RECOVERY_ANNOTATION}: its uzcoded is older than it)",
                 unwatched.join(", ")
             ));
         }
@@ -2387,7 +2387,7 @@ mod tests {
         let mut snap = healed();
         let why = plan(&snap, Drill::TwoControllers, None).unwrap_err();
         assert!(why.iter().any(|w| w.contains("#103")));
-        assert!(why.iter().any(|w| w.contains("#124")));
+        assert!(why.iter().any(|w| w.contains("no quorum recovery")));
         snap.snapshots = vec![json!({
             "spec": {"s3": {"bucket": "b"}},
             "status": {"creationTime": "1970-01-01T00:10:00Z"},

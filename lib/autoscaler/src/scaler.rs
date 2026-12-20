@@ -672,6 +672,12 @@ impl Scaler {
                 node,
                 server,
             } => self.replaced(&group, &node, server.as_ref()).await,
+            Action::RemoveMember { group, node } => self.remove_member(&group, &node).await,
+            Action::Dropped {
+                group,
+                node,
+                server,
+            } => self.dropped(&group, &node, server.as_ref()).await,
             Action::MarkReplace { group, node, why } => self.mark(&group, &node, &why).await,
             Action::Rotate {
                 group,
@@ -1043,7 +1049,19 @@ impl Scaler {
         if !remove_member {
             return Ok(());
         }
+        if self.member_out(group, node).await? {
+            self.leading()?;
+            return self.replaced(group, node, server).await;
+        }
+        Ok(())
+    }
+
+    /// Asks k3s to remove a controller's etcd member and waits until it
+    /// says it did: true then, false when its Node is gone meanwhile.
+    /// k3s's own etcd refuses a removal that would take the quorum.
+    async fn member_out(&self, group: &str, node: &str) -> Result<bool> {
         self.leading()?;
+        let api: Api<Node> = Api::all(self.client.clone());
         let patch = json!({"metadata": {"annotations": {decide::ETCD_REMOVE_ANNOTATION: "true"}}});
         api.patch(node, &PatchParams::default(), &Patch::Merge(&patch))
             .await
@@ -1055,7 +1073,7 @@ impl Scaler {
         while started.elapsed() < MEMBER_REMOVAL_WAIT {
             tokio::time::sleep(Duration::from_secs(3)).await;
             let Some(n) = api.get_opt(node).await? else {
-                return Ok(());
+                return Ok(false);
             };
             let removed = n
                 .metadata
@@ -1064,14 +1082,64 @@ impl Scaler {
                 .and_then(|a| a.get(decide::ETCD_REMOVED_ANNOTATION))
                 .is_some_and(|v| !v.is_empty());
             if removed {
-                self.leading()?;
-                return self.replaced(group, node, server).await;
+                return Ok(true);
             }
         }
         bail!(
             "k3s hasn't removed {node}'s etcd member after {}s; the next round looks again",
             MEMBER_REMOVAL_WAIT.as_secs()
         )
+    }
+
+    /// Removes a dead, fenced controller's etcd member (#124). Its server
+    /// and Node go next round, as a new controller is made where it was.
+    async fn remove_member(&self, group: &str, node: &str) -> Result<()> {
+        let started = Instant::now();
+        if !self.member_out(group, node).await? {
+            return Ok(());
+        }
+        self.event(
+            "Normal",
+            "ControllerMemberRemoved",
+            &format!(
+                "{group}: dead {node}'s etcd member is removed in {:.0}s, so etcd's quorum no \
+                 longer counts it; a new controller joins in its place",
+                started.elapsed().as_secs_f64()
+            ),
+        )
+        .await;
+        Ok(())
+    }
+
+    /// Deletes a dead controller's server, then its Node: it's fenced and
+    /// out of etcd (#124).
+    async fn dropped(&self, group: &str, node: &str, server: Option<&ServerRef>) -> Result<()> {
+        if let Some(s) = server {
+            self.delete_server(s).await?;
+            self.metrics.add(
+                "uz_autoscaler_servers_deleted_total",
+                &[("group", group), ("why", "dead")],
+            );
+        }
+        self.leading()?;
+        self.delete_node(node).await?;
+        self.metrics.add(
+            "uz_autoscaler_controllers_dropped_total",
+            &[("group", group)],
+        );
+        self.event(
+            "Normal",
+            "ControllerDropped",
+            &format!(
+                "{group}: dead {node} is out of etcd: {}its Node deleted",
+                match server {
+                    Some(s) => format!("its server deleted at {}, ", s.provider),
+                    None => String::new(),
+                }
+            ),
+        )
+        .await;
+        Ok(())
     }
 
     /// Deletes a replaced controller's server, then its Node: its etcd

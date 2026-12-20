@@ -111,6 +111,11 @@ const METRICS: &[(&str, &str, &str)] = &[
         "Controllers replaced add first: a new one joined etcd, then the old member was removed and its server deleted",
     ),
     (
+        "uz_autoscaler_controllers_dropped_total",
+        "counter",
+        "Dead controllers taken out: fenced, their etcd member removed, their server and Node deleted",
+    ),
+    (
         "uz_autoscaler_rotations_started_total",
         "counter",
         "Out-of-date nodes marked to be replaced, new before old",
