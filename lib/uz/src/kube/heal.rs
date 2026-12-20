@@ -42,6 +42,9 @@ pub const DOWN_ANNOTATION: &str = "uzcode.ai/down";
 /// quorum drill only runs when every controller says so.
 pub const QUORUM_RECOVERY_ANNOTATION: &str = "uzcode.ai/quorum-recovery";
 
+/// On a Node: the address flannel's peers send its pod traffic to.
+const FLANNEL_PUBLIC_IP: &str = "flannel.alpha.coreos.com/public-ip";
+
 /// The autoscaler counts as acting when its Lease was renewed this
 /// recently.
 const LEASE_FRESH: i64 = 60;
@@ -598,7 +601,40 @@ impl Snapshot {
                 g.floor().max(1)
             ));
         }
+        let on_fip = self.flannel_on_floating_ip(&members);
+        if !on_fip.is_empty() {
+            out.push(format!(
+                "{} of {group} give flannel a Floating IP for their own address (#130)",
+                on_fip.join(", ")
+            ));
+        }
         out
+    }
+
+    /// The nodes whose flannel endpoint is a Floating IP: only its holder
+    /// gets what's sent there, so a peer that starts again, or a new node,
+    /// may not reach the others' pods (#130).
+    fn flannel_on_floating_ip<'a>(&self, nodes: &[&'a Value]) -> Vec<&'a str> {
+        let fips: BTreeSet<&str> = self
+            .floating_ips
+            .iter()
+            .map(|f| f.ip.as_str())
+            .chain(
+                self.groups
+                    .values()
+                    .flat_map(|g| g.floating_ips.iter().map(|f| f.ip.as_str())),
+            )
+            .filter(|ip| !ip.is_empty())
+            .collect();
+        nodes
+            .iter()
+            .filter(|n| {
+                n["metadata"]["annotations"][FLANNEL_PUBLIC_IP]
+                    .as_str()
+                    .is_some_and(|ip| fips.contains(ip))
+            })
+            .map(|n| name(n))
+            .collect()
     }
 
     /// Why the controllers aren't three group-made nodes in three
@@ -2264,6 +2300,25 @@ mod tests {
         let p = plan(&snap, Drill::Location, None);
         let why = p.unwrap_err();
         assert!(why.iter().any(|w| w.contains("ingress")), "{why:?}");
+    }
+
+    #[test]
+    fn flannel_on_a_floating_ip_blocks_the_drills() {
+        let mut snap = healed();
+        for n in snap.nodes.iter_mut().filter(|n| name(n) != "controllers-c") {
+            n["metadata"]["annotations"] = json!({FLANNEL_PUBLIC_IP: "192.0.2.1"});
+        }
+        let why = plan(&snap, Drill::Controller, None).unwrap_err();
+        assert!(
+            why.iter()
+                .any(|w| w.contains("controllers-a, controllers-b") && w.contains("#130")),
+            "{why:?}"
+        );
+        // A node's own address is fine.
+        for n in snap.nodes.iter_mut() {
+            n["metadata"]["annotations"] = json!({FLANNEL_PUBLIC_IP: "203.0.113.9"});
+        }
+        assert!(plan(&snap, Drill::Controller, None).is_ok());
     }
 
     #[test]
