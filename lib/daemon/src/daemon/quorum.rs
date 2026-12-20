@@ -557,11 +557,42 @@ fn on_disk() -> Option<String> {
 /// Stop k3s, reset etcd with `args`, and start k3s again.
 fn reset(args: &[String]) -> Result<()> {
     host::systemctl(&["stop", "k3s"])?;
-    let result = run_reset(args);
+    let result = forget_server().and_then(|()| run_reset(args));
     // Started again either way: after a failed reset k3s waits for its
     // peers as before, and the next try comes later.
     host::systemctl(&["--no-block", "start", "k3s"])?;
     result
+}
+
+/// k3s refuses a reset while it's told to join a server ("cannot perform
+/// cluster-reset while server URL is set"), and a controller that joined
+/// one is told so in its config for good, though that controller is gone
+/// now. This one founds the cluster from here on: its settings and k3s's
+/// config forget the server, before the reset and for every start after
+/// it (#98).
+fn forget_server() -> Result<()> {
+    let mut settings = kube::Settings::load(kube::SETTINGS_PATH)?;
+    let joined = without_server(&mut settings);
+    if joined.is_empty() {
+        return Ok(());
+    }
+    eprintln!(
+        "kube: forgetting {joined}, the controller this one joined: it founds the cluster now"
+    );
+    kube::accept(&settings)?;
+    let cfg = crate::config::Config::load(crate::config::DEFAULT_PATH)?;
+    host::put(
+        kube::K3S_CONFIG_PATH,
+        kube::k3s_config(&settings, &cfg)?.as_bytes(),
+        0o600,
+    )?;
+    Ok(())
+}
+
+/// `settings` founding the cluster instead of joining one: the server it
+/// joined, empty when it joined none.
+pub fn without_server(settings: &mut kube::Settings) -> String {
+    std::mem::take(&mut settings.server)
 }
 
 fn run_reset(args: &[String]) -> Result<()> {
@@ -684,6 +715,24 @@ mod tests {
             restore_from(false, None, &kept),
             Some(Restore::Bucket(kept.newest.clone()))
         );
+    }
+
+    #[test]
+    fn a_reset_controller_forgets_the_one_it_joined() {
+        let mut settings = kube::Settings {
+            enabled: true,
+            server: "https://5.222.35.5:6443".into(),
+            token: "secret".into(),
+            ..kube::Settings::default()
+        };
+        assert_eq!(without_server(&mut settings), "https://5.222.35.5:6443");
+        let yaml = kube::k3s_config(&settings, &crate::config::Config::default()).unwrap();
+        assert!(!yaml.contains("server:"), "{yaml}");
+        // The token stays: the cluster's own, which the snapshot is under.
+        assert!(yaml.contains("token: secret"), "{yaml}");
+        let back = kube::Settings::parse(&settings.encode().unwrap()).unwrap();
+        assert!(back.server.is_empty());
+        assert_eq!(without_server(&mut settings), "");
     }
 
     #[test]
