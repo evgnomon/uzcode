@@ -34,6 +34,10 @@ use super::stalwart::Stalwart;
 use crate::dns::{self, pdns::RRset};
 use crate::kube::Cluster;
 use crate::kube::cloudflare::{self, Cloudflare, client, send};
+use crate::kube::groups::{
+    EGRESS_ANNOTATION, EgressEntry, FloatingIp, Groups, Purpose, Traffic, check_groups,
+    groups_path, read_groups, write_groups,
+};
 use crate::kube::remote::{kubectl, kubectl_json};
 use crate::kube::roles::envoy_gateway;
 use crate::kube::roles::hcloud_csi::{LOCATION_LABEL, PROVIDER, PROVIDER_KEY, cluster_token};
@@ -66,6 +70,9 @@ pub struct Options {
     pub pinned: Option<String>,
     /// Only these domains; all of Stalwart's when empty.
     pub domains: Vec<String>,
+    /// The group whose egress Floating IP outgoing mail leaves from,
+    /// `mail_egress_group` [default: workers].
+    pub egress_group: String,
     pub check: bool,
     pub yes: bool,
 }
@@ -104,6 +111,13 @@ enum Change {
         ip: Ipv4Addr,
         from: String,
     },
+    /// Reverse DNS of the egress Floating IP mail leaves from (#113).
+    FloatingPtr {
+        id: u64,
+        ip: Ipv4Addr,
+        name: String,
+        from: String,
+    },
 }
 
 impl Change {
@@ -116,6 +130,9 @@ impl Change {
             Change::Delete { what, .. } => format!("- {what}"),
             Change::Ptr { node, ip, from, .. } => {
                 format!("~ reverse DNS of {ip} ({node}): {from} -> {host}")
+            }
+            Change::FloatingPtr { ip, name, from, .. } => {
+                format!("~ reverse DNS of {ip} (the egress Floating IP): {from} -> {name}")
             }
         }
     }
@@ -510,6 +527,54 @@ impl Hetzner {
         }))
     }
 
+    /// A Floating IP of the project: its id and its reverse DNS.
+    async fn floating_ip(&self, ip: Ipv4Addr) -> Result<Option<(u64, String)>> {
+        let reply: Value = send("Hetzner Cloud Floating IPs", || {
+            client()
+                .get(format!("{HETZNER_API}/floating_ips"))
+                .bearer_auth(&self.token)
+                .query(&[("per_page", "50")])
+        })
+        .await?
+        .error_for_status()
+        .map_err(|e| anyhow!("Hetzner Cloud API: {e}"))?
+        .json()
+        .await?;
+        let want = ip.to_string();
+        let found = reply["floating_ips"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|f| f["ip"] == want.as_str());
+        Ok(found.and_then(|f| {
+            let ptr = f["dns_ptr"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|p| p["ip"] == want.as_str())
+                .and_then(|p| p["dns_ptr"].as_str())
+                .unwrap_or_default()
+                .to_string();
+            Some((f["id"].as_u64()?, ptr))
+        }))
+    }
+
+    async fn set_floating_ptr(&self, id: u64, ip: Ipv4Addr, name: &str) -> Result<()> {
+        let body = json!({"ip": ip.to_string(), "dns_ptr": name});
+        send("Hetzner Cloud Floating IP change_dns_ptr", || {
+            client()
+                .post(format!(
+                    "{HETZNER_API}/floating_ips/{id}/actions/change_dns_ptr"
+                ))
+                .bearer_auth(&self.token)
+                .json(&body)
+        })
+        .await?
+        .error_for_status()
+        .map_err(|e| anyhow!("setting the reverse DNS of {ip}: {e}"))?;
+        Ok(())
+    }
+
     async fn set_ptr(&self, server: u64, ip: Ipv4Addr, name: &str) -> Result<()> {
         let body = json!({"ip": ip.to_string(), "dns_ptr": name});
         send("Hetzner Cloud change_dns_ptr", || {
@@ -534,6 +599,88 @@ fn public_ipv4(addresses: &[String]) -> Vec<Ipv4Addr> {
         .filter_map(|a| a.parse::<Ipv4Addr>().ok())
         .filter(|ip| !(ip.is_private() || ip.is_loopback() || ip.is_link_local()))
         .collect()
+}
+
+/// Whether an egress IP's rule takes Stalwart's outgoing mail (#113).
+fn takes_mail(t: &Traffic) -> bool {
+    t.namespace == NAMESPACE
+        && t.labels.iter().all(|(k, v)| k == "app" && v == NAME)
+        && (t.ports.is_empty() || t.ports.contains(&25))
+        && t.to.is_empty()
+}
+
+/// The egress IP Stalwart's outgoing mail leaves from, and its group.
+fn mail_egress(groups: &Groups) -> Option<(String, FloatingIp)> {
+    groups.iter().find_map(|(name, g)| {
+        g.floating_ips
+            .iter()
+            .find(|ip| ip.purpose == Purpose::Egress && ip.traffic.iter().any(takes_mail))
+            .map(|ip| (name.clone(), ip.clone()))
+    })
+}
+
+/// `groups` with Stalwart's port 25 leaving from an egress IP of `group`:
+/// one it has, else a new one `uz kube group apply` makes.
+fn with_mail_egress(mut groups: Groups, group: &str) -> Result<Groups> {
+    let g = groups.get_mut(group).ok_or_else(|| {
+        anyhow!(
+            "no group {group} in groups.yaml for the egress IP outgoing mail leaves from: set \
+             mail_egress_group to a group of workers"
+        )
+    })?;
+    let rule = Traffic {
+        namespace: NAMESPACE.into(),
+        ports: vec![25],
+        ..Traffic::default()
+    };
+    match g
+        .floating_ips
+        .iter_mut()
+        .find(|ip| ip.purpose == Purpose::Egress)
+    {
+        Some(ip) => ip.traffic.push(rule),
+        None => g.floating_ips.push(FloatingIp {
+            ip: String::new(),
+            purpose: Purpose::Egress,
+            provider: String::new(),
+            location: String::new(),
+            traffic: vec![rule],
+        }),
+    }
+    check_groups(&groups)?;
+    Ok(groups)
+}
+
+/// The node holding egress IP `ip` now, as the autoscaler marks it.
+async fn egress_holder(context: &str, ip: &str) -> Result<Option<String>> {
+    let nodes = kubectl_json(context, &["get", "nodes"]).await?;
+    Ok(nodes["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|n| {
+            n["metadata"]["annotations"][EGRESS_ANNOTATION]
+                .as_str()
+                .and_then(|s| serde_json::from_str::<Vec<EgressEntry>>(s).ok())
+                .is_some_and(|es| es.iter().any(|e| e.ip == ip))
+        })
+        .and_then(|n| n["metadata"]["name"].as_str().map(str::to_string)))
+}
+
+/// `uz kube group apply` on `context`: makes the new egress IP and
+/// delivers the groups.
+fn group_apply(context: &str) -> Result<()> {
+    let program = "uz-kube-group";
+    let path = crate::dispatch::resolve(program)
+        .ok_or_else(|| anyhow!("{program} isn't installed (next to uz or on PATH)"))?;
+    let status = std::process::Command::new(path)
+        .args(["apply", "--context", context])
+        .status()
+        .with_context(|| format!("running {program}"))?;
+    if !status.success() {
+        bail!("uz kube group apply failed");
+    }
+    Ok(())
 }
 
 /// Runs `uz mail configure`; false when something is left for the user.
@@ -632,10 +779,101 @@ pub async fn run(opts: Options) -> Result<bool> {
             None
         }
     };
+    // Outgoing mail on an address of its own, an egress Floating IP the
+    // workers hand on when they're replaced (#113).
+    let groups_file = groups_path(
+        &std::path::PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?),
+        context,
+    );
+    let mut groups = read_groups(&groups_file)?;
+    let mut egress_line: Option<String> = None;
+    let mut egress = mail_egress(&groups);
+    let mut made_now = false;
+    if egress.is_none() && !groups.is_empty() {
+        let line = format!(
+            "+ an egress Floating IP on group {} that Stalwart's outgoing mail (port 25) \
+             leaves from, in {} (uz kube group apply)",
+            opts.egress_group,
+            groups_file.display()
+        );
+        if opts.check {
+            egress_line = Some(line);
+        } else {
+            println!("{line}");
+            if !opts.yes {
+                confirm("Give outgoing mail an address of its own?")?;
+            }
+            groups = with_mail_egress(groups, &opts.egress_group)?;
+            write_groups(&groups_file, &groups)?;
+            group_apply(context)?;
+            groups = read_groups(&groups_file)?;
+            egress = mail_egress(&groups);
+            made_now = true;
+        }
+    }
+    // (out.<host>, the IP, the node holding it, its provider), once a node
+    // holds it: till then mail leaves from the workers as before.
+    let mut out: Option<(String, Ipv4Addr, String, String)> = None;
+    if let Some((group, ip)) = &egress {
+        match ip.ip.parse::<Ipv4Addr>() {
+            Err(_) => notes.push(format!(
+                "group {group}'s egress Floating IP isn't made yet (uz kube group apply makes \
+                 it), so mail leaves from the workers"
+            )),
+            Ok(addr) => {
+                let mut holder = egress_holder(context, &ip.ip).await?;
+                if holder.is_none() && made_now {
+                    println!("waiting for a node of {group} to hold {addr}");
+                    for _ in 0..60 {
+                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                        holder = egress_holder(context, &ip.ip).await?;
+                        if holder.is_some() {
+                            break;
+                        }
+                    }
+                }
+                let provider = groups
+                    .get(group)
+                    .and_then(|g| g.ip_home(ip))
+                    .map(|(p, _)| p)
+                    .unwrap_or_default();
+                match holder {
+                    Some(h) => out = Some((format!("out.{host}"), addr, h, provider)),
+                    None => notes.push(format!(
+                        "no node of {group} holds the egress Floating IP {addr} yet, so mail \
+                         still leaves from the workers with their reverse DNS and SPF; once \
+                         the autoscaler gives it to one (`uz kube egress`), run this again"
+                    )),
+                }
+            }
+        }
+    }
     // Reverse DNS goes last, once the name points at the address.
     let mut ptrs: Vec<Change> = Vec::new();
     let mut sends_from = BTreeSet::new();
-    for w in &workers {
+    if let Some((name, ip, _, provider)) = &out {
+        sends_from.insert(*ip);
+        match (&hetzner, provider.as_str()) {
+            (Some(h), "hetzner") => match h.floating_ip(*ip).await? {
+                Some((_, ptr)) if host_name(&ptr) == *name => {}
+                Some((id, ptr)) => ptrs.push(Change::FloatingPtr {
+                    id,
+                    ip: *ip,
+                    name: name.clone(),
+                    from: if ptr.is_empty() { "none".into() } else { ptr },
+                }),
+                None => notes.push(format!(
+                    "{ip} isn't a Floating IP of the Hetzner Cloud project, so set its reverse \
+                     DNS to {name} where it's kept"
+                )),
+            },
+            _ => notes.push(format!(
+                "set the reverse DNS of the egress Floating IP {ip} ({provider}) to {name} in \
+                 its provider's console"
+            )),
+        }
+    }
+    for w in workers.iter().filter(|_| out.is_none()) {
         let server = match &hetzner {
             Some(h) => h.server(&w.name).await?,
             None => None,
@@ -673,10 +911,18 @@ pub async fn run(opts: Options) -> Result<bool> {
             }
         }
     }
+    // Addresses of ours in an SPF record, which uz keeps up to date.
     let node_ips: Vec<Ipv4Addr> = cluster
         .nodes
         .iter()
         .flat_map(|n| public_ipv4(&n.addresses))
+        .chain(
+            groups
+                .values()
+                .flat_map(|g| &g.floating_ips)
+                .filter(|ip| ip.purpose == Purpose::Egress)
+                .filter_map(|ip| ip.ip.parse().ok()),
+        )
         .collect();
 
     let mut changes: Vec<Change> = Vec::new();
@@ -750,6 +996,27 @@ pub async fn run(opts: Options) -> Result<bool> {
             patch: json!({"defaultHostname": host}),
             restart: true,
         });
+    }
+    // Outgoing, it greets with the egress IP's name, which its reverse DNS
+    // and A record agree on.
+    if let Some((name, ..)) = &out {
+        for s in stalwart.get("x:MtaConnectionStrategy").await? {
+            let now = s["ehloHostname"].as_str().map(host_name);
+            if now.as_deref() == Some(name.as_str()) {
+                continue;
+            }
+            changes.push(Change::Stalwart {
+                what: format!(
+                    "{} connections: EHLO {} -> {name} (outgoing mail's own name)",
+                    s["name"].as_str().unwrap_or("outgoing"),
+                    now.as_deref().unwrap_or(host.as_str())
+                ),
+                kind: "x:MtaConnectionStrategy",
+                id: s["id"].as_str().unwrap_or_default().into(),
+                patch: json!({"ehloHostname": name}),
+                restart: true,
+            });
+        }
     }
     let tls_ready = kubectl(
         context,
@@ -909,6 +1176,7 @@ pub async fn run(opts: Options) -> Result<bool> {
         answers_on,
         sends_from: sends_from.into_iter().collect(),
         dmarc_policy: opts.dmarc_policy.clone(),
+        out: out.as_ref().map(|(name, ip, ..)| (name.clone(), *ip)),
     };
     let domain_names: BTreeSet<String> = domains
         .iter()
@@ -1040,11 +1308,10 @@ pub async fn run(opts: Options) -> Result<bool> {
                         ));
                     }
                     let kept = records::foreign_spf(&spf_now, &node_ips);
-                    let records = records::domain_records(&server, name, &dkim, &kept);
-                    names_here.extend(records.iter().map(|r| r.name.clone()));
-                    records
+                    records::domain_records(&server, name, &dkim, &kept)
                 }
             };
+            names_here.extend(records.iter().map(|r| r.name.clone()));
             names_here.sort();
             names_here.dedup();
             existing.extend(found.into_iter().filter(|e| e.name == *name));
@@ -1123,10 +1390,23 @@ pub async fn run(opts: Options) -> Result<bool> {
     } else {
         println!("Mail server {host} on context {context}, the mail ports on {running_on}");
     }
-    if changes.is_empty() {
+    if let Some((name, ip, holder, _)) = &out {
+        println!(
+            "Outgoing mail (port 25) leaves from {ip} as {name}: the egress Floating IP, on \
+             {holder} now"
+        );
+    }
+    if changes.is_empty() && egress_line.is_none() {
         println!("Stalwart, DNS and Hetzner are as they should be.");
     } else {
         println!("\nChanges:");
+        if let Some(line) = &egress_line {
+            println!("  {line}");
+            println!(
+                "  (then its name out.{host}, reverse DNS, SPF and Stalwart's EHLO name, once a \
+                 node holds it)"
+            );
+        }
         for c in &changes {
             println!("  {}", c.line(&host));
         }
@@ -1172,7 +1452,7 @@ pub async fn run(opts: Options) -> Result<bool> {
             continue;
         }
         // Reverse DNS goes once the name points at the address.
-        if matches!(c, Change::Ptr { .. }) && !pending.is_empty() {
+        if matches!(c, Change::Ptr { .. } | Change::FloatingPtr { .. }) && !pending.is_empty() {
             let p = powerdns
                 .as_ref()
                 .and_then(Option::as_ref)
@@ -1219,6 +1499,10 @@ pub async fn run(opts: Options) -> Result<bool> {
             Change::Ptr { server, ip, .. } => {
                 let h = hetzner.as_ref().expect("a reverse DNS change has a token");
                 h.set_ptr(*server, *ip, &host).await?;
+            }
+            Change::FloatingPtr { id, ip, name, .. } => {
+                let h = hetzner.as_ref().expect("a reverse DNS change has a token");
+                h.set_floating_ptr(*id, *ip, name).await?;
             }
         }
     }
@@ -1447,6 +1731,7 @@ mod tests {
             host: "mail.example.com".into(),
             answers_on: vec![Ipv4Addr::new(192, 0, 2, 1)],
             sends_from: vec![Ipv4Addr::new(192, 0, 2, 1)],
+            out: None,
             dmarc_policy: "reject".into(),
         }
     }

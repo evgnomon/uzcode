@@ -151,6 +151,9 @@ pub struct Server {
     pub sends_from: Vec<Ipv4Addr>,
     /// `none`, `quarantine` or `reject`.
     pub dmarc_policy: String,
+    /// The name of the address it sends from, when that is one egress
+    /// Floating IP (#113): `out.<host>`, its A record.
+    pub out: Option<(String, Ipv4Addr)>,
 }
 
 /// A DKIM public key Stalwart has for a domain.
@@ -171,6 +174,9 @@ pub fn host_records(s: &Server) -> Vec<Record> {
         .map(|ip| Record::new(&s.host, Data::A(*ip)))
         .collect();
     records.push(Record::new(&s.host, Data::Txt(spf(s, &[]))));
+    if let Some((name, ip)) = &s.out {
+        records.push(Record::new(name, Data::A(*ip)));
+    }
     records
 }
 
@@ -279,6 +285,7 @@ mod tests {
             host: "mail.example.com".into(),
             answers_on: vec![Ipv4Addr::new(192, 0, 2, 1)],
             sends_from: vec![Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(192, 0, 2, 2)],
+            out: None,
             dmarc_policy: "reject".into(),
         }
     }

@@ -175,19 +175,50 @@ impl Scaler {
             }
         }
         let actions = decide::decide(&world);
+        // The IPs given this round, for where the egress IPs are now.
+        let mut moved = BTreeMap::new();
         // One change per group per round for a new node, so two rounds
         // never race to fill the same gap.
         for action in actions {
             self.leading()?;
             let what = format!("{action:?}");
-            if let Err(e) = self.act(&world, action).await {
-                log(&format!(
+            let given = match &action {
+                decide::Action::Assign { ip, node, .. } => Some((ip.clone(), node.clone())),
+                _ => None,
+            };
+            match self.act(&world, action).await {
+                Ok(()) => moved.extend(given),
+                Err(e) => log(&format!(
                     "failed: {e:#} ({})",
                     what.chars().take(200).collect::<String>()
-                ));
+                )),
             }
         }
+        self.leading()?;
+        self.egress(&world, &moved).await;
         Ok(())
+    }
+
+    /// Puts each egress IP's traffic on the node holding it, and takes it
+    /// off the rest ([`crate::egress`], #113).
+    async fn egress(&self, world: &World, moved: &BTreeMap<String, String>) {
+        let api: Api<Node> = Api::all(self.client.clone());
+        for (node, value) in crate::egress::annotations(world, moved) {
+            let patch = json!({"metadata": {"annotations": {groups::EGRESS_ANNOTATION: value}}});
+            match api
+                .patch(&node, &PatchParams::default(), &Patch::Merge(&patch))
+                .await
+            {
+                Ok(_) => log(&format!(
+                    "egress: {node} {}",
+                    match &value {
+                        Some(v) => format!("sends {v}"),
+                        None => "sends no egress IP's traffic now".into(),
+                    }
+                )),
+                Err(e) => log(&format!("egress: annotating {node}: {e}")),
+            }
+        }
     }
 
     /// What one round would do, changing nothing.

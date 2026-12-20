@@ -16,6 +16,7 @@
 mod api;
 mod bastion;
 mod decide;
+mod egress;
 mod lease;
 mod metrics;
 mod moves;

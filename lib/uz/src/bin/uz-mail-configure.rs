@@ -16,7 +16,8 @@ use uz::mail::configure::{self, Options};
 /// For the Stalwart the mail role runs on the cluster kubectl points at:
 /// the DNS records of the mail name and of every domain Stalwart has (MX,
 /// SPF, DKIM, DMARC, TLS reporting and the SRV records mail apps look for),
-/// the workers' reverse DNS, and the Stalwart settings that go with them.
+/// the egress Floating IP outgoing mail leaves from with its name and
+/// reverse DNS, and the Stalwart settings that go with them.
 /// DNS changes on Cloudflare when a zone's NS records point there; any
 /// other zone gets the records to add. Shows the plan and asks first.
 #[derive(Parser)]
@@ -53,9 +54,15 @@ Examples:
   uz mail configure               fix it all, after a yes
   uz mail configure example.com   only one domain
 
-It reads mail_host, mail_node and mail_dmarc_policy (none, quarantine or the
-default reject) from your user config, under kube.<context> like the mail
-role.
+It reads mail_host, mail_node, mail_dmarc_policy (none, quarantine or the
+default reject) and mail_egress_group (default: workers) from your user
+config, under kube.<context> like the mail role.
+
+Outgoing mail leaves from an address of its own: an egress Floating IP of
+the workers (groups.yaml; it adds one and runs `uz kube group apply` the
+first time), named out.<mail_host> with its reverse DNS, in SPF, and the
+name Stalwart greets other servers with, so all three agree wherever
+Stalwart runs and however often the workers are replaced.
 Cloudflare needs CLOUDFLARE_API_TOKEN (source ~/.bashrc.d/cloudflare.sh)
 with Zone:Read and DNS:Edit; Hetzner the cluster's token in
 kube-system/hcloud, or HCLOUD_TOKEN. Stalwart is reached as the recovery
@@ -106,6 +113,7 @@ fn run(cli: Cli) -> Result<bool> {
         host,
         dmarc_policy,
         pinned: var::<String>(&vars, "mail_node")?,
+        egress_group: var::<String>(&vars, "mail_egress_group")?.unwrap_or_else(|| "workers".into()),
         domains: cli.domains,
         check: cli.check,
         yes: cli.yes,

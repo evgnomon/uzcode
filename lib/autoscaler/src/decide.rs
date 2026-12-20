@@ -502,7 +502,7 @@ pub(crate) enum Lookup {
 /// Each provider's list, unless it can't be trusted: a list that has none
 /// of the two or more nodes that say they're there is a wrong token or
 /// project, not every server gone at once.
-fn trusted_servers(world: &World) -> BTreeMap<String, Option<Vec<cloud::Server>>> {
+pub(crate) fn trusted_servers(world: &World) -> BTreeMap<String, Option<Vec<cloud::Server>>> {
     let mut out = world.servers.clone();
     for (provider, servers) in out.iter_mut() {
         let Some(list) = servers else { continue };
@@ -830,6 +830,11 @@ fn reaches(ip: &cloud::FloatingIp, server: &ServerRef) -> bool {
 /// older uzcoded) is taken at its word for the edge's IPs, never for the
 /// API's: kubectl through it would just time out (#112).
 fn answers_on(node: &Value, ip: &uz::kube::groups::FloatingIp) -> bool {
+    // An egress IP is never on an interface: the holder only sends from
+    // it (SNAT), and the replies are its connections' (#113).
+    if ip.purpose == Purpose::Egress {
+        return true;
+    }
     match node["metadata"]["annotations"][FLOATING_IPS_ANNOTATION].as_str() {
         Some(list) => list.split(',').any(|a| a.trim() == ip.ip),
         None => ip.purpose != Purpose::Api,

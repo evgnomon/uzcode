@@ -154,6 +154,10 @@ name = "uz-kube-snapshot"
 path = "src/bin/uz-kube-snapshot.rs"
 
 [[bin]]
+name = "uz-kube-egress"
+path = "src/bin/uz-kube-egress.rs"
+
+[[bin]]
 name = "uz-workspace"
 path = "src/bin/uz-workspace.rs"
 

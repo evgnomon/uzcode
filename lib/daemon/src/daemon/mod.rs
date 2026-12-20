@@ -23,6 +23,7 @@ pub mod address;
 pub mod callhome;
 pub mod checkin;
 pub mod control;
+pub mod egress;
 pub mod firewall;
 pub mod host;
 pub mod kube;
@@ -67,6 +68,8 @@ fn modules() -> Vec<Box<dyn Module>> {
         // After the mesh and ssh: a new bastion says they're up.
         Box::new(checkin::CheckIn::default()),
         Box::new(kube::Kube::default()),
+        // After kube: it reads the Nodes with kube-proxy's credentials.
+        Box::new(egress::Egress::default()),
         Box::new(relay::Relay::default()),
         // Last, so its heartbeat says how every other module just did.
         Box::new(callhome::CallHome::default()),

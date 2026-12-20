@@ -281,6 +281,125 @@ pub struct FloatingIp {
     /// location in the group].
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub location: String,
+    /// An egress IP's: the traffic that leaves from it (#113). Everything
+    /// else leaves from the node it comes from, as before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub traffic: Vec<Traffic>,
+}
+
+/// Traffic that leaves the cluster from an egress Floating IP (#113):
+/// what the pods it picks send to the ports and destinations it lists,
+/// outside the cluster. It's routed to the node holding the IP and leaves
+/// with the IP as its source (SNAT) there.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Traffic {
+    /// The pods' namespace [default: any].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub namespace: String,
+    /// Labels the pods all have [default: any].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
+    /// TCP and UDP ports it goes to [default: any].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<u16>,
+    /// Addresses and CIDRs it goes to [default: anywhere outside the
+    /// cluster].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub to: Vec<String>,
+}
+
+impl Traffic {
+    /// Whether a pod (as the API has it) is one this picks.
+    pub fn picks(&self, pod: &Value) -> bool {
+        let meta = &pod["metadata"];
+        (self.namespace.is_empty() || meta["namespace"] == self.namespace.as_str())
+            && self
+                .labels
+                .iter()
+                .all(|(k, v)| meta["labels"][k] == v.as_str())
+    }
+
+    /// "mail pods to port 25", for listings.
+    pub fn describe(&self) -> String {
+        let mut who = match self.namespace.as_str() {
+            "" => "pods".to_string(),
+            ns => format!("{ns} pods"),
+        };
+        if !self.labels.is_empty() {
+            let labels: Vec<String> = self
+                .labels
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect();
+            who.push_str(&format!(" with {}", labels.join(",")));
+        }
+        if !self.ports.is_empty() {
+            let ports: Vec<String> = self.ports.iter().map(u16::to_string).collect();
+            let s = if ports.len() == 1 { "" } else { "s" };
+            who.push_str(&format!(" to port{s} {}", ports.join(",")));
+        }
+        if !self.to.is_empty() {
+            who.push_str(&format!(" at {}", self.to.join(",")));
+        }
+        who
+    }
+}
+
+/// On the node holding an egress Floating IP (#113): the IP and, for each
+/// of its [`Traffic`] rules, the pods it picks now, as JSON
+/// ([`EgressEntry`]). The autoscaler keeps it where the IP is; every
+/// node's uzcoded routes the picked pods' traffic to that node, which
+/// sends it from the IP. The same name as `uz_daemon::egress::ANNOTATION`.
+pub const EGRESS_ANNOTATION: &str = "uzcode.ai/egress";
+
+/// One egress IP a node holds, as [`EGRESS_ANNOTATION`] lists them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EgressEntry {
+    pub ip: String,
+    #[serde(default)]
+    pub traffic: Vec<EgressRule>,
+}
+
+/// One [`Traffic`] rule with the pods' addresses it picks now.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EgressRule {
+    #[serde(default)]
+    pub sources: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub to: Vec<String>,
+}
+
+/// What an egress IP's traffic is now: each rule with the addresses of
+/// the running pods (on the pod network) it picks.
+pub fn egress_entry(ip: &FloatingIp, pods: &[Value]) -> EgressEntry {
+    let traffic = ip
+        .traffic
+        .iter()
+        .map(|t| {
+            let mut sources: Vec<String> = pods
+                .iter()
+                .filter(|p| t.picks(p))
+                .filter(|p| p["spec"]["hostNetwork"] != true)
+                .filter(|p| !matches!(p["status"]["phase"].as_str(), Some("Succeeded" | "Failed")))
+                .filter_map(|p| p["status"]["podIP"].as_str())
+                .filter(|a| a.parse::<std::net::Ipv4Addr>().is_ok())
+                .map(str::to_string)
+                .collect();
+            sources.sort();
+            sources.dedup();
+            EgressRule {
+                sources,
+                ports: t.ports.clone(),
+                to: t.to.clone(),
+            }
+        })
+        .collect();
+    EgressEntry {
+        ip: ip.ip.clone(),
+        traffic,
+    }
 }
 
 /// The labels `uz kube group apply` puts on a Floating IP it makes, where
@@ -626,6 +745,39 @@ pub fn check_group(name: &str, group: &Group) -> Result<()> {
         if !ip.ip.is_empty() && ip.ip.parse::<std::net::IpAddr>().is_err() {
             return fail(format!("Floating IP {:?} is not an IP address", ip.ip));
         }
+        if !ip.traffic.is_empty() && ip.purpose != Purpose::Egress {
+            return fail(format!(
+                "traffic is for egress Floating IPs, not one for {}",
+                ip.purpose.name()
+            ));
+        }
+        if ip.purpose == Purpose::Egress && ip.ip.contains(':') {
+            return fail(format!(
+                "egress Floating IP {} is IPv6: egress is IPv4 only for now",
+                ip.ip
+            ));
+        }
+        for t in &ip.traffic {
+            if t.namespace.is_empty() && t.labels.is_empty() {
+                return fail(
+                    "an egress IP's traffic picks pods by namespace or labels, not every pod"
+                        .into(),
+                );
+            }
+            if t.ports.contains(&0) {
+                return fail("an egress IP's traffic goes to ports 1 to 65535, not 0".into());
+            }
+            for to in &t.to {
+                let (addr, bits) = to.split_once('/').unwrap_or((to, "32"));
+                if addr.parse::<std::net::Ipv4Addr>().is_err()
+                    || bits.parse::<u8>().map_or(true, |b| b > 32)
+                {
+                    return fail(format!(
+                        "egress traffic to {to:?}: an IPv4 address or CIDR, please"
+                    ));
+                }
+            }
+        }
         let shown = if ip.ip.is_empty() {
             format!("the Floating IP for {}", ip.purpose.name())
         } else {
@@ -699,6 +851,17 @@ pub fn check_groups(groups: &Groups) -> Result<()> {
 pub fn warnings(groups: &Groups) -> Vec<String> {
     let mut found = Vec::new();
     for (name, group) in groups {
+        for ip in group
+            .floating_ips
+            .iter()
+            .filter(|ip| ip.purpose == Purpose::Egress && ip.traffic.is_empty())
+        {
+            found.push(format!(
+                "group {name}'s egress Floating IP {} has no traffic: nothing leaves from it \
+                 (`uz mail configure` gives it Stalwart's port 25)",
+                ip.ip
+            ));
+        }
         for ip in group.floating_ips.iter().filter(|ip| ip.ip.is_empty()) {
             found.push(format!(
                 "group {name}'s Floating IP for {} isn't made yet: `uz kube group apply` makes it",
@@ -1107,6 +1270,7 @@ mod tests {
             purpose,
             provider: provider.into(),
             location: location.into(),
+            traffic: Vec::new(),
         }
     }
 

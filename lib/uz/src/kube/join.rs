@@ -308,6 +308,10 @@ impl Node<'_> {
             .floating_ips
             .iter()
             .filter(|f| !f.ip.is_empty())
+            // An egress IP is only ever a source the holder SNATs to (#113):
+            // on every node's interface, flannel could take it for the
+            // node's own address.
+            .filter(|f| f.purpose != Purpose::Egress)
             .filter(|f| {
                 self.group
                     .ip_home(f)
@@ -844,12 +848,14 @@ max: 3
                 purpose: crate::kube::groups::Purpose::Egress,
                 provider: "hetzner".into(),
                 location: "nbg1".into(),
+                traffic: Vec::new(),
             },
             FloatingIp {
                 ip: "203.0.113.8".into(),
                 purpose: crate::kube::groups::Purpose::Egress,
                 provider: "upcloud".into(),
                 location: "de-fra1".into(),
+                traffic: Vec::new(),
             },
         ];
         let node = Node {

@@ -37,7 +37,7 @@ const KUBELET_KUBECONFIG: &str = "/var/lib/rancher/k3s/agent/kubelet.kubeconfig"
 /// kube-proxy's kubeconfig, on every node: it may read the Nodes and
 /// Services and change nothing. The kubelet's may only read its own Node
 /// (Kubernetes 1.33 and later), so the cluster's nodes are read with this.
-const KUBEPROXY_KUBECONFIG: &str = "/var/lib/rancher/k3s/agent/kubeproxy.kubeconfig";
+pub(super) const KUBEPROXY_KUBECONFIG: &str = "/var/lib/rancher/k3s/agent/kubeproxy.kubeconfig";
 
 /// How the installer sets k3s up for one role: its unit and the script
 /// that removes it again.
@@ -331,7 +331,7 @@ fn note(node: &str, notes: &[(&str, String)]) -> Result<String> {
 
 /// The name this host's node has: the one its settings give it, else
 /// the hostname, as k3s names it.
-fn node_name(settings: &Settings) -> String {
+pub(super) fn node_name(settings: &Settings) -> String {
     if !settings.node_name.is_empty() {
         return settings.node_name.clone();
     }

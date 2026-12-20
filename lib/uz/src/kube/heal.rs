@@ -2210,6 +2210,7 @@ mod tests {
             purpose: Purpose::Api,
             provider: "hetzner".into(),
             location: "nbg1".into(),
+            traffic: Vec::new(),
         });
         snap.servers = vec![
             server("controllers-a", "1", "nbg1"),
@@ -2581,6 +2582,7 @@ mod tests {
             purpose: Purpose::Bastion,
             provider: "hetzner".into(),
             location: "nbg1".into(),
+            traffic: Vec::new(),
         });
         // Held by the hand-made bastion: blocked on #122.
         snap.servers.push(server("bastion", "9", "nbg1"));

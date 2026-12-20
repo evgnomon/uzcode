@@ -183,6 +183,9 @@ starts it, and keeps it running.
                               kept. apply makes the bucket and delivers
                               its keys, now takes one, verify restores one
                               into a throwaway server. `uz kube snapshot -h`
+  egress                      the egress Floating IPs (#113): who holds
+                              each, and what leaves the cluster from it.
+                              `uz kube egress -h`
 
 HOST is an inventory name or any ssh destination ([USER@]HOST or an alias
 from ~/.ssh/config). The daemon has to be on it: `uz daemon install HOST`.
@@ -220,7 +223,7 @@ fn run(args: &[String]) -> Result<()> {
             println!("{USAGE}");
             Ok(())
         }
-        // sync, logs, usage, group and snapshot answer -h themselves.
+        // sync, logs, usage, group, snapshot and egress answer -h themselves.
         "enable" | "connect" | "config" | "status" | "disable" | "lock" | "unlock" | "remove"
         | "replace" | "traefik"
             if wants_help(rest) =>
@@ -245,6 +248,7 @@ fn run(args: &[String]) -> Result<()> {
         "usage" => hand_over("uz-kube-usage", rest),
         "group" => hand_over("uz-kube-group", rest),
         "snapshot" => hand_over("uz-kube-snapshot", rest),
+        "egress" => hand_over("uz-kube-egress", rest),
         other => bail!("{USAGE}\n\nunknown command {other:?}"),
     }
 }

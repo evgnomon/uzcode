@@ -528,6 +528,7 @@ mod tests {
             purpose: uz::kube::groups::Purpose::Ingress,
             provider: provider.into(),
             location: location.into(),
+            traffic: Vec::new(),
         }];
         g
     }
