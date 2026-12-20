@@ -404,7 +404,8 @@ impl Scaler {
                     "",
                     "ApiNotReady",
                     &format!(
-                        "/readyz fails on {}: the API's Floating IP doesn't stay there",
+                        "/readyz fails on {}, or its certificate doesn't name the API's \
+                         Floating IP: the IP doesn't go there",
                         failing.join(", ")
                     ),
                 )
