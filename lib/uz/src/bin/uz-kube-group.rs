@@ -124,8 +124,10 @@ enum Command {
         node: Option<String>,
     },
     /// The end-to-end heal test (#98): kill nodes the ways they die and
-    /// check the groups bring everything back by themselves. A worker's
-    /// server deleted and its Node deleted, an ingress node (the edge
+    /// check the groups bring everything back by themselves. The worker
+    /// running single-pod services (Forgejo, Stalwart, RustFS) rotated,
+    /// each down less than 2 min (#108), a worker's server deleted (each
+    /// back within 5 min) and its Node deleted, an ingress node (the edge
     /// answering on the other), the bastion, the controller holding the
     /// API's Floating IP (kubectl back within 30 s, the kubeconfig
     /// unchanged), a controller (the API up throughout), two controllers
@@ -141,8 +143,8 @@ enum Command {
         /// Only say what each check would kill, or why it's blocked.
         #[arg(long)]
         dry_run: bool,
-        /// Only these checks, comma-separated: worker-forced,
-        /// worker-graceful, ingress, bastion, api-holder, controller,
+        /// Only these checks, comma-separated: worker-rotate,
+        /// worker-forced, worker-graceful, ingress, bastion, api-holder, controller,
         /// two-controllers, location.
         #[arg(long, value_delimiter = ',', value_name = "CHECK")]
         only: Vec<String>,

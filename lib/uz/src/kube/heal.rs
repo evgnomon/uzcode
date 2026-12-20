@@ -18,7 +18,7 @@
 
 use super::groups::{
     CONFIG, GROUP_LABEL, Group, Groups, LEASE, NAMESPACE, PROVIDER_LABEL, Purpose, REGION_LABEL,
-    Role, TEMPLATE_LABEL, groups_from_config, providers_used,
+    REPLACE_ANNOTATION, Role, TEMPLATE_LABEL, groups_from_config, in_window, providers_used,
 };
 use super::remote::kubectl;
 use anyhow::{Context, Result, anyhow, bail};
@@ -53,10 +53,57 @@ const BLIP: Duration = Duration::from_secs(10);
 const API_BACK_WITHIN: Duration = Duration::from_secs(30);
 /// The newest etcd snapshot outside the cluster may be this old (#103).
 const SNAPSHOT_FRESH: i64 = 2 * 3600;
+/// How long a single-pod service may be down when its node is rotated, and
+/// when its node dies (#108).
+const PLANNED_GAP: Duration = Duration::from_secs(2 * 60);
+const UNPLANNED_GAP: Duration = Duration::from_secs(5 * 60);
+/// On a node the autoscaler is draining to rotate it out: since when
+/// (the autoscaler's `rotate::ROTATING_ANNOTATION`).
+const ROTATING_ANNOTATION: &str = "uzcode.ai/rotating";
+
+/// A single-pod service (#108): one pod its controller makes again, on a
+/// volume only one node at a time can use, bound to a location. Forgejo,
+/// Stalwart, RustFS.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Single {
+    pub namespace: String,
+    /// Its Deployment or StatefulSet, `namespace/name`.
+    pub workload: String,
+    /// Its claims of that kind: the pod that has them next is the same
+    /// service.
+    pub claims: Vec<String>,
+}
+
+fn terminating(pod: &Value) -> bool {
+    pod["metadata"]["deletionTimestamp"].is_string()
+}
+
+/// Whether `single` is served in `pods`: a pod on its claims Ready, and
+/// not going, on a node other than `not_on` (one that died still says
+/// its pods are Ready for a while).
+pub fn served(pods: &[Value], single: &Single, not_on: Option<&str>) -> bool {
+    pods.iter()
+        .filter(|p| namespace(p) == single.namespace && !terminating(p))
+        .filter(|p| {
+            str_of(p, &["spec", "nodeName"]).is_some_and(|n| !n.is_empty() && Some(n) != not_on)
+        })
+        .filter(|p| {
+            list(&p["status"]["conditions"])
+                .iter()
+                .any(|c| c["type"] == "Ready" && c["status"] == "True")
+        })
+        .any(|p| {
+            list(&p["spec"]["volumes"])
+                .iter()
+                .filter_map(|v| v["persistentVolumeClaim"]["claimName"].as_str())
+                .any(|c| single.claims.iter().any(|m| m == c))
+        })
+}
 
 /// One way of killing nodes, and what must happen after.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Drill {
+    WorkerRotate,
     WorkerForced,
     WorkerGraceful,
     Ingress,
@@ -69,7 +116,8 @@ pub enum Drill {
 
 impl Drill {
     /// In the order they run: the cheapest first, losing a location last.
-    pub const ALL: [Drill; 8] = [
+    pub const ALL: [Drill; 9] = [
+        Drill::WorkerRotate,
         Drill::WorkerForced,
         Drill::WorkerGraceful,
         Drill::Ingress,
@@ -82,6 +130,7 @@ impl Drill {
 
     pub fn name(self) -> &'static str {
         match self {
+            Drill::WorkerRotate => "worker-rotate",
             Drill::WorkerForced => "worker-forced",
             Drill::WorkerGraceful => "worker-graceful",
             Drill::Ingress => "ingress",
@@ -95,6 +144,9 @@ impl Drill {
 
     pub fn title(self) -> &'static str {
         match self {
+            Drill::WorkerRotate => {
+                "the worker running single-pod services rotated (uz kube group rotate)"
+            }
             Drill::WorkerForced => "a worker's server deleted",
             Drill::WorkerGraceful => "a worker's Node deleted (kubectl delete node)",
             Drill::Ingress => "an ingress node's server deleted, the edge answering on the other",
@@ -311,6 +363,95 @@ impl Snapshot {
         out
     }
 
+    /// The PV a pod's claim is bound to.
+    fn pv_of(&self, pod: &Value, claim: &str) -> Option<(&Value, &Value)> {
+        let pvc = self
+            .pvcs
+            .iter()
+            .find(|c| namespace(c) == namespace(pod) && name(c) == claim)?;
+        let volume = pvc["spec"]["volumeName"].as_str()?;
+        Some((pvc, self.pvs.iter().find(|pv| name(pv) == volume)?))
+    }
+
+    fn claims_of(pod: &Value) -> impl Iterator<Item = &str> {
+        list(&pod["spec"]["volumes"])
+            .iter()
+            .filter_map(|v| v["persistentVolumeClaim"]["claimName"].as_str())
+    }
+
+    fn pods_on(&self, node: &str) -> impl Iterator<Item = &Value> {
+        self.pods.iter().filter(move |p| {
+            p["spec"]["nodeName"].as_str() == Some(node)
+                && !terminating(p)
+                && !matches!(p["status"]["phase"].as_str(), Some("Succeeded" | "Failed"))
+        })
+    }
+
+    /// The single-pod services running on `node`, by workload.
+    pub fn singles_on(&self, node: &str) -> Vec<Single> {
+        let mut out: Vec<Single> = Vec::new();
+        for pod in self.pods_on(node) {
+            let owner = list(&pod["metadata"]["ownerReferences"])
+                .iter()
+                .find(|o| o["controller"] == true);
+            let Some(owner) = owner else { continue };
+            let owner_name = owner["name"].as_str().unwrap_or_default();
+            let workload = match owner["kind"].as_str() {
+                Some("StatefulSet") => owner_name,
+                Some("ReplicaSet") => label(pod, "pod-template-hash")
+                    .and_then(|h| owner_name.strip_suffix(&format!("-{h}")))
+                    .unwrap_or(owner_name),
+                _ => continue,
+            };
+            let claims: Vec<String> = Self::claims_of(pod)
+                .filter(|c| {
+                    self.pv_of(pod, c).is_some_and(|(pvc, pv)| {
+                        let shared = list(&pvc["spec"]["accessModes"])
+                            .iter()
+                            .all(|m| matches!(m.as_str(), Some("ReadWriteMany" | "ReadOnlyMany")))
+                            && !list(&pvc["spec"]["accessModes"]).is_empty();
+                        !shared && !pv_locations(pv).is_empty()
+                    })
+                })
+                .map(str::to_string)
+                .collect();
+            if claims.is_empty() {
+                continue;
+            }
+            let workload = format!("{}/{workload}", namespace(pod));
+            if !out.iter().any(|s| s.workload == workload) {
+                out.push(Single {
+                    namespace: namespace(pod).to_string(),
+                    workload,
+                    claims,
+                });
+            }
+        }
+        out.sort_by(|a, b| a.workload.cmp(&b.workload));
+        out
+    }
+
+    /// The local volumes (pinned to a host) of the pods on `node`: such a
+    /// node isn't rotated until that data moves (#96).
+    pub fn local_on(&self, node: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for pod in self.pods_on(node) {
+            for claim in Self::claims_of(pod) {
+                let Some((_, pv)) = self.pv_of(pod, claim) else {
+                    continue;
+                };
+                let pinned = list(&pv["spec"]["nodeAffinity"]["required"]["nodeSelectorTerms"])
+                    .iter()
+                    .flat_map(|t| list(&t["matchExpressions"]))
+                    .any(|e| e["key"] == "kubernetes.io/hostname");
+                if pinned {
+                    out.push(format!("{}/{claim}", namespace(pod)));
+                }
+            }
+        }
+        out
+    }
+
     /// The PVs bound to `location`, with their claims.
     pub fn bound_to(&self, location: &str) -> Vec<String> {
         self.pvs
@@ -516,6 +657,9 @@ pub struct Plan {
     /// For the location drill, the workloads of two copies in one location,
     /// which aren't checked: spreading app pods is #114's.
     pub unchecked: Vec<String>,
+    /// The single-pod services on the node, each timed until it's served
+    /// again (#108).
+    pub singles: Vec<Single>,
 }
 
 impl Plan {
@@ -530,6 +674,7 @@ impl Plan {
             host: None,
             spread: BTreeSet::new(),
             unchecked: Vec::new(),
+            singles: Vec::new(),
         }
     }
 
@@ -541,6 +686,21 @@ impl Plan {
         };
         if let Some(l) = &self.needs {
             text.push_str(&format!(", its volumes in {l}"));
+        }
+        if !self.singles.is_empty() {
+            let limit = match self.drill {
+                Drill::WorkerRotate => PLANNED_GAP,
+                _ => UNPLANNED_GAP,
+            };
+            text.push_str(&format!(
+                "; single-pod services, each back within {}m: {}",
+                limit.as_secs() / 60,
+                self.singles
+                    .iter()
+                    .map(|s| s.workload.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
         }
         if self.place.is_some() {
             text.push_str(&format!(
@@ -565,6 +725,7 @@ impl Plan {
 pub fn plan(snap: &Snapshot, drill: Drill, place: Option<&str>) -> Result<Plan, Vec<String>> {
     let mut blocked: Vec<String> = snap.autoscaler_down().into_iter().collect();
     let plan = match drill {
+        Drill::WorkerRotate => rotate_plan(snap, &mut blocked),
         Drill::WorkerForced | Drill::WorkerGraceful => worker_plan(snap, drill, &mut blocked),
         Drill::Ingress => ingress_plan(snap, &mut blocked),
         Drill::Bastion => bastion_plan(snap, &mut blocked),
@@ -583,17 +744,79 @@ pub fn plan(snap: &Snapshot, drill: Drill, place: Option<&str>) -> Result<Plan, 
     }
 }
 
-fn worker_plan(snap: &Snapshot, drill: Drill, blocked: &mut Vec<String>) -> Option<Plan> {
-    let groups: Vec<&String> = snap
+/// The group of zone `worker`, the one the single-pod services run in.
+fn worker_group<'a>(snap: &'a Snapshot, blocked: &mut Vec<String>) -> Option<&'a String> {
+    let group = snap
         .groups_of(Role::Worker)
         .into_iter()
-        .filter(|(_, g)| g.zone.as_deref() == Some("worker"))
-        .map(|(n, _)| n)
-        .collect();
-    let Some(group) = groups.first() else {
+        .find(|(_, g)| g.zone.as_deref() == Some("worker"))
+        .map(|(n, _)| n);
+    if group.is_none() {
         blocked.push("no group of zone worker (#90)".into());
+    }
+    group
+}
+
+/// The worker running the most single-pod services, rotated by hand as
+/// `uz kube group rotate` does. A hand-made node is rotated the same way
+/// (#120), so it doesn't block this one.
+fn rotate_plan(snap: &Snapshot, blocked: &mut Vec<String>) -> Option<Plan> {
+    let group = worker_group(snap, blocked)?;
+    let g = snap.groups.get(group)?;
+    let members = snap.members(group);
+    let up = members.iter().filter(|n| ready(n)).count() as u32;
+    if up < g.floor().max(1) {
+        blocked.push(format!(
+            "{group} has {up} Ready node(s) of {}",
+            g.floor().max(1)
+        ));
+    }
+    let busy: Vec<&str> = members
+        .iter()
+        .filter(|n| {
+            n["metadata"]["annotations"][REPLACE_ANNOTATION].is_string()
+                || n["metadata"]["annotations"][ROTATING_ANNOTATION].is_string()
+        })
+        .map(|n| name(n))
+        .collect();
+    if !busy.is_empty() {
+        blocked.push(format!("{group} is rotating {} already", busy.join(", ")));
+    }
+    let window = g.rotate_window.as_deref();
+    if !in_window(window, snap.now) {
+        blocked.push(format!(
+            "outside {group}'s rotate_window ({} UTC): single-pod services move only then",
+            window.unwrap_or_default()
+        ));
+    }
+    let Some(target) = members
+        .iter()
+        .filter(|n| ready(n))
+        .max_by_key(|n| snap.singles_on(name(n)).len())
+        .filter(|n| !snap.singles_on(name(n)).is_empty())
+    else {
+        blocked.push(format!("no single-pod service runs on {group}"));
         return None;
     };
+    let local = snap.local_on(name(target));
+    if !local.is_empty() {
+        blocked.push(format!(
+            "{} holds local volumes ({}): it isn't rotated until that data moves (#96)",
+            name(target),
+            local.join(", ")
+        ));
+    }
+    let mut plan = Plan::new(Drill::WorkerRotate, group, vec![name(target).to_string()]);
+    let needs = snap.volume_locations(name(target));
+    if needs.len() == 1 {
+        plan.needs = needs.into_iter().next();
+    }
+    plan.singles = snap.singles_on(name(target));
+    Some(plan)
+}
+
+fn worker_plan(snap: &Snapshot, drill: Drill, blocked: &mut Vec<String>) -> Option<Plan> {
+    let group = worker_group(snap, blocked)?;
     blocked.extend(snap.whole(group, "(#120)"));
     // A node holding a volume says the most: its replacement must come up
     // where the volume is.
@@ -607,6 +830,7 @@ fn worker_plan(snap: &Snapshot, drill: Drill, blocked: &mut Vec<String>) -> Opti
     if needs.len() == 1 {
         plan.needs = needs.into_iter().next();
     }
+    plan.singles = snap.singles_on(name(target));
     Some(plan)
 }
 
@@ -1240,11 +1464,142 @@ fn edge_probe(host: &str, ip: &str) -> Ask {
     })
 }
 
+/// Whether `single` is served, asked with `kubectl get pods` in its
+/// namespace. A question the API doesn't answer keeps the last answer: the
+/// API being slow isn't the service being down.
+fn single_probe(context: &str, single: &Single, not_on: Option<&str>) -> Ask {
+    let context = context.to_string();
+    let single = single.clone();
+    let not_on = not_on.map(str::to_string);
+    let last = Arc::new(AtomicBool::new(true));
+    Box::new(move || {
+        let (context, single, not_on, last) = (
+            context.clone(),
+            single.clone(),
+            not_on.clone(),
+            last.clone(),
+        );
+        Box::pin(async move {
+            let out = tokio::process::Command::new("kubectl")
+                .args(["--context", &context, "--request-timeout=3s"])
+                .args(["-n", &single.namespace, "get", "pods", "-o", "json"])
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output()
+                .await;
+            let pods: Option<Value> = out
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| serde_json::from_slice(&o.stdout).ok());
+            match pods {
+                Some(pods) => {
+                    let now = served(list(&pods["items"]), &single, not_on.as_deref());
+                    last.store(now, Ordering::Relaxed);
+                    now
+                }
+                None => last.load(Ordering::Relaxed),
+            }
+        })
+    })
+}
+
+/// Each of a plan's single-pod services, timed from now until it's served
+/// again (on a node other than `not_on`).
+struct Singles(Vec<(Single, Probe)>);
+
+impl Singles {
+    fn start(context: &str, singles: &[Single], not_on: Option<&str>) -> Singles {
+        Singles(
+            singles
+                .iter()
+                .map(|s| {
+                    (
+                        s.clone(),
+                        Probe::start(Duration::from_secs(2), single_probe(context, s, not_on)),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    /// Stops timing; says each one's longest gap in `seen`, and the ones
+    /// over `limit` in what it returns.
+    async fn finish(self, limit: Duration, seen: &mut Vec<String>) -> Vec<String> {
+        let mut over = Vec::new();
+        for (s, probe) in self.0 {
+            let p = probe.finish().await;
+            seen.push(format!(
+                "{}: down {} (within {}m: {})",
+                s.workload,
+                secs(p.longest),
+                limit.as_secs() / 60,
+                if p.longest < limit { "yes" } else { "no" }
+            ));
+            if p.longest >= limit {
+                over.push(format!(
+                    "{} was down {} (#108: under {}m)",
+                    s.workload,
+                    secs(p.longest),
+                    limit.as_secs() / 60
+                ));
+            }
+        }
+        over
+    }
+}
+
+/// Why `group` isn't rotated yet: `old` still a node, fewer Ready nodes
+/// than its size, or no new one in `needs` when that's set. Hand-made
+/// nodes count, unlike in [`group_back`]: only the rotated one goes.
+pub fn rotated(
+    snap: &Snapshot,
+    group: &str,
+    old: &str,
+    before: &BTreeSet<String>,
+    needs: Option<&str>,
+) -> Option<String> {
+    let g = snap.groups.get(group)?;
+    let up: Vec<&Value> = snap
+        .members(group)
+        .into_iter()
+        .filter(|n| ready(n) && name(n) != old)
+        .collect();
+    if let Some(l) = needs
+        && !up
+            .iter()
+            .any(|n| !before.contains(name(n)) && location(n) == Some(l))
+    {
+        return Some(format!("{group}: no new node in {l} Ready yet"));
+    }
+    if let Some(n) = snap.node(old) {
+        let moving = n["metadata"]["annotations"]["uzcode.ai/moving"]
+            .as_str()
+            .and_then(|m| serde_json::from_str::<Value>(m).ok())
+            .and_then(|m| m["workload"].as_str().map(str::to_string));
+        return Some(match moving {
+            Some(w) => format!("{group}: {old} is moving {w}"),
+            None if n["spec"]["unschedulable"] == true => format!("{group}: {old} is draining"),
+            None => format!("{group}: {old} waits for its successor"),
+        });
+    }
+    if (up.len() as u32) < g.floor().max(1) {
+        return Some(format!(
+            "{group}: {} of {} Ready",
+            up.len(),
+            g.floor().max(1)
+        ));
+    }
+    None
+}
+
 /// How long the replacement may take.
 const NODE_BACK: Duration = Duration::from_secs(20 * 60);
 const CONTROLLER_BACK: Duration = Duration::from_secs(30 * 60);
 const QUORUM_BACK: Duration = Duration::from_secs(45 * 60);
 const WORKLOADS_BACK: Duration = Duration::from_secs(10 * 60);
+/// A rotation: a new node, then each single-pod service moved one at a
+/// time, then the drain.
+const ROTATE_BACK: Duration = Duration::from_secs(60 * 60);
 
 fn secs(d: Duration) -> String {
     format!("{}m{:02}s", d.as_secs() / 60, d.as_secs() % 60)
@@ -1262,26 +1617,67 @@ pub async fn run(t: &Target, plan: &Plan, out: &mut dyn FnMut(&str)) -> Result<V
         .collect();
     let mut seen = Vec::new();
     match plan.drill {
+        Drill::WorkerRotate => {
+            let node = &plan.nodes[0];
+            let singles = Singles::start(&t.context, &plan.singles, None);
+            let result: Result<()> = async {
+                let note = format!("{REPLACE_ANNOTATION}={}", chrono::Utc::now().timestamp());
+                t.kubectl(&["annotate", "node", node, &note]).await?;
+                out(&format!(
+                    "  marked {node} out of date (uz kube group rotate {} {node})",
+                    plan.group
+                ));
+                let (took, snap) = t
+                    .until(ROTATE_BACK, out, &|s| {
+                        rotated(s, &plan.group, node, &members, plan.needs.as_deref())
+                    })
+                    .await?;
+                seen.push(format!("{node} rotated out after {}", secs(took)));
+                seen.push(new_nodes(&snap, &plan.group, &members));
+                let (took, _) = t
+                    .until(WORKLOADS_BACK, out, &|s| settled(s, &before))
+                    .await?;
+                seen.push(format!("every workload ready {} later", secs(took)));
+                Ok(())
+            }
+            .await;
+            let over = singles.finish(PLANNED_GAP, &mut seen).await;
+            result?;
+            if !over.is_empty() {
+                bail!("{}", over.join("; "));
+            }
+        }
         Drill::WorkerForced | Drill::WorkerGraceful => {
             let node = &plan.nodes[0];
-            if plan.drill == Drill::WorkerForced {
-                t.delete_server(&snap, node).await?;
-                out(&format!("  deleted {node}'s server"));
-            } else {
-                t.kubectl(&["delete", "node", node, "--wait=false"]).await?;
-                out(&format!("  deleted node {node}"));
+            // Timed from the kill: a dead node's pods still look Ready.
+            let singles = Singles::start(&t.context, &plan.singles, Some(node));
+            let result: Result<()> = async {
+                if plan.drill == Drill::WorkerForced {
+                    t.delete_server(&snap, node).await?;
+                    out(&format!("  deleted {node}'s server"));
+                } else {
+                    t.kubectl(&["delete", "node", node, "--wait=false"]).await?;
+                    out(&format!("  deleted node {node}"));
+                }
+                let (took, snap) = t
+                    .until(NODE_BACK, out, &|s| {
+                        group_back(s, &plan.group, &plan.nodes, &members, plan.needs.as_deref())
+                    })
+                    .await?;
+                seen.push(format!("{} back after {}", plan.group, secs(took)));
+                seen.push(new_nodes(&snap, &plan.group, &members));
+                let (took, _) = t
+                    .until(WORKLOADS_BACK, out, &|s| settled(s, &before))
+                    .await?;
+                seen.push(format!("every workload ready {} later", secs(took)));
+                Ok(())
             }
-            let (took, snap) = t
-                .until(NODE_BACK, out, &|s| {
-                    group_back(s, &plan.group, &plan.nodes, &members, plan.needs.as_deref())
-                })
-                .await?;
-            seen.push(format!("{} back after {}", plan.group, secs(took)));
-            seen.push(new_nodes(&snap, &plan.group, &members));
-            let (took, _) = t
-                .until(WORKLOADS_BACK, out, &|s| settled(s, &before))
-                .await?;
-            seen.push(format!("every workload ready {} later", secs(took)));
+            .await;
+            let over = singles.finish(UNPLANNED_GAP, &mut seen).await;
+            result?;
+            if !over.is_empty() {
+                bail!("{}", over.join("; "));
+            }
         }
         Drill::Ingress => {
             let host = plan.host.as_deref().context("no edge hostname")?;
@@ -2010,5 +2406,140 @@ mod tests {
         assert_eq!(p.nodes, vec!["workers-a".to_string()]);
         assert_eq!(p.needs.as_deref(), Some("nbg1"));
         assert_eq!(snap.bound_to("nbg1"), vec!["pv-1 (forgejo/data)"]);
+    }
+
+    fn pv(name: &str, claim: &str, key: &str, value: &str) -> Value {
+        json!({
+            "metadata": {"name": name},
+            "spec": {
+                "claimRef": {"namespace": "forgejo", "name": claim},
+                "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [
+                    {"key": key, "operator": "In", "values": [value]}
+                ]}]}},
+            },
+        })
+    }
+
+    fn pvc(name: &str, volume: &str, mode: &str) -> Value {
+        json!({
+            "metadata": {"namespace": "forgejo", "name": name},
+            "spec": {"volumeName": volume, "accessModes": [mode]},
+        })
+    }
+
+    fn pod(name: &str, node: &str, claim: &str, ready: bool) -> Value {
+        json!({
+            "metadata": {"namespace": "forgejo", "name": name,
+                "labels": {"pod-template-hash": "5d8f"},
+                "ownerReferences": [{"kind": "ReplicaSet", "name": "forgejo-5d8f", "controller": true}]},
+            "spec": {"nodeName": node, "volumes": [{"persistentVolumeClaim": {"claimName": claim}}]},
+            "status": {"phase": "Running", "conditions": [
+                {"type": "Ready", "status": if ready { "True" } else { "False" }}
+            ]},
+        })
+    }
+
+    /// `core` today with Forgejo on worker-1, on a Hetzner Volume in nbg1.
+    fn with_forgejo() -> Snapshot {
+        let mut snap = today();
+        snap.pods = vec![pod("forgejo-a", "worker-1", "data", true)];
+        snap.pvcs = vec![
+            pvc("data", "pv-1", "ReadWriteOnce"),
+            pvc("shared", "pv-2", "ReadWriteMany"),
+        ];
+        snap.pvs = vec![
+            pv("pv-1", "data", "csi.hetzner.cloud/location", "nbg1"),
+            pv("pv-2", "shared", "csi.hetzner.cloud/location", "nbg1"),
+        ];
+        snap
+    }
+
+    #[test]
+    fn single_pod_services_are_found_by_their_one_node_volumes() {
+        let mut snap = with_forgejo();
+        let forgejo = Single {
+            namespace: "forgejo".into(),
+            workload: "forgejo/forgejo".into(),
+            claims: vec!["data".into()],
+        };
+        assert_eq!(snap.singles_on("worker-1"), vec![forgejo.clone()]);
+        // On a volume many nodes can use, it may run twice: no single.
+        snap.pods[0]["spec"]["volumes"][0]["persistentVolumeClaim"]["claimName"] = json!("shared");
+        assert!(snap.singles_on("worker-1").is_empty());
+
+        // Served: Ready, not going, and not on the node that died.
+        let pods = vec![pod("forgejo-a", "worker-1", "data", true)];
+        assert!(served(&pods, &forgejo, None));
+        assert!(!served(&pods, &forgejo, Some("worker-1")));
+        let mut going = pods.clone();
+        going[0]["metadata"]["deletionTimestamp"] = json!("2026-01-01T00:00:00Z");
+        assert!(!served(&going, &forgejo, None));
+        let pods = vec![
+            pod("forgejo-a", "worker-1", "data", true),
+            pod("forgejo-b", "workers-x", "data", false),
+        ];
+        assert!(!served(&pods, &forgejo, Some("worker-1")));
+        let pods = vec![pod("forgejo-b", "workers-x", "data", true)];
+        assert!(served(&pods, &forgejo, Some("worker-1")));
+    }
+
+    #[test]
+    fn the_worker_running_single_pods_is_rotated_even_made_by_hand() {
+        let mut snap = with_forgejo();
+        // Killing a hand-made worker waits for #120; rotating it doesn't.
+        assert!(plan(&snap, Drill::WorkerForced, None).is_err());
+        let p = plan(&snap, Drill::WorkerRotate, None).unwrap();
+        assert_eq!(p.nodes, vec!["worker-1".to_string()]);
+        assert_eq!(p.needs.as_deref(), Some("nbg1"));
+        assert_eq!(p.singles.len(), 1);
+        assert!(
+            p.describe().contains("within 2m: forgejo/forgejo"),
+            "{}",
+            p.describe()
+        );
+
+        // Outside the group's rotate_window: not now. (now is 00:16 UTC.)
+        snap.groups.get_mut("workers").unwrap().rotate_window = Some("02:00-05:00".into());
+        let why = plan(&snap, Drill::WorkerRotate, None).unwrap_err();
+        assert!(why.iter().any(|w| w.contains("rotate_window")), "{why:?}");
+        snap.groups.get_mut("workers").unwrap().rotate_window = None;
+
+        // One rotation at a time.
+        snap.nodes[1]["metadata"]["annotations"] = json!({REPLACE_ANNOTATION: "900"});
+        let why = plan(&snap, Drill::WorkerRotate, None).unwrap_err();
+        assert!(
+            why.iter().any(|w| w.contains("rotating worker-2")),
+            "{why:?}"
+        );
+        snap.nodes[1]["metadata"]["annotations"] = json!({});
+
+        // A local volume on it: never rotated.
+        snap.pods.push(pod("cache-a", "worker-1", "cache", true));
+        snap.pvcs.push(pvc("cache", "pv-3", "ReadWriteOnce"));
+        snap.pvs
+            .push(pv("pv-3", "cache", "kubernetes.io/hostname", "worker-1"));
+        let why = plan(&snap, Drill::WorkerRotate, None).unwrap_err();
+        assert!(why.iter().any(|w| w.contains("forgejo/cache")), "{why:?}");
+
+        // Nothing single-pod on the workers: nothing to show.
+        let why = plan(&today(), Drill::WorkerRotate, None).unwrap_err();
+        assert!(why.iter().any(|w| w.contains("no single-pod")), "{why:?}");
+    }
+
+    #[test]
+    fn a_rotation_is_over_once_the_old_node_is_gone_and_a_new_one_is_where_needed() {
+        let mut snap = with_forgejo();
+        let before: BTreeSet<String> = ["worker-1", "worker-2"].map(String::from).into();
+        let wait = |s: &Snapshot| rotated(s, "workers", "worker-1", &before, Some("nbg1"));
+        assert!(wait(&snap).unwrap().contains("no new node in nbg1"));
+        snap.nodes.push(node("workers-x", "workers", "nbg1", true));
+        snap.nodes[0]["spec"]["unschedulable"] = json!(true);
+        snap.nodes[0]["metadata"]["annotations"] = json!({
+            "uzcode.ai/moving": r#"{"workload": "forgejo/forgejo"}"#
+        });
+        assert!(wait(&snap).unwrap().contains("moving forgejo/forgejo"));
+        snap.nodes.remove(0);
+        // worker-2 is still hand-made, and counts.
+        assert_eq!(wait(&snap), None);
     }
 }
