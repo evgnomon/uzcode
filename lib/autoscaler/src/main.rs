@@ -65,13 +65,16 @@ async fn run() -> Result<()> {
     let _ = rustls_graviola::default_provider().install_default();
     // Short timeouts: a controller that's gone may still be behind the
     // `kubernetes` Service for a moment, and a round mustn't hang on it.
+    // The API's Floating IP has to be on another controller within 30s of
+    // its holder dying (#112), and each request sent to the dead one costs
+    // a timeout; a live API answers in milliseconds, and the autoscaler
+    // never watches. The write too: kube's default is 295s, and a request
+    // written on a pooled connection to the controller just killed waited
+    // that long, so the IP moved 5 minutes late (#98).
     let mut config = kube::Config::infer().await.context("finding the cluster")?;
-    config.connect_timeout = Some(Duration::from_secs(5));
-    config.read_timeout = Some(Duration::from_secs(30));
-    // A write too: kube's default is 295s, and a request written on a
-    // pooled connection to the controller just killed waited that long,
-    // so the API's Floating IP moved 5 minutes late (#98).
-    config.write_timeout = Some(Duration::from_secs(10));
+    config.connect_timeout = Some(Duration::from_secs(3));
+    config.read_timeout = Some(Duration::from_secs(5));
+    config.write_timeout = Some(Duration::from_secs(5));
     config.reset_reader_on_write = true;
     let client = kube::Client::try_from(config.clone()).context("connecting to the cluster")?;
     let probe = api::Probe::new(&config);
@@ -142,13 +145,26 @@ async fn run() -> Result<()> {
     let wake = scaler.watched.wake.clone();
     tokio::spawn(api::watch(probe, scaler.watched.clone()));
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    // A round that failed after one that didn't comes again soon: it most
+    // likely sent a request to a controller that just died (#98).
+    let mut failed = false;
     loop {
-        if leader.load(Ordering::SeqCst)
-            && let Err(e) = scaler.tick().await
-        {
-            eprintln!("uzcode-autoscaler: {e:#}");
+        let mut retry = false;
+        if leader.load(Ordering::SeqCst) {
+            match scaler.tick().await {
+                Ok(()) => failed = false,
+                Err(e) => {
+                    eprintln!("uzcode-autoscaler: {e:#}");
+                    retry = !failed;
+                    failed = true;
+                }
+            }
         }
-        let pause = if scaler.hurry { HURRY_TICK } else { TICK };
+        let pause = if scaler.hurry || retry {
+            HURRY_TICK
+        } else {
+            TICK
+        };
         tokio::select! {
             _ = tokio::time::sleep(pause) => {}
             _ = wake.notified() => {}
