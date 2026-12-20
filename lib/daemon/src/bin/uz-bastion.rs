@@ -5,8 +5,9 @@
 //! and delivered to the cluster, so the autoscaler can bring up a new
 //! bastion that your machines and the nodes know (ADR-0002, #111).
 //!
-//! The vault keeps its WireGuard key and SSH host keys, the inventory its
-//! mesh address, gateway and firewall. `apply` renders the bundle a
+//! The vault keeps its WireGuard key and SSH host keys, the group's `mesh`
+//! in groups.yaml its mesh address, public key, gateway and firewall
+//! (#122; an inventory host named like the group before that). `apply` renders the bundle a
 //! group's bastion comes up with ([`Bundle::bastion`]) and delivers it as
 //! the Secret the autoscaler reads; `save` takes the keys back into the
 //! vault, from that Secret or, with `--from-host`, from the bastion
@@ -29,9 +30,9 @@ use uz_daemon::{bail, err};
 const USAGE: &str = "usage: uz bastion COMMAND [--context NAME] [ARGS...]
 
 The bastion's keys and settings: its WireGuard key and SSH host keys in
-the vault (group_vars/uzcode/secrets.yml), its mesh address, gateway and
-firewall in the inventory. A group's bastion (role: bastion in
-groups.yaml, named like its inventory host) comes up with them, so when
+the vault (group_vars/uzcode/secrets.yml), its mesh address, public key,
+gateway and firewall under the group's mesh: in groups.yaml. A group's
+bastion (role: bastion) comes up with them, so when
 the autoscaler replaces it, your machines and the nodes reach the new
 one on the same Floating IP without changing anything (ADR-0002).
 
@@ -196,8 +197,8 @@ fn apply(context: &str) -> Result<()> {
     for group in &groups {
         if inv.host(group).is_none() {
             bail!(
-                "group {group} is a bastion, and the inventory has no host {group} to take its \
-                 mesh address, gateway and firewall from"
+                "group {group} is a bastion with no mesh: in groups.yaml (address, public_key, \
+                 gateway, firewall) to take its place in the mesh from"
             );
         }
         let host_keys = vault.ssh_host_keys(group)?;

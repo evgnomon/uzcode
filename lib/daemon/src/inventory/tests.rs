@@ -413,3 +413,81 @@ fn the_firewall_is_kept_in_host_vars_without_ssh_via() {
         vec!["tcp:443".to_string()]
     );
 }
+
+const BASTION_GROUPS: &str = "# The node groups of this cluster (ADR-0002)\n\
+groups:\n  bastion:\n    role: bastion\n    providers:\n    - name: upcloud\n      \
+server_type: STARTER-1xCPU-1GB\n      locations: [dk-cph1]\n    size: 1\n    \
+floating_ips:\n    - {ip: 198.51.100.7, for: bastion, provider: upcloud, location: dk-cph1}\n    \
+mesh:\n      address: 10.10.0.1\n      public_key: bastion-key=\n      gateway:\n      \
+- tcp:6443:kube-controllers\n      firewall:\n        enabled: true\n        \
+wg_from: [home.example.net]\n";
+
+// A group's bastion has no host_vars (#122): its groups file keeps it,
+// and it's a member on its Floating IP, reached as root.
+#[test]
+fn a_bastion_group_with_a_mesh_is_a_member() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("inventory");
+    must_write(
+        &dir.join("group_vars").join(GROUP).join("main.yml"),
+        DEFAULT_SETTINGS,
+    );
+    must_write(
+        &dir.join("hosts.yml"),
+        "all:\n  children:\n    uzcode:\n      hosts:\n        laptop:\n",
+    );
+    must_write(&dir.join("host_vars/laptop.yml"), &host_vars("10.10.0.2"));
+    let groups = tmp.path().join("kube/core/groups.yaml");
+    must_write(&groups, BASTION_GROUPS);
+
+    let mut inv = Inventory::load(&dir).expect("load");
+    let bastion = inv.host("bastion").expect("the group's bastion");
+    assert_eq!(bastion.address, "10.10.0.1");
+    assert_eq!(bastion.public_key, "bastion-key=");
+    assert_eq!(bastion.endpoint, "198.51.100.7:51820");
+    assert_eq!(bastion.ansible_user, "root");
+    assert_eq!(bastion.gateway, ["tcp:6443:kube-controllers"]);
+    assert!(bastion.mesh_enabled);
+    assert_eq!(inv.host_vars_file("bastion"), groups);
+    // Its address is taken.
+    assert_eq!(inv.allocate().unwrap(), "10.10.0.3");
+
+    // `uz net firewall` keeps its firewall in the groups file.
+    let mut fw = bastion.firewall.clone().unwrap();
+    fw.wg_from = Some(vec!["other.example.net".into()]);
+    assert!(inv.set_firewall("bastion", &fw).unwrap());
+    let text = fs::read_to_string(&groups).unwrap();
+    assert!(text.starts_with("# The node groups"), "{text}");
+    assert!(text.contains("other.example.net"), "{text}");
+    assert!(text.contains("dk-cph1"), "{text}");
+    let again = Inventory::load(&dir).expect("load again");
+    assert_eq!(
+        again
+            .host("bastion")
+            .unwrap()
+            .firewall
+            .as_ref()
+            .unwrap()
+            .wg_from,
+        Some(vec!["other.example.net".to_string()])
+    );
+    assert!(inv.set_kube("bastion", "worker").is_err());
+}
+
+#[test]
+fn a_bastion_both_in_hosts_and_a_group_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("inventory");
+    must_write(
+        &dir.join("group_vars").join(GROUP).join("main.yml"),
+        DEFAULT_SETTINGS,
+    );
+    must_write(
+        &dir.join("hosts.yml"),
+        "all:\n  children:\n    uzcode:\n      hosts:\n        bastion:\n",
+    );
+    must_write(&dir.join("host_vars/bastion.yml"), &host_vars("10.10.0.1"));
+    must_write(&tmp.path().join("kube/core/groups.yaml"), BASTION_GROUPS);
+    let err = Inventory::load(&dir).unwrap_err().to_string();
+    assert!(err.contains("keep one"), "{err}");
+}

@@ -241,6 +241,12 @@ Its endpoint is the Floating IP, and what it passes on leaves from that
 IP (SNAT), so the allow-lists that name it (`api_from`, `ssh_via`) hold
 across a replacement without redelivering any.
 
+It has no inventory host (#122): the group's `mesh` in groups.yaml keeps
+its mesh address, public key, gateway and firewall, and the vault its
+private keys under the group's name. `uz net mesh` takes it as a member
+named like the group, on its Floating IP, reached over the mesh as root;
+`uz net firewall` keeps its firewall there too.
+
 ### The autoscaler
 
 A Rust controller (kube-rs) in this workspace, built as an image and

@@ -451,6 +451,30 @@ pub struct Group {
     /// `lock`, `enable` and `replace` deliver it to the controllers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_from: Option<Vec<String>>,
+    /// The bastion's place in the mesh (#122): its tunnel address and
+    /// public key, what it passes on and its firewall. `uz net mesh` and
+    /// `uz bastion` take the bastion from here, named like the group and
+    /// on its Floating IP, so no inventory host is kept for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh: Option<BastionMesh>,
+}
+
+/// [`Group::mesh`]: what `uz net mesh` keeps in an inventory host's
+/// host_vars, for a bastion that has no host of its own. Its private key
+/// is in the vault under the group's name.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BastionMesh {
+    /// Its tunnel address, e.g. 10.10.0.1.
+    pub address: String,
+    /// Its WireGuard public key.
+    pub public_key: String,
+    /// What it passes on from the tunnel, as `uzcode_gateway`
+    /// (`tcp:6443:kube-controllers`, `tcp:22:kube-nodes`, ...).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gateway: Vec<String>,
+    /// Its firewall, as `uzcode_firewall` (`uz net firewall` keeps it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firewall: Option<Value>,
 }
 
 fn default_image() -> String {
@@ -717,6 +741,20 @@ pub fn check_group(name: &str, group: &Group) -> Result<()> {
     }
     if group.api_from.is_some() && group.role != Role::Controller {
         return fail("api_from is for the controllers' group only".into());
+    }
+    if let Some(mesh) = &group.mesh {
+        if group.role != Role::Bastion {
+            return fail("mesh is for a bastion group only".into());
+        }
+        if mesh.address.parse::<std::net::Ipv4Addr>().is_err() {
+            return fail(format!(
+                "mesh: address {:?} is not an IPv4 address",
+                mesh.address
+            ));
+        }
+        if mesh.public_key.trim().is_empty() {
+            return fail("mesh: give it the bastion's public_key".into());
+        }
     }
     for source in group.api_from.iter().flatten() {
         let (addr, bits) = source.split_once('/').unwrap_or((source, ""));
@@ -1176,8 +1214,83 @@ pub fn in_window(window: Option<&str>, now: i64) -> bool {
 /// The lines of `uz kube group`: each group with its nodes, then the nodes
 /// in no group.
 pub fn report(groups: &Groups, nodes: &[GroupNode]) -> Vec<String> {
+    report_with(groups, nodes, &BTreeMap::new())
+}
+
+/// A bastion group's server at its provider (#122): the bastion is no
+/// Node, so `uz kube group ls` asks the provider.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BastionServer {
+    pub name: String,
+    pub provider: String,
+    pub location: String,
+    /// The provider's word for it: `running`, `started`, `off`, ...
+    pub status: String,
+    /// Seconds since the provider made it.
+    pub age: Option<u64>,
+    pub template: Option<String>,
+    /// The group's Floating IPs on it: the one holding them is the bastion.
+    pub holds: Vec<String>,
+}
+
+/// The servers of bastion group `group_name` of cluster `cluster` among
+/// `servers`, with the Floating IPs of `ips` each holds, at `now`
+/// (seconds since the epoch).
+pub fn bastion_servers(
+    group_name: &str,
+    cluster: &str,
+    servers: &[cloud::Server],
+    ips: &[cloud::FloatingIp],
+    now: i64,
+) -> Vec<BastionServer> {
+    servers
+        .iter()
+        .filter(|s| {
+            !cluster.is_empty()
+                && s.labels.get(SERVER_CLUSTER_LABEL).map(String::as_str) == Some(cluster)
+                && s.labels.get(SERVER_GROUP_LABEL).map(String::as_str) == Some(group_name)
+        })
+        .map(|s| BastionServer {
+            name: s.name.clone(),
+            provider: s.provider.clone(),
+            location: s.location.clone(),
+            status: s.status.clone(),
+            age: s
+                .created
+                .as_deref()
+                .and_then(created_epoch)
+                .map(|t| (now - t).max(0) as u64),
+            template: s.labels.get(SERVER_TEMPLATE_LABEL).cloned(),
+            holds: ips
+                .iter()
+                .filter(|ip| ip.server.as_deref() == Some(s.id.as_str()))
+                .map(|ip| ip.ip.clone())
+                .collect(),
+        })
+        .collect()
+}
+
+/// When a provider says a server was made, as seconds since the epoch:
+/// Hetzner spells it RFC 3339, UpCloud as the seconds themselves.
+pub fn created_epoch(created: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(created)
+        .map(|t| t.timestamp())
+        .ok()
+        .or_else(|| created.trim().parse().ok())
+}
+
+/// [`report`], with the servers of the bastion groups by group name.
+pub fn report_with(
+    groups: &Groups,
+    nodes: &[GroupNode],
+    bastions: &BTreeMap<String, Result<Vec<BastionServer>, String>>,
+) -> Vec<String> {
     let mut lines = Vec::new();
     for (name, group) in groups {
+        if group.role == Role::Bastion {
+            lines.extend(bastion_report(name, group, bastions.get(name)));
+            continue;
+        }
         let members: Vec<&GroupNode> = nodes
             .iter()
             .filter(|n| n.group.as_deref() == Some(name))
@@ -1244,6 +1357,75 @@ pub fn report(groups: &Groups, nodes: &[GroupNode]) -> Vec<String> {
     lines
 }
 
+/// The lines of bastion group `name`: its head, then each of its servers
+/// at the provider, the one holding its Floating IP the bastion.
+fn bastion_report(
+    name: &str,
+    group: &Group,
+    servers: Option<&Result<Vec<BastionServer>, String>>,
+) -> Vec<String> {
+    let places: Vec<String> = group
+        .places()
+        .iter()
+        .map(|(p, l)| format!("{p}:{l}"))
+        .collect();
+    let ips: Vec<String> = group
+        .floating_ips
+        .iter()
+        .map(|ip| match ip.ip.as_str() {
+            "" => format!("not made yet ({})", ip.purpose.name()),
+            addr => format!("{addr} ({})", ip.purpose.name()),
+        })
+        .collect();
+    let count = match servers {
+        Some(Ok(list)) => format!("{} server(s)", list.len()),
+        _ => "server(s) unknown".into(),
+    };
+    let mut head = format!(
+        "{name}: bastion, size {}, {count}, template {}, in {}",
+        group.size_text(),
+        group.template(),
+        places.join(" ")
+    );
+    if !ips.is_empty() {
+        head.push_str(&format!(", Floating IPs {}", ips.join(" ")));
+    }
+    let mut lines = vec![head];
+    match servers {
+        None => {}
+        Some(Err(e)) => lines.push(format!("  can't list its servers: {e}")),
+        Some(Ok(list)) => {
+            for s in list {
+                let state = if s.holds.is_empty() {
+                    "coming up or going: holds no Floating IP".to_string()
+                } else {
+                    let why = s
+                        .template
+                        .as_deref()
+                        .zip(s.age)
+                        .and_then(|(t, age)| stale(group, t, age));
+                    match why {
+                        Some(why) => {
+                            format!("the bastion on {}, out of date ({why})", s.holds.join(" "))
+                        }
+                        None => format!("the bastion on {}, up to date", s.holds.join(" ")),
+                    }
+                };
+                lines.push(format!(
+                    "  {:20} {:8} {:9} {:10} {:>5}  {}",
+                    s.name,
+                    s.status,
+                    s.provider,
+                    s.location,
+                    s.age.map(age_text).unwrap_or_else(|| "-".into()),
+                    state
+                ));
+            }
+        }
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1271,6 +1453,7 @@ mod tests {
             rotate_window: None,
             floating_ips: vec![],
             api_from: None,
+            mesh: None,
         }
     }
 
@@ -1735,5 +1918,71 @@ mod tests {
         };
         assert!(!fresh_host_keys.matches(&want));
         assert!(CheckIn::expected("host = \"bastion\"\n").is_err());
+    }
+
+    #[test]
+    fn created_reads_both_providers() {
+        assert_eq!(created_epoch("1797776623"), Some(1797776623));
+        assert_eq!(created_epoch("1970-01-01T00:01:00+00:00"), Some(60));
+        assert_eq!(created_epoch("yesterday"), None);
+    }
+
+    #[test]
+    fn a_bastion_group_lists_its_servers() {
+        let mut bastion = group(Role::Bastion, 1, vec![offer("upcloud", &["dk-cph1"])]);
+        bastion.floating_ips = vec![FloatingIp {
+            ip: "198.51.100.7".into(),
+            purpose: Purpose::Bastion,
+            provider: "upcloud".into(),
+            location: "dk-cph1".into(),
+            traffic: vec![],
+        }];
+        let server = |name: &str, id: &str, group: &str| cloud::Server {
+            provider: "upcloud".into(),
+            id: id.into(),
+            name: name.into(),
+            status: "started".into(),
+            location: "dk-cph1".into(),
+            labels: [
+                (SERVER_CLUSTER_LABEL.to_string(), "c1".to_string()),
+                (SERVER_GROUP_LABEL.to_string(), group.to_string()),
+                (SERVER_TEMPLATE_LABEL.to_string(), bastion.template()),
+            ]
+            .into_iter()
+            .collect(),
+            created: Some("1000".into()),
+            ..serde_json::from_value(json!({
+                "provider": "", "id": "", "name": "", "status": "", "server_type": "",
+                "city": "", "location": "", "public_ip4": null, "public_ip6": null
+            }))
+            .unwrap()
+        };
+        let servers = [
+            server("bastion-a", "1", "bastion"),
+            server("bastion-b", "2", "bastion"),
+            server("ci-a", "3", "ci"),
+        ];
+        let ips: Vec<cloud::FloatingIp> =
+            vec![serde_json::from_value(json!({
+            "provider": "upcloud", "id": "198.51.100.7", "name": "", "ip": "198.51.100.7",
+            "family": "ipv4", "server": "2", "location": "dk-cph1", "network_zone": "dk-cph1"
+        }))
+        .unwrap()];
+        let found = bastion_servers("bastion", "c1", &servers, &ips, 1600);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[1].holds, ["198.51.100.7"]);
+        assert_eq!(found[0].age, Some(600));
+        let groups: Groups = [("bastion".to_string(), bastion)].into_iter().collect();
+        let lines = report_with(
+            &groups,
+            &[],
+            &[("bastion".to_string(), Ok(found))].into_iter().collect(),
+        );
+        assert!(lines[0].contains("2 server(s)"), "{lines:?}");
+        assert!(lines[1].contains("holds no Floating IP"), "{lines:?}");
+        assert!(
+            lines[2].contains("the bastion on 198.51.100.7, up to date"),
+            "{lines:?}"
+        );
     }
 }

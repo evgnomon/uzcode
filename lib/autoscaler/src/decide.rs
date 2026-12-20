@@ -399,9 +399,7 @@ pub(crate) fn text<'a>(v: &'a Value, path: &[&str]) -> Option<&'a str> {
 }
 
 pub(crate) fn epoch(time: &str) -> Option<i64> {
-    chrono::DateTime::parse_from_rfc3339(time)
-        .ok()
-        .map(|t| t.timestamp())
+    uz::kube::groups::created_epoch(time)
 }
 
 pub(crate) fn name(node: &Value) -> &str {

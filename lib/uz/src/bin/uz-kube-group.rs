@@ -12,7 +12,7 @@ use std::process::ExitCode;
 use uz::kube::cluster::current_context;
 use uz::kube::groups::{
     self, CONFIG, Groups, NAMESPACE, check_groups, groups_from_config, groups_path,
-    parse_group_nodes, providers_used, read_groups, report, write_groups,
+    parse_group_nodes, providers_used, read_groups, write_groups,
 };
 use uz::kube::join::{self, JOIN_ADDRESS_ANNOTATION, Release, Token};
 use uz::kube::remote::{kubectl, kubectl_stdin};
@@ -463,10 +463,59 @@ async fn ls(context: &str) -> Result<()> {
         Err(e) => println!("new nodes get the latest uzcoded release: {e:#}"),
     }
     let now = chrono::Utc::now().timestamp();
-    for line in report(&groups, &parse_group_nodes(&nodes, now)) {
+    let bastions = bastion_servers(context, &groups, now).await;
+    for line in groups::report_with(&groups, &parse_group_nodes(&nodes, now), &bastions) {
         println!("{line}");
     }
     Ok(())
+}
+
+/// The servers of each bastion group at its providers (#122), or why
+/// they can't be listed: the bastion is no Node.
+async fn bastion_servers(
+    context: &str,
+    groups: &Groups,
+    now: i64,
+) -> BTreeMap<String, std::result::Result<Vec<groups::BastionServer>, String>> {
+    let mut out = BTreeMap::new();
+    let bastions: Vec<(&String, &groups::Group)> = groups
+        .iter()
+        .filter(|(_, g)| g.role == groups::Role::Bastion)
+        .collect();
+    if bastions.is_empty() {
+        return out;
+    }
+    let cluster = match kubectl(context, &["get", "namespace", "kube-system", "-o", "json"]).await {
+        Ok(ns) => serde_json::from_str(&ns)
+            .map_err(anyhow::Error::from)
+            .and_then(|ns| groups::cluster_id(&ns)),
+        Err(e) => Err(e),
+    };
+    for (name, group) in bastions {
+        let listed = async {
+            let cluster = cluster.as_ref().map_err(|e| anyhow::anyhow!("{e:#}"))?;
+            let mut list = Vec::new();
+            let providers: std::collections::BTreeSet<&str> =
+                group.providers.iter().map(|o| o.name.as_str()).collect();
+            for p in providers {
+                let provider = cloud::Provider::parse(p).map_err(|e| anyhow::anyhow!("{e}"))?;
+                let creds = uz::vm::cloud_credentials(p)?;
+                let servers = provider
+                    .list_servers(&creds)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("listing {p}'s servers: {e}"))?;
+                let ips = provider
+                    .list_floating_ips(&creds)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("listing {p}'s Floating IPs: {e}"))?;
+                list.extend(groups::bastion_servers(name, cluster, &servers, &ips, now));
+            }
+            anyhow::Ok(list)
+        }
+        .await;
+        out.insert(name.clone(), listed.map_err(|e| format!("{e:#}")));
+    }
+    out
 }
 
 async fn apply(context: &str, no_tokens: bool) -> Result<()> {

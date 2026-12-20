@@ -124,13 +124,22 @@ fn ssh_through_bastion(inv: &Inventory, host: &Host) -> Result<()> {
     let port: u16 = port
         .parse()
         .map_err(|_| err!("bad SSH_CONNECTION {conn:?}"))?;
-    let want = inv.ssh_bastions(public, port)?;
+    let mut want = inv.ssh_bastions(public, port)?;
 
     let mut settings = read_firewall(&target)?;
     if !settings.enabled && !want.is_empty() {
         eprintln!(
             "{name}: its firewall is off, so SSH stays open; `uz net firewall enable {name}`"
         );
+    }
+    let old = !want.is_empty()
+        && !want.iter().any(|b| b == client)
+        && settings.ssh_via.iter().any(|b| b == client);
+    if old {
+        // The bastion moved (onto its Floating IP, #122) and this machine
+        // still comes through it at the old address: that stays let in
+        // too, until a run comes through the new one and drops it.
+        want.push(client.to_string());
     }
     if settings.ssh_via == want {
         match want.is_empty() {
@@ -144,6 +153,13 @@ fn ssh_through_bastion(inv: &Inventory, host: &Host) -> Result<()> {
             "not locking SSH to {}: this machine reaches {name} from {client}, not through the \
              bastion. Put it in the mesh (`uz net mesh add`), apply, and run this again",
             want.join(", ")
+        );
+    }
+    if old {
+        println!(
+            "{name}: SSH from {client} too, where this machine still comes through the bastion, \
+             until it comes through {}: apply again then",
+            want[..want.len() - 1].join(", ")
         );
     }
 

@@ -174,6 +174,11 @@ pub struct Host {
         skip_serializing_if = "Option::is_none"
     )]
     pub firewall: Option<FirewallSettings>,
+
+    /// The groups file a group's bastion is kept in instead of host_vars
+    /// (#122): set for a host made from a bastion group's `mesh`.
+    #[serde(skip)]
+    pub group_file: Option<PathBuf>,
 }
 
 /// [`Host::firewall`]'s type.
@@ -306,8 +311,51 @@ impl Inventory {
             let host = inv.load_host(&name)?;
             inv.hosts.push(host);
         }
+        inv.add_group_bastions()?;
 
         Ok(inv)
+    }
+
+    /// The bastions kept in a groups file instead of host_vars (#122):
+    /// each bastion group with a `mesh` in a groups.yaml beside the
+    /// inventory (`kube/<context>/groups.yaml`) is a member named like
+    /// the group, on its bastion Floating IP. It's reached over the mesh,
+    /// as root, the user a group's server has.
+    fn add_group_bastions(&mut self) -> Result<()> {
+        let Some(kube) = self.dir.parent().map(|d| d.join("kube")) else {
+            return Ok(());
+        };
+        let Ok(dirs) = fs::read_dir(&kube) else {
+            return Ok(());
+        };
+        let mut paths: Vec<PathBuf> = dirs
+            .flatten()
+            .map(|d| d.path().join("groups.yaml"))
+            .filter(|p| p.is_file())
+            .collect();
+        paths.sort();
+        let port = match self.settings.listen_port {
+            p if p > 0 => p,
+            _ => 51820,
+        };
+        for path in paths {
+            let text = fs::read_to_string(&path).with_ctx(|| format!("read {}", path.display()))?;
+            let hosts = bastion_hosts(&text, port).with_ctx(|| format!("in {}", path.display()))?;
+            for mut host in hosts {
+                if self.host(&host.name).is_some() {
+                    bail!(
+                        "{}: bastion group {name} has a mesh, and {name} is a host in {} too; \
+                         keep one (the group's, once it holds the Floating IP)",
+                        path.display(),
+                        self.hosts_path().display(),
+                        name = host.name
+                    );
+                }
+                host.group_file = Some(path.clone());
+                self.hosts.push(host);
+            }
+        }
+        Ok(())
     }
 
     /// The members of the uzcode group in hosts.yml.
@@ -386,6 +434,9 @@ impl Inventory {
         if host.kube == role {
             return Ok(false);
         }
+        if host.group_file.is_some() {
+            bail!("{name} is a group's bastion, never a Kubernetes node");
+        }
         let text = fs::read_to_string(&path).with_ctx(|| format!("read {}", path.display()))?;
         fs::write(&path, with_kube(&text, role))
             .with_ctx(|| format!("write {}", path.display()))?;
@@ -417,6 +468,13 @@ impl Inventory {
         if same {
             return Ok(false);
         }
+        if let Some(file) = host.group_file.clone() {
+            let text = fs::read_to_string(&file).with_ctx(|| format!("read {}", file.display()))?;
+            fs::write(&file, with_group_firewall(&text, name, &keep)?)
+                .with_ctx(|| format!("write {}", file.display()))?;
+            host.firewall = Some(keep);
+            return Ok(true);
+        }
         #[derive(Serialize)]
         struct Block<'a> {
             uzcode_firewall: &'a FirewallSettings,
@@ -437,6 +495,9 @@ impl Inventory {
 
     /// Where `name`'s settings are kept, for telling the user.
     pub fn host_vars_file(&self, name: &str) -> PathBuf {
+        if let Some(file) = self.host(name).and_then(|h| h.group_file.clone()) {
+            return file;
+        }
         self.host_vars_path(name)
     }
 
@@ -726,6 +787,90 @@ impl Inventory {
         fs::write(&path, out).with_ctx(|| format!("write {}", path.display()))?;
         Ok(())
     }
+}
+
+/// The members a groups file's text keeps (#122): a host for each bastion
+/// group with a `mesh` (address, public_key, gateway, firewall), its
+/// endpoint the group's bastion Floating IP at `port`.
+fn bastion_hosts(text: &str, port: i64) -> Result<Vec<Host>> {
+    use serde_yaml::{Mapping, Value};
+    let doc: Value = serde_yaml::from_str(text).ctx("parse the groups")?;
+    let mut out = Vec::new();
+    let Some(groups) = doc.get("groups").and_then(Value::as_mapping) else {
+        return Ok(out);
+    };
+    for (name, group) in groups {
+        let (Some(name), Some(mesh)) = (name.as_str(), group.get("mesh")) else {
+            continue;
+        };
+        if group.get("role").and_then(Value::as_str) != Some("bastion") {
+            continue;
+        }
+        let field = |key: &str| mesh.get(key).cloned().unwrap_or(Value::Null);
+        let ip = group
+            .get("floating_ips")
+            .and_then(Value::as_sequence)
+            .into_iter()
+            .flatten()
+            .filter(|ip| ip.get("for").and_then(Value::as_str) == Some("bastion"))
+            .find_map(|ip| {
+                ip.get("ip")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            });
+        let mut vars = Mapping::new();
+        let mut set = |key: &str, value: Value| {
+            if !value.is_null() {
+                vars.insert(key.into(), value);
+            }
+        };
+        set("ansible_user", "root".into());
+        set("uzcode_mesh_enabled", true.into());
+        set("uzcode_address", field("address"));
+        set("uzcode_public_key", field("public_key"));
+        set("uzcode_gateway", field("gateway"));
+        set("uzcode_firewall", field("firewall"));
+        if let Some(ip) = ip {
+            set("uzcode_endpoint", format!("{ip}:{port}").into());
+        }
+        let mut host: Host = serde_yaml::from_value(Value::Mapping(vars))
+            .with_ctx(|| format!("group {name}: mesh"))?;
+        host.name = name.to_string();
+        if host.address.is_empty() || host.public_key.is_empty() {
+            bail!("group {name}: mesh needs its address and public_key");
+        }
+        if let Some(settings) = &host.firewall {
+            settings
+                .validate()
+                .with_ctx(|| format!("group {name}: mesh: firewall"))?;
+        }
+        out.push(host);
+    }
+    Ok(out)
+}
+
+/// `text`, a groups file, with bastion group `name`'s `mesh.firewall` set
+/// to `firewall`, keeping the rest and its header comment.
+fn with_group_firewall(text: &str, name: &str, firewall: &FirewallSettings) -> Result<String> {
+    use serde_yaml::Value;
+    let mut doc: Value = serde_yaml::from_str(text).ctx("parse the groups")?;
+    let mesh = doc
+        .get_mut("groups")
+        .and_then(|g| g.get_mut(name))
+        .and_then(|g| g.get_mut("mesh"))
+        .and_then(Value::as_mapping_mut)
+        .ok_or_else(|| err!("group {name} has no mesh"))?;
+    mesh.insert(
+        "firewall".into(),
+        serde_yaml::to_value(firewall).ctx("encode the firewall")?,
+    );
+    let header: String = text
+        .lines()
+        .take_while(|l| l.starts_with('#'))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let body = serde_yaml::to_string(&doc).ctx("encode the groups")?;
+    Ok(format!("{header}{body}"))
 }
 
 /// Where a mesh host's facts come from, for the comment above them.

@@ -1750,8 +1750,9 @@ struct ApiStore {
 }
 
 /// What the cluster of `nodes` is known by: their names and addresses,
-/// the controllers they know of and join, and the inventory hosts at
-/// those, by name and public address.
+/// the names their API answers on (its Floating IP, what a kubeconfig
+/// points at, #112), the controllers they know of and join, and the
+/// inventory hosts at those, by name and public address.
 fn cluster_ids(nodes: &[&Node]) -> Vec<String> {
     fn add(ids: &mut Vec<String>, id: &str) {
         if !id.is_empty() && !ids.iter().any(|i| i == id) {
@@ -1764,6 +1765,9 @@ fn cluster_ids(nodes: &[&Node]) -> Vec<String> {
         add(&mut ids, &node.name);
         add(&mut ids, &node.public);
         add(&mut ids, &node.cluster);
+        for name in &node.settings.tls_san {
+            add(&mut ids, name);
+        }
         known.extend(node.settings.controllers.iter().flatten().cloned());
         known.extend(server_address(&node.settings.server));
     }
