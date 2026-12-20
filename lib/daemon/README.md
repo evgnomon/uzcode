@@ -356,10 +356,12 @@ Growing the mesh is `uz net mesh add phone` and another
 `uz net mesh apply`; every existing host picks the new member up as a
 peer. Nothing else has to be edited.
 
-The vault password comes from `deploy/vault-pass.sh`, which `ansible.cfg`
-names as the `vault_password_file`; being executable, it is run and its
-stdout used, so the password stays in whatever `uz secret get` reads and
-never lands on disk here. `uz net mesh add` and `apply` read and write
+The vault password is the `vault` of your `uzcode` secret store (`uz
+secret get uzcode`), which opens from the desktop keyring, so `apply`
+runs with nobody at the terminal and the password never lands on disk
+here. A `vault_password_file` in `ansible.cfg` or
+`ANSIBLE_VAULT_PASSWORD_FILE` wins over it, as with ansible; being
+executable, such a file is run and its stdout used. `uz net mesh add` and `apply` read and write
 the vault themselves - no ansible needed on your machine - but find the
 password just like `ansible-vault` run from this directory would, and
 the file stays one you can open with `ansible-vault edit`. The vault is only opened once a host has the mesh on. Swap the body of

@@ -66,7 +66,10 @@
 //!   pinning it means a new worker in the volume's location can never take
 //!   Stalwart, and with it the mail, somewhere DNS doesn't point. Without
 //!   it Stalwart may run on any worker there; `mail/verify` then tells when
-//!   DNS no longer follows (`uz mail configure` fixes it).
+//!   DNS no longer follows (`uz mail configure` fixes it). Once outgoing
+//!   mail leaves from an egress Floating IP (`uz mail configure` adds one,
+//!   #113), no worker's address is advertised: leave `mail_node` unset, as
+//!   a pinned worker can't be rotated (`uz kube group verify` blocks it).
 //!
 //! The recovery admin's password is made once, at random, and kept in
 //! mail/mail-admin: the secret is the source of truth, so changing it is
@@ -77,6 +80,7 @@ use crate::configure::engine::{Outcome, Plan, Task};
 use crate::configure::vars::Vars;
 use crate::kube::cloudflare;
 use crate::kube::cluster::{CONTROL_PLANE, Cluster};
+use crate::kube::groups::{EGRESS_ANNOTATION, EgressEntry};
 use crate::kube::roles::envoy_gateway::{
     self, ISSUER, Leftovers, Passthrough, Port, Site, forget_traefik, release_lb,
 };
@@ -784,9 +788,16 @@ async fn report(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
     }
 
     let (usable, place) = volume_workers(ctx, cluster, &s.class, class_known).await?;
+    let egress = mail_egress(cluster);
     if let Some(node) = &s.node {
         if usable.contains(node) {
             ctx.note(&format!("pinned to {node} (mail_node)"));
+            if let Some(ip) = &egress {
+                ctx.note(&format!(
+                    "warning: mail leaves from the egress IP {ip}, so the pin isn't needed, \
+                     and it keeps {node} from being rotated: unset mail_node"
+                ));
+            }
         } else {
             problems.push(format!(
                 "mail_node is {node}, which is not a Hetzner Cloud worker{place} that the \
@@ -810,6 +821,12 @@ async fn report(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
              for it, since its volume never leaves that location",
             usable[0]
         )),
+        _ if s.node.is_none() && egress.is_some() => ctx.note(&format!(
+            "runs on the workers{place}: {}; mail leaves from the egress IP {}, \
+             wherever it runs",
+            usable.join(", "),
+            egress.as_deref().unwrap_or_default()
+        )),
         _ if s.node.is_none() => ctx.note(&format!(
             "runs on the workers{place}: {}; it can move between them, and the mail \
              name and reverse DNS only follow with `uz mail configure`, so consider \
@@ -823,6 +840,19 @@ async fn report(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
         return Ok(Outcome::Ok);
     }
     bail!("fix these first:\n- {}", problems.join("\n- "))
+}
+
+/// The egress Floating IP outgoing mail (port 25) leaves from, as the node
+/// holding it says (#113).
+fn mail_egress(cluster: &Cluster) -> Option<String> {
+    cluster
+        .nodes
+        .iter()
+        .filter_map(|n| n.annotations.get(EGRESS_ANNOTATION))
+        .filter_map(|a| serde_json::from_str::<Vec<EgressEntry>>(a).ok())
+        .flatten()
+        .find(|e| e.traffic.iter().any(|r| r.ports.contains(&25)))
+        .map(|e| e.ip)
 }
 
 async fn admin(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {

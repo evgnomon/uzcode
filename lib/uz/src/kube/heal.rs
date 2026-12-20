@@ -467,6 +467,37 @@ impl Snapshot {
         out
     }
 
+    /// The pods on `node` that may run there only, by its hostname (a
+    /// `nodeSelector` or a required node affinity, like Stalwart's
+    /// `mail_node`): rotated out, nothing could take them.
+    pub fn pinned_on(&self, node: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for pod in self.pods_on(node) {
+            let spec = &pod["spec"];
+            let by_selector = spec["nodeSelector"]["kubernetes.io/hostname"].is_string();
+            let terms = list(
+                &spec["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]
+                    ["nodeSelectorTerms"],
+            );
+            // Pinned when every term names a host: one that doesn't lets
+            // the pod go elsewhere.
+            let by_affinity = !terms.is_empty()
+                && terms.iter().all(|t| {
+                    list(&t["matchExpressions"]).iter().any(|e| {
+                        e["key"] == "kubernetes.io/hostname"
+                            && matches!(e["operator"].as_str(), Some("In"))
+                    })
+                });
+            if by_selector || by_affinity {
+                let pod = format!("{}/{}", namespace(pod), name(pod));
+                if !out.contains(&pod) {
+                    out.push(pod);
+                }
+            }
+        }
+        out
+    }
+
     /// The PVs bound to `location`, with their claims.
     pub fn bound_to(&self, location: &str) -> Vec<String> {
         self.pvs
@@ -854,6 +885,14 @@ fn rotate_plan(snap: &Snapshot, blocked: &mut Vec<String>) -> Option<Plan> {
             local.join(", ")
         ));
     }
+    let pinned = snap.pinned_on(name(target));
+    if !pinned.is_empty() {
+        blocked.push(format!(
+            "{} only may run {} (pinned by hostname, e.g. mail_node): nothing could take them",
+            name(target),
+            pinned.join(", ")
+        ));
+    }
     let mut plan = Plan::new(Drill::WorkerRotate, group, vec![name(target).to_string()]);
     let needs = snap.volume_locations(name(target));
     if needs.len() == 1 {
@@ -1184,10 +1223,13 @@ pub fn group_back(
 }
 
 /// Why the cluster isn't settled: a group short of its size, or a
-/// workload of `before` not ready.
+/// workload of `before` not ready. The bastion is no node (#111), so its
+/// group is left to its own drill.
 pub fn settled(snap: &Snapshot, before: &BTreeSet<String>) -> Option<String> {
     for name in snap.groups.keys() {
-        if snap.members(name).is_empty() && snap.groups[name].floor() == 0 {
+        if snap.groups[name].role == Role::Bastion
+            || (snap.members(name).is_empty() && snap.groups[name].floor() == 0)
+        {
             continue;
         }
         let up = snap.members(name).iter().filter(|n| ready(n)).count() as u32;
@@ -1671,6 +1713,26 @@ fn secs(d: Duration) -> String {
 /// Runs `plan` on the cluster, saying how it goes through `out`. `Ok` with
 /// what it saw when every check passed.
 pub async fn run(t: &Target, plan: &Plan, out: &mut dyn FnMut(&str)) -> Result<Vec<String>> {
+    let mut seen = Vec::new();
+    match drill(t, plan, out, &mut seen).await {
+        Ok(()) => Ok(seen),
+        Err(e) => {
+            // What it saw up to there (a gap, a node that came up) says
+            // as much as the failure.
+            for s in &seen {
+                out(&format!("  - {s}"));
+            }
+            Err(e)
+        }
+    }
+}
+
+async fn drill(
+    t: &Target,
+    plan: &Plan,
+    out: &mut dyn FnMut(&str),
+    seen: &mut Vec<String>,
+) -> Result<()> {
     let snap = t.snapshot().await?;
     let before = snap.ready_workloads();
     let members: BTreeSet<String> = snap
@@ -1678,7 +1740,6 @@ pub async fn run(t: &Target, plan: &Plan, out: &mut dyn FnMut(&str)) -> Result<V
         .iter()
         .map(|n| name(n).to_string())
         .collect();
-    let mut seen = Vec::new();
     match plan.drill {
         Drill::WorkerRotate => {
             let node = &plan.nodes[0];
@@ -1704,7 +1765,7 @@ pub async fn run(t: &Target, plan: &Plan, out: &mut dyn FnMut(&str)) -> Result<V
                 Ok(())
             }
             .await;
-            let over = singles.finish(PLANNED_GAP, &mut seen).await;
+            let over = singles.finish(PLANNED_GAP, seen).await;
             result?;
             if !over.is_empty() {
                 bail!("{}", over.join("; "));
@@ -1736,7 +1797,7 @@ pub async fn run(t: &Target, plan: &Plan, out: &mut dyn FnMut(&str)) -> Result<V
                 Ok(())
             }
             .await;
-            let over = singles.finish(UNPLANNED_GAP, &mut seen).await;
+            let over = singles.finish(UNPLANNED_GAP, seen).await;
             result?;
             if !over.is_empty() {
                 bail!("{}", over.join("; "));
@@ -1928,7 +1989,7 @@ pub async fn run(t: &Target, plan: &Plan, out: &mut dyn FnMut(&str)) -> Result<V
             seen.push(format!("every workload ready {} later", secs(took)));
         }
         Drill::Location => {
-            let result = lose_location(t, plan, &snap, out, &mut seen).await;
+            let result = lose_location(t, plan, &snap, out, seen).await;
             if let Err(e) = t.mark_down(None).await {
                 out(&format!("  couldn't clear {DOWN_ANNOTATION}: {e:#}"));
             }
@@ -1956,7 +2017,7 @@ pub async fn run(t: &Target, plan: &Plan, out: &mut dyn FnMut(&str)) -> Result<V
             }
         }
     }
-    Ok(seen)
+    Ok(())
 }
 
 /// The group's nodes that weren't there `before`.
@@ -2605,10 +2666,32 @@ mod tests {
             .push(pv("pv-3", "cache", "kubernetes.io/hostname", "worker-1"));
         let why = plan(&snap, Drill::WorkerRotate, None).unwrap_err();
         assert!(why.iter().any(|w| w.contains("forgejo/cache")), "{why:?}");
+        snap.pods.pop();
+
+        // A pod pinned to it by hostname: nothing could take it.
+        snap.pods[0]["spec"]["affinity"] = json!({"nodeAffinity": {
+            "requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [
+                {"matchExpressions": [
+                    {"key": "kubernetes.io/hostname", "operator": "In", "values": ["worker-1"]}
+                ]}
+            ]}
+        }});
+        let why = plan(&snap, Drill::WorkerRotate, None).unwrap_err();
+        assert!(why.iter().any(|w| w.contains("pinned by hostname")), "{why:?}");
 
         // Nothing single-pod on the workers: nothing to show.
         let why = plan(&today(), Drill::WorkerRotate, None).unwrap_err();
         assert!(why.iter().any(|w| w.contains("no single-pod")), "{why:?}");
+    }
+
+    #[test]
+    fn the_bastion_being_no_node_doesnt_keep_the_cluster_unsettled() {
+        let mut snap = healed();
+        snap.nodes.retain(|n| name(n) != "bastion-a");
+        assert_eq!(settled(&snap, &BTreeSet::new()), None);
+        let mut short = healed();
+        short.nodes.retain(|n| name(n) != "workers-a");
+        assert!(settled(&short, &BTreeSet::new()).unwrap().contains("workers"));
     }
 
     #[test]

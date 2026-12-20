@@ -42,12 +42,46 @@ struct Secrets {
     ssh_host_keys: BTreeMap<String, HostKeys>,
 }
 
+/// The uz secret store holding the inventory vault's password, and its key
+/// there: `uz secret get uzcode` prints `{"vault": "..."}`.
+const PASSWORD_STORE: &str = "uzcode";
+const PASSWORD_KEY: &str = "vault";
+
+/// The vault password from [`PASSWORD_STORE`], through `uz secret get`
+/// (next to this executable or on PATH), which reads the keyring first,
+/// so it opens with nobody at the terminal. `None` when it can't be had
+/// that way.
+fn from_store() -> Option<String> {
+    use std::process::{Command, Stdio};
+    let program = "uz-secret";
+    let beside = std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.join(program)))
+        .filter(|p| p.is_file());
+    let out = match beside {
+        Some(path) => Command::new(path),
+        None => Command::new(program),
+    }
+    .args(["get", PASSWORD_STORE])
+    .stdin(Stdio::null())
+    .stderr(Stdio::null())
+    .output()
+    .ok()
+    .filter(|o| o.status.success())?;
+    let secrets: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    secrets[PASSWORD_KEY]
+        .as_str()
+        .map(str::trim)
+        .filter(|pw| !pw.is_empty())
+        .map(str::to_string)
+}
+
 /// uz net mesh reads and writes the ansible-vault format itself, so
 /// ansible doesn't have to be installed, but the file is still exactly
 /// what `ansible-vault edit` expects, and the password comes from
 /// wherever ansible would find it (--vault-password-file,
-/// ANSIBLE_VAULT_PASSWORD_FILE, vault_password_file in ansible.cfg, or a
-/// prompt).
+/// ANSIBLE_VAULT_PASSWORD_FILE, vault_password_file in ansible.cfg), else
+/// from the uz secret store `uzcode` (its `vault`), else a prompt.
 #[derive(Debug, Default)]
 pub struct Vault {
     /// The secrets file, encrypted in place.
@@ -214,7 +248,15 @@ impl Vault {
         // secrets file; this makes it produce the real password.
         let env = [("UZCODE_VAULT_WRITE", "1")];
         let pw = if self.password_file.is_empty() {
-            password::resolve(dir, &env, new)
+            match password::configured_file(dir) {
+                Some(_) => password::resolve(dir, &env, new),
+                // Nothing configured: the uz secret store, which opens
+                // from the keyring with nobody there, then a prompt.
+                None => match from_store() {
+                    Some(pw) => Ok(pw),
+                    None => password::resolve(dir, &env, new),
+                },
+            }
         } else {
             password::read_file(Path::new(&self.password_file), dir, &env)
         }
