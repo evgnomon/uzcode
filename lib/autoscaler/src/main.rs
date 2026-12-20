@@ -68,6 +68,10 @@ async fn run() -> Result<()> {
     let mut config = kube::Config::infer().await.context("finding the cluster")?;
     config.connect_timeout = Some(Duration::from_secs(5));
     config.read_timeout = Some(Duration::from_secs(30));
+    // A write too: kube's default is 295s, and a request written on a
+    // pooled connection to the controller just killed waited that long,
+    // so the API's Floating IP moved 5 minutes late (#98).
+    config.write_timeout = Some(Duration::from_secs(10));
     config.reset_reader_on_write = true;
     let client = kube::Client::try_from(config.clone()).context("connecting to the cluster")?;
     let probe = api::Probe::new(&config);
