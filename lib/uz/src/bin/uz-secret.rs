@@ -202,13 +202,17 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum KeyringCmd {
-    /// Copy the stores' vault passwords into the keyring, keeping them
-    /// where they are (the GPG key's PIN is asked once, a desktop pinentry
-    /// does without a terminal), then say which secrets uz's commands need
-    /// that still can't be had without the GPG key.
+    /// Copy the vault passwords of the stores uz's commands need into the
+    /// keyring, keeping them where they are (the GPG key's PIN is asked
+    /// once, a desktop pinentry does without a terminal; a YubiKey wants a
+    /// touch per store), then say which secrets still can't be had without
+    /// the GPG key. Any store read with the key later gets its copy too.
     Sync {
-        /// Only these stores [default: all of them].
+        /// Only these stores [default: the ones uz's commands need].
         names: Vec<String>,
+        /// Every store, not only the ones uz's commands need.
+        #[arg(long, conflicts_with = "names")]
+        all: bool,
     },
     /// Say which secrets uz's commands need (mail accounts, provider
     /// tokens, the Cloudflare token, S3 keys) and where each comes from with
@@ -434,16 +438,33 @@ fn run(cmd: Cmd) -> anyhow::Result<ExitCode> {
 }
 
 fn keyring(command: KeyringCmd) -> anyhow::Result<ExitCode> {
-    if let KeyringCmd::Sync { names } = command {
+    let needs = secret::needs::needs();
+    if let KeyringCmd::Sync { names, all } = command {
         // Run by the user, who is there to touch the key.
         secret::password_store::allow_prompts();
-        let names = match names.is_empty() {
-            true => secret::store_names()?,
-            false => names,
+        let named = !names.is_empty();
+        let names = match (all, names.is_empty()) {
+            (true, _) => secret::store_names()?,
+            (false, true) => secret::needs::stores(&needs),
+            (false, false) => names,
         };
-        let mut failed = 0;
+        let mut stores = Vec::new();
         for name in names {
             let store = Store::open(&name)?;
+            // A store that isn't there needs no password.
+            if named || store.secret_file.is_file() {
+                stores.push(store);
+            }
+        }
+        let touches = stores.iter().filter(|s| !s.in_keyring()).count();
+        if touches > 1 {
+            println!(
+                "{touches} vault passwords to copy: a YubiKey whose decryption key wants a touch \
+                 asks for one each, the PIN only once\n"
+            );
+        }
+        let mut failed = 0;
+        for store in stores {
             match store.copy_to_keyring() {
                 Ok(secret::Copied::Already) => {
                     println!("{}: in the keyring already", store.vault_name)
@@ -465,7 +486,6 @@ fn keyring(command: KeyringCmd) -> anyhow::Result<ExitCode> {
         }
         println!();
     }
-    let needs = secret::needs::needs();
     let found = secret::needs::check(&needs);
     let (text, missing) = secret::needs::report(&needs, &found);
     print!("{text}");

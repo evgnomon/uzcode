@@ -1364,7 +1364,10 @@ impl Site<'_> {
     /// The listener of an extra name, and the secret of its certificate.
     fn extra(&self, host: &str) -> (String, String) {
         let slug = host.replace('.', "-");
-        (format!("https-{slug}"), format!("{}-{slug}", self.tls_secret))
+        (
+            format!("https-{slug}"),
+            format!("{}-{slug}", self.tls_secret),
+        )
     }
 
     /// Each name with the secret cert-manager keeps its certificate in.
@@ -1446,7 +1449,8 @@ impl Site<'_> {
         if !self.moved.is_empty() {
             // Over HTTPS and plain HTTP alike, straight to the same path on
             // the new name.
-            moved_sections.push(json!({"name": EDGE, "namespace": NAMESPACE, "sectionName": EDGE_HTTP}));
+            moved_sections
+                .push(json!({"name": EDGE, "namespace": NAMESPACE, "sectionName": EDGE_HTTP}));
             objects.push(json!({
                 "apiVersion": "gateway.networking.k8s.io/v1",
                 "kind": "HTTPRoute",
@@ -2079,13 +2083,25 @@ mod tests {
         );
         assert_eq!(listeners[2]["hostname"], "old.example");
         let route = &objects[1];
-        assert_eq!(route["spec"]["hostnames"], json!(["new.example", "api.old.example"]));
-        assert_eq!(route["spec"]["parentRefs"][1]["sectionName"], "https-api-old-example");
-        assert_eq!(objects[2]["spec"]["hostnames"], json!(["new.example", "api.old.example"]));
+        assert_eq!(
+            route["spec"]["hostnames"],
+            json!(["new.example", "api.old.example"])
+        );
+        assert_eq!(
+            route["spec"]["parentRefs"][1]["sectionName"],
+            "https-api-old-example"
+        );
+        assert_eq!(
+            objects[2]["spec"]["hostnames"],
+            json!(["new.example", "api.old.example"])
+        );
         let moved = &objects[3];
         assert_eq!(moved["metadata"]["name"], "console-moved");
         assert_eq!(moved["spec"]["hostnames"], json!(["old.example"]));
-        assert_eq!(moved["spec"]["parentRefs"][0]["sectionName"], "https-old-example");
+        assert_eq!(
+            moved["spec"]["parentRefs"][0]["sectionName"],
+            "https-old-example"
+        );
         assert_eq!(moved["spec"]["parentRefs"][1]["sectionName"], EDGE_HTTP);
         let to = &moved["spec"]["rules"][0]["filters"][0]["requestRedirect"];
         assert_eq!(to["hostname"], "new.example");

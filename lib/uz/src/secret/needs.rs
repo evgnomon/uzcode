@@ -108,6 +108,18 @@ pub fn needs() -> Vec<Need> {
     list
 }
 
+/// The stores the needs are looked for in, each once, in order: the ones
+/// `uz secret keyring sync` copies by default.
+pub fn stores(needs: &[Need]) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for (store, _) in needs.iter().flat_map(|n| &n.places) {
+        if !names.contains(store) {
+            names.push(store.clone());
+        }
+    }
+    names
+}
+
 /// Where a need was found, or why not.
 pub type Found = Result<String, String>;
 

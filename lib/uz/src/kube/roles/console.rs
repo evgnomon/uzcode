@@ -222,8 +222,8 @@ impl Settings {
             Some(registry) => format!("{registry}/uzcode-api:latest"),
             None => "ghcr.io/evgnomon/uzcode-api:latest".into(),
         });
-        let smtp_user = name(var(vars, "console_smtp_user")?)
-            .unwrap_or_else(|| format!("no-reply@{dns_zone}"));
+        let smtp_user =
+            name(var(vars, "console_smtp_user")?).unwrap_or_else(|| format!("no-reply@{dns_zone}"));
         Ok(Settings {
             host,
             old_hosts,
@@ -1664,10 +1664,7 @@ mod tests {
         assert_eq!(get("API_INTERNAL_URL")["value"], "http://api:8000");
 
         let gateway = item(&m, "Gateway", API);
-        assert_eq!(
-            gateway["spec"]["listeners"][0]["hostname"],
-            "api.uzcode.ai"
-        );
+        assert_eq!(gateway["spec"]["listeners"][0]["hostname"], "api.uzcode.ai");
         assert_eq!(
             gateway["spec"]["listeners"][0]["tls"]["certificateRefs"][0]["name"],
             API_TLS_SECRET
@@ -1706,8 +1703,15 @@ mod tests {
             "uzcode.ai"
         );
         let api = item(&m, "HTTPRoute", API);
-        assert_eq!(api["spec"]["hostnames"], json!(["api.uzcode.ai", "api.old.example"]));
-        let names: Vec<_> = s.names().into_iter().map(|(n, z)| format!("{n} in {z}")).collect();
+        assert_eq!(
+            api["spec"]["hostnames"],
+            json!(["api.uzcode.ai", "api.old.example"])
+        );
+        let names: Vec<_> = s
+            .names()
+            .into_iter()
+            .map(|(n, z)| format!("{n} in {z}"))
+            .collect();
         assert_eq!(
             names,
             [

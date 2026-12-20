@@ -266,6 +266,15 @@ impl Store {
                 p.ok_or_else(|| anyhow::anyhow!("the vault password went away while reading it"))
             })
             .with_context(|| format!("reading the vault password of {}", self.label()));
+        // A password the GPG key gave (a touch, maybe a PIN) goes into the
+        // keyring at once, so no store needs the key twice. Best effort: no
+        // keyring here only means the next read asks again.
+        if let (Ok(password), "gpg") = (&password, holder.kind())
+            && !cfg!(test)
+            && KEYRING.has(&self.vault_name).is_ok_and(|has| !has)
+        {
+            let _ = KEYRING.put(&self.vault_name, password);
+        }
         if self.profiled || holder.kind() != "gpg" || !password_store::may_prompt() {
             return password;
         }

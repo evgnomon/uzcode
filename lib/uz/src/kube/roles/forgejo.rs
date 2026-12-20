@@ -2546,7 +2546,9 @@ mod tests {
         });
         let repo = json!({"has_issues": true, "internal_tracker": tracker});
         assert!(depends(&repo));
-        assert!(!depends(&json!({"has_issues": false, "internal_tracker": tracker})));
+        assert!(!depends(
+            &json!({"has_issues": false, "internal_tracker": tracker})
+        ));
         assert_eq!(
             without_dependencies(&tracker),
             json!({
