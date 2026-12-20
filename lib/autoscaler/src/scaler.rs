@@ -11,6 +11,7 @@ use crate::decide::{
 };
 use crate::lease::status;
 use crate::metrics::Metrics;
+use crate::moves::{self, MOVING_ANNOTATION, Moving};
 use crate::placement::{Need, Place};
 use crate::scaledown::{self, DRAIN_FAILED_ANNOTATION, REMOVING_ANNOTATION};
 use crate::scaleup::{self, Size};
@@ -69,8 +70,13 @@ pub struct Scaler {
     /// if it were out of capacity. The heal test's location drill (#98)
     /// sets it while it has a location powered off.
     down: BTreeSet<(String, String)>,
-    /// A group's Floating IP waits for a node coming up: the next round
-    /// comes sooner, so the IP is on the node seconds after it's Ready.
+    /// The single-pod workloads a fencing moved that aren't back yet,
+    /// to measure their gap ([`moves::unplanned`]).
+    pending: Vec<Moving>,
+    /// A group's Floating IP waits for a node coming up, or a single-pod
+    /// workload is on its way: the next round comes sooner, so the IP is
+    /// on the node seconds after it's Ready, and the next workload goes as
+    /// soon as one is back.
     pub hurry: bool,
 }
 
@@ -113,6 +119,7 @@ impl Scaler {
             idle_since: BTreeMap::new(),
             metrics_server: None,
             down: BTreeSet::new(),
+            pending: Vec::new(),
             hurry: false,
         }
     }
@@ -136,7 +143,9 @@ impl Scaler {
         };
         self.gauges(&world);
         let moves = decide::ip_moves(&world);
-        self.hurry = moves.waiting;
+        self.hurry = moves.waiting
+            || !world.moves.is_empty()
+            || world.nodes.iter().any(|n| Moving::of(n).is_some());
         for (name, group) in &world.groups {
             if group.floating_ips.iter().any(|ip| !ip.ip.is_empty()) {
                 let held = moves.held.get(name).copied().unwrap_or_default();
@@ -346,6 +355,7 @@ impl Scaler {
             pressure: BTreeMap::new(),
             idle_since: BTreeMap::new(),
             floating_ips,
+            moves: self.pending.clone(),
         };
         let now_pressed = decide::pressures(&world);
         self.pressure_since
@@ -429,9 +439,16 @@ impl Scaler {
                 why,
                 server,
                 needs,
+                moves,
             } => {
                 self.fence(&group, &node, &why, server.as_ref(), &needs)
-                    .await
+                    .await?;
+                for m in moves {
+                    if !self.pending.iter().any(|p| p.pod == m.pod) {
+                        self.pending.push(m);
+                    }
+                }
+                Ok(())
             }
             Action::Release {
                 group,
@@ -534,6 +551,8 @@ impl Scaler {
                 server,
                 took,
             } => self.rotated(&group, &node, server.as_ref(), took).await,
+            Action::Move { moving } => self.move_pod(&moving).await,
+            Action::Moved { moving, to, gap } => self.moved(&moving, to.as_deref(), gap).await,
             Action::Report {
                 group,
                 reason,
@@ -781,7 +800,11 @@ impl Scaler {
         let api: Api<Node> = Api::all(self.client.clone());
         let now = chrono::Utc::now().timestamp();
         let patch = json!({
-            "metadata": {"annotations": {REMOVING_ANNOTATION: null, DRAIN_FAILED_ANNOTATION: now.to_string()}},
+            "metadata": {"annotations": {
+                REMOVING_ANNOTATION: null,
+                DRAIN_FAILED_ANNOTATION: now.to_string(),
+                MOVING_ANNOTATION: null,
+            }},
             "spec": {"unschedulable": false},
         });
         api.patch(node, &PatchParams::default(), &Patch::Merge(&patch))
@@ -1001,6 +1024,145 @@ impl Scaler {
             .await;
         }
         self.drain(group, node, pods).await;
+        Ok(())
+    }
+
+    /// Moves a single-pod workload off a cordoned node (#108): marks the
+    /// node with the move (once), then deletes the pod, with its own grace
+    /// period and no budget asked: it can't run twice anyway. Its
+    /// controller makes it again on a node where its volume is.
+    async fn move_pod(&self, moving: &Moving) -> Result<()> {
+        let api: Api<Node> = Api::all(self.client.clone());
+        let n = serde_json::to_value(api.get(&moving.node).await?)?;
+        if n["spec"]["unschedulable"] != true {
+            bail!(
+                "{} isn't cordoned: {} would land on it again",
+                moving.node,
+                moving.pod
+            );
+        }
+        let first = Moving::of(&n).is_none_or(|m| m.pod != moving.pod);
+        if first {
+            let patch = json!({
+                "metadata": {
+                    "resourceVersion": n["metadata"]["resourceVersion"],
+                    "annotations": {MOVING_ANNOTATION: moving.to_text()},
+                },
+            });
+            api.patch(&moving.node, &PatchParams::default(), &Patch::Merge(&patch))
+                .await
+                .context("marking the move")?;
+        }
+        self.leading()?;
+        let Some((ns, name)) = moving.pod.split_once('/') else {
+            bail!("no namespace in {}", moving.pod);
+        };
+        match Api::<Pod>::namespaced(self.client.clone(), ns)
+            .delete(name, &DeleteParams::default())
+            .await
+        {
+            Ok(_) => {}
+            Err(e) if status(&e) == Some(404) => {}
+            Err(e) => return Err(e).context(format!("deleting {}", moving.pod)),
+        }
+        if first {
+            self.event(
+                "Normal",
+                "PodMoving",
+                &format!(
+                    "{}: {} moves off {} on its own, before the rest is drained: deleted {}; \
+                     it can't run twice, so it's down until it's Ready on a node where its \
+                     volume is",
+                    moving.group, moving.workload, moving.node, moving.pod
+                ),
+            )
+            .await;
+        }
+        Ok(())
+    }
+
+    /// Says how a single-pod workload's move went, with its gap, and
+    /// forgets it: a planned one's node loses [`MOVING_ANNOTATION`].
+    async fn moved(&mut self, moving: &Moving, to: Option<&str>, gap: Option<i64>) -> Result<()> {
+        let how = if moving.planned {
+            "planned"
+        } else {
+            "unplanned"
+        };
+        if moving.planned {
+            let api: Api<Node> = Api::all(self.client.clone());
+            let patch = json!({"metadata": {"annotations": {MOVING_ANNOTATION: null}}});
+            match api
+                .patch(&moving.node, &PatchParams::default(), &Patch::Merge(&patch))
+                .await
+            {
+                Ok(_) => {}
+                Err(e) if status(&e) == Some(404) => {}
+                Err(e) => return Err(e).context("clearing the move"),
+            }
+        } else {
+            self.pending.retain(|p| p.pod != moving.pod);
+        }
+        let result = if to.is_some() { "ready" } else { "slow" };
+        self.metrics.add(
+            "uz_autoscaler_pod_moves_total",
+            &[("group", &moving.group), ("how", how), ("result", result)],
+        );
+        let what = if moving.planned {
+            "moved on purpose"
+        } else {
+            "moved after its node died"
+        };
+        match (to, gap) {
+            (Some(to), Some(gap)) => {
+                self.metrics.set(
+                    "uz_autoscaler_pod_move_gap_seconds",
+                    &[
+                        ("group", &moving.group),
+                        ("workload", &moving.workload),
+                        ("how", how),
+                    ],
+                    gap as f64,
+                );
+                self.event(
+                    "Normal",
+                    "PodMoved",
+                    &format!(
+                        "{}: {} {what}, {} to {to}: down {}m{:02}s",
+                        moving.group,
+                        moving.workload,
+                        moving.node,
+                        gap / 60,
+                        gap % 60
+                    ),
+                )
+                .await;
+            }
+            _ => {
+                let waited = if moving.planned {
+                    moves::MOVE_WAIT
+                } else {
+                    moves::LOST_AFTER
+                };
+                self.event(
+                    "Warning",
+                    "PodMoveSlow",
+                    &format!(
+                        "{}: {} {what} off {} isn't Ready anywhere after {}m; {}",
+                        moving.group,
+                        moving.workload,
+                        moving.node,
+                        waited / 60,
+                        if moving.planned {
+                            "the drain goes on"
+                        } else {
+                            "no longer measured"
+                        }
+                    ),
+                )
+                .await;
+            }
+        }
         Ok(())
     }
 

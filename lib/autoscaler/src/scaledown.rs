@@ -16,19 +16,21 @@
 //! * one with a pod annotated [`KEEP_ANNOTATION`]`: "true"` (or
 //!   cluster-autoscaler's `safe-to-evict: "false"`).
 //!
-//! It's cordoned and marked [`REMOVING_ANNOTATION`], its pods are evicted
-//! (so PodDisruptionBudgets hold), then its server and its Node are
-//! deleted. A drain that doesn't finish in [`DRAIN_FOR`], or a pod that
+//! It's cordoned and marked [`REMOVING_ANNOTATION`], its single-pod
+//! services move one at a time ([`crate::moves`], only in the group's
+//! `rotate_window` if it has one), the rest of its pods are evicted (so
+//! PodDisruptionBudgets hold), then its server and its Node are deleted. A drain that doesn't finish in [`DRAIN_FOR`], or a pod that
 //! mustn't move landing on it meanwhile, undoes it: uncordoned, marked
 //! [`DRAIN_FAILED_ANNOTATION`], tried again after another `idle`. A node
 //! leaving this way isn't dead: no replacement comes.
 
 use crate::decide::{self, Action, Member, ServerRef, World};
+use crate::moves;
 use crate::placement::{HOST_LABEL, Need};
 use crate::scaleup::{self, Size};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use uz::kube::groups::{GROUP_LABEL, Group, parse_duration};
+use uz::kube::groups::{self, GROUP_LABEL, Group, parse_duration};
 
 /// A pod annotated with this set to `"true"` keeps its node.
 pub const KEEP_ANNOTATION: &str = "uzcode.ai/keep-node";
@@ -234,6 +236,13 @@ pub fn step(
                 .unwrap_or("?")
         })
         .collect();
+    // Single-pod services first, one at a time, each seen back before
+    // the next goes or the node does.
+    if let Some(next) = moves::next(world, group_name, group, node, pods)
+        && (!next.is_empty() || world.now - since <= DRAIN_FOR)
+    {
+        return next.into_iter().next();
+    }
     if left.is_empty() && attached.is_empty() {
         return server.and_then(remove);
     }
@@ -317,6 +326,18 @@ pub fn choose(
         let pods = pods_on.get(m.name.as_str()).cloned().unwrap_or_default();
         if let Some(p) = pods.iter().find(|p| !decide::finished(p) && keeps(p)) {
             kept.push(format!("{}'s pod {} asks to keep it", m.name, pod_name(p)));
+            continue;
+        }
+        let window = group.rotate_window.as_deref();
+        let singles = moves::singles(&pods, world);
+        if !singles.is_empty() && !groups::in_window(window, world.now) {
+            let on: Vec<String> = singles.iter().map(|p| moves::workload(p)).collect();
+            kept.push(format!(
+                "{} runs {} on volumes, which can't run twice: it goes in rotate_window {} UTC",
+                m.name,
+                on.join(", "),
+                window.unwrap_or_default()
+            ));
             continue;
         }
         let labels = m.takes_pods.as_ref().expect("serving");

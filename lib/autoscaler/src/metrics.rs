@@ -126,6 +126,16 @@ const METRICS: &[(&str, &str, &str)] = &[
         "How long the last rotation of a group's node took, marked to deleted",
     ),
     (
+        "uz_autoscaler_pod_moves_total",
+        "counter",
+        "Single-pod workloads moved off a node, planned (before a drain) or unplanned (its node died), by whether they were Ready again in time",
+    ),
+    (
+        "uz_autoscaler_pod_move_gap_seconds",
+        "gauge",
+        "How long a single-pod workload was down in its last move: pod deleted (planned) or node down (unplanned) to Ready again",
+    ),
+    (
         "uz_etcd_snapshot_newest_timestamp_seconds",
         "gauge",
         "When the newest etcd snapshot in the bucket outside the cluster was taken",

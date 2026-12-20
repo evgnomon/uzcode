@@ -16,6 +16,7 @@
 mod decide;
 mod lease;
 mod metrics;
+mod moves;
 mod placement;
 mod rotate;
 mod scaledown;

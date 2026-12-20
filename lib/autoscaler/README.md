@@ -79,12 +79,21 @@ that runs on the controllers and keeps every node group
   the old one is cordoned, drained through the Eviction API so
   PodDisruptionBudgets hold (a Job's pod gets an hour to finish), and its
   server and Node deleted. Controllers are marked the same way and
-  replaced as below, keeping etcd's quorum. Pods on volumes, which can't
-  run twice, only move in the group's `rotate_window` if it has one. A
-  node holding a local volume isn't rotated, and neither is one whose
-  volumes the group can't reach any more (another provider): each is
-  said on the events until its data moves. Nodes made by hand carry no
-  template and rotate only when marked.
+  replaced as below, keeping etcd's quorum. A node holding a local
+  volume isn't rotated, and neither is one whose volumes the group can't
+  reach any more (another provider): each is said on the events until
+  its data moves. Nodes made by hand carry no template and rotate only
+  when marked.
+- **Moves single-pod services on purpose.** Forgejo, Stalwart, RustFS:
+  one pod on a volume one node attaches at a time, so they can't run
+  twice. Before a node is drained (rotated out or given back), each of
+  them moves by itself: the node is cordoned with a Ready node of the
+  group where the volume is, the pod is deleted, and the next one goes
+  only once it's Ready again elsewhere; then the rest is drained. Such
+  moves happen only in the group's `rotate_window` if it has one. When a
+  node dies instead, the fencing moves them at once. Each move's gap
+  (pod deleted, or node down, to Ready again) is a `PodMoved` event and
+  `uz_autoscaler_pod_move_gap_seconds`.
 - **Tidy.** A server with a group's labels that never became a node is
   deleted after 10 minutes.
 - **Says what it does.** Every decision is an Event on

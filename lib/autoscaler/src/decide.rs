@@ -31,6 +31,7 @@
 //! keeping etcd's quorum ([`controller_changes`]). Out-of-date nodes are
 //! rotated, one per group at a time, new before old ([`rotate`]).
 
+use crate::moves::{self, Moving};
 use crate::placement::{self, Labels, Need, Place};
 use crate::rotate;
 use crate::scaledown;
@@ -136,6 +137,9 @@ pub enum Action {
         why: Death,
         server: Option<ServerRef>,
         needs: Vec<Need>,
+        /// Its single-pod workloads, measured until they're back
+        /// ([`moves`]).
+        moves: Vec<Moving>,
     },
     /// Delete a fenced node's server and Node.
     Release {
@@ -238,6 +242,18 @@ pub enum Action {
         server: Option<ServerRef>,
         took: Option<i64>,
     },
+    /// Move a single-pod workload off a cordoned node being drained
+    /// (#108): mark the node [`moves::MOVING_ANNOTATION`] and delete the
+    /// pod.
+    Move { moving: Moving },
+    /// A single-pod workload is back on another node (`to`), down `gap`
+    /// seconds, or isn't after its wait (`None`). A planned move's node
+    /// loses its [`moves::MOVING_ANNOTATION`].
+    Moved {
+        moving: Moving,
+        to: Option<String>,
+        gap: Option<i64>,
+    },
     /// Say something on the group's events, with no change.
     Report {
         group: String,
@@ -277,6 +293,9 @@ pub struct World {
     /// The Floating IPs of each provider a group has one at; `None` when
     /// they couldn't be listed.
     pub floating_ips: BTreeMap<String, Option<Vec<cloud::FloatingIp>>>,
+    /// The single-pod workloads a dead node's fencing moved that aren't
+    /// back yet, which the autoscaler remembers ([`moves::unplanned`]).
+    pub moves: Vec<Moving>,
 }
 
 /// A group whose nodes the autoscaler makes, fences and replaces as
@@ -921,7 +940,7 @@ pub fn ip_moves(world: &World) -> IpMoves {
 /// nodes, fence dead ones, make what groups are short of, delete orphans,
 /// and keep finalizers.
 pub fn decide(world: &World) -> Vec<Action> {
-    let moves = ip_moves(world);
+    let ip = ip_moves(world);
     let servers = trusted_servers(world);
     let pods_on = pods_by_node(&world.pods);
     let node_names: BTreeSet<&str> = world.nodes.iter().map(name).collect();
@@ -994,7 +1013,7 @@ pub fn decide(world: &World) -> Vec<Action> {
             let dead = death(node, group, &server, &pods, world.now);
             if dead.is_none() || dead == Some(Death::Drained) {
                 busy.insert(group_name);
-                rotations.extend(rotate::step(world, group_name, node, &pods, &server));
+                rotations.extend(rotate::step(world, group_name, group, node, &pods, &server));
                 continue;
             }
         }
@@ -1038,7 +1057,8 @@ pub fn decide(world: &World) -> Vec<Action> {
                     continue;
                 }
                 let needs = placement::needs_of(&pods, &world.pvcs, &world.pvs, &world.classes);
-                fences.push((group_name.as_str(), node, why, server, needs));
+                let gone = moves::of_dead(world, group_name, node, &pods);
+                fences.push((group_name.as_str(), node, why, server, needs, gone));
             }
             None => {
                 let (ready, since) = readiness(node);
@@ -1079,11 +1099,11 @@ pub fn decide(world: &World) -> Vec<Action> {
     // network failing, not the nodes, and fencing would make it worse.
     let suspect = fences
         .iter()
-        .filter(|(_, _, why, _, _)| *why != Death::Deleted)
+        .filter(|(_, _, why, _, _, _)| *why != Death::Deleted)
         .count();
     let limit = (world.nodes.len() / 2).max(1);
     let mut fence_actions = Vec::new();
-    for (group_name, node, why, server, needs) in fences {
+    for (group_name, node, why, server, needs, gone) in fences {
         // A dead node not fenced now still counts: its pods stay on it
         // until it is, so a replacement wouldn't take them.
         let unfenced = Member {
@@ -1155,6 +1175,7 @@ pub fn decide(world: &World) -> Vec<Action> {
             why,
             server,
             needs,
+            moves: gone,
         });
     }
     if suspect > limit {
@@ -1479,15 +1500,15 @@ pub fn decide(world: &World) -> Vec<Action> {
         }
     }
 
-    reports.extend(moves.reports);
-    moves
-        .assigns
+    reports.extend(ip.reports);
+    ip.assigns
         .into_iter()
         .chain(releases)
         .chain(removals)
         .chain(fence_actions)
         .chain(creates)
         .chain(rotations)
+        .chain(moves::unplanned(world))
         .chain(controllers)
         .chain(scale_downs)
         .chain(orphans)
@@ -1939,6 +1960,12 @@ mod tests {
                 Action::Rotated { node, server, .. } => format!(
                     "rotated {node}{}",
                     if server.is_some() { " +server" } else { "" }
+                ),
+                Action::Move { moving } => format!("move {} off {}", moving.pod, moving.node),
+                Action::Moved { moving, to, .. } => format!(
+                    "moved {} to {}",
+                    moving.workload,
+                    to.as_deref().unwrap_or("-")
                 ),
                 Action::Report { reason, .. } => format!("report {reason}"),
             })
@@ -3175,6 +3202,117 @@ mod tests {
             &(NOW - rotate::DETACH_FOR - 1).to_string(),
         );
         assert_eq!(kinds(&decide(&w)), ["rotated w-1 +server"]);
+    }
+
+    /// Forgejo as it runs: a Deployment's pod on a ReadWriteOnce volume in
+    /// nbg1, Ready since `ready` seconds ago.
+    fn forgejo_deployed(name: &str, node: &str, ready: Option<i64>) -> Value {
+        let (mut pod, _, _) = forgejo(node);
+        pod["metadata"]["name"] = json!(name);
+        pod["metadata"]["labels"] = json!({"pod-template-hash": "7c9"});
+        pod["metadata"]["ownerReferences"] =
+            json!([{"kind": "ReplicaSet", "name": "forgejo-7c9", "controller": true}]);
+        pod["status"]["conditions"] = json!([{
+            "type": "Ready",
+            "status": if ready.is_some() { "True" } else { "False" },
+            "lastTransitionTime": at(ready.unwrap_or(0)),
+        }]);
+        pod
+    }
+
+    #[test]
+    fn a_single_pod_service_moves_alone_before_the_drain() {
+        let (_, mut pvc, pv) = forgejo("w-1");
+        pvc["spec"]["accessModes"] = json!(["ReadWriteOnce"]);
+        let mut w = workers_made(
+            made("w-1", "workers", "nbg1", false, 86400),
+            made("w-2", "workers", "fsn1", true, 86400),
+        );
+        w.pods = vec![
+            forgejo_deployed("forgejo-a", "w-1", Some(9999)),
+            system_pod("w-1"),
+        ];
+        w.pvcs = vec![pvc];
+        w.pvs = vec![pv];
+        mark(
+            &mut w.nodes[0],
+            REPLACE_ANNOTATION,
+            &(NOW - 200).to_string(),
+        );
+        let mut successor = made("workers-abc", "workers", "nbg1", true, 90);
+        successor["metadata"]["creationTimestamp"] = json!(at(150));
+        w.nodes.push(successor);
+        w.servers
+            .get_mut("hetzner")
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .push(server("workers-abc", "nbg1", "running"));
+        // Its successor is Ready in nbg1: cordoned, and nothing evicted yet.
+        assert_eq!(kinds(&decide(&w)), ["rotate w-1 "]);
+
+        mark(
+            &mut w.nodes[0],
+            rotate::ROTATING_ANNOTATION,
+            &(NOW - 5).to_string(),
+        );
+        w.nodes[0]["spec"]["unschedulable"] = json!(true);
+        let actions = decide(&w);
+        assert_eq!(kinds(&actions), ["move forgejo/forgejo-a off w-1"]);
+        let Action::Move { moving } = &actions[0] else {
+            panic!()
+        };
+        assert_eq!(moving.workload, "forgejo/forgejo");
+
+        // Deleted; the rest waits until it's back.
+        let mut m = moving.clone();
+        m.since = NOW - 50;
+        mark(&mut w.nodes[0], moves::MOVING_ANNOTATION, &m.to_text());
+        w.pods = vec![
+            forgejo_deployed("forgejo-b", "workers-abc", None),
+            system_pod("w-1"),
+        ];
+        assert!(decide(&w).is_empty(), "{:?}", kinds(&decide(&w)));
+        // Ready on the successor 2 s ago: down 48 s.
+        w.pods[0] = forgejo_deployed("forgejo-b", "workers-abc", Some(2));
+        let actions = decide(&w);
+        assert_eq!(kinds(&actions), ["moved forgejo/forgejo to workers-abc"]);
+        let Action::Moved { gap, .. } = &actions[0] else {
+            panic!()
+        };
+        assert_eq!(*gap, Some(48));
+        // Then the rest is drained.
+        w.nodes[0]["metadata"]["annotations"]
+            .as_object_mut()
+            .unwrap()
+            .remove(moves::MOVING_ANNOTATION);
+        assert_eq!(kinds(&decide(&w)), ["drain w-1 kube-system/coredns-1"]);
+    }
+
+    #[test]
+    fn a_dead_nodes_single_pod_service_is_measured_until_its_back() {
+        let (_, pvc, pv) = forgejo("w-1");
+        let mut w = workers_made(
+            made("w-1", "workers", "nbg1", true, 86400),
+            made("w-2", "workers", "nbg1", true, 86400),
+        );
+        w.pods = vec![forgejo_deployed("forgejo-a", "w-1", Some(9999))];
+        w.pvcs = vec![pvc];
+        w.pvs = vec![pv];
+        w.servers = [(
+            "hetzner".to_string(),
+            Some(vec![server("w-2", "nbg1", "running")]),
+        )]
+        .into();
+        let actions = decide(&w);
+        let Some(Action::Fence { moves, .. }) =
+            actions.iter().find(|a| matches!(a, Action::Fence { .. }))
+        else {
+            panic!("{:?}", kinds(&actions))
+        };
+        assert_eq!(moves.len(), 1);
+        assert!(!moves[0].planned);
+        assert_eq!(moves[0].workload, "forgejo/forgejo");
     }
 
     #[test]

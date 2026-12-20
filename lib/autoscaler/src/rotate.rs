@@ -23,10 +23,12 @@
 //!    the group still has that provider.
 //! 3. Once the successor has been Ready for [`scaleup::SETTLE`] and the old
 //!    node holds none of the group's Floating IPs, the old one is
-//!    cordoned and marked [`ROTATING_ANNOTATION`], and its pods are evicted
-//!    through the Eviction API, so PodDisruptionBudgets hold ([`step`]).
-//!    Pods nothing makes again (a Job's, a bare one, one asking to keep its
-//!    node) get [`ROTATE_WAIT`] to finish first.
+//!    cordoned and marked [`ROTATING_ANNOTATION`]. Its single-pod services
+//!    move first, one at a time, each Ready again before the next
+//!    ([`moves`], #108); then the rest of its pods are evicted through the
+//!    Eviction API, so PodDisruptionBudgets hold ([`step`]). Pods nothing
+//!    makes again (a Job's, a bare one, one asking to keep its node) get
+//!    [`ROTATE_WAIT`] to finish first.
 //! 4. Once it's empty and its volumes are detached, its server and Node
 //!    are deleted.
 //!
@@ -42,6 +44,7 @@ use crate::decide::{
     self, Action, Lookup, Member, World, deleting, epoch, fenced, held_by, label, lookup, name,
     replacing, text,
 };
+use crate::moves;
 use crate::placement::{self, Need, Place};
 use crate::scaledown;
 use crate::scaleup;
@@ -369,15 +372,20 @@ pub(crate) fn plan(
             return (reports, true);
         }
     }
-    let pods: Vec<String> = pods_on
-        .get(old_name)
-        .into_iter()
-        .flatten()
-        .copied()
-        .filter(|p| !decide::node_bound(p) && !decide::finished(p) && !terminating(p))
-        .filter(|p| scaledown::movable(p))
-        .map(pod_name)
-        .collect();
+    let on_old: Vec<&Value> = pods_on.get(old_name).cloned().unwrap_or_default();
+    // Single-pod services go first, one at a time ([`step`]): nothing is
+    // evicted with the cordon then.
+    let pods: Vec<String> = if moves::singles(&on_old, world).is_empty() {
+        on_old
+            .iter()
+            .copied()
+            .filter(|p| !decide::node_bound(p) && !decide::finished(p) && !terminating(p))
+            .filter(|p| scaledown::movable(p))
+            .map(pod_name)
+            .collect()
+    } else {
+        Vec::new()
+    };
     reports.insert(
         0,
         Action::Rotate {
@@ -391,12 +399,14 @@ pub(crate) fn plan(
 }
 
 /// What to do next with a node being rotated out (cordoned, its successor
-/// Ready): evict what moves, give the rest [`ROTATE_WAIT`] to finish, and
+/// Ready): move its single-pod services one at a time ([`moves::next`]),
+/// then evict what moves, give the rest [`ROTATE_WAIT`] to finish, and
 /// once it's empty and its volumes are detached (or [`DETACH_FOR`] has
 /// passed), delete its server and Node.
 pub(crate) fn step(
     world: &World,
     group_name: &str,
+    group: &Group,
     node: &Value,
     pods: &[&Value],
     server: &Lookup,
@@ -408,6 +418,11 @@ pub(crate) fn step(
         .attachments
         .iter()
         .any(|a| a["spec"]["nodeName"] == node_name);
+    // A single-pod service on its way is seen back before the node goes,
+    // so its gap is measured.
+    if let Some(next) = moves::next(world, group_name, group, node, pods) {
+        return next;
+    }
     if left.is_empty() && (!attached || world.now - since > DETACH_FOR) {
         let took = replacing(node).map(|t| world.now - t);
         return match server {
