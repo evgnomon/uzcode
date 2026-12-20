@@ -51,14 +51,21 @@
 //! Core Rule Set, as a Wasm filter in the Envoys themselves
 //! ([coraza-proxy-wasm](https://github.com/corazawaf/coraza-proxy-wasm)).
 //! No third party ends TLS or sees the traffic. Each Gateway gets an
-//! `EnvoyExtensionPolicy` with the module pinned by digest and
-//! `failOpen: false`, so a module that won't load means a 5xx, never
-//! traffic that skipped the WAF. The controller fetches the module and
-//! hands it to the Envoys, so the ingress nodes still need no way out:
-//! from a copy the role keeps in `registry_host` when the cluster has a
-//! registry, pulled with its login through a ReferenceGrant, else from
-//! ghcr.io. Floods are not Coraza's; nor is traffic whose TLS ends in the
-//! app (the registry, mail, Forgejo SSH).
+//! `EnvoyExtensionPolicy` with `failOpen: false`, so a module that won't
+//! load means a 5xx, never traffic that skipped the WAF.
+//!
+//! The module sits on each Envoy's own disk: the EnvoyProxy mounts the
+//! image, pinned by digest, as an image volume, and registers the file
+//! as the `coraza` module (`wasmModules`), which the policies name. The
+//! kubelet pulls it from ghcr.io once per node, when an Envoy starts there,
+//! and keeps it while an Envoy uses it. So the controller never fetches
+//! anything (#135): a registry that moves, a leader that can't resolve
+//! names, or ghcr.io being down never turns a running Envoy's WAF into a
+//! 500. A new Envoy that can't pull it waits, and the old one on its node
+//! keeps serving (the Envoys roll with a surge). Not the cluster's own
+//! registry: it answers through the Envoys, so Envoys that all needed it
+//! to start could never start. Floods are not Coraza's; nor is traffic
+//! whose TLS ends in the app (the registry, mail, Forgejo SSH).
 //!
 //! Variables (`-e` or the user config):
 //!
@@ -84,8 +91,7 @@ use crate::configure::vars::Vars;
 use crate::kube::cluster::{
     CONTROL_PLANE, Cluster, TRAEFIK_CLASS, ZONE_INGRESS, ZONE_LABEL, ZONE_TAINT_KEY,
 };
-use crate::kube::oci::{self, Repo};
-use crate::kube::roles::console::{registry_auth, registry_login};
+use crate::kube::oci::Repo;
 use crate::kube::roles::ha;
 use crate::kube::{apply, files_dir, get_json, helm, kubectl, var};
 use anyhow::{Context, Result, bail};
@@ -137,12 +143,19 @@ const CORAZA_REPO: &str = "corazawaf/coraza-proxy-wasm";
 /// The release pinned: Coraza 3.3.3 with CRS 4.14.0.
 const CORAZA_VERSION: &str = "0.6.0";
 /// Its image manifest (`linux/amd64`; the module itself runs anywhere).
-/// Envoy Gateway refuses an image with any other digest.
 const CORAZA_DIGEST: &str = "65d6009b9da2e8965e592a08b74a86725435fc01aa39c756dce0bd5ea64b3f4e";
+/// The module's name in the EnvoyProxy's `wasmModules`, which the
+/// policies name, and the Envoys' image volume that holds it.
+const CORAZA_MODULE: &str = "coraza";
+/// Where the volume is mounted in the Envoy container, and the module in
+/// the image.
+const CORAZA_DIR: &str = "/var/lib/uzcode/coraza";
+const CORAZA_FILE: &str = "plugin.wasm";
 /// The label on every WAF policy the role made.
 const WAF_LABEL: &str = "uzcode.ai/waf";
-/// The registry's login the controller pulls the module with, and the
-/// ReferenceGrant that lets the policies name it.
+/// What the role made when the controller pulled the module from the
+/// cluster's registry: the login, and the ReferenceGrant that let the
+/// policies name it. Removed once the policies name the Envoys' own copy.
 const WAF_PULL: &str = "waf-pull";
 /// How much of a request body Envoy may hold for Coraza: more than the
 /// 128KiB `SecRequestBodyLimit` of its recommended settings, plus a chunk.
@@ -212,9 +225,6 @@ pub struct Settings {
     pub waf_sites: BTreeMap<String, Waf>,
     /// Directives of a namespace's own, from `envoy_gateway_waf_directives`.
     pub waf_directives: BTreeMap<String, Vec<String>>,
-    /// `registry_host`, which keeps the copy of the module the controller
-    /// pulls, when the cluster has a registry.
-    pub registry: Option<String>,
     /// The Envoys' memory limit.
     pub memory: String,
 }
@@ -234,9 +244,6 @@ impl Settings {
                 Ok((site, mode))
             })
             .collect::<Result<_>>()?;
-        let registry = var::<String>(vars, "registry_host")?
-            .map(|n| n.trim().trim_end_matches('.').to_lowercase())
-            .filter(|n| !n.is_empty());
         Ok(Settings {
             version: var(vars, "envoy_gateway_version")?.unwrap_or_else(|| CHART_VERSION.into()),
             memory: String::new(),
@@ -249,7 +256,6 @@ impl Settings {
             waf,
             waf_sites,
             waf_directives: var(vars, "envoy_gateway_waf_directives")?.unwrap_or_default(),
-            registry,
         }
         .with_memory(var(vars, "envoy_gateway_memory")?))
     }
@@ -304,8 +310,32 @@ impl Settings {
 
     /// The module's image, by digest.
     pub fn waf_image(&self) -> String {
-        let host = self.registry.as_deref().unwrap_or(CORAZA_SOURCE);
-        format!("{host}/{CORAZA_REPO}@sha256:{CORAZA_DIGEST}")
+        format!("{CORAZA_SOURCE}/{CORAZA_REPO}@sha256:{CORAZA_DIGEST}")
+    }
+
+    /// What the EnvoyProxy adds to its Envoys for the WAF, when it is on
+    /// anywhere: the module's image as a volume of each Envoy, read-only,
+    /// and the file in it registered as [`CORAZA_MODULE`].
+    fn waf_module(&self, spec: &mut Value) {
+        if !self.waf_used() {
+            return;
+        }
+        spec["wasmModules"] = json!([{
+            "name": CORAZA_MODULE,
+            "source": {"type": "Local", "local": {"path": format!("{CORAZA_DIR}/{CORAZA_FILE}")}},
+        }]);
+        let ds = &mut spec["provider"]["kubernetes"]["envoyDaemonSet"];
+        ds["pod"]["volumes"] = json!([{
+            "name": CORAZA_MODULE,
+            // Pulled when an Envoy starts on a node without it, and kept
+            // while one uses it.
+            "image": {"reference": self.waf_image(), "pullPolicy": "IfNotPresent"},
+        }]);
+        ds["container"]["volumeMounts"] = json!([{
+            "name": CORAZA_MODULE,
+            "mountPath": CORAZA_DIR,
+            "readOnly": true,
+        }]);
     }
 
     /// The Gateways the WAF covers, by namespace and mode: each group is
@@ -330,11 +360,6 @@ impl Settings {
     /// The `EnvoyExtensionPolicy` that puts Coraza in `mode` on the
     /// `gateways` of `namespace`.
     pub fn waf_policy(&self, namespace: &str, mode: Waf, gateways: &[String]) -> Value {
-        let mut image = json!({"url": self.waf_image(), "sha256": CORAZA_DIGEST});
-        if self.registry.is_some() {
-            image["pullSecretRef"] =
-                json!({"kind": "Secret", "name": WAF_PULL, "namespace": NAMESPACE});
-        }
         json!({
             "apiVersion": "gateway.envoyproxy.io/v1alpha1",
             "kind": "EnvoyExtensionPolicy",
@@ -346,8 +371,9 @@ impl Settings {
             "spec": {
                 "targetRefs": targets(gateways),
                 "wasm": [{
-                    "name": "coraza",
-                    "code": {"type": "Image", "image": image},
+                    // No `code`: the module on the Envoys' own disk, so
+                    // the controller fetches nothing (see `waf_module`).
+                    "name": CORAZA_MODULE,
                     "config": {
                         "directives_map": {"default": waf_directives(mode, &self.waf_extra(namespace))},
                         "default_directives": "default",
@@ -363,27 +389,6 @@ impl Settings {
     /// The memory limit, in MiB, when it reads as a quantity.
     fn memory_mib(&self) -> Option<u64> {
         mebibytes(&self.memory)
-    }
-
-    /// The ReferenceGrant that lets the policies in `namespaces` pull with
-    /// the registry's login in envoy-gateway-system, when there's a registry.
-    fn waf_grant(&self, namespaces: &BTreeSet<&str>) -> Option<Value> {
-        self.registry.as_ref()?;
-        if namespaces.is_empty() {
-            return None;
-        }
-        let from: Vec<Value> = namespaces
-            .iter()
-            .map(|ns| {
-                json!({"group": "gateway.envoyproxy.io", "kind": "EnvoyExtensionPolicy", "namespace": ns})
-            })
-            .collect();
-        Some(json!({
-            "apiVersion": "gateway.networking.k8s.io/v1beta1",
-            "kind": "ReferenceGrant",
-            "metadata": {"name": WAF_PULL, "namespace": NAMESPACE},
-            "spec": {"from": from, "to": [{"group": "", "kind": "Secret", "name": WAF_PULL}]},
-        }))
     }
 
     /// The chart values: two copies of the controller on two controllers,
@@ -436,15 +441,18 @@ impl Settings {
             service["annotations"] =
                 json!({LB_TOLERATIONS: json!([ingress_toleration]).to_string()});
         }
-        let proxy = json!({
-            "apiVersion": "gateway.envoyproxy.io/v1alpha1",
-            "kind": "EnvoyProxy",
-            "metadata": {"name": CLASS, "namespace": NAMESPACE},
-            "spec": {
+        let mut spec = json!({
                 // One fleet and one LoadBalancer for every role's Gateway.
                 "mergeGateways": true,
                 "provider": {"type": "Kubernetes", "kubernetes": {
                     "envoyDaemonSet": {
+                        // A node's new Envoy starts before its old one
+                        // goes, so one that can't start (its module won't
+                        // pull) leaves the old one serving.
+                        "strategy": {"type": "RollingUpdate", "rollingUpdate": {
+                            "maxSurge": 1,
+                            "maxUnavailable": 0,
+                        }},
                         "pod": {
                             "affinity": {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {
                                 "nodeSelectorTerms": [{"matchExpressions": [placement]}],
@@ -458,7 +466,13 @@ impl Settings {
                     },
                     "envoyService": service,
                 }},
-            },
+        });
+        self.waf_module(&mut spec);
+        let proxy = json!({
+            "apiVersion": "gateway.envoyproxy.io/v1alpha1",
+            "kind": "EnvoyProxy",
+            "metadata": {"name": CLASS, "namespace": NAMESPACE},
+            "spec": spec,
         });
         let class = json!({
             "apiVersion": "gateway.networking.k8s.io/v1",
@@ -751,17 +765,13 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()>
     let (c, s) = (cluster.clone(), settings.clone());
     plan.add(
         Task::new(
-            "envoy_gateway/waf_image",
-            "Keep a copy of the Coraza module in the cluster's registry",
+            "envoy_gateway/waf_module",
+            "Check every Envoy has the Coraza module, and a new one can get it",
         )
         .tags(&["envoy_gateway", "edge", "waf"])
-        .after(["registry/*"])
-        .when(
-            settings.registry.is_some(),
-            "no registry_host: the controller pulls the module from ghcr.io",
-        )
+        .after([READY])
         .when(settings.waf_used(), "envoy_gateway_waf is off")
-        .run(move |ctx| async move { waf_image(&ctx, &c, &s).await }),
+        .run(move |ctx| async move { waf_module(&ctx, &c, &s).await }),
     );
 
     let (c, s) = (cluster.clone(), settings.clone());
@@ -771,42 +781,118 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()>
             "Put Coraza, the WAF, on every HTTPS Gateway",
         )
         .tags(&["envoy_gateway", "edge", "waf"])
-        .after([READY, "envoy_gateway/waf_image"])
+        .after([READY, "envoy_gateway/waf_module"])
         .after(SITE_ROLES)
         .run(move |ctx| async move { waf(&ctx, &c, &s).await }),
     );
     Ok(())
 }
 
-/// Copies the pinned coraza-proxy-wasm into `registry_host`, unless it is
-/// there already.
-async fn waf_image(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
-    let Some(registry) = &s.registry else {
-        return Ok(Outcome::Ok);
-    };
-    let digest = format!("sha256:{CORAZA_DIGEST}");
-    let Some(login) = registry_auth(cluster).await else {
-        if ctx.check() {
-            return Ok(Outcome::Changed);
-        }
-        bail!(
-            "the registry has no login yet: run `uz kube sync -t registry` first, \
-             or leave registry_host out to pull the module from {CORAZA_SOURCE}"
-        );
-    };
-    let mut to = Repo::new(registry, CORAZA_REPO, Some(login));
-    if to.has_manifest(&digest).await? {
-        return Ok(Outcome::Ok);
-    }
-    ctx.log(&format!(
-        "copying {CORAZA_SOURCE}/{CORAZA_REPO}:{CORAZA_VERSION} to {registry}"
-    ));
-    if ctx.check() {
-        return Ok(Outcome::Changed);
-    }
+/// Says when the WAF's module can't be had: an Envoy that can't pull it
+/// (it waits, and the old Envoy on its node keeps serving), or a source
+/// that doesn't serve it now (a new ingress node's Envoy would wait).
+/// Reads only, under `--check` too.
+async fn waf_module(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
+    let image = s.waf_image();
     let mut from = Repo::new(CORAZA_SOURCE, CORAZA_REPO, None);
-    oci::copy(&mut from, &mut to, &digest, CORAZA_VERSION).await?;
-    Ok(Outcome::Changed)
+    match from.has_manifest(&format!("sha256:{CORAZA_DIGEST}")).await {
+        Ok(true) => ctx.log(&format!("{CORAZA_SOURCE} serves {image}")),
+        Ok(false) => ctx.note(&format!(
+            "warning: {CORAZA_SOURCE} doesn't have {image}: a new Envoy can't start; \
+             the running ones keep theirs"
+        )),
+        Err(e) => ctx.note(&format!(
+            "warning: {image} can't be fetched now ({e:#}): a new Envoy waits for it; \
+             the running ones keep theirs"
+        )),
+    }
+    let selector = envoys();
+    let pods = get_json(
+        ctx,
+        cluster,
+        &["-n", NAMESPACE, "get", "pods", "-l", &selector],
+    )
+    .await?;
+    let events = get_json(
+        ctx,
+        cluster,
+        &[
+            "-n",
+            NAMESPACE,
+            "get",
+            "events",
+            "--field-selector",
+            "type=Warning,involvedObject.kind=Pod",
+        ],
+    )
+    .await?;
+    let problems = module_problems(&pods, &events, &image);
+    if !problems.is_empty() {
+        bail!(
+            "the WAF's module can't be pulled:\n{}\nthe Envoys before them keep serving",
+            problems.join("\n")
+        );
+    }
+    Ok(Outcome::Ok)
+}
+
+/// The Envoy pods in `pods` that don't have the module of `image` yet and
+/// why: still waiting on its pull (a waiting container, or a warning
+/// event naming the image), or made before the EnvoyProxy mounted it.
+fn module_problems(pods: &Value, events: &Value, image: &str) -> Vec<String> {
+    let repo = image.split('@').next().unwrap_or(image);
+    let mut problems = Vec::new();
+    for pod in pods["items"].as_array().into_iter().flatten() {
+        let name = pod["metadata"]["name"].as_str().unwrap_or("?");
+        let node = pod["spec"]["nodeName"].as_str().unwrap_or("no node yet");
+        if !mounts_module(pod, image) {
+            // An old Envoy, which a rollout is about to replace.
+            continue;
+        }
+        if condition(pod, "Ready") {
+            continue;
+        }
+        let waiting = pod["status"]["containerStatuses"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| {
+                let w = &c["state"]["waiting"];
+                let reason = w["reason"].as_str()?;
+                let msg = w["message"].as_str().unwrap_or_default();
+                (reason.contains("Image") || msg.contains(repo)).then(|| format!("{reason}: {msg}"))
+            });
+        let warned = events["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|e| e["involvedObject"]["name"] == name)
+            .filter_map(|e| e["message"].as_str())
+            .filter(|m| m.contains(repo))
+            .map(str::to_string);
+        if let Some(why) = waiting.chain(warned).last() {
+            problems.push(format!("{name} on {node}: {}", why.trim()));
+        }
+    }
+    problems
+}
+
+/// Whether an Envoy pod mounts the module of `image` in its envoy
+/// container.
+fn mounts_module(pod: &Value, image: &str) -> bool {
+    let volume = pod["spec"]["volumes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|v| v["name"] == CORAZA_MODULE && v["image"]["reference"] == image);
+    let mounted = pod["spec"]["containers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["name"] == "envoy")
+        .flat_map(|c| c["volumeMounts"].as_array().into_iter().flatten())
+        .any(|m| m["name"] == CORAZA_MODULE && m["mountPath"] == CORAZA_DIR);
+    volume && mounted
 }
 
 /// Makes sure the Envoys can hold `policies` WAF policies before they get
@@ -834,15 +920,17 @@ async fn envoys_fit(ctx: &Ctx, cluster: &Cluster, s: &Settings, policies: usize)
         return Ok(());
     }
     let selector = envoys();
+    let image = s.waf_image();
     let mut short = Vec::new();
-    for _ in 0..60 {
+    // A node's new Envoy waits for its old one to drain.
+    for _ in 0..120 {
         let pods = get_json(
             ctx,
             cluster,
             &["-n", NAMESPACE, "get", "pods", "-l", &selector],
         )
         .await?;
-        short = envoys_short(&pods, need);
+        short = envoys_short(&pods, need, &image);
         if short.is_empty() {
             return Ok(());
         }
@@ -854,9 +942,11 @@ async fn envoys_fit(ctx: &Ctx, cluster: &Cluster, s: &Settings, policies: usize)
     )
 }
 
-/// The Envoy pods in `pods` that aren't ready, or whose limit is under
-/// `need` MiB, and why; none at all is one problem too.
-fn envoys_short(pods: &Value, need: u64) -> Vec<String> {
+/// The Envoy pods in `pods` that aren't ready, whose limit is under
+/// `need` MiB, or that don't mount the module of `image` (the policies
+/// name it, so an Envoy without it would answer 500), and why; none at all
+/// is one problem too.
+fn envoys_short(pods: &Value, need: u64, image: &str) -> Vec<String> {
     let items = pods["items"].as_array().cloned().unwrap_or_default();
     if items.is_empty() {
         return vec!["no Envoy runs".into()];
@@ -875,6 +965,9 @@ fn envoys_short(pods: &Value, need: u64) -> Vec<String> {
             Some(l) if l >= need => {}
             Some(l) => short.push(format!("{name} has {l}Mi")),
             None => short.push(format!("{name} has no memory limit uz reads")),
+        }
+        if !mounts_module(pod, image) {
+            short.push(format!("{name} has no Coraza module mounted"));
         }
         if pod["metadata"]["deletionTimestamp"].is_string() || !condition(pod, "Ready") {
             short.push(format!("{name} is not ready"));
@@ -904,21 +997,41 @@ async fn waf(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
     }
     let mut changed = false;
 
-    let namespaces: BTreeSet<&str> = policies
-        .iter()
-        .filter_map(|p| p["metadata"]["namespace"].as_str())
-        .collect();
-    let mut items = policies.clone();
-    if let Some(grant) = s.waf_grant(&namespaces) {
-        let registry = s.registry.as_deref().unwrap_or_default();
-        let login = registry_login(ctx, cluster, NAMESPACE, WAF_PULL, registry).await?;
-        changed |= matches!(login, Outcome::Changed);
-        items.push(grant);
-    }
-    if !items.is_empty() {
-        let list = json!({"apiVersion": "v1", "kind": "List", "items": items});
+    if !policies.is_empty() {
+        let list = json!({"apiVersion": "v1", "kind": "List", "items": policies});
         let applied = apply(ctx, cluster, &list.to_string()).await?;
         changed |= matches!(applied, Outcome::Changed);
+    }
+
+    // What the controller pulled the module from the cluster's registry
+    // with, before the Envoys had their own copy.
+    for kind in ["referencegrant", "secret"] {
+        let have = kubectl(ctx, cluster)
+            .args(["-n", NAMESPACE, "get", kind, WAF_PULL, "-o", "name"])
+            .args(["--ignore-not-found"])
+            .read_only()
+            .output()
+            .await?;
+        if have.stdout.trim().is_empty() {
+            continue;
+        }
+        ctx.log(&format!(
+            "removing {NAMESPACE}/{kind}/{WAF_PULL}: nothing pulls with it now"
+        ));
+        changed = true;
+        if !ctx.check() {
+            kubectl(ctx, cluster)
+                .args([
+                    "-n",
+                    NAMESPACE,
+                    "delete",
+                    kind,
+                    WAF_PULL,
+                    "--ignore-not-found",
+                ])
+                .output()
+                .await?;
+        }
     }
 
     // The role's policies on Gateways that are gone or turned off.
@@ -955,9 +1068,11 @@ async fn waf(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
         ctx.log("no HTTPS Gateway has the WAF on");
     } else {
         ctx.log(&format!(
-            "Coraza {CORAZA_VERSION} from {} on {}",
-            s.registry.as_deref().unwrap_or(CORAZA_SOURCE),
-            covered.join(", ")
+            "Coraza {CORAZA_VERSION} on {}, from each Envoy's own disk ({}, mounted when \
+             the Envoy starts): the controller fetches nothing, so a registry that's down \
+             or a leader that moves leaves the WAF as it is",
+            covered.join(", "),
+            s.waf_image()
         ));
     }
     Ok(Outcome::changed(changed))
@@ -2219,14 +2334,10 @@ spec: {group: gateway.networking.k8s.io}
         );
         let wasm = &p["spec"]["wasm"][0];
         assert_eq!(wasm["failOpen"], false);
-        let image = &wasm["code"]["image"];
-        assert_eq!(wasm["code"]["type"], "Image");
-        assert_eq!(
-            image["url"],
-            format!("ghcr.io/corazawaf/coraza-proxy-wasm@sha256:{CORAZA_DIGEST}")
-        );
-        assert_eq!(image["sha256"], CORAZA_DIGEST);
-        assert!(image.get("pullSecretRef").is_none());
+        // The module on the Envoys' own disk, never one the controller
+        // fetches.
+        assert_eq!(wasm["name"], CORAZA_MODULE);
+        assert!(wasm.get("code").is_none());
         assert_eq!(
             wasm["config"]["directives_map"]["default"],
             json!([
@@ -2313,36 +2424,116 @@ spec: {group: gateway.networking.k8s.io}
         assert!(waf_memory_mib(8) <= 3072);
         assert!(waf_memory_mib(2) > 512);
 
-        let pod = |name: &str, limit: &str, ready: &str| {
-            json!({
-                "metadata": {"name": name},
-                "spec": {"containers": [
-                    {"name": "envoy", "resources": {"limits": {"memory": limit}}},
-                    {"name": "shutdown-manager"},
-                ]},
-                "status": {"conditions": [{"type": "Ready", "status": ready}]},
-            })
-        };
+        let image = settings(false, false).waf_image();
+        let pod = |name: &str, limit: &str, ready: &str| envoy_pod(name, limit, ready, &image);
         let pods = |items: Vec<Value>| json!({"items": items});
-        assert!(
-            envoys_short(
-                &pods(vec![pod("a", "3Gi", "True"), pod("b", "3Gi", "True")]),
-                2944
-            )
-            .is_empty()
-        );
+        let short = |items: Vec<Value>, need: u64| envoys_short(&pods(items), need, &image);
+        assert!(short(vec![pod("a", "3Gi", "True"), pod("b", "3Gi", "True")], 2944).is_empty());
         assert_eq!(
-            envoys_short(
-                &pods(vec![pod("a", "3Gi", "True"), pod("b", "512Mi", "True")]),
+            short(
+                vec![pod("a", "3Gi", "True"), pod("b", "512Mi", "True")],
                 2944
             ),
             ["b has 512Mi"]
         );
         assert_eq!(
-            envoys_short(&pods(vec![pod("a", "3Gi", "False")]), 2944),
+            short(vec![pod("a", "3Gi", "False")], 2944),
             ["a is not ready"]
         );
-        assert_eq!(envoys_short(&pods(vec![]), 640), ["no Envoy runs"]);
+        assert_eq!(short(vec![], 640), ["no Envoy runs"]);
+        // An Envoy from before the EnvoyProxy mounted the module would
+        // answer 500 once the policies name it.
+        let old = envoy_pod("old", "3Gi", "True", "ghcr.io/other@sha256:00");
+        assert_eq!(
+            short(vec![pod("a", "3Gi", "True"), old], 2944),
+            ["old has no Coraza module mounted"]
+        );
+    }
+
+    /// An Envoy pod with `limit`, Ready `ready`, mounting the module of
+    /// `image`.
+    fn envoy_pod(name: &str, limit: &str, ready: &str, image: &str) -> Value {
+        json!({
+            "metadata": {"name": name},
+            "spec": {
+                "nodeName": "ingress-1",
+                "containers": [
+                    {"name": "envoy", "resources": {"limits": {"memory": limit}},
+                     "volumeMounts": [{"name": CORAZA_MODULE, "mountPath": CORAZA_DIR, "readOnly": true}]},
+                    {"name": "shutdown-manager"},
+                ],
+                "volumes": [{"name": CORAZA_MODULE, "image": {"reference": image}}],
+            },
+            "status": {"conditions": [{"type": "Ready", "status": ready}]},
+        })
+    }
+
+    #[test]
+    fn the_envoys_carry_the_module_themselves() {
+        let s = settings(true, false);
+        let m = s.manifest();
+        let spec = &item(&m, "EnvoyProxy")["spec"];
+        assert_eq!(
+            spec["wasmModules"],
+            json!([{"name": CORAZA_MODULE, "source": {"type": "Local", "local": {
+                "path": "/var/lib/uzcode/coraza/plugin.wasm"}}}])
+        );
+        let ds = &spec["provider"]["kubernetes"]["envoyDaemonSet"];
+        assert_eq!(
+            ds["pod"]["volumes"][0]["image"],
+            json!({
+                "reference": format!("ghcr.io/corazawaf/coraza-proxy-wasm@sha256:{CORAZA_DIGEST}"),
+                "pullPolicy": "IfNotPresent",
+            })
+        );
+        assert_eq!(ds["container"]["volumeMounts"][0]["mountPath"], CORAZA_DIR);
+        assert_eq!(ds["container"]["volumeMounts"][0]["readOnly"], true);
+        // The resources are still there next to the mount.
+        assert_eq!(ds["container"]["resources"]["limits"]["memory"], s.memory);
+        // A node's old Envoy serves until its new one is ready.
+        assert_eq!(
+            ds["strategy"]["rollingUpdate"],
+            json!({"maxSurge": 1, "maxUnavailable": 0})
+        );
+        let pod = envoy_pod("a", "3Gi", "True", &s.waf_image());
+        assert!(mounts_module(&pod, &s.waf_image()));
+
+        let off = Settings {
+            waf: Waf::Off,
+            ..settings(true, false)
+        };
+        let m = off.manifest();
+        let spec = &item(&m, "EnvoyProxy")["spec"];
+        assert!(spec.get("wasmModules").is_none());
+        let ds = &spec["provider"]["kubernetes"]["envoyDaemonSet"];
+        assert!(ds["pod"].get("volumes").is_none());
+        assert!(ds["strategy"].is_object());
+    }
+
+    #[test]
+    fn says_when_an_envoy_cant_pull_the_module() {
+        let image = settings(false, false).waf_image();
+        let mut stuck = envoy_pod("new", "3Gi", "False", &image);
+        stuck["status"]["containerStatuses"] = json!([{"name": "envoy", "state": {"waiting": {
+            "reason": "ImagePullBackOff",
+            "message": "Back-off pulling image \"ghcr.io/corazawaf/coraza-proxy-wasm@sha256:65d6\"",
+        }}}]);
+        let starting = envoy_pod("starting", "3Gi", "False", &image);
+        let warned = envoy_pod("warned", "3Gi", "False", &image);
+        let fine = envoy_pod("fine", "3Gi", "True", &image);
+        let old = envoy_pod("old", "3Gi", "False", "ghcr.io/other@sha256:00");
+        let pods = json!({"items": [stuck, starting, warned, fine, old]});
+        let events = json!({"items": [
+            {"involvedObject": {"name": "warned"},
+             "message": "Failed to pull image \"ghcr.io/corazawaf/coraza-proxy-wasm@sha256:65d6\": i/o timeout"},
+            {"involvedObject": {"name": "fine"},
+             "message": "Failed to pull image \"ghcr.io/corazawaf/coraza-proxy-wasm@sha256:65d6\": old news"},
+            {"involvedObject": {"name": "starting"}, "message": "Readiness probe failed"},
+        ]});
+        let problems = module_problems(&pods, &events, &image);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems[0].starts_with("new on ingress-1: ImagePullBackOff"));
+        assert!(problems[1].starts_with("warned on ingress-1: Failed to pull"));
     }
 
     #[test]
@@ -2412,35 +2603,6 @@ spec: {group: gateway.networking.k8s.io}
         assert_eq!(off.memory, MEMORY);
         let given = Settings::default().with_memory(Some("2Gi".into()));
         assert_eq!(given.memory, "2Gi");
-    }
-
-    #[test]
-    fn with_a_registry_the_module_comes_from_its_copy() {
-        let mut s = settings(false, false);
-        s.registry = Some("registry.example.com".into());
-        let p = s.waf_policy("rustfs", Waf::Detect, &names(&["rustfs"]));
-        let image = &p["spec"]["wasm"][0]["code"]["image"];
-        assert_eq!(
-            image["url"],
-            format!("registry.example.com/corazawaf/coraza-proxy-wasm@sha256:{CORAZA_DIGEST}")
-        );
-        assert_eq!(
-            image["pullSecretRef"],
-            json!({"kind": "Secret", "name": WAF_PULL, "namespace": NAMESPACE})
-        );
-        let grant = s.waf_grant(&["console", "rustfs"].into()).unwrap();
-        assert_eq!(grant["metadata"]["namespace"], NAMESPACE);
-        assert_eq!(
-            grant["spec"]["from"][1],
-            json!({"group": "gateway.envoyproxy.io", "kind": "EnvoyExtensionPolicy", "namespace": "rustfs"})
-        );
-        assert_eq!(grant["spec"]["to"][0]["name"], WAF_PULL);
-        assert!(s.waf_grant(&BTreeSet::new()).is_none());
-        assert!(
-            settings(false, false)
-                .waf_grant(&["rustfs"].into())
-                .is_none()
-        );
     }
 
     #[test]
