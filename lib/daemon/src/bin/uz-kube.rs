@@ -1187,8 +1187,9 @@ fn controllers_take(context: &str, ips: &[String]) -> Result<()> {
             Ok(n) => n,
             Err(e) => {
                 eprintln!(
-                    "note: {name}: {e}; a controller the autoscaler made has the API's IP from \
-                     its join bundle"
+                    "note: {name}: {e}. A controller the autoscaler made after the IP was has it \
+                     from its join bundle; one made before gets it when it's replaced (`uz kube \
+                     group rotate`), and the autoscaler keeps the IP off it meanwhile"
                 );
                 continue;
             }
