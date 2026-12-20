@@ -388,6 +388,16 @@ impl Snapshot {
             .collect()
     }
 
+    /// Workloads of two replicas or more whose ready pods are already in
+    /// two locations or more: losing one location must leave them a copy.
+    pub fn spread_workloads(&self) -> BTreeSet<String> {
+        self.doubled()
+            .into_iter()
+            .filter(|w| self.pod_locations(w).len() >= 2)
+            .map(workload_key)
+            .collect()
+    }
+
     /// Workloads of two replicas or more with none ready.
     pub fn down_workloads(&self) -> Vec<String> {
         self.doubled()
@@ -500,6 +510,12 @@ pub struct Plan {
     pub ips: Vec<String>,
     /// An edge hostname to ask for.
     pub host: Option<String>,
+    /// For the location drill, the workloads already in two locations or
+    /// more, which must keep a copy up while the place is off.
+    pub spread: BTreeSet<String>,
+    /// For the location drill, the workloads of two copies in one location,
+    /// which aren't checked: spreading app pods is #114's.
+    pub unchecked: Vec<String>,
 }
 
 impl Plan {
@@ -512,6 +528,8 @@ impl Plan {
             place: None,
             ips: Vec::new(),
             host: None,
+            spread: BTreeSet::new(),
+            unchecked: Vec::new(),
         }
     }
 
@@ -523,6 +541,18 @@ impl Plan {
         };
         if let Some(l) = &self.needs {
             text.push_str(&format!(", its volumes in {l}"));
+        }
+        if self.place.is_some() {
+            text.push_str(&format!(
+                "; {} spread workload(s) must keep a copy",
+                self.spread.len()
+            ));
+            if !self.unchecked.is_empty() {
+                text.push_str(&format!(
+                    "; not checked, two copies in one location (#114): {}",
+                    self.unchecked.join(", ")
+                ));
+            }
         }
         text
     }
@@ -705,7 +735,7 @@ fn controller_plan(snap: &Snapshot, drill: Drill, blocked: &mut Vec<String>) -> 
             .collect();
         if !unwatched.is_empty() {
             blocked.push(format!(
-                "no quorum recovery on {} ({QUORUM_RECOVERY_ANNOTATION}, #104)",
+                "no quorum recovery on {} ({QUORUM_RECOVERY_ANNOTATION}, #124)",
                 unwatched.join(", ")
             ));
         }
@@ -782,19 +812,16 @@ fn location_plan(snap: &Snapshot, place: Option<&str>, blocked: &mut Vec<String>
             "every ingress node is in {place}: the edge would be gone (#121)"
         ));
     }
-    let lonely = snap.one_location_workloads();
-    if !lonely.is_empty() {
-        blocked.push(format!(
-            "two copies, one location: {} (#107, #114)",
-            lonely.join(", ")
-        ));
-    }
     let mut plan = Plan::new(
         Drill::Location,
         "",
         dying.iter().map(|n| name(n).to_string()).collect(),
     );
     plan.place = Some((provider.to_string(), place.clone()));
+    // Only what's already spread must stay up; spreading the rest is
+    // #114's, and the drill doesn't wait for it.
+    plan.spread = snap.spread_workloads();
+    plan.unchecked = snap.one_location_workloads();
     plan.host = edge_host(snap, blocked);
     plan.ips = snap
         .groups_of(Role::Ingress)
@@ -1573,7 +1600,11 @@ async fn lose_location(
     let lost = RefCell::new(BTreeSet::new());
     let waited = t
         .until(CONTROLLER_BACK, out, &|s| {
-            lost.borrow_mut().extend(s.down_workloads());
+            lost.borrow_mut().extend(
+                s.down_workloads()
+                    .into_iter()
+                    .filter(|w| plan.spread.contains(w)),
+            );
             for g in &hit {
                 let group = s.groups.get(g)?;
                 let reported = s
@@ -1612,7 +1643,7 @@ async fn lose_location(
     let lost = lost.into_inner();
     if !lost.is_empty() {
         failed.push(format!(
-            "two copies, both gone: {}",
+            "spread across locations, every copy gone: {}",
             lost.into_iter().collect::<Vec<_>>().join(", ")
         ));
     }
@@ -1814,7 +1845,7 @@ mod tests {
         let mut snap = healed();
         let why = plan(&snap, Drill::TwoControllers, None).unwrap_err();
         assert!(why.iter().any(|w| w.contains("#103")));
-        assert!(why.iter().any(|w| w.contains("#104")));
+        assert!(why.iter().any(|w| w.contains("#124")));
         snap.snapshots = vec![json!({
             "spec": {"s3": {"bucket": "b"}},
             "status": {"creationTime": "1970-01-01T00:10:00Z"},
@@ -1916,6 +1947,43 @@ mod tests {
             snap.ready_workloads(),
             ["Deployment kube-system/coredns".to_string()].into()
         );
+    }
+
+    #[test]
+    fn losing_a_location_checks_only_what_is_already_spread() {
+        let mut snap = healed();
+        for (g, l) in [("ingress-a", "nbg1"), ("ingress-b", "fsn1")] {
+            snap.groups
+                .insert(g.into(), group(Role::Ingress, Some("ingress"), 1, &[l]));
+            snap.nodes.push(node(&format!("{g}-x"), g, l, true));
+        }
+        snap.hosts = vec!["example.com".into()];
+        let workload = |name: &str, app: &str| {
+            json!({
+                "kind": "Deployment",
+                "metadata": {"namespace": "ns", "name": name},
+                "spec": {"replicas": 2, "selector": {"matchLabels": {"app": app}}},
+                "status": {"readyReplicas": 2},
+            })
+        };
+        snap.workloads = vec![workload("dns", "dns"), workload("web", "web")];
+        let pod = |n: &str, app: &str, on: &str| {
+            json!({
+                "metadata": {"namespace": "ns", "name": n, "labels": {"app": app}},
+                "spec": {"nodeName": on},
+                "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+            })
+        };
+        snap.pods = vec![
+            pod("dns-1", "dns", "workers-a"),
+            pod("dns-2", "dns", "workers-b"),
+            pod("web-1", "web", "workers-a"),
+            pod("web-2", "web", "controllers-a"),
+        ];
+        let p = plan(&snap, Drill::Location, Some("nbg1")).unwrap();
+        assert_eq!(p.spread, ["Deployment ns/dns".to_string()].into());
+        assert_eq!(p.unchecked, vec!["Deployment ns/web".to_string()]);
+        assert!(p.describe().contains("#114"), "{}", p.describe());
     }
 
     #[test]

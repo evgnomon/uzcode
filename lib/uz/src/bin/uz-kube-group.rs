@@ -130,7 +130,9 @@ enum Command {
     /// API's Floating IP (kubectl back within 30 s, the kubeconfig
     /// unchanged), a controller (the API up throughout), two controllers
     /// (quorum lost and recovered), and every node in one location powered
-    /// off. Each check first looks, touching nothing: one whose
+    /// off (what's already spread across locations staying served; app
+    /// pods with both copies in one place are listed, not checked, #114).
+    /// Each check first looks, touching nothing: one whose
     /// preconditions don't hold (a hand-made node nothing replaces, a
     /// Floating IP not there yet, a role with one copy) is blocked, says
     /// which issue it waits on, and never runs. Exits non-zero unless
