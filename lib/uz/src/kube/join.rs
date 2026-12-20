@@ -671,11 +671,16 @@ fn rfc3339(secs: u64) -> String {
 
 /// A build of uzcoded new nodes install: a release, or one `uz daemon
 /// publish` gave the cluster (#132). Its tag or version, the URL its
-/// `uzcoded-ARCH` are under, and the SHA-256 of each.
+/// `uzcoded-ARCH` are under, other URLs holding the same files (tried in
+/// turn when `base` doesn't answer), and the SHA-256 of each.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Release {
     pub tag: String,
     pub base: String,
+    /// Where else the same files are, off the cluster: the forge `base`
+    /// is on may run in the very cluster a node is being made for, on the
+    /// node that just died (#98).
+    pub mirrors: Vec<String>,
     pub sums: BTreeMap<String, String>,
 }
 
@@ -698,6 +703,7 @@ impl Release {
         Ok(Release {
             tag: tag.to_string(),
             base: format!("{RELEASES}/download/{tag}"),
+            mirrors: Vec::new(),
             sums,
         })
     }
@@ -719,6 +725,18 @@ impl Release {
         let mut release = Release::parse(version, sums)
             .with_context(|| format!("the cluster's uzcoded build {version}"))?;
         release.base = base.trim_end_matches('/').to_string();
+        for mirror in data["mirrors"]
+            .as_str()
+            .unwrap_or_default()
+            .split_whitespace()
+        {
+            if !mirror.starts_with("https://") {
+                bail!("a mirror of the cluster's uzcoded build {version} isn't on https: {mirror}");
+            }
+            release
+                .mirrors
+                .push(mirror.trim_end_matches('/').to_string());
+        }
         Ok(Some(release))
     }
 
@@ -785,10 +803,12 @@ arch=$(uname -m)
 case "$arch" in
 {sums}  *) echo "uzcoded: no build for $arch" >&2; exit 1 ;;
 esac
-url={base}/uzcoded-$arch
 command -v curl >/dev/null || {{ apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -yq curl; }}
 for try in 1 2 3 4 5 6 7 8 9 10; do
-  curl -fsSL --retry 3 -o /tmp/uzcoded "$url" && break
+  for base in {bases}; do
+    curl -fsSL --retry 2 -o /tmp/uzcoded "$base/uzcoded-$arch" &&
+      echo "$sum  /tmp/uzcoded" | sha256sum -c - && break 2
+  done
   sleep 5
 done
 echo "$sum  /tmp/uzcoded" | sha256sum -c -
@@ -798,7 +818,11 @@ rm -f /tmp/uzcoded
 /usr/local/bin/uzcoded join /etc/uz/join.toml
 rm -f /etc/uz/join.toml
 "#,
-        base = release.base,
+        bases = std::iter::once(&release.base)
+            .chain(&release.mirrors)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(" "),
     )
 }
 
@@ -1190,7 +1214,10 @@ ssh_host_ed25519_key = "PRIVATE"
         assert!(script.contains("host = \"x\"\nUZ_BUNDLE\n"));
         assert!(script.contains("  x86_64) sum=aa ;;"));
         assert!(script.contains("  aarch64) sum=bb ;;"));
-        assert!(script.contains("/releases/download/v0.4.5/uzcoded-$arch"));
+        assert!(script.contains(
+            "  for base in https://git.clusterlean.com/uzcode/uzcode/releases/download/v0.4.5; do\n"
+        ));
+        assert!(script.contains("\"$base/uzcoded-$arch\""));
         assert!(script.contains("uzcoded join /etc/uz/join.toml"));
         assert!(Release::parse("v1", "aa  uz.deb\n").is_err());
     }
@@ -1206,12 +1233,27 @@ ssh_host_ed25519_key = "PRIVATE"
         assert_eq!(release.tag, "0.4.8-3-gabc-1dcb14f25916");
         let script = user_data("host = \"x\"\n", &release);
         assert!(script.contains(
-            "url=https://git.example/api/packages/o/generic/uzcoded/0.4.8-3-gabc-1dcb14f25916/uzcoded-$arch\n"
+            "  for base in https://git.example/api/packages/o/generic/uzcoded/0.4.8-3-gabc-1dcb14f25916; do\n"
         ));
         assert!(script.contains("  x86_64) sum=1dcb ;;"));
         assert_eq!(Release::published(&json!({})).unwrap(), None);
         let mut http = config.clone();
         http["data"]["base"] = json!("http://git.example/x");
         assert!(Release::published(&http).is_err());
+
+        // Off the cluster too: tried in turn when the forge doesn't answer.
+        let mut mirrored = config.clone();
+        mirrored["data"]["mirrors"] = json!("https://github.example/r/download/uzcoded-0.4.8/\n");
+        let release = Release::published(&mirrored).unwrap().unwrap();
+        assert_eq!(
+            release.mirrors,
+            ["https://github.example/r/download/uzcoded-0.4.8"]
+        );
+        let script = user_data("host = \"x\"\n", &release);
+        assert!(script.contains(
+            "  for base in https://git.example/api/packages/o/generic/uzcoded/0.4.8-3-gabc-1dcb14f25916 https://github.example/r/download/uzcoded-0.4.8; do\n"
+        ));
+        mirrored["data"]["mirrors"] = json!("http://github.example/x");
+        assert!(Release::published(&mirrored).is_err());
     }
 }

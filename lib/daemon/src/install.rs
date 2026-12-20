@@ -184,7 +184,9 @@ impl Builds {
         let path = if let Some(published) = &self.1 {
             fetch(
                 &cache.join("published").join(&published.version),
-                &published.base,
+                &std::iter::once(published.base.as_str())
+                    .chain(published.mirrors.split_whitespace())
+                    .collect::<Vec<_>>(),
                 &published.sums,
                 &published.version,
                 arch,
@@ -265,7 +267,7 @@ fn download(dir: &Path, arch: &str) -> Result<PathBuf> {
     let sums = get(&client, &format!("{base}/SHA256SUMS"))?;
     fetch(
         dir,
-        &base,
+        &[&base],
         &String::from_utf8_lossy(&sums),
         &format!("the {tag} release"),
         arch,
@@ -284,10 +286,10 @@ fn get(client: &reqwest::blocking::Client, url: &str) -> Result<Vec<u8>> {
         .to_vec())
 }
 
-/// Download `uzcoded-ARCH` from under `base` into `dir`, checked against
-/// its sum in `sums`; `what` names the build. One downloaded before is
-/// taken as it is if it still matches.
-fn fetch(dir: &Path, base: &str, sums: &str, what: &str, arch: &str) -> Result<PathBuf> {
+/// Download `uzcoded-ARCH` from under the first of `bases` that has it
+/// into `dir`, checked against its sum in `sums`; `what` names the build.
+/// One downloaded before is taken as it is if it still matches.
+fn fetch(dir: &Path, bases: &[&str], sums: &str, what: &str, arch: &str) -> Result<PathBuf> {
     let name = format!("uzcoded-{arch}");
     let want = sum_of(sums, &name)
         .ok_or_else(|| err!("{what} has no {name} in its SHA256SUMS"))?
@@ -303,10 +305,21 @@ fn fetch(dir: &Path, base: &str, sums: &str, what: &str, arch: &str) -> Result<P
         .build()
         .ctx("make an HTTP client")?;
     println!("downloading {name} of {what}");
-    let binary = get(&client, &format!("{base}/{name}"))?;
-    if sha256(&binary) != want {
-        bail!("{name} of {what} does not match its SHA256SUMS");
+    let mut found = None;
+    let mut errors = Vec::new();
+    for base in bases {
+        match get(&client, &format!("{base}/{name}")) {
+            Ok(b) if sha256(&b) == want => {
+                found = Some(b);
+                break;
+            }
+            Ok(_) => errors.push(format!("{base}: {name} does not match its SHA256SUMS")),
+            Err(e) => errors.push(format!("{e}")),
+        }
     }
+    let Some(binary) = found else {
+        bail!("{name} of {what}: {}", errors.join("; "));
+    };
     fs::create_dir_all(dir).with_ctx(|| format!("create {}", dir.display()))?;
     fs::write(&path, &binary).with_ctx(|| format!("write {}", path.display()))?;
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755))

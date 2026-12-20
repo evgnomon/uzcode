@@ -217,6 +217,9 @@ pub struct Snapshot {
     pub etcd_ok: bool,
     /// The autoscaler's Warning events: (when, message).
     pub warnings: Vec<(i64, String)>,
+    /// Where new nodes download uzcoded from: the cluster's own build and
+    /// its mirrors, else the releases.
+    pub uzcoded: Vec<String>,
 }
 
 fn list(v: &Value) -> &[Value] {
@@ -623,6 +626,26 @@ impl Snapshot {
         }
     }
 
+    /// Why no new node may boot when the drill kills the wrong one: every
+    /// place new nodes download uzcoded from is a host this cluster's own
+    /// edge serves (git.clusterlean.com is Forgejo, a single pod of core),
+    /// so the node running it could never be replaced (#98).
+    fn uzcoded_on_itself(&self) -> Option<String> {
+        let host = |url: &str| -> Option<String> {
+            Some(url.split("://").nth(1)?.split('/').next()?.to_string())
+        };
+        let hosts: BTreeSet<String> = self.uzcoded.iter().filter_map(|u| host(u)).collect();
+        if hosts.is_empty() || !hosts.iter().all(|h| self.hosts.contains(h)) {
+            return None;
+        }
+        Some(format!(
+            "new nodes download uzcoded only from {}, which this cluster serves itself: \
+             the node running it couldn't be replaced (uz daemon publish mirrors it off the \
+             cluster, #98)",
+            hosts.into_iter().collect::<Vec<_>>().join(", ")
+        ))
+    }
+
     /// Why `group` isn't whole and self-healing: hand-made nodes, which
     /// nothing replaces like for like, or fewer Ready nodes than its size.
     fn whole(&self, group: &str, issue: &str) -> Vec<String> {
@@ -835,6 +858,7 @@ impl Plan {
 /// the API's IP.
 pub fn plan(snap: &Snapshot, drill: Drill, place: Option<&str>) -> Result<Plan, Vec<String>> {
     let mut blocked: Vec<String> = snap.autoscaler_down().into_iter().collect();
+    blocked.extend(snap.uzcoded_on_itself());
     let plan = match drill {
         Drill::WorkerRotate => rotate_plan(snap, &mut blocked),
         Drill::Image => change::image_plan(snap, &mut blocked),
@@ -1377,6 +1401,15 @@ impl Target {
                 .into_iter()
                 .collect();
         }
+        snap.uzcoded = match self
+            .json(&["-n", NAMESPACE, "get", "configmap", super::join::PUBLISHED])
+            .await
+            .ok()
+            .and_then(|cm| super::join::Release::published(&cm).ok().flatten())
+        {
+            Some(build) => std::iter::once(build.base).chain(build.mirrors).collect(),
+            None => vec![super::join::RELEASES.to_string()],
+        };
         if let Ok(v) = self.json(&["-n", NAMESPACE, "get", "lease", LEASE]).await {
             snap.lease_renewed = str_of(&v, &["spec", "renewTime"]).and_then(epoch);
         }
@@ -2383,6 +2416,19 @@ mod tests {
         snap.lease_renewed = Some(snap.now - 600);
         let why = plan(&snap, Drill::WorkerGraceful, None).unwrap_err();
         assert!(why[0].contains("isn't acting"));
+    }
+
+    #[test]
+    fn nothing_runs_when_new_nodes_boot_only_from_the_cluster_itself() {
+        let mut snap = healed();
+        snap.hosts = vec!["git.example".into(), "example.com".into()];
+        snap.uzcoded = vec!["https://git.example/api/packages/o/generic/uzcoded/1".into()];
+        let why = plan(&snap, Drill::WorkerForced, None).unwrap_err();
+        assert!(why[0].contains("only from git.example"), "{why:?}");
+        assert!(why[0].contains("#98"));
+        snap.uzcoded
+            .push("https://github.example/o/r/releases/download/uzcoded-1".into());
+        assert!(snap.uzcoded_on_itself().is_none());
     }
 
     #[test]

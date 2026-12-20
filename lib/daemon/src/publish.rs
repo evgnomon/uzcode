@@ -46,6 +46,11 @@ pub const CONFIG: &str = "uzcoded";
 const FORGE: &str = "git.clusterlean.com";
 const PACKAGES: &str = "https://git.clusterlean.com/api/packages/uzcode/generic/uzcoded";
 
+/// The mirror off the cluster: a pre-release of its own on GitHub, per
+/// build. git.clusterlean.com is a pod of the cluster it serves builds to,
+/// so a node dying with it would otherwise wait for itself (#98).
+const GITHUB_REPO: &str = "evgnomon/uzcode";
+
 const USAGE: &str = "usage: uz daemon publish [--context CONTEXT] [--arch ARCH]...
        uz daemon publish apply [--context CONTEXT]
        uz daemon publish release [--context CONTEXT]
@@ -55,7 +60,9 @@ Give a cluster a uzcoded build of its own, without tagging a release.
   (no word)  build this checkout's uzcoded for each arch the cluster's
              nodes run (or each --arch: x86_64, aarch64), put the builds
              and their SHA256SUMS on git.clusterlean.com's package
-             registry, and have the cluster's new nodes install it,
+             registry and a GitHub pre-release (a mirror off the
+             cluster, so a node can be replaced while the forge is
+             down), and have the cluster's new nodes install it,
              checked against its sum
   apply      deliver the build the user config names for the cluster
              again (~/.config/uzcode/kube/CONTEXT/uzcoded.json)
@@ -65,6 +72,8 @@ Give a cluster a uzcoded build of its own, without tagging a release.
 
 Uploading takes a Forgejo token for git.clusterlean.com with the
 write:package scope: UZ_FORGEJO_TOKEN, else forgejo-cli's (fj auth login).
+The mirror takes a GitHub token for evgnomon/uzcode: UZ_GITHUB_TOKEN, else
+the GitHub CLI's (gh auth login).
 Nodes that are running keep their uzcoded; `uz daemon install --group G`
 rolls the cluster's build out to a group's, one at a time.";
 
@@ -79,6 +88,11 @@ pub struct Published {
     /// `SHA256SUMS`: `<sum>  uzcoded-ARCH` lines.
     #[serde(rename = "SHA256SUMS")]
     pub sums: String,
+    /// Other URLs holding the same files, off the cluster, space-separated:
+    /// the forge may run in the very cluster a node is made for, on the
+    /// node that just died, and then a replacement could never boot (#98).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mirrors: String,
 }
 
 impl Published {
@@ -285,7 +299,7 @@ fn publish(context: &str, archs: &[String]) -> Result<Published> {
         .timeout(Duration::from_secs(900))
         .build()
         .ctx("make an HTTP client")?;
-    for (name, bytes) in files {
+    for (name, bytes) in files.iter().cloned() {
         let url = format!("{base}/{name}");
         println!("uploading {name} ({} MB)", bytes.len() / 1_000_000);
         let response = client
@@ -309,11 +323,110 @@ fn publish(context: &str, archs: &[String]) -> Result<Published> {
             ),
         }
     }
+    let mirrors = match mirror(&client, &version, &files) {
+        Ok(url) => url,
+        Err(e) => {
+            println!(
+                "no mirror off the cluster ({e}): new nodes download uzcoded from {FORGE} only, \
+                 so one can't replace the node running it"
+            );
+            String::new()
+        }
+    };
     Ok(Published {
         version,
         base,
         sums,
+        mirrors,
     })
+}
+
+/// Put `files` on a GitHub pre-release of their own, `uzcoded-<version>`,
+/// and give back the URL they are under.
+fn mirror(
+    client: &reqwest::blocking::Client,
+    version: &str,
+    files: &[(String, Vec<u8>)],
+) -> Result<String> {
+    let token = github_token()?;
+    let tag = format!("uzcoded-{version}");
+    let api = format!("https://api.github.com/repos/{GITHUB_REPO}/releases");
+    let call = |r: reqwest::blocking::RequestBuilder| {
+        r.header("Authorization", format!("Bearer {token}"))
+            .header("Accept", "application/vnd.github+json")
+            .header("User-Agent", "uz-daemon-publish")
+    };
+    let made = call(client.post(&api))
+        .json(&json!({
+            "tag_name": tag,
+            "name": format!("uzcoded {version}"),
+            "body": format!(
+                "A mirror of the uzcoded build `{version}` from `uz daemon publish`, \
+                 for new nodes when {FORGE} is down."
+            ),
+            "prerelease": true,
+        }))
+        .send()
+        .with_ctx(|| format!("make the {tag} release on GitHub"))?;
+    let release: Value = match made.status().as_u16() {
+        200..=299 => made.json().ctx("read GitHub's release")?,
+        // Made before, by the same build.
+        422 => call(client.get(format!("{api}/tags/{tag}")))
+            .send()
+            .and_then(|r| r.error_for_status())
+            .with_ctx(|| format!("find the {tag} release on GitHub"))?
+            .json()
+            .ctx("read GitHub's release")?,
+        _ => bail!(
+            "make the {tag} release on GitHub: {}: {}",
+            made.status(),
+            made.text().unwrap_or_default().trim()
+        ),
+    };
+    let id = release["id"]
+        .as_u64()
+        .ok_or_else(|| err!("GitHub's {tag} release has no id"))?;
+    for (name, bytes) in files {
+        println!("mirroring {name} on GitHub");
+        let response = call(client.post(format!(
+            "https://uploads.github.com/repos/{GITHUB_REPO}/releases/{id}/assets?name={name}"
+        )))
+        .header("Content-Type", "application/octet-stream")
+        .body(bytes.clone())
+        .send()
+        .with_ctx(|| format!("upload {name} to GitHub"))?;
+        match response.status().as_u16() {
+            200..=299 => {}
+            422 => println!("{name} is there already"),
+            _ => bail!(
+                "upload {name} to GitHub: {}: {}",
+                response.status(),
+                response.text().unwrap_or_default().trim()
+            ),
+        }
+    }
+    Ok(format!(
+        "https://github.com/{GITHUB_REPO}/releases/download/{tag}"
+    ))
+}
+
+/// A GitHub token: `UZ_GITHUB_TOKEN`, else the GitHub CLI's.
+fn github_token() -> Result<String> {
+    if let Some(t) = std::env::var("UZ_GITHUB_TOKEN")
+        .ok()
+        .filter(|t| !t.is_empty())
+    {
+        return Ok(t);
+    }
+    Command::new("gh")
+        .args(["auth", "token", "--hostname", "github.com"])
+        .stdin(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| err!("no GitHub token: set UZ_GITHUB_TOKEN, or log the GitHub CLI in"))
 }
 
 /// The archs (`uname -m`'s names) the nodes of `context` run.
@@ -422,6 +535,7 @@ mod tests {
             version: "0.4.8-3-gabc-1dcb14f25916".into(),
             base: format!("{PACKAGES}/0.4.8-3-gabc-1dcb14f25916"),
             sums: "1dcb  uzcoded-x86_64\nee  uzcoded-aarch64\n".into(),
+            mirrors: "https://github.com/evgnomon/uzcode/releases/download/uzcoded-0.4.8-3-gabc-1dcb14f25916".into(),
         };
         let config = build.config();
         assert_eq!(config["metadata"]["name"], "uzcoded");
@@ -433,6 +547,12 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .starts_with("https://")
+        );
+        assert!(
+            config["data"]["mirrors"]
+                .as_str()
+                .unwrap()
+                .starts_with("https://github.com/")
         );
         assert_eq!(build.sum("aarch64"), Some("ee"));
         assert_eq!(build.sum("riscv64"), None);
