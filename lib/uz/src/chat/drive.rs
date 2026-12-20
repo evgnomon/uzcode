@@ -32,9 +32,13 @@
 //!   the loop goes on with the others. A reply to the question unparks it.
 //!   Following starts with a runway turn: the questions the coming issues
 //!   will need go on their tickets before uz gets to them, so the answers
-//!   are in by then. When only parked issues are left, uz looks for answers
-//!   every few minutes. A digest says what was closed, decided and parked,
-//!   when the loop ends or waits, and the next suggestion starts with it.
+//!   are in by then. When nothing is left that uz can do alone (only
+//!   parked, skipped or blocked issues, or none), it doesn't wait there: a
+//!   turn of its own picks the next milestone and follows it, and uz comes
+//!   back to the one it left once an answer is on one of its parked issues.
+//!   Only when no milestone can move without the user does uz wait, looking
+//!   for answers every few minutes. A digest says what was closed, decided
+//!   and parked when uz leaves a milestone, and the next turn starts with it.
 //!   Nothing a command runs waits on a terminal either: no editor, no
 //!   password prompt, gpg never asks for a PIN (see [`quiet_env`]). The
 //!   secrets the commands need come from the desktop keyring; the ones it
@@ -165,8 +169,20 @@ struct Follow {
     reviewed: bool,
     /// The runway turn went out.
     planned: bool,
-    /// Only parked issues are left; uz looks for answers.
-    waiting: bool,
+    /// When nothing is left to work on: the parked issues waiting for the
+    /// user's answer, and why uz leaves the milestone.
+    waits: Vec<u64>,
+    why: String,
+}
+
+/// A milestone uz left because every open issue in it waits for the
+/// user: it comes back once one of `parked` has an answer, loses its
+/// label or closes.
+struct Waiting {
+    repo: String,
+    id: u64,
+    title: String,
+    parked: Vec<u64>,
 }
 
 /// What the loop sent last.
@@ -184,6 +200,24 @@ pub(super) struct Drive {
     /// At least one suggestion went out in this session.
     suggested: bool,
     follow: Option<Follow>,
+    /// uz left a milestone on its own: a turn picks the next one, with
+    /// why it left and that milestone's digest.
+    pick: Option<String>,
+    /// Milestones left waiting for the user's answers.
+    waiting: Vec<Waiting>,
+    /// Milestones set aside for one that waited and got an answer: uz
+    /// goes back to them first.
+    interrupted: Vec<(String, u64)>,
+    /// Milestones left done, or with nothing uz can do alone, in this
+    /// session: not followed again until the user picks them.
+    passed: BTreeSet<(String, u64)>,
+    /// uz said it waits for answers, and does.
+    polling: bool,
+    /// The pick turn is the one that went out last.
+    picking: bool,
+    /// The issues skipped in a milestone uz left, kept for when it comes
+    /// back, so they don't take their tries again.
+    skipped: BTreeMap<(String, u64), BTreeSet<u64>>,
 }
 
 impl Drive {
@@ -206,6 +240,11 @@ impl Drive {
     pub(super) async fn stopped(&mut self) {
         take_want();
         self.suggest = false;
+        self.pick = None;
+        self.picking = false;
+        self.waiting.clear();
+        self.interrupted.clear();
+        self.polling = false;
         set_following(None);
         if let Some(follow) = self.follow.take() {
             note(&format!("stopped following \"{}\"", follow.title));
@@ -214,28 +253,91 @@ impl Drive {
     }
 
     /// The line to send next, if uz has one; else the user's turn.
+    ///
+    /// When a milestone it follows has nothing left uz can do alone, uz
+    /// doesn't wait there: a turn of its own picks the next milestone, and
+    /// it comes back to the one it left once an answer is on one of its
+    /// parked issues. It only waits when no milestone can move without
+    /// the user.
     pub(super) async fn next(&mut self) -> Option<Step> {
-        if let Some((repo, id)) = take_want()
-            && let Err(err) = self.begin(&repo, id).await
-        {
-            note(&format!("can't follow milestone {id} of {repo}: {err:#}"));
+        let picked = std::mem::take(&mut self.picking);
+        if let Some((repo, id)) = take_want() {
+            self.pick = None;
+            let key = (repo.clone(), id);
+            // The user may pick any milestone again; the pick turn may not.
+            if picked
+                && (self.passed.contains(&key)
+                    || self.waiting.iter().any(|w| (&w.repo, w.id) == (&repo, id)))
+            {
+                note(&format!(
+                    "milestone {id} of {repo} was just left with nothing uz can do alone; \
+                     not following it again"
+                ));
+            } else {
+                self.waiting.retain(|w| (&w.repo, w.id) != (&repo, id));
+                self.start(&repo, id, true).await;
+            }
         }
-        if self.follow.is_some() {
+        // Each pass leaves a milestone or starts one; a few are enough.
+        for _ in 0..8 {
+            if let Some((repo, id)) = self.answered().await {
+                if let Some(f) = self.follow.take() {
+                    set_following(None);
+                    note(&format!("setting \"{}\" aside for now", f.title));
+                    digest(&f).await;
+                    self.interrupted.push((f.repo.clone(), f.id));
+                }
+                self.start(&repo, id, false).await;
+            }
+            if self.follow.is_none()
+                && let Some((repo, id)) = self.interrupted.pop()
+            {
+                note(&format!("back to milestone {id} of {repo}"));
+                self.pick = None;
+                self.start(&repo, id, false).await;
+            }
+            if self.follow.is_none() {
+                break;
+            }
             let step = self.follow_step().await;
             if let Ok(Some(step)) = step {
                 return Some(step);
             }
+            let f = self.follow.take()?;
             set_following(None);
-            if let Some(follow) = self.follow.take() {
-                digest(&follow).await;
+            digest(&f).await;
+            if let Err(err) = step {
+                note(&format!("{err:#}"));
+                return None;
             }
-            match step {
-                Err(err) => {
-                    note(&format!("{err:#}"));
-                    return None;
-                }
-                _ => self.suggest = true,
+            self.leave(f);
+        }
+        if let Some(why) = self.pick.take() {
+            note("on to another milestone");
+            self.picking = true;
+            return Some(Step::turn(self.pick_prompt(&why).await));
+        }
+        if !self.waiting.is_empty() {
+            if !std::mem::replace(&mut self.polling, true) {
+                let titles: Vec<String> = self
+                    .waiting
+                    .iter()
+                    .map(|w| format!("\"{}\"", w.title))
+                    .collect();
+                note(&format!(
+                    "no milestone can move without you: {} wait for your answers on their \
+                     issues; uz looks again every {} minutes (Esc stops)",
+                    titles.join(", "),
+                    POLL.as_secs() / 60
+                ));
             }
+            return Some(Step {
+                line: String::new(),
+                fresh: false,
+                suggesting: false,
+                alone: true,
+                wait: Some(POLL),
+            });
         }
         if !std::mem::take(&mut self.suggest) {
             return None;
@@ -249,6 +351,113 @@ impl Drive {
             alone: false,
             wait: None,
         })
+    }
+
+    /// Starts following milestone `id` of `repo`, with a runway turn first
+    /// unless uz has been on it before in this session.
+    async fn start(&mut self, repo: &str, id: u64, runway: bool) {
+        self.polling = false;
+        self.passed.remove(&(repo.to_string(), id));
+        let skipped = self.skipped.remove(&(repo.to_string(), id));
+        match self.begin(repo, id).await {
+            Ok(()) => {
+                if let Some(f) = self.follow.as_mut() {
+                    f.planned = !runway;
+                    f.skipped = skipped.unwrap_or_default();
+                }
+            }
+            Err(err) => note(&format!("can't follow milestone {id} of {repo}: {err:#}")),
+        }
+    }
+
+    /// uz leaves `f` on its own: it waits for answers or is passed, and a
+    /// turn picks the next milestone.
+    fn leave(&mut self, f: Follow) {
+        let why = format!("uz left \"{}\" of {}: {}", f.title, f.repo, f.why);
+        if !f.skipped.is_empty() {
+            self.skipped
+                .insert((f.repo.clone(), f.id), f.skipped.clone());
+        }
+        if f.waits.is_empty() {
+            self.passed.insert((f.repo.clone(), f.id));
+        } else {
+            self.waiting.push(Waiting {
+                repo: f.repo,
+                id: f.id,
+                title: f.title,
+                parked: f.waits,
+            });
+        }
+        self.pick = Some(why);
+        // When the pick turn finds nothing either, and nothing waits, the
+        // user gets a suggestion.
+        self.suggest = true;
+    }
+
+    /// A milestone that waited and now has an answer, taken off the list.
+    async fn answered(&mut self) -> Option<(String, u64)> {
+        if self.waiting.is_empty() {
+            return None;
+        }
+        let forge = forge().ok()?;
+        for i in 0..self.waiting.len() {
+            if waiting_over(forge, &self.waiting[i]).await {
+                let w = self.waiting.remove(i);
+                note(&format!("\"{}\" has your answer; back to it", w.title));
+                return Some((w.repo, w.id));
+            }
+        }
+        None
+    }
+
+    /// The turn that picks the next milestone, nobody at the terminal.
+    async fn pick_prompt(&self, why: &str) -> String {
+        let mut skip: BTreeMap<(String, u64), &str> = BTreeMap::new();
+        for w in &self.waiting {
+            skip.insert((w.repo.clone(), w.id), "waits for the user's answers");
+        }
+        for key in &self.passed {
+            skip.insert(key.clone(), "left with nothing uz can do alone");
+        }
+        let milestones = match forge() {
+            Ok(forge) => match forge.milestones().await {
+                Ok(list) => format!(
+                    "Open milestones on {}, the last updated first:\n{}",
+                    forge.scope(),
+                    pick_lines(list, &skip)
+                ),
+                Err(err) => format!("The milestones on {} can't be read: {err:#}", forge.scope()),
+            },
+            Err(err) => format!("There is no forge to read milestones from: {err:#}"),
+        };
+        let digest = DIGEST
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .map(|d| {
+                format!(
+                    "\n\nIts digest, which the user will read:\n\n{}",
+                    cut(&d, 6000)
+                )
+            })
+            .unwrap_or_default();
+        let known = match known() {
+            k if k.is_empty() => "Nothing yet.".to_string(),
+            k => k,
+        };
+        format!(
+            "[uz --drive] {why}.{digest}\n\nNobody is at the terminal, so don't wait for the \
+             user: pick the milestone uz follows next yourself, the one they would most likely \
+             pick. Go by what uz has learned about them (below), what they picked before, the \
+             order a design gives, and which milestone's issues can be done without them. uz \
+             comes back to a milestone that waits once the user answers on its issues, so \
+             don't pick those, nor the ones left with nothing to do alone.\n\n{milestones}\n\n\
+             What uz has learned about the user, the newest last:\n{known}\n\n\
+             Look around briefly if it helps (the issues, git log), but work on no issue in \
+             this turn. Call drive follow with the repo and the milestone, then end your turn: \
+             uz takes it from there. If no milestone can move without the user, end your turn \
+             with a line saying so, and uz waits for their answers."
+        )
     }
 
     async fn begin(&mut self, repo: &str, id: u64) -> Result<()> {
@@ -281,7 +490,8 @@ impl Drive {
             triaged: 1,
             reviewed: false,
             planned: false,
-            waiting: false,
+            waits: Vec::new(),
+            why: String::new(),
         });
         Ok(())
     }
@@ -300,7 +510,9 @@ impl Drive {
                 f.closed.insert(n);
                 note(&format!("#{n} closed"));
             } else if parked(&issue) {
-                note(&format!("#{n} parked: it waits for your answer on the issue"));
+                note(&format!(
+                    "#{n} parked: it waits for your answer on the issue"
+                ));
             } else {
                 let tries = f.tries.entry(n).or_default();
                 *tries += 1;
@@ -336,7 +548,10 @@ impl Drive {
         if !f.planned {
             f.planned = true;
             f.last = Last::Other;
-            note(&format!("runway: the questions \"{}\" needs go on its issues", f.title));
+            note(&format!(
+                "runway: the questions \"{}\" needs go on its issues",
+                f.title
+            ));
             let secrets = missing_secrets().await;
             return Ok(Some(Step::turn(runway_prompt(
                 forge.host(),
@@ -354,6 +569,7 @@ impl Drive {
         if open.is_empty() {
             if f.reviewed {
                 note(&format!("\"{}\" is done", f.title));
+                f.why = "it is done: nothing is open".into();
                 return Ok(None);
             }
             f.reviewed = true;
@@ -379,35 +595,22 @@ impl Drive {
                     .collect::<Vec<_>>()
                     .join(" ")
             };
-            let rest: Vec<u64> = workable.iter().filter_map(|i| i["number"].as_u64()).collect();
-            if waits.is_empty() {
-                note(&format!(
-                    "what's left in \"{}\" is blocked or was skipped: {}",
-                    f.title,
-                    left(rest)
-                ));
-                return Ok(None);
+            let rest: Vec<u64> = workable
+                .iter()
+                .filter_map(|i| i["number"].as_u64())
+                .collect();
+            let mut why = Vec::new();
+            if !waits.is_empty() {
+                why.push(format!("{} wait for your answer", left(waits.clone())));
             }
-            if !std::mem::replace(&mut f.waiting, true) {
-                note(&format!(
-                    "\"{}\" waits for your answers on {}; uz looks again every {} \
-                     minutes (Esc stops)",
-                    f.title,
-                    left(waits),
-                    POLL.as_secs() / 60
-                ));
-                digest(f).await;
+            if !rest.is_empty() {
+                why.push(format!("{} are blocked or were skipped", left(rest)));
             }
-            f.last = Last::Nothing;
-            return Ok(Some(Step {
-                line: String::new(),
-                fresh: false,
-                suggesting: false,
-                alone: true,
-                wait: Some(POLL),
-            }));
+            f.why = format!("nothing in it can go on without you: {}", why.join("; "));
+            f.waits = waits;
+            note(&format!("leaving \"{}\": {}", f.title, f.why));
+            return Ok(None);
         };
-        f.waiting = false;
         let n = issue["number"].as_u64().unwrap_or_default();
         let comments = forge.comments(&f.repo, n).await.unwrap_or_default();
         f.last = Last::Issue(n);
@@ -455,6 +658,47 @@ fn answered(comments: &[Value]) -> bool {
     }
 }
 
+/// Whether a milestone uz left waiting can go on: one of the issues it
+/// waited on has an answer, lost its label, or isn't open in it anymore.
+async fn waiting_over(forge: &Forge, w: &Waiting) -> bool {
+    let Ok(open) = forge.open_issues(&w.repo, w.id).await else {
+        return false;
+    };
+    for &n in &w.parked {
+        match open.iter().find(|i| i["number"].as_u64() == Some(n)) {
+            None => return true,
+            Some(issue) if !parked(issue) => return true,
+            Some(_) => {
+                if answered(&forge.comments(&w.repo, n).await.unwrap_or_default()) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// The open milestones for the pick turn, each one uz won't follow now
+/// marked with why.
+fn pick_lines(list: Vec<(String, Value)>, skip: &BTreeMap<(String, u64), &str>) -> String {
+    if list.is_empty() {
+        return "(none)".into();
+    }
+    let mut list = list;
+    list.sort_by(|(_, a), (_, b)| b["updated_at"].as_str().cmp(&a["updated_at"].as_str()));
+    list.iter()
+        .map(|(repo, m)| {
+            let line = milestone_line(repo, m);
+            let key = (repo.clone(), m["id"].as_u64().unwrap_or_default());
+            match skip.get(&key) {
+                Some(why) => format!("{line} [not now: {why}]"),
+                None => line,
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn set_current(n: Option<u64>) {
     *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = n;
 }
@@ -477,8 +721,10 @@ pub(super) fn alone() -> bool {
 /// What `ask_user` gives back when nobody is at the terminal, straight away.
 pub(super) fn unattended(question: &str, options: &[String]) -> String {
     let pick = match options.first() {
-        Some(first) => format!("Your own pick stands: \"{first}\", unless you said another \
-                                option is best."),
+        Some(first) => format!(
+            "Your own pick stands: \"{first}\", unless you said another \
+                                option is best."
+        ),
         None => "Answer it yourself.".to_string(),
     };
     format!(
@@ -544,8 +790,7 @@ fn write_shims(dir: &Path, path: &[PathBuf]) -> bool {
         if std::fs::read_to_string(&file).ok().as_deref() != Some(script.as_str())
             && (std::fs::create_dir_all(dir).is_err()
                 || std::fs::write(&file, &script).is_err()
-                || std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755))
-                    .is_err())
+                || std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).is_err())
         {
             continue;
         }
@@ -614,12 +859,10 @@ async fn digest(f: &Follow) {
         Err(_) => return,
     };
     let url = |n: u64| format!("{}/{}/issues/{n}", forge.base, f.repo);
-    let mut closed: BTreeMap<u64, String> = f
-        .closed
-        .iter()
-        .map(|&n| (n, String::new()))
-        .collect();
-    let since = f.started.to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
+    let mut closed: BTreeMap<u64, String> = f.closed.iter().map(|&n| (n, String::new())).collect();
+    let since = f
+        .started
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
     let path = format!(
         "/repos/{}/issues?state=closed&type=issues&milestones={}&since={}&limit=50",
         f.repo,
@@ -650,7 +893,11 @@ async fn digest(f: &Follow) {
         .filter(|i| parked(i))
         .filter_map(|i| {
             let n = i["number"].as_u64()?;
-            Some(format!("- #{n} {} {}", i["title"].as_str().unwrap_or_default(), url(n)))
+            Some(format!(
+                "- #{n} {} {}",
+                i["title"].as_str().unwrap_or_default(),
+                url(n)
+            ))
         })
         .collect();
     let section = |title: &str, lines: Vec<String>| {
@@ -688,11 +935,17 @@ async fn digest(f: &Follow) {
     text.push_str(&section("Waiting for your answer", waiting));
     text.push_str(&section(
         "Skipped, still open after two tries",
-        f.skipped.iter().map(|&n| format!("- #{n} {}", url(n))).collect(),
+        f.skipped
+            .iter()
+            .map(|&n| format!("- #{n} {}", url(n)))
+            .collect(),
     ));
     eprintln!("\n{text}");
     if let Some(dir) = super::state_dir().map(|d| d.join("drive-digest")) {
-        let file = dir.join(format!("{}.md", chrono::Local::now().format("%Y-%m-%d-%H%M")));
+        let file = dir.join(format!(
+            "{}.md",
+            chrono::Local::now().format("%Y-%m-%d-%H%M")
+        ));
         if std::fs::create_dir_all(&dir).is_ok() && std::fs::write(&file, &text).is_ok() {
             note(&format!("digest kept in {}", file.display()));
         }
@@ -875,7 +1128,10 @@ pub(super) async fn tool(args: &Value) -> Result<String> {
                 if question.is_empty() {
                     bail!("park needs the question");
                 }
-                (question.clone(), park_comment(&question, &options, &arg("note")))
+                (
+                    question.clone(),
+                    park_comment(&question, &options, &arg("note")),
+                )
             } else {
                 let choice = arg("choice");
                 if choice.is_empty() {
@@ -1066,26 +1322,28 @@ fn milestone_lines(mut list: Vec<(String, Value)>) -> String {
     }
     list.sort_by(|(_, a), (_, b)| b["updated_at"].as_str().cmp(&a["updated_at"].as_str()));
     list.iter()
-        .map(|(repo, m)| {
-            format!(
-                "- {repo}: \"{}\" (number {}): {} open, {} closed, updated {}. {}",
-                m["title"].as_str().unwrap_or_default(),
-                m["id"].as_u64().unwrap_or_default(),
-                m["open_issues"].as_u64().unwrap_or_default(),
-                m["closed_issues"].as_u64().unwrap_or_default(),
-                m["updated_at"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .get(..10)
-                    .unwrap_or_default(),
-                cut(
-                    &one_line(m["description"].as_str().unwrap_or_default()),
-                    300
-                )
-            )
-        })
+        .map(|(repo, m)| milestone_line(repo, m))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn milestone_line(repo: &str, m: &Value) -> String {
+    format!(
+        "- {repo}: \"{}\" (number {}): {} open, {} closed, updated {}. {}",
+        m["title"].as_str().unwrap_or_default(),
+        m["id"].as_u64().unwrap_or_default(),
+        m["open_issues"].as_u64().unwrap_or_default(),
+        m["closed_issues"].as_u64().unwrap_or_default(),
+        m["updated_at"]
+            .as_str()
+            .unwrap_or_default()
+            .get(..10)
+            .unwrap_or_default(),
+        cut(
+            &one_line(m["description"].as_str().unwrap_or_default()),
+            300
+        )
+    )
 }
 
 /// What every turn on a milestone starts with.
@@ -1774,8 +2032,65 @@ mod tests {
         assert!(!answered(&[c(&asked), c("1"), c(&asked)]));
         // Parked by the user, with no question of uz's: until the label goes.
         assert!(!answered(&[c("hold this"), c("still")]));
-        assert!(parked(&json!({"labels": [{"name": "bug"}, {"name": PARKED}]})));
+        assert!(parked(
+            &json!({"labels": [{"name": "bug"}, {"name": PARKED}]})
+        ));
         assert!(!parked(&json!({"labels": []})));
+    }
+
+    fn follow(repo: &str, id: u64, waits: Vec<u64>, why: &str) -> Follow {
+        Follow {
+            repo: repo.into(),
+            id,
+            title: format!("m{id}"),
+            goal: String::new(),
+            started: chrono::Local::now(),
+            last: Last::Nothing,
+            tries: BTreeMap::new(),
+            skipped: BTreeSet::new(),
+            closed: BTreeSet::new(),
+            counts: vec![],
+            triaged: 1,
+            reviewed: false,
+            planned: true,
+            waits,
+            why: why.into(),
+        }
+    }
+
+    #[test]
+    fn a_milestone_with_nothing_to_do_alone_is_left_for_the_next() {
+        let mut d = Drive::default();
+        // Only parked issues: it waits for answers, and a turn picks the next.
+        d.leave(follow("o/r", 13, vec![121], "#121 waits for your answer"));
+        assert_eq!(d.waiting.len(), 1);
+        assert_eq!(d.waiting[0].parked, [121]);
+        let why = d.pick.take().unwrap();
+        assert!(why.contains("\"m13\" of o/r: #121 waits"), "{why}");
+        assert!(d.passed.is_empty());
+        // Done or only skipped: passed, not waited on. What was skipped
+        // stays skipped when uz comes back.
+        let mut f = follow("o/r", 14, vec![], "#98 was skipped");
+        f.skipped.insert(98);
+        d.leave(f);
+        assert!(d.passed.contains(&("o/r".to_string(), 14)));
+        assert_eq!(d.skipped[&("o/r".to_string(), 14)], [98].into());
+        assert_eq!(d.waiting.len(), 1);
+        assert!(d.pick.is_some() && d.suggest);
+
+        let m = |id: u64, updated: &str| {
+            (
+                "o/r".to_string(),
+                json!({"id": id, "title": format!("m{id}"), "updated_at": updated}),
+            )
+        };
+        let skip: BTreeMap<(String, u64), &str> =
+            [(("o/r".to_string(), 13), "waits for the user's answers")].into();
+        let lines = pick_lines(vec![m(13, "2026-12-20"), m(14, "2026-12-21")], &skip);
+        let lines: Vec<&str> = lines.lines().collect();
+        assert!(lines[0].contains("\"m14\"") && !lines[0].contains("not now"));
+        assert!(lines[1].ends_with("[not now: waits for the user's answers]"));
+        assert_eq!(pick_lines(vec![], &skip), "(none)");
     }
 
     #[test]
