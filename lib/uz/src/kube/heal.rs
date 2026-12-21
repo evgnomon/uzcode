@@ -1197,6 +1197,19 @@ fn location_plan(snap: &Snapshot, place: Option<&str>, blocked: &mut Vec<String>
             "every ingress node is in {place}: the edge would be gone (#121)"
         ));
     }
+    // A new copy of the autoscaler pulls its image from the registry, a
+    // single pod that may be in `place` too: one already running elsewhere
+    // is what heals (#98).
+    let autoscaler = json!({
+        "metadata": {"namespace": NAMESPACE},
+        "spec": {"selector": {"matchLabels": {"app.kubernetes.io/name": super::roles::autoscaler::NAME}}},
+    });
+    if snap.pod_locations(&autoscaler).iter().all(|l| *l == place) {
+        blocked.push(format!(
+            "no copy of the autoscaler is Ready outside {place}: nothing would heal \
+             (uz kube sync -t autoscaler runs one on every controller)"
+        ));
+    }
     let mut plan = Plan::new(
         Drill::Location,
         "",
@@ -2599,12 +2612,29 @@ mod tests {
                 "status": {"conditions": [{"type": "Ready", "status": "True"}]},
             })
         };
+        let autoscaler = |n: &str, on: &str| {
+            json!({
+                "metadata": {"namespace": NAMESPACE, "name": n,
+                             "labels": {"app.kubernetes.io/name": super::super::roles::autoscaler::NAME}},
+                "spec": {"nodeName": on},
+                "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+            })
+        };
         snap.pods = vec![
             pod("dns-1", "dns", "workers-a"),
             pod("dns-2", "dns", "workers-b"),
             pod("web-1", "web", "workers-a"),
             pod("web-2", "web", "controllers-a"),
+            autoscaler("as-1", "controllers-a"),
         ];
+        // Every copy of the autoscaler in the location lost: nothing heals.
+        let why = plan(&snap, Drill::Location, Some("nbg1")).unwrap_err();
+        assert!(
+            why.iter()
+                .any(|w| w.contains("autoscaler is Ready outside nbg1")),
+            "{why:?}"
+        );
+        snap.pods.push(autoscaler("as-2", "controllers-b"));
         let p = plan(&snap, Drill::Location, Some("nbg1")).unwrap();
         assert_eq!(p.spread, ["Deployment ns/dns".to_string()].into());
         assert_eq!(p.unchecked, vec!["Deployment ns/web".to_string()]);

@@ -255,9 +255,10 @@ named like the group, on its Floating IP, reached over the mesh as root;
 ### The autoscaler
 
 A Rust controller (kube-rs) in this workspace, built as an image and
-deployed by a `uz kube` role on the controllers: 2 replicas on
-controllers in different locations, a Lease so only one acts, a PDB, and
-an RBAC role for Nodes, Pods, PVs, Leases, its ConfigMap and its Secret
+deployed by a `uz kube` role on the controllers: a DaemonSet, so a copy
+runs on every controller and survives losing any location (a Deployment's
+two copies ended up on one controller after a recovery, #98), a Lease so
+only one acts, and an RBAC role for Nodes, Pods, PVs, Leases, its ConfigMap and its Secret
 (#93). Provider tokens are a Kubernetes Secret delivered from the vault,
 never printed. It talks to providers through one crate (#89), shared with
 `lib/api`, pure Rust with rustls. Each decision is an Event on the

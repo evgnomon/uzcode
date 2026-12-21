@@ -174,7 +174,7 @@ uz kube group verify --only image,provider,scale
 ```sh
 uz kube group apply             # the groups and the providers' tokens
 make -C lib/autoscaler push     # the image, into the cluster's registry
-uz kube sync -t autoscaler      # RBAC, the Deployment, its PDB and Service
+uz kube sync -t autoscaler      # RBAC, the DaemonSet and its Service
 uz kube group adopt             # nodes made by hand join their groups
 ```
 

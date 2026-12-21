@@ -4,9 +4,12 @@
 //! `autoscaler`: the controller that keeps each node group at its size and
 //! replaces dead nodes (ADR-0002, #93), built from `lib/autoscaler`.
 //!
-//! It runs in [`NAMESPACE`] on the controllers, two copies on two nodes in
-//! two locations with a PodDisruptionBudget, and only the one holding the
-//! [`LEASE`] acts. It reads the groups from the ConfigMap and the
+//! It runs in [`NAMESPACE`] as a DaemonSet: a copy on every controller,
+//! and only the one holding the [`LEASE`] acts. A Deployment's copies stay
+//! where they were scheduled: after a recovery left one controller, both
+//! sat on it, and losing its location took the autoscaler with it (#98).
+//! On every controller, each has its image too, so the survivors of a lost
+//! location keep running while the registry, on a worker there, is down. It reads the groups from the ConfigMap and the
 //! providers' credentials from the Secret `uz kube group apply` delivers,
 //! so the role does nothing on a cluster with no groups yet.
 //!
@@ -27,8 +30,10 @@
 //! * `autoscaler_image`: the image `make -C lib/autoscaler push` pushed
 //!   (default: `<registry_host>/uzcode-autoscaler:latest` when the cluster
 //!   has [`registry`](super::registry)). An image on `registry_host` is
-//!   pulled with the registry's login, copied into the namespace.
-//! * `autoscaler_replicas`: 2 by default.
+//!   pulled with the registry's login, copied into the namespace. While
+//!   it's the default `:latest`, the build `make -C lib/autoscaler deploy`
+//!   pinned stays: a pinned image is pulled only where it isn't yet, so a
+//!   restart doesn't need the registry.
 
 use crate::configure::ctx::Ctx;
 use crate::configure::engine::{Outcome, Plan, Task};
@@ -40,9 +45,8 @@ use crate::kube::groups::{
 };
 use crate::kube::join::PUBLISHED;
 use crate::kube::roles::console::registry_login;
-use crate::kube::roles::ha::{HOST_KEY, REGION_KEY, pdb};
 use crate::kube::{apply, kubectl, restricted_container, restricted_pod, var};
-use anyhow::{Result, bail};
+use anyhow::Result;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -62,7 +66,6 @@ const CONTROLLER_TAINT_KEY: &str = "CriticalAddonsOnly";
 pub struct Settings {
     pub image: Option<String>,
     pub registry: Option<String>,
-    pub replicas: u32,
 }
 
 impl Settings {
@@ -77,15 +80,7 @@ impl Settings {
                     .as_ref()
                     .map(|r| format!("{r}/uzcode-autoscaler:latest"))
             });
-        let replicas = var(vars, "autoscaler_replicas")?.unwrap_or(2);
-        if replicas == 0 {
-            bail!("autoscaler_replicas has to be at least 1");
-        }
-        Ok(Settings {
-            image,
-            registry,
-            replicas,
-        })
+        Ok(Settings { image, registry })
     }
 
     /// The cluster's registry, when the image comes from it.
@@ -95,6 +90,21 @@ impl Settings {
             .as_deref()
             .filter(|r| image.starts_with(&format!("{r}/")))
     }
+}
+
+/// The image to run: `wanted`, unless it's a `:latest` and `running` is
+/// the same image pinned to a build (`make -C lib/autoscaler deploy`).
+pub fn image_to_run<'a>(wanted: &'a str, running: Option<&'a str>) -> &'a str {
+    let Some(repo) = wanted.strip_suffix(":latest") else {
+        return wanted;
+    };
+    running
+        .filter(|r| {
+            r.strip_prefix(repo)
+                .and_then(|t| t.strip_prefix(':'))
+                .is_some_and(|t| !t.is_empty() && t != "latest" && !t.contains('/'))
+        })
+        .unwrap_or(wanted)
 }
 
 fn labels() -> Value {
@@ -202,28 +212,20 @@ pub fn rbac() -> Value {
     json!({"apiVersion": "v1", "kind": "List", "items": items})
 }
 
-/// The Deployment, its PodDisruptionBudget and the Service Prometheus
-/// scrapes.
+/// The DaemonSet on the controllers and the Service Prometheus scrapes.
 pub fn manifest(s: &Settings, image: &str) -> Value {
-    let one = |key: &str| {
-        json!({
-            "maxSkew": 1,
-            "topologyKey": key,
-            "whenUnsatisfiable": "DoNotSchedule",
-            "nodeTaintsPolicy": "Honor",
-            "labelSelector": {"matchLabels": labels()},
-        })
-    };
     let mut security = restricted_container();
     security["readOnlyRootFilesystem"] = json!(true);
     let mut pod = json!({
         "serviceAccountName": NAME,
         "securityContext": restricted_pod(UID),
         "nodeSelector": {CONTROL_PLANE_LABEL: "true"},
-        "tolerations": [{"key": CONTROLLER_TAINT_KEY, "operator": "Exists"}],
-        // Two nodes, two locations: losing one controller, or one location,
-        // leaves a copy to take the Lease.
-        "topologySpreadConstraints": [one(HOST_KEY), one(REGION_KEY)],
+        // A controller cordoned or being replaced keeps its copy until
+        // it's gone.
+        "tolerations": [
+            {"key": CONTROLLER_TAINT_KEY, "operator": "Exists"},
+            {"key": "node.kubernetes.io/unschedulable", "operator": "Exists", "effect": "NoSchedule"},
+        ],
         "priorityClassName": "system-cluster-critical",
         "containers": [{
             "name": "autoscaler",
@@ -250,13 +252,13 @@ pub fn manifest(s: &Settings, image: &str) -> Value {
     if s.pull_registry().is_some() {
         pod["imagePullSecrets"] = json!([{"name": PULL_SECRET}]);
     }
-    let deployment = json!({
+    let daemonset = json!({
         "apiVersion": "apps/v1",
-        "kind": "Deployment",
+        "kind": "DaemonSet",
         "metadata": {"name": NAME, "namespace": NAMESPACE, "labels": labels()},
         "spec": {
-            "replicas": s.replicas,
             "selector": {"matchLabels": labels()},
+            "updateStrategy": {"type": "RollingUpdate", "rollingUpdate": {"maxUnavailable": 1}},
             "template": {"metadata": {"labels": labels()}, "spec": pod},
         },
     });
@@ -277,11 +279,7 @@ pub fn manifest(s: &Settings, image: &str) -> Value {
             "ports": [{"name": "metrics", "port": METRICS_PORT, "targetPort": "metrics"}],
         },
     });
-    json!({"apiVersion": "v1", "kind": "List", "items": [
-        deployment,
-        pdb(NAME, NAMESPACE, &labels()),
-        service,
-    ]})
+    json!({"apiVersion": "v1", "kind": "List", "items": [daemonset, service]})
 }
 
 pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()> {
@@ -330,16 +328,11 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()>
         }),
     );
 
-    let c = cluster.clone();
-    let manifest = s
-        .image
-        .as_deref()
-        .map(|image| manifest(&s, image).to_string())
-        .unwrap_or_default();
+    let (c, s2) = (cluster.clone(), s.clone());
     plan.add(
         Task::new(
             "autoscaler/install",
-            "Run the autoscaler on the controllers, two copies in two locations",
+            "Run the autoscaler on every controller",
         )
         .tags(&["autoscaler", "groups"])
         .after(["autoscaler/rbac", "autoscaler/pull-secret"])
@@ -348,10 +341,73 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()>
             if !delivered(&ctx, &c).await? {
                 return Ok(Outcome::Skipped("no node groups on this cluster".into()));
             }
-            apply(&ctx, &c, &manifest).await
+            let wanted = s2.image.as_deref().unwrap_or_default();
+            let running = running_image(&ctx, &c).await?;
+            let image = image_to_run(wanted, running.as_deref());
+            apply(&ctx, &c, &manifest(&s2, image).to_string()).await
+        }),
+    );
+
+    let c = cluster.clone();
+    plan.add(
+        Task::new(
+            "autoscaler/retire-deployment",
+            "Take away the autoscaler's Deployment and its PodDisruptionBudget, now a DaemonSet",
+        )
+        .tags(&["autoscaler", "groups"])
+        .after(["autoscaler/install"])
+        .when(s.image.is_some(), no_image)
+        .run(move |ctx| async move {
+            let found = kubectl(&ctx, &c)
+                .args(["-n", NAMESPACE, "get", "--ignore-not-found", "-o", "name"])
+                .args([format!("deployment/{NAME}"), format!("pdb/{NAME}")])
+                .read_only()
+                .output()
+                .await?;
+            let old: Vec<&str> = found.stdout.split_whitespace().collect();
+            if old.is_empty() {
+                return Ok(Outcome::Ok);
+            }
+            // The DaemonSet's copies are Ready first, so one always holds
+            // the Lease.
+            kubectl(&ctx, &c)
+                .args([
+                    "-n",
+                    NAMESPACE,
+                    "rollout",
+                    "status",
+                    &format!("daemonset/{NAME}"),
+                ])
+                .arg("--timeout=5m")
+                .output()
+                .await?;
+            kubectl(&ctx, &c)
+                .args(["-n", NAMESPACE, "delete", "--ignore-not-found"])
+                .args(old)
+                .output()
+                .await?;
+            Ok(Outcome::Changed)
         }),
     );
     Ok(())
+}
+
+/// The image the autoscaler runs now: its DaemonSet's, else the old
+/// Deployment's.
+async fn running_image(ctx: &Ctx, cluster: &Cluster) -> Result<Option<String>> {
+    for kind in ["daemonset", "deployment"] {
+        let found = kubectl(ctx, cluster)
+            .args(["-n", NAMESPACE, "get", kind, NAME, "--ignore-not-found"])
+            .arg("-o=jsonpath={.spec.template.spec.containers[0].image}")
+            .read_only()
+            .output()
+            .await?;
+        let image = found.stdout.trim();
+        if !image.is_empty() {
+            return Ok(Some(image.to_string()));
+        }
+    }
+    Ok(None)
 }
 
 /// Whether `uz kube group apply` delivered the groups.
@@ -377,22 +433,23 @@ async fn delivered(ctx: &Ctx, cluster: &Cluster) -> Result<bool> {
 mod tests {
     use super::*;
     use crate::kube::restricted_violations;
-    use crate::kube::roles::ha::findings;
 
     fn settings() -> Settings {
         Settings {
             image: Some("registry.example/uzcode-autoscaler:latest".into()),
             registry: Some("registry.example".into()),
-            replicas: 2,
         }
     }
 
     #[test]
-    fn runs_twice_on_the_controllers_with_a_pdb() {
+    fn runs_on_every_controller() {
         let s = settings();
         let m = manifest(&s, s.image.as_deref().unwrap());
         let items = m["items"].as_array().unwrap();
         let d = &items[0];
+        assert_eq!(d["kind"], "DaemonSet");
+        assert!(d["spec"]["replicas"].is_null());
+        assert!(items.iter().all(|i| i["kind"] != "PodDisruptionBudget"));
         let pod = &d["spec"]["template"]["spec"];
         assert_eq!(pod["nodeSelector"][CONTROL_PLANE_LABEL], "true");
         assert_eq!(pod["tolerations"][0]["key"], CONTROLLER_TAINT_KEY);
@@ -402,8 +459,6 @@ mod tests {
             "{:?}",
             restricted_violations(pod)
         );
-        let found = findings(&m, &m);
-        assert_eq!(found.ok, 1, "{:?}", found.problems);
         assert_eq!(
             pod["containers"][0]["securityContext"]["readOnlyRootFilesystem"],
             true
@@ -456,6 +511,24 @@ mod tests {
                 .iter()
                 .any(|i| i["kind"] == "ConfigMap" && i["metadata"]["name"] == BASTION_READY)
         );
+    }
+
+    #[test]
+    fn a_pinned_build_outlives_latest() {
+        let latest = "registry.example/uzcode-autoscaler:latest";
+        let pinned = "registry.example/uzcode-autoscaler:196b051";
+        assert_eq!(image_to_run(latest, Some(pinned)), pinned);
+        assert_eq!(image_to_run(latest, None), latest);
+        assert_eq!(image_to_run(latest, Some(latest)), latest);
+        assert_eq!(
+            image_to_run(latest, Some("elsewhere.example/uzcode-autoscaler:1")),
+            latest
+        );
+        // One named in the config is what runs.
+        assert_eq!(image_to_run(pinned, Some("x:1")), pinned);
+        let m = manifest(&settings(), pinned);
+        let c = &m["items"][0]["spec"]["template"]["spec"]["containers"][0];
+        assert_eq!(c["imagePullPolicy"], "IfNotPresent");
     }
 
     #[test]
