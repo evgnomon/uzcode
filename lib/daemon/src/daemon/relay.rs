@@ -99,8 +99,8 @@ impl Module for Relay {
             (None, None) => {
                 if force {
                     eprintln!(
-                        "relay: off; a Kubernetes controller or a bastion registered with \
-                         `uz daemon register` carries shells from the console"
+                        "relay: off; once this host is a Kubernetes controller or a bastion \
+                         that calls home, it carries workspaces and shells from the console"
                     );
                 }
             }
