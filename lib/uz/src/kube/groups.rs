@@ -464,6 +464,32 @@ pub struct Group {
     /// on its Floating IP, so no inventory host is kept for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh: Option<BastionMesh>,
+    /// Controllers: the API takes ID tokens from this OpenID Connect
+    /// issuer, uzcode.ai's, for its admins (#140): what kubectl in an admin
+    /// shell on the bastion logs in with, so no credential is kept there.
+    /// Part of the template, so the controllers are replaced, one at a
+    /// time, when it changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oidc: Option<Oidc>,
+}
+
+/// [`Group::oidc`] (`uz_daemon::kube::Oidc`, the same shape): the issuer,
+/// what a token is made out to, and the accounts that are cluster-admins.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Oidc {
+    /// e.g. `https://api.uzcode.ai`.
+    pub issuer: String,
+    /// A token's `aud` [default: kubernetes, what uzcode.ai's admin shells
+    /// carry].
+    #[serde(default = "default_oidc_client_id")]
+    pub client_id: String,
+    /// The uzcode.ai accounts (their ids, a token's `sub`) bound to
+    /// cluster-admin; nobody else's token is taken.
+    pub admins: Vec<String>,
+}
+
+fn default_oidc_client_id() -> String {
+    "kubernetes".into()
 }
 
 /// [`Group::mesh`]: what `uz net mesh` keeps in an inventory host's
@@ -601,10 +627,14 @@ impl Group {
     /// [`TEMPLATE_LABEL`] differs is out of date (#102).
     pub fn template(&self) -> String {
         use sha2::{Digest, Sha256};
-        let template = json!({
+        let mut template = json!({
             "image": self.image,
             "providers": self.providers,
         });
+        // Only when set, so the groups without one keep their nodes.
+        if let Some(oidc) = &self.oidc {
+            template["oidc"] = json!(oidc);
+        }
         Sha256::digest(template.to_string().as_bytes())
             .iter()
             .take(5)
@@ -748,6 +778,32 @@ pub fn check_group(name: &str, group: &Group) -> Result<()> {
     }
     if group.api_from.is_some() && group.role != Role::Controller {
         return fail("api_from is for the controllers' group only".into());
+    }
+    if let Some(oidc) = &group.oidc {
+        if group.role != Role::Controller {
+            return fail("oidc is for the controllers' group only".into());
+        }
+        let issuer = oidc.issuer.strip_prefix("https://").unwrap_or_default();
+        if issuer.is_empty() || oidc.issuer.ends_with('/') {
+            return fail(format!(
+                "oidc: issuer {:?} should be an https:// URL without a trailing slash",
+                oidc.issuer
+            ));
+        }
+        if oidc.client_id.trim().is_empty() {
+            return fail("oidc: give it a client_id".into());
+        }
+        if oidc.admins.is_empty() {
+            return fail("oidc: name an admin, the uzcode.ai account (its id) that runs it".into());
+        }
+        let fine = |a: &str| {
+            !a.is_empty()
+                && a.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@'))
+        };
+        if let Some(bad) = oidc.admins.iter().find(|a| !fine(a)) {
+            return fail(format!("oidc: admin {bad:?} isn't an account id"));
+        }
     }
     if let Some(mesh) = &group.mesh {
         if group.role != Role::Bastion {
@@ -1461,6 +1517,7 @@ mod tests {
             floating_ips: vec![],
             api_from: None,
             mesh: None,
+            oidc: None,
         }
     }
 
@@ -1801,6 +1858,40 @@ mod tests {
         assert_eq!(a.template(), b.template(), "the size isn't the template");
         b.image = "debian-14".into();
         assert_ne!(a.template(), b.template());
+    }
+
+    #[test]
+    fn the_controllers_oidc_is_their_template_and_theirs_only() {
+        let mut controllers = group(
+            Role::Controller,
+            3,
+            vec![offer("hetzner", &["nbg1", "fsn1", "hel1"])],
+        );
+        let before = controllers.template();
+        // A template without oidc hashes as it did before there was one.
+        assert_eq!(before, {
+            use sha2::{Digest, Sha256};
+            let t = json!({"image": controllers.image, "providers": controllers.providers});
+            Sha256::digest(t.to_string().as_bytes())
+                .iter()
+                .take(5)
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        });
+        let oidc: Oidc = serde_yaml::from_str(
+            "issuer: https://api.uzcode.ai\nadmins: [0d6a2c1e-6b8e-4f43-9d8e-2b1f0c9a7e11]\n",
+        )
+        .unwrap();
+        assert_eq!(oidc.client_id, "kubernetes");
+        controllers.oidc = Some(oidc.clone());
+        assert_ne!(controllers.template(), before, "turning it on replaces them");
+        assert!(check_group("controllers", &controllers).is_ok());
+        let mut bad = controllers.clone();
+        bad.oidc.as_mut().unwrap().admins = vec!["ada\", true]".into()];
+        assert!(err("controllers", &bad).contains("oidc"));
+        let mut workers = group(Role::Worker, 1, vec![offer("hetzner", &["fsn1"])]);
+        workers.oidc = Some(oidc);
+        assert!(err("workers", &workers).contains("oidc"));
     }
 
     #[test]

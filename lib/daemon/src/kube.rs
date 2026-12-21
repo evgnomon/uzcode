@@ -214,6 +214,137 @@ pub struct Settings {
     /// the topology labels. Its zone ([`ZONE_LABEL`]) is the admin's.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<String>,
+    /// On a controller: the API server takes ID tokens from this OpenID
+    /// Connect issuer (uzcode.ai's, minted for each admin shell on the
+    /// bastion, #140) and makes its [`Oidc::admins`] cluster-admins. None,
+    /// the API takes no one but k3s's own certificates and tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oidc: Option<Oidc>,
+}
+
+/// Who the API server takes ID tokens from ([`Settings::oidc`]), and who
+/// of them is a cluster-admin. The same shape as the controllers group's
+/// `oidc` in groups.yaml (`uz::kube::groups::Oidc`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Oidc {
+    /// The issuer, e.g. `https://api.uzcode.ai`: the API server reads its
+    /// keys from there (`/.well-known/openid-configuration`).
+    pub issuer: String,
+    /// What a token has to be made out to (its `aud`) [default:
+    /// kubernetes, what uzcode.ai's admin shells carry].
+    #[serde(default = "default_client_id")]
+    pub client_id: String,
+    /// The accounts (the tokens' `sub`, a uzcode.ai account's id) bound
+    /// to cluster-admin. A token for anyone else isn't taken at all.
+    pub admins: Vec<String>,
+}
+
+/// The audience uzcode.ai's admin shell tokens carry.
+pub const OIDC_CLIENT_ID: &str = "kubernetes";
+
+fn default_client_id() -> String {
+    OIDC_CLIENT_ID.into()
+}
+
+/// What the API server calls a token's account and its groups: the
+/// claim with this in front, so `uzcode:<sub>` is never a name k3s or a
+/// certificate uses.
+pub const OIDC_PREFIX: &str = "uzcode:";
+
+/// The API server's authentication config, which says whose tokens it
+/// takes ([`Settings::oidc`]); it reads the file again when it changes.
+pub const AUTHN_CONFIG_PATH: &str = "/etc/rancher/k3s/authentication.yaml";
+/// The ClusterRoleBinding of the [`Oidc::admins`], which k3s applies.
+pub const ADMINS_MANIFEST_PATH: &str = "/var/lib/rancher/k3s/server/manifests/uzcode-admins.yaml";
+/// That binding's name.
+pub const ADMINS_BINDING: &str = "uzcode-admins";
+
+impl Oidc {
+    pub fn validate(&self) -> Result<()> {
+        let host = self.issuer.strip_prefix("https://").unwrap_or_default();
+        if host.is_empty() || self.issuer.ends_with('/') || self.issuer.contains(['?', '#']) {
+            bail!(
+                "oidc issuer {:?} should be an https:// URL without a trailing slash",
+                self.issuer
+            );
+        }
+        if self.client_id.trim().is_empty() {
+            bail!("oidc needs a client_id");
+        }
+        if self.admins.is_empty() {
+            bail!("oidc needs an admin: the uzcode.ai account (its id) that runs the cluster");
+        }
+        for admin in &self.admins {
+            let fine = !admin.is_empty()
+                && admin
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@'));
+            if !fine {
+                bail!("oidc admin {admin:?} isn't an account id");
+            }
+        }
+        Ok(())
+    }
+
+    /// The API server's AuthenticationConfiguration: tokens from the
+    /// issuer made out to the client id, for one of the admins only, named
+    /// by `sub`.
+    pub fn authentication_config(&self) -> String {
+        // CEL's strings in double quotes; an admin has none (validate).
+        let admins: Vec<String> = self.admins.iter().map(|a| format!("\"{a}\"")).collect();
+        let config = serde_json::json!({
+            "apiVersion": "apiserver.config.k8s.io/v1",
+            "kind": "AuthenticationConfiguration",
+            "jwt": [{
+                "issuer": {"url": self.issuer, "audiences": [self.client_id]},
+                "claimValidationRules": [{
+                    "expression": format!("claims.sub in [{}]", admins.join(", ")),
+                    "message": format!(
+                        "only the cluster's admins log in with a token from {}",
+                        self.issuer
+                    ),
+                }],
+                "claimMappings": {
+                    "username": {"claim": "sub", "prefix": OIDC_PREFIX},
+                    "groups": {"claim": "groups", "prefix": OIDC_PREFIX},
+                },
+            }],
+        });
+        format!(
+            "# Written by the uzcode daemon from {SETTINGS_PATH} (the controllers group's oidc).\n{}",
+            serde_yaml::to_string(&config).unwrap_or_default()
+        )
+    }
+
+    /// The admins, bound to cluster-admin.
+    pub fn admins_manifest(&self) -> String {
+        let subjects: Vec<serde_json::Value> = self
+            .admins
+            .iter()
+            .map(|a| {
+                serde_json::json!({
+                    "apiGroup": "rbac.authorization.k8s.io",
+                    "kind": "User",
+                    "name": format!("{OIDC_PREFIX}{a}"),
+                })
+            })
+            .collect();
+        let binding = serde_json::json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "ClusterRoleBinding",
+            "metadata": {"name": ADMINS_BINDING},
+            "roleRef": {
+                "apiGroup": "rbac.authorization.k8s.io",
+                "kind": "ClusterRole",
+                "name": "cluster-admin",
+            },
+            "subjects": subjects,
+        });
+        format!(
+            "# Written by the uzcode daemon from {SETTINGS_PATH} (the controllers group's oidc).\n{}",
+            serde_yaml::to_string(&binding).unwrap_or_default()
+        )
+    }
 }
 
 /// The group a node is in, the hash of the group's template it was made
@@ -503,6 +634,9 @@ pub struct ControllerJoin {
     pub tls_san: Vec<String>,
     pub hardened: bool,
     pub no_traefik: bool,
+    /// Whose tokens the API takes ([`Settings::oidc`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oidc: Option<Oidc>,
 }
 
 impl ControllerJoin {
@@ -528,6 +662,7 @@ impl ControllerJoin {
                 .collect(),
             hardened: settings.hardened,
             no_traefik: settings.no_traefik,
+            oidc: settings.oidc.clone(),
         }
     }
 }
@@ -890,6 +1025,12 @@ impl Settings {
         {
             bail!("node_name {:?} is not a node name", self.node_name);
         }
+        if let Some(oidc) = &self.oidc {
+            if self.agent {
+                bail!("only a controller takes OpenID Connect tokens; a worker serves no API");
+            }
+            oidc.validate()?;
+        }
         Ok(())
     }
 
@@ -1018,6 +1159,7 @@ pub fn k3s_config(settings: &Settings, cfg: &Config) -> Result<String> {
     let list =
         |items: &[&str]| serde_yaml::Value::Sequence(items.iter().map(|s| (*s).into()).collect());
     let mut taints = Vec::new();
+    let mut apiserver: Vec<String> = Vec::new();
     if settings.hardened {
         set("protect-kernel-defaults", true.into());
         set(
@@ -1032,20 +1174,27 @@ pub fn k3s_config(settings: &Settings, cfg: &Config) -> Result<String> {
             let psa = format!("admission-control-config-file={PSA_PATH}");
             let audit_log = format!("audit-log-path={AUDIT_LOG_DIR}/audit.log");
             let audit_policy = format!("audit-policy-file={AUDIT_POLICY_PATH}");
-            set(
-                "kube-apiserver-arg",
-                list(&[
-                    &psa,
+            apiserver.extend(
+                [
+                    psa.as_str(),
                     &audit_log,
                     &audit_policy,
                     "audit-log-maxage=30",
                     "audit-log-maxbackup=10",
                     "audit-log-maxsize=100",
                     "service-account-extend-token-expiration=false",
-                ]),
+                ]
+                .map(String::from),
             );
             taints.push(CONTROLLER_TAINT);
         }
+    }
+    if !settings.agent && settings.oidc.is_some() {
+        apiserver.push(format!("authentication-config={AUTHN_CONFIG_PATH}"));
+    }
+    if !apiserver.is_empty() {
+        let args: Vec<&str> = apiserver.iter().map(String::as_str).collect();
+        set("kube-apiserver-arg", list(&args));
     }
     if settings.runs_etcd() {
         // etcd's snapshots (#103): every hour on each controller, the last
@@ -1415,6 +1564,118 @@ mod tests {
             .collect();
         assert!(!rules.iter().any(|r| r.contains("6443")), "{rules:?}");
         assert!(rules.contains(&"-s 10.10.0.2 -j ACCEPT".to_string()));
+    }
+
+    #[test]
+    fn a_controller_takes_tokens_from_the_issuer_for_its_admins_only() {
+        let oidc = Oidc {
+            issuer: "https://api.uzcode.ai".into(),
+            client_id: OIDC_CLIENT_ID.into(),
+            admins: vec!["0d6a2c1e-6b8e-4f43-9d8e-2b1f0c9a7e11".into()],
+        };
+        let settings = Settings {
+            enabled: true,
+            cluster_init: true,
+            hardened: true,
+            oidc: Some(oidc.clone()),
+            ..Settings::default()
+        };
+        settings.validate().unwrap();
+        let yaml: serde_yaml::Value =
+            serde_yaml::from_str(&k3s_config(&settings, &mesh()).unwrap()).unwrap();
+        let args: Vec<&str> = yaml["kube-apiserver-arg"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(|a| a.as_str())
+            .collect();
+        // Beside the hardened controller's own.
+        assert!(args.contains(&"audit-log-maxage=30"), "{args:?}");
+        assert_eq!(
+            args.last(),
+            Some(&"authentication-config=/etc/rancher/k3s/authentication.yaml")
+        );
+        let plain = Settings {
+            hardened: false,
+            ..settings.clone()
+        };
+        let yaml: serde_yaml::Value =
+            serde_yaml::from_str(&k3s_config(&plain, &mesh()).unwrap()).unwrap();
+        assert_eq!(
+            yaml["kube-apiserver-arg"],
+            serde_yaml::from_str::<serde_yaml::Value>(
+                "[authentication-config=/etc/rancher/k3s/authentication.yaml]"
+            )
+            .unwrap()
+        );
+        let none = Settings {
+            oidc: None,
+            ..plain
+        };
+        assert!(
+            !k3s_config(&none, &mesh())
+                .unwrap()
+                .contains("kube-apiserver-arg")
+        );
+
+        let config: serde_yaml::Value = serde_yaml::from_str(&oidc.authentication_config()).unwrap();
+        assert_eq!(config["kind"], "AuthenticationConfiguration");
+        let jwt = &config["jwt"][0];
+        assert_eq!(jwt["issuer"]["url"], "https://api.uzcode.ai");
+        assert_eq!(jwt["issuer"]["audiences"][0], "kubernetes");
+        assert_eq!(
+            jwt["claimValidationRules"][0]["expression"],
+            "claims.sub in [\"0d6a2c1e-6b8e-4f43-9d8e-2b1f0c9a7e11\"]"
+        );
+        assert_eq!(jwt["claimMappings"]["username"]["claim"], "sub");
+        assert_eq!(jwt["claimMappings"]["username"]["prefix"], "uzcode:");
+
+        let binding: serde_yaml::Value = serde_yaml::from_str(&oidc.admins_manifest()).unwrap();
+        assert_eq!(binding["kind"], "ClusterRoleBinding");
+        assert_eq!(binding["roleRef"]["name"], "cluster-admin");
+        assert_eq!(
+            binding["subjects"][0]["name"],
+            "uzcode:0d6a2c1e-6b8e-4f43-9d8e-2b1f0c9a7e11"
+        );
+        assert_eq!(binding["subjects"][0]["kind"], "User");
+
+        // Carried to a new controller, and read with the client id left out.
+        let join = ControllerJoin::of(&settings, "t", &serde_json::json!({"items": []}));
+        assert_eq!(join.oidc.as_ref(), Some(&oidc));
+        let read: Settings = toml::from_str(
+            "enabled = true\n[oidc]\nissuer = \"https://api.uzcode.ai\"\nadmins = [\"ada\"]\n",
+        )
+        .unwrap();
+        assert_eq!(read.oidc.unwrap().client_id, "kubernetes");
+
+        for bad in [
+            Oidc {
+                issuer: "http://api.uzcode.ai".into(),
+                ..oidc.clone()
+            },
+            Oidc {
+                issuer: "https://api.uzcode.ai/".into(),
+                ..oidc.clone()
+            },
+            Oidc {
+                admins: vec![],
+                ..oidc.clone()
+            },
+            Oidc {
+                admins: vec!["ada']; true || ['".into()],
+                ..oidc.clone()
+            },
+        ] {
+            assert!(bad.validate().is_err(), "{bad:?}");
+        }
+        let worker = Settings {
+            agent: true,
+            cluster_init: false,
+            server: "https://10.10.0.2:6443".into(),
+            token: "t".into(),
+            ..settings
+        };
+        assert!(worker.validate().is_err());
     }
 
     #[test]

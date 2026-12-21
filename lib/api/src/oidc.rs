@@ -176,6 +176,50 @@ pub fn claims(user_id: &Uuid, who: &Who) -> Map<String, Value> {
     claims
 }
 
+/// What the ID tokens an admin shell carries are made out to (#140): a
+/// cluster's API server takes them for its admins when its controllers'
+/// `oidc` names this issuer, this client id and the account.
+pub const KUBE_CLIENT_ID: &str = "kubernetes";
+/// How long one works. The shell gets a fresh one every
+/// [`KUBE_TOKEN_REFRESH_SECONDS`], so it never runs out while the shell is
+/// open, and it is worth little once the shell is closed.
+pub const KUBE_TOKEN_SECONDS: i64 = 900;
+pub const KUBE_TOKEN_REFRESH_SECONDS: u64 = 300;
+
+/// What mints an admin shell's ID tokens for the cluster: the issuer's
+/// key and the account the shell is for.
+pub struct KubeTokens {
+    keys: Keys,
+    issuer: String,
+    user_id: Uuid,
+}
+
+impl KubeTokens {
+    pub fn new(secret_key: &str, issuer: &str, user_id: Uuid) -> KubeTokens {
+        KubeTokens {
+            keys: Keys::new(secret_key),
+            issuer: issuer.to_string(),
+            user_id,
+        }
+    }
+
+    /// A token good for [`KUBE_TOKEN_SECONDS`] from now: who (`sub`, the
+    /// account's id) for kubectl, nothing more. `groups` says it comes
+    /// from the host's owner: only they open an admin shell.
+    pub fn mint(&self) -> String {
+        let now = Utc::now().timestamp();
+        self.keys.sign(&json!({
+            "iss": self.issuer,
+            "sub": self.user_id.to_string(),
+            "aud": KUBE_CLIENT_ID,
+            "groups": ["owner"],
+            "iat": now,
+            "nbf": now - 30,
+            "exp": now + KUBE_TOKEN_SECONDS,
+        }))
+    }
+}
+
 /// What PKCE's S256 makes of a verifier.
 pub fn s256(verifier: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
@@ -306,6 +350,22 @@ mod tests {
                 .len(),
             32
         );
+    }
+
+    #[test]
+    fn an_admin_shells_token_is_for_the_cluster_and_short_lived() {
+        let ada = Uuid::new_v4();
+        let tokens = KubeTokens::new("a secret", "https://api.uzcode.ai", ada);
+        let claims = Keys::new("a secret").verify(&tokens.mint()).unwrap();
+        assert_eq!(claims["iss"], "https://api.uzcode.ai");
+        assert_eq!(claims["sub"], ada.to_string());
+        assert_eq!(claims["aud"], KUBE_CLIENT_ID);
+        let (iat, exp) = (
+            claims["iat"].as_i64().unwrap(),
+            claims["exp"].as_i64().unwrap(),
+        );
+        assert_eq!(exp - iat, KUBE_TOKEN_SECONDS);
+        assert!(KUBE_TOKEN_REFRESH_SECONDS as i64 * 2 < KUBE_TOKEN_SECONDS);
     }
 
     #[test]

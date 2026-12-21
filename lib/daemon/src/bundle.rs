@@ -29,7 +29,9 @@
 //! ([`crate::daemon::ssh::HostKeys`]) from the vault, beside its mesh
 //! delivery and firewall ([`Bundle::bastion`], which `uz bastion apply`
 //! delivers to the cluster for the autoscaler), and where it checks in
-//! once it's up ([`crate::daemon::checkin::Settings`]).
+//! once it's up ([`crate::daemon::checkin::Settings`]). And the cluster
+//! it passes the API on to, which kubectl in its admin shells uses
+//! ([`crate::daemon::shell::Settings`], #140).
 //!
 //! The file can hold a private key: it only ever sits in 0700
 //! directories, and is removed again once join has run.
@@ -75,6 +77,10 @@ pub struct Bundle {
     /// Where a new bastion checks in once it's up (the autoscaler's).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkin: Option<crate::daemon::checkin::Settings>,
+    /// A bastion's cluster, for kubectl in its admin shells (#140): the
+    /// API it passes on and the CA (public).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<crate::daemon::shell::Settings>,
 }
 
 impl Bundle {
@@ -110,6 +116,7 @@ impl Bundle {
                 public_key: host.public_key.clone(),
                 config: format!("{}{body}", config_header(name)),
             }),
+            shell: cluster_api(host),
             ..Bundle::default()
         })
     }
@@ -200,6 +207,40 @@ fn config_header(name: &str) -> String {
          # design - it lives root-only in {dir}/private.key.\n\n",
         dir = crate::keys::DIR,
     )
+}
+
+/// The cluster a group's bastion passes the Kubernetes API on to, for
+/// kubectl in its admin shells (#140): from its groups file and the
+/// kubeconfig here. None for any other host, or with a note when it
+/// can't be told; the bastion's shells then go without kubectl.
+fn cluster_api(host: &crate::inventory::Host) -> Option<crate::daemon::shell::Settings> {
+    let path = host.group_file.as_ref()?;
+    let passes_api = host
+        .gateway
+        .iter()
+        .any(|g| g.split(':').nth(1) == Some(&kube::API_PORT.to_string()));
+    if !passes_api {
+        return None;
+    }
+    let found = (|| -> Result<crate::daemon::shell::Settings> {
+        let kubeconfig = crate::kube_groups::local_kubeconfig()
+            .ok_or_else(|| err!("no kubeconfig (HOME isn't set)"))?;
+        let text = fs::read_to_string(&kubeconfig)
+            .with_ctx(|| format!("read {}", kubeconfig.display()))?;
+        let doc: serde_yaml::Value =
+            serde_yaml::from_str(&text).with_ctx(|| format!("parse {}", kubeconfig.display()))?;
+        crate::kube_groups::cluster_api(path, &doc)
+    })();
+    match found {
+        Ok(settings) => Some(settings),
+        Err(e) => {
+            eprintln!(
+                "note: {}: kubectl in its admin shells won't know the cluster: {e}",
+                host.name
+            );
+            None
+        }
+    }
 }
 
 #[cfg(test)]

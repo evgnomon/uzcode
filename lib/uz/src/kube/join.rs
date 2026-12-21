@@ -389,6 +389,10 @@ pub struct ControllerJoin {
     pub hardened: bool,
     #[serde(default)]
     pub no_traefik: bool,
+    /// Whose tokens the API takes (#140): the group's, whatever the live
+    /// controllers keep, so a change rolls out with the new ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oidc: Option<crate::kube::groups::Oidc>,
 }
 
 impl ControllerJoin {
@@ -415,6 +419,7 @@ impl ControllerJoin {
                 )
             })?;
         let mut join = first.clone();
+        join.oidc = group.oidc.clone();
         for other in chosen {
             for san in &other.tls_san {
                 if !join.tls_san.contains(san) {
@@ -476,6 +481,8 @@ struct Kube<'a> {
     zone: &'a str,
     node_name: &'a str,
     labels: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    oidc: Option<&'a crate::kube::groups::Oidc>,
 }
 
 /// `uz_daemon::address::Settings`.
@@ -528,6 +535,7 @@ fn encode(
             },
             node_name: &node.name,
             labels: node.labels(),
+            oidc: controller.and_then(|c| c.oidc.as_ref()),
         },
         address: (!floating_ips.is_empty()).then_some(Address { floating_ips }),
     };
@@ -1182,6 +1190,7 @@ floating_ips:
                     tls_san: vec!["api.example.com".into()],
                     hardened: false,
                     no_traefik: true,
+                    oidc: None,
                 },
             ),
             (
@@ -1233,6 +1242,27 @@ floating_ips:
         assert_eq!(kube["tls_san"].as_array().unwrap().len(), 3);
         assert_eq!(kube["no_traefik"].as_bool(), Some(true));
         assert!(kube.get("zone").is_none());
+        assert!(kube.get("oidc").is_none());
+        // The group's oidc goes to the new controller, as kube.toml has it.
+        let mut with = g.clone();
+        with.oidc = Some(crate::kube::groups::Oidc {
+            issuer: "https://api.uzcode.ai".into(),
+            client_id: "kubernetes".into(),
+            admins: vec!["ada".into()],
+        });
+        let join_oidc = ControllerJoin::of(&with, &entries, &["cp-1"]).unwrap();
+        let node_oidc = Node {
+            group: &with,
+            ..node.clone()
+        };
+        let parsed: toml::Value =
+            toml::from_str(&controller_bundle(&node_oidc, &c, &join_oidc).unwrap()).unwrap();
+        assert_eq!(
+            parsed["kube"]["oidc"]["issuer"].as_str(),
+            Some("https://api.uzcode.ai")
+        );
+        assert_eq!(parsed["kube"]["oidc"]["client_id"].as_str(), Some("kubernetes"));
+        assert_eq!(parsed["kube"]["oidc"]["admins"][0].as_str(), Some("ada"));
         // The API's IP is the group's, and reaches fsn1.
         assert_eq!(
             parsed["address"]["floating_ips"][0].as_str(),

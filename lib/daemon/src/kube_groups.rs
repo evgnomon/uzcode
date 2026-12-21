@@ -374,6 +374,89 @@ pub fn context_for(kubeconfig: &Value, ids: &[String]) -> Option<String> {
         .map(|(name, _)| name.to_string())
 }
 
+
+/// The kubeconfig kubectl here reads first: `$KUBECONFIG`'s first file,
+/// else ~/.kube/config.
+pub fn local_kubeconfig() -> Option<PathBuf> {
+    if let Some(first) = std::env::var_os("KUBECONFIG")
+        .as_ref()
+        .and_then(|v| std::env::split_paths(v).find(|p| !p.as_os_str().is_empty()))
+    {
+        return Some(first);
+    }
+    Some(PathBuf::from(std::env::var_os("HOME")?).join(".kube/config"))
+}
+
+/// Where the cluster of the groups file at `path` (its directory is named
+/// by the kubeconfig context) has its API, as a bastion of it reaches it,
+/// and its CA (#140): the controllers' `api` Floating IP, else the
+/// context's server, and the context's CA. What an admin shell's kubectl
+/// on the bastion trusts.
+pub fn cluster_api(path: &Path, kubeconfig: &Value) -> Result<crate::daemon::shell::Settings> {
+    use base64::Engine as _;
+    let dir = path
+        .parent()
+        .and_then(Path::file_name)
+        .map(|d| d.to_string_lossy().into_owned())
+        .ok_or_else(|| err!("{} isn't in a context's directory", path.display()))?;
+    let named = |list: &str, name: &str| -> Option<Value> {
+        kubeconfig
+            .get(list)?
+            .as_sequence()?
+            .iter()
+            .find(|c| c.get("name").and_then(Value::as_str) == Some(name))
+            .cloned()
+    };
+    let context = kubeconfig
+        .get("contexts")
+        .and_then(Value::as_sequence)
+        .into_iter()
+        .flatten()
+        .find(|c| {
+            c.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|n| n.replace('/', "_") == dir)
+        })
+        .ok_or_else(|| err!("no kubeconfig context {dir}"))?;
+    let cluster_name = context
+        .get("context")
+        .and_then(|c| c.get("cluster"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| err!("context {dir} names no cluster"))?;
+    let cluster = named("clusters", cluster_name)
+        .and_then(|c| c.get("cluster").cloned())
+        .ok_or_else(|| err!("no kubeconfig cluster {cluster_name}"))?;
+    let ca = match (
+        cluster
+            .get("certificate-authority-data")
+            .and_then(Value::as_str),
+        cluster.get("certificate-authority").and_then(Value::as_str),
+    ) {
+        (Some(data), _) => {
+            let pem = base64::engine::general_purpose::STANDARD
+                .decode(data.trim())
+                .map_err(|e| err!("cluster {cluster_name}'s CA: {e}"))?;
+            String::from_utf8(pem).map_err(|_| err!("cluster {cluster_name}'s CA isn't PEM"))?
+        }
+        (None, Some(file)) => fs::read_to_string(file).with_ctx(|| format!("read {file}"))?,
+        (None, None) => bail!("cluster {cluster_name} has no CA in the kubeconfig"),
+    };
+    let server = match read(path)?.and_then(|c| c.api_ips.first().cloned()) {
+        Some(ip) => format!(
+            "https://{}",
+            crate::net::join_host_port(&ip, crate::kube::API_PORT)
+        ),
+        None => cluster
+            .get("server")
+            .and_then(Value::as_str)
+            .ok_or_else(|| err!("cluster {cluster_name} has no server"))?
+            .to_string(),
+    };
+    let settings = crate::daemon::shell::Settings { server, ca };
+    settings.validate().ctx(cluster_name)?;
+    Ok(settings)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -384,6 +467,37 @@ mod tests {
 
     const GROUPS: &str = "# a comment\ngroups:\n  bastion:\n    role: bastion\n    size: 1\n  \
                           controllers:\n    role: controller\n    size: 3\n    max_age: 30d\n";
+
+    #[test]
+    fn a_bastions_shells_know_the_clusters_api_and_ca() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kube/core/groups.yaml");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let ca = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+        use base64::Engine as _;
+        let kubeconfig: Value = serde_yaml::from_str(&format!(
+            "clusters:\n- name: core\n  cluster:\n    server: https://10.0.0.1:6443\n    \
+             certificate-authority-data: {}\ncontexts:\n- name: core\n  context:\n    \
+             cluster: core\n    user: core\n",
+            base64::engine::general_purpose::STANDARD.encode(ca)
+        ))
+        .unwrap();
+        fs::write(&path, GROUPS).unwrap();
+        let api = cluster_api(&path, &kubeconfig).unwrap();
+        assert_eq!(api.server, "https://10.0.0.1:6443");
+        assert_eq!(api.ca, ca);
+        // The API's Floating IP, when the controllers have one.
+        fs::write(
+            &path,
+            "groups:\n  controllers:\n    role: controller\n    floating_ips:\n    - ip: \
+             167.233.177.58\n      for: api\n",
+        )
+        .unwrap();
+        let api = cluster_api(&path, &kubeconfig).unwrap();
+        assert_eq!(api.server, "https://167.233.177.58:6443");
+        let other = dir.path().join("kube/edge/groups.yaml");
+        assert!(cluster_api(&other, &kubeconfig).is_err());
+    }
 
     #[test]
     fn the_bastion_groups_are_found_by_role() {

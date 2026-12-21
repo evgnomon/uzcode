@@ -29,7 +29,10 @@
 //! ([`crate::daemon::shell`]): an `open` with `"host": true` and `"who"`
 //! (the console account it is for) is a login shell on the host itself, as
 //! [`shell::USER`], recorded into the session logs. A shell that can't be
-//! recorded doesn't open.
+//! recorded doesn't open. Its `open` carries a `"kube_token"` too, an ID
+//! token for the console account, which kubectl in that shell logs in to
+//! the cluster with (#140); the API sends a fresh one before it runs out,
+//! as `{"type": "token", "session": 7, "kube_token": "..."}`.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -512,6 +515,9 @@ struct Session {
     done: Arc<AtomicBool>,
     /// An admin shell's recording.
     recorder: Option<Arc<Mutex<Recorder>>>,
+    /// An admin shell's kubeconfig, with its token (#140): gone once the
+    /// shell is.
+    kubeconfig: Option<String>,
 }
 
 impl Session {
@@ -553,33 +559,85 @@ impl Session {
                 &workspace.user,
             ])
             .env("TERM", "xterm-256color");
-        Session::spawn(session, command, size, up, None)
+        Session::spawn(session, command, size, up, None, None)
     }
 
     /// An admin shell on this host, a bastion, for `who` (the console
     /// account): a login as [`shell::USER`], recorded from the first byte.
-    fn open_admin(session: u32, who: &str, size: (u16, u16), up: Sender<Up>) -> Result<Session> {
+    ///
+    /// With `kube_token`, the ID token uzcode.ai minted for the session,
+    /// kubectl there logs in to the cluster with it: a kubeconfig of the
+    /// session's own, named by `KUBECONFIG`. Without one, or when the
+    /// bastion doesn't know its cluster, the shell opens all the same.
+    fn open_admin(
+        session: u32,
+        who: &str,
+        size: (u16, u16),
+        up: Sender<Up>,
+        kube_token: Option<&str>,
+    ) -> Result<Session> {
         if !shell::offered() {
             bail!("This host takes no admin shells; a bastion does.");
         }
         let recorder = Recorder::create(shell::LOG_DIR, session, who, size)
             .map_err(|e| err!("The session can't be recorded, so it doesn't open: {e}"))?;
+        let kubeconfig = match kube_token.map(|t| shell::write_kubeconfig(None, t)) {
+            Some(Ok(path)) => path,
+            Some(Err(e)) => {
+                eprintln!("relay: admin shell {session} opens without kubectl's login: {e}");
+                None
+            }
+            None => None,
+        };
         eprintln!(
-            "relay: admin shell {session} for {who}, recorded in {}",
-            recorder.path
+            "relay: admin shell {session} for {who}, recorded in {}{}",
+            recorder.path,
+            if kubeconfig.is_some() {
+                ", kubectl logged in for the session"
+            } else {
+                ""
+            }
         );
         let mut command = Command::new(SU);
-        command
-            .args(["-l", shell::USER])
-            .env_clear()
-            .env("TERM", "xterm-256color");
-        Session::spawn(
+        command.env_clear().env("TERM", "xterm-256color");
+        match &kubeconfig {
+            Some(path) => {
+                command
+                    .env("KUBECONFIG", path)
+                    .args(["-l", "-w", "KUBECONFIG", shell::USER]);
+            }
+            None => {
+                command.args(["-l", shell::USER]);
+            }
+        }
+        let opened = Session::spawn(
             session,
             command,
             size,
             up,
             Some(Arc::new(Mutex::new(recorder))),
-        )
+            kubeconfig.clone(),
+        );
+        if opened.is_err()
+            && let Some(path) = &kubeconfig
+        {
+            shell::remove_kubeconfig(path);
+        }
+        opened
+    }
+
+    /// A fresh token for an admin shell's kubectl, before the last runs
+    /// out.
+    fn refresh(&self, token: &str) {
+        let Some(path) = &self.kubeconfig else {
+            return;
+        };
+        if self.done.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Err(e) = shell::write_kubeconfig(Some(path), token) {
+            eprintln!("relay: a fresh token for kubectl: {e}");
+        }
     }
 
     /// Run `command` on a new pseudo-terminal of `cols` by `rows`, its
@@ -590,6 +648,7 @@ impl Session {
         (cols, rows): (u16, u16),
         up: Sender<Up>,
         recorder: Option<Arc<Mutex<Recorder>>>,
+        kubeconfig: Option<String>,
     ) -> Result<Session> {
         let size = libc::winsize {
             ws_row: rows.max(1),
@@ -680,6 +739,7 @@ impl Session {
 
         let reader = master.clone();
         let reaped = done.clone();
+        let login = kubeconfig.clone();
         std::thread::spawn(move || {
             let mut buf = vec![0u8; 16 * 1024];
             loop {
@@ -699,6 +759,9 @@ impl Session {
                 .and_then(|status| status.code())
                 .unwrap_or(-1);
             reaped.store(true, Ordering::SeqCst);
+            if let Some(path) = &login {
+                shell::remove_kubeconfig(path);
+            }
             record(&|r| r.end(code));
             let _ = up.send(Up::Closed { session, code });
         });
@@ -709,6 +772,7 @@ impl Session {
             pid,
             done,
             recorder,
+            kubeconfig,
         })
     }
 
@@ -1049,6 +1113,11 @@ pub fn serve(state: &State, stop: &AtomicBool, connected: impl FnOnce()) -> Resu
     };
     eprintln!("relay: connected to {}", state.endpoint);
     connected();
+    // No shell is open yet on this socket: what an earlier one's left
+    // goes, if a daemon was stopped hard in the middle of one.
+    if shell::offered() {
+        shell::clear_kubeconfigs();
+    }
 
     let (up, ups) = mpsc::channel::<Up>();
     let lister_stop = Arc::new(AtomicBool::new(false));
@@ -1231,7 +1300,8 @@ fn from_api(sessions: &mut HashMap<u32, Session>, up: &Sender<Up>, text: &str) -
             let size = (dim("cols", 80), dim("rows", 24));
             let opened = if message["host"] == true {
                 let who = who_of(message["who"].as_str().unwrap_or_default());
-                Session::open_admin(session, &who, size, up.clone())
+                let token = message["kube_token"].as_str().filter(|t| !t.is_empty());
+                Session::open_admin(session, &who, size, up.clone(), token)
             } else {
                 let name = message["workspace"].as_str().unwrap_or_default();
                 Session::open(session, name, size, up.clone())
@@ -1247,6 +1317,11 @@ fn from_api(sessions: &mut HashMap<u32, Session>, up: &Sender<Up>, text: &str) -
         "input" => {
             let data = message["data"].as_str()?;
             sessions.get(&session)?.write(data.as_bytes().to_vec());
+            None
+        }
+        "token" => {
+            let token = message["kube_token"].as_str().filter(|t| !t.is_empty())?;
+            sessions.get(&session)?.refresh(token);
             None
         }
         "resize" => {

@@ -90,6 +90,9 @@ pub fn join(bundle_path: &str) -> Result<()> {
     if let Some(s) = &bundle.checkin {
         changed |= crate::daemon::checkin::accept(s).ctx("checkin")?;
     }
+    if let Some(s) = &bundle.shell {
+        changed |= crate::daemon::shell::accept(s).ctx("shell")?;
+    }
 
     if !changed {
         println!("{}: already up to date", bundle.host);

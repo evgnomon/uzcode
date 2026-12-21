@@ -182,6 +182,34 @@ fn gateway_rules(cfg: &Config, source: Option<&str>) -> Result<Vec<Vec<String>>>
             None => last.extend(words(&["-j", "MASQUERADE"])),
         }
         last.extend(words(&["-m", "comment", "--comment", &comment]));
+        // What the bastion itself sends there (kubectl in an admin shell,
+        // #140) leaves from the same address, the one let in.
+        if let Some(ip) = source {
+            rules.push(words(&[
+                "-t",
+                "nat",
+                "-A",
+                POST_CHAIN,
+                "-m",
+                "addrtype",
+                "--src-type",
+                "LOCAL",
+                "-p",
+                &g.proto,
+                "-d",
+                &g.destination,
+                "--dport",
+                &g.port,
+                "-j",
+                "SNAT",
+                "--to-source",
+                ip,
+                "-m",
+                "comment",
+                "--comment",
+                &comment,
+            ]));
+        }
     }
     rules.push(words(&["-A", FWD_CHAIN, "-i", iface, "-j", "DROP"]));
     Ok(rules)
@@ -301,6 +329,13 @@ mod tests {
             rules[2].starts_with(
                 "-t nat -A UZ_DAEMON_POST -s 10.10.0.1/24 -p tcp -d 203.0.113.5 --dport 6443 -j \
                  SNAT --to-source 198.51.100.7 -m comment"
+            ),
+            "{rules:?}"
+        );
+        assert!(
+            rules[3].starts_with(
+                "-t nat -A UZ_DAEMON_POST -m addrtype --src-type LOCAL -p tcp -d 203.0.113.5 \
+                 --dport 6443 -j SNAT --to-source 198.51.100.7"
             ),
             "{rules:?}"
         );

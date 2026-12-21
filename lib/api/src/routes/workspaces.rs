@@ -595,10 +595,15 @@ async fn shell(
                 .into_response();
         }
         let session = app.relay.next_session();
+        // An admin shell's kubectl logs in to the cluster with ID tokens
+        // for the account, minted here for this session only (#140).
+        let kube = admin.then(|| {
+            crate::oidc::KubeTokens::new(key, &app.settings.public_url, ticket.user_id)
+        });
         if admin {
             tracing::info!(host = %ticket.host_id, who = %ticket.who(), session, "admin shell");
         }
-        return upgrade.on_upgrade(move |ws| serve_shell(link, session, ticket, admin, ws));
+        return upgrade.on_upgrade(move |ws| serve_shell(link, session, ticket, kube, ws));
     }
 
     let gone = || host_gone().into_response();
@@ -735,9 +740,10 @@ async fn serve_shell(
     link: Arc<HostLink>,
     session: u32,
     ticket: Ticket,
-    admin: bool,
+    kube: Option<crate::oidc::KubeTokens>,
     ws: WebSocket,
 ) {
+    let admin = kube.is_some();
     let (mut sink, mut stream) = ws.split();
 
     // restty says the page's size as soon as it is connected.
@@ -765,10 +771,10 @@ async fn serve_shell(
         let _ = sink.send(page_error(&why)).await;
         return;
     }
-    link.send(if admin {
+    link.send(if let Some(kube) = &kube {
         json!({
             "type": "open", "session": session, "host": true, "who": ticket.who(),
-            "cols": cols, "rows": rows,
+            "cols": cols, "rows": rows, "kube_token": kube.mint(),
         })
     } else {
         json!({
@@ -777,9 +783,18 @@ async fn serve_shell(
         })
     });
 
+    let every = Duration::from_secs(crate::oidc::KUBE_TOKEN_REFRESH_SECONDS);
+    let mut refresh = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
     let mut page_left = false;
     loop {
         tokio::select! {
+            _ = refresh.tick(), if admin => {
+                if let Some(kube) = &kube {
+                    link.send(json!({
+                        "type": "token", "session": session, "kube_token": kube.mint(),
+                    }));
+                }
+            }
             down = rx.recv() => match down {
                 Some(Down::Output(bytes)) => {
                     if sink.send(Message::Binary(bytes)).await.is_err() {
@@ -1448,6 +1463,12 @@ mod tests {
         );
         assert!(open.get("workspace").is_none());
         assert_eq!(open["cols"], 120);
+        // With an ID token for the account, which kubectl there logs in with.
+        let claims = crate::oidc::Keys::new(&b.settings.secret_key)
+            .verify(open["kube_token"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(claims["sub"], user.to_string());
+        assert_eq!(claims["aud"], crate::oidc::KUBE_CLIENT_ID);
 
         let session = open["session"].as_u64().unwrap() as u32;
         let mut frame = session.to_be_bytes().to_vec();

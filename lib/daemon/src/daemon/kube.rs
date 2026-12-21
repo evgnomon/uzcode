@@ -284,6 +284,9 @@ fn run(settings: &Settings) -> Result<()> {
     if settings.hardened {
         restart |= harden(settings)?;
     }
+    if !settings.agent {
+        oidc(settings)?;
+    }
     restart |= host::put(kube::K3S_CONFIG_PATH, body.as_bytes(), 0o600)?;
 
     if let Some(why) = needs_install(settings, role) {
@@ -356,6 +359,41 @@ fn harden(settings: &Settings) -> Result<bool> {
         0o600,
     )?;
     Ok(restart)
+}
+
+/// On a controller, put in place whose tokens the API server takes
+/// ([`Settings::oidc`]): its authentication config, which it reads again
+/// by itself when it changes (k3s's config only names it, so only turning
+/// it on or off restarts k3s), and the admins' ClusterRoleBinding, which
+/// k3s applies. Without oidc both go; the binding stays in the cluster,
+/// naming users nothing authenticates any more.
+fn oidc(settings: &Settings) -> Result<()> {
+    let Some(oidc) = &settings.oidc else {
+        for path in [kube::AUTHN_CONFIG_PATH, kube::ADMINS_MANIFEST_PATH] {
+            match fs::remove_file(path) {
+                Ok(()) => eprintln!("kube: removed {path}; the API takes no OpenID Connect tokens"),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => bail!("remove {path}: {e}"),
+            }
+        }
+        return Ok(());
+    };
+    let config = oidc.authentication_config();
+    if host::put(kube::AUTHN_CONFIG_PATH, config.as_bytes(), 0o600)? {
+        eprintln!(
+            "kube: the API takes ID tokens from {} for {} (cluster-admin)",
+            oidc.issuer,
+            oidc.admins.join(", ")
+        );
+    }
+    host::ensure_dir(kube::SERVER_DIR, 0o700)?;
+    host::ensure_dir(kube::MANIFESTS_DIR, 0o700)?;
+    host::put(
+        kube::ADMINS_MANIFEST_PATH,
+        oidc.admins_manifest().as_bytes(),
+        0o600,
+    )?;
+    Ok(())
 }
 
 /// Put the annotations `notes` on this host's node; its name, as k3s

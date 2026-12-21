@@ -30,7 +30,11 @@
 //! On a bastion, the daemon's socket carries admin shells: a login on the
 //! host itself, which the daemon records in the bastion's session logs.
 //! Their `open` has `"host": true` and `"who"`, the account it is for (its
-//! email, else its username), in place of a workspace.
+//! email, else its username), in place of a workspace, and
+//! `"kube_token"`, an ID token for the account that kubectl there logs in
+//! to the cluster with (#140; [`crate::oidc::KubeTokens`]). A fresh one
+//! follows before it runs out: `{"type": "token", "session": 7,
+//! "kube_token": "..."}`.
 //!
 //! A shell is paid for with a [`Ticket`]: the console asks for one with the
 //! session cookie (`POST /workspaces/{host}/{name}/shell`, or
