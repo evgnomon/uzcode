@@ -26,7 +26,29 @@ export type Host = {
   created_at: number;
   /** The cloud server it is, when it was made as one here: closing it deletes the server. */
   server?: Server | null;
+  /** The cluster it was enrolled to run, "single" for one of its own; set up by its kube module. */
+  cluster?: string | null;
 };
+
+/**
+ * Where a host enrolled to run workspaces is with its Kubernetes, from its
+ * kube module's status: `coming` until k3s runs (the module is off until
+ * the daemon has the settings, and reports once the install is through),
+ * `trouble` while it hits an error and tries again, `up` once it runs.
+ * Null for a host not asked to run a cluster.
+ */
+export function kubeState(h: Pick<Host, "cluster" | "modules">): { state: "coming" | "trouble" | "up"; detail: string } | null {
+  if (!h.cluster) return null;
+  const kube = h.modules.find((m) => m.name === "kube");
+  if (kube?.status === "ok") return { state: "up", detail: "Kubernetes runs; your workspaces can go on it" };
+  if (kube?.status === "error") return { state: "trouble", detail: `Kubernetes: ${kube.detail ?? "error"}; trying again` };
+  return { state: "coming", detail: "Setting up Kubernetes for your workspaces, a minute or two…" };
+}
+
+/** The body of POST /hosts/enrollments, and the `cluster` of POST /servers: a cluster of its own, or none. */
+export function clusterAsked(run: boolean): { cluster?: "single" } {
+  return run ? { cluster: "single" } : {};
+}
 
 /** A cloud server, as GET /servers and GET /hosts send it. */
 export type Server = {

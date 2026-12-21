@@ -6,8 +6,8 @@ calls (lib/cloud/src/hetzner.rs) to check a token, offer sizes, make a
 server and delete it. scripts/e2e.sh points the API here with
 UZCODE_AGENT_HETZNER_API_BASE. A server made with cloud-init user data that
 runs the hosts install script boots as a fake_host.FakeHost registering
-with the token in it, as the script would; deleting the server stops it.
-`servers` is what there is, `events` what it was asked.
+with the token in it, as the script would (`booted`, by name); deleting
+the server stops it. `servers` is what there is, `events` what it was asked.
 """
 import asyncio
 import re
@@ -30,7 +30,7 @@ TYPES = [
 class FakeCloud:
     def __init__(self, api, port=8002):
         self.api, self.port = api, port
-        self.servers, self.events, self.hosts = {}, [], {}
+        self.servers, self.events, self.hosts, self.booted = {}, [], {}, {}
         self.runner = None
         self.next_id = 4700
 
@@ -90,7 +90,8 @@ class FakeCloud:
     async def boot(self, name, token):
         """What cloud-init does with the user data: the install script, which registers the host."""
         await asyncio.sleep(1)
-        await FakeHost(self.api, name, controller=False).run(token)
+        self.booted[name] = FakeHost(self.api, name, bastion=False)
+        await self.booted[name].run(token)
 
     async def delete(self, request):
         self.authorized(request)

@@ -9,6 +9,7 @@ import { safeNext } from "../src/lib/safe-next.js";
 import {
   ago,
   cityLabel,
+  clusterAsked,
   duration,
   freeHostName,
   hostHealth,
@@ -16,6 +17,7 @@ import {
   hostsPath,
   installCommand,
   isHostName,
+  kubeState,
   pageRange,
   sizeLabel,
   type Host,
@@ -174,6 +176,18 @@ test("hosts read as online, failing or offline, with times people say", () => {
   assert.equal(pageRange(0, 50, 1000), "1–50 of 1,000");
   assert.equal(pageRange(950, 50, 1000), "951–1,000 of 1,000");
   assert.equal(pageRange(0, 0, 0), "none");
+});
+
+test("a host asked to run workspaces says how its Kubernetes comes up", () => {
+  assert.equal(kubeState({ cluster: null, modules: [{ name: "kube", status: "ok" }] }), null);
+  assert.equal(kubeState({ cluster: "single", modules: [] })?.state, "coming");
+  assert.equal(kubeState({ cluster: "single", modules: [{ name: "kube", status: "off" }] })?.state, "coming");
+  const trouble = kubeState({ cluster: "single", modules: [{ name: "kube", status: "error", detail: "the k3s installer failed" }] });
+  assert.equal(trouble?.state, "trouble");
+  assert.match(trouble?.detail ?? "", /the k3s installer failed/);
+  assert.equal(kubeState({ cluster: "single", modules: [{ name: "kube", status: "ok" }] })?.state, "up");
+  assert.deepEqual(clusterAsked(true), { cluster: "single" });
+  assert.deepEqual(clusterAsked(false), {});
 });
 
 test("an admin shell on a bastion is a shell like any other, with a ticket of its own", () => {

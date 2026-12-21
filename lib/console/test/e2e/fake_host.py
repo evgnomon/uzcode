@@ -3,8 +3,12 @@
 """
 A host for the journey test, speaking to the real API what uzcoded speaks
 (lib/daemon/src/relay.rs, lib/api/src/relay.rs): it registers with the
-token from the console's hosts page, checks in as a cluster controller and
-a bastion, and keeps the relay socket open. On it, workspaces are made,
+token from the console's hosts page and keeps the relay socket open. It
+checks in as a plain host, its kube module off, and turns into a cluster
+controller (and a bastion, when `bastion`) only when its token asked for a
+cluster (the register answer's `kube`, #145) and `come_up()` says k3s is
+up, as the real daemon does a minute or two after it got the settings. On
+it, workspaces are made,
 stopped, started and closed (as `uz ws` would, but only in its own list),
 and each shell, a workspace's or an admin one, is a real `/bin/sh` on a
 pseudo-terminal in a scratch directory. `events` says what it was asked,
@@ -28,15 +32,30 @@ CLUSTER = "e2e-cluster"
 
 
 class FakeHost:
-    def __init__(self, api, name="e2e-box", controller=True):
-        """`controller`: a cluster controller and a bastion; else a plain host."""
-        self.api, self.name, self.controller = api.rstrip("/"), name, controller
+    def __init__(self, api, name="e2e-box", bastion=True):
+        """`bastion`: once it runs its cluster, it takes admin shells too."""
+        self.api, self.name, self.bastion = api.rstrip("/"), name, bastion
         self.events, self.output = [], {}
         self.spaces = {}
         self.shells = {}
         self.secret = None
+        self.kube = None
+        self.k3s = False
         self.home = tempfile.mkdtemp(prefix="uz-e2e-host-")
+        self.http = None
         self.ws = None
+
+    @property
+    def controller(self):
+        """It runs its own cluster: its token asked for one, and k3s came up."""
+        return bool(self.kube and self.kube.get("enabled")) and self.k3s
+
+    async def come_up(self):
+        """k3s is up, as the kube module installs it once it has the settings: it says so."""
+        self.k3s = True
+        await self.heartbeat(self.http)
+        if self.ws is not None:
+            await self.report()
 
     def listing(self):
         return [{"name": n, "state": s, "user": u, "image": "e2e"} for n, (s, u) in sorted(self.spaces.items())]
@@ -45,15 +64,17 @@ class FakeHost:
         body = {"token": token, "name": self.name, "machine_id": "e2e-" + os.urandom(6).hex(), "version": "e2e", "arch": "x86_64", "os": "e2e Linux"}
         async with http.post(f"{self.api}/hosts/register", json=body) as r:
             r.raise_for_status()
-            self.secret = (await r.json())["secret"]
-        self.events.append("registered")
+            answer = await r.json()
+            self.secret, self.kube = answer["secret"], answer.get("kube")
+        self.events.append("registered" + (" for a cluster" if self.kube else ""))
         await self.heartbeat(http)
 
     async def heartbeat(self, http):
-        modules = [{"name": "relay", "status": "ok"}]
+        modules = [{"name": "relay", "status": "ok"}, {"name": "kube", "status": "ok" if self.controller else "off"}]
         body = {"version": "e2e", "uptime_seconds": 60, "modules": modules}
         if self.controller:
-            modules += [{"name": "shell", "status": "ok"}, {"name": "kube", "status": "ok"}]
+            if self.bastion:
+                modules.append({"name": "shell", "status": "ok"})
             body.update(workspaces=self.listing(), cluster_id=CLUSTER)
         async with http.post(f"{self.api}/hosts/heartbeat", json=body, headers=self.auth()) as r:
             r.raise_for_status()
@@ -64,6 +85,7 @@ class FakeHost:
     async def run(self, token):
         """Registers with `token`, then carries the relay socket until cancelled."""
         async with aiohttp.ClientSession() as http:
+            self.http = http
             await self.register(http, token)
             url = self.api.replace("http", "ws", 1) + "/hosts/connect"
             async with http.ws_connect(url, headers=self.auth(), heartbeat=20) as ws:

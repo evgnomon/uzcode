@@ -21,6 +21,7 @@ import { Button } from "@/components/ui/button";
 import { Dot, type State } from "@/components/console";
 import { TopBar } from "@/components/layout";
 import { apiUrl, del, get, post, useMe } from "@/lib/api";
+import { hostsPath, kubeState, providerLabel, type HostList } from "@/lib/hosts";
 import { navigate, useLocation, useTitle } from "@/lib/router";
 import {
   ADMIN,
@@ -558,7 +559,7 @@ export function Workspaces() {
               onLife={setLife}
             />
           ))}
-          {tabs.length === 0 && nothing ? <Empty clusters={clusters} user={defaultUser(me.user)} onMade={relist} /> : null}
+          {tabs.length === 0 && nothing ? <Empty clusters={clusters} user={defaultUser(me.user)} onMade={relist} onChanged={relist} /> : null}
           {tabs.length === 0 && list !== null && !nothing ? (
             <div className="mx-auto max-w-md p-6 text-sm">
               <h1 className="mb-1 text-base text-[#ebdbb2]">Your workspaces</h1>
@@ -699,7 +700,7 @@ function Picker({
       {bastions.length > 0 && list !== null && (list.length > 0 || clusters.length > 0) ? <div className="mx-2 my-1 border-t border-white/10" /> : null}
       {list !== null && list.length === 0 && clusters.length === 0 && bastions.length === 0 ? (
         <p className="px-2 py-1.5 text-[#a89984]">
-          No workspaces yet. Add a host with Kubernetes on the{" "}
+          No workspaces yet. Add a host that runs them on the{" "}
           <a href="/hosts" className="text-[#83a598] hover:underline">
             hosts page
           </a>{" "}
@@ -983,8 +984,64 @@ function CloseWorkspace({ w, onCancel, onClosed }: { w: Workspace; onCancel: () 
   );
 }
 
-/** No workspaces yet: make the first one here, or get a cluster to make it on. */
-function Empty({ clusters, user, onMade }: { clusters: WorkspaceCluster[]; user: string; onMade: () => void }) {
+/** How often the empty page looks again while a cluster is on its way, and when none is. */
+const COMING_EVERY_MS = 5000;
+const IDLE_EVERY_MS = 30_000;
+
+/** A host on its way to being your first cluster, as the empty page says it. */
+type OnItsWay = { name: string; state: State; detail: string };
+
+/**
+ * The hosts on their way to running your workspaces: those enrolled to run
+ * a cluster (`kubeState`) and not yet listed as one, and the cloud servers
+ * made to be hosts that haven't called home yet.
+ */
+function onItsWay(hosts: HostList): OnItsWay[] {
+  const way: OnItsWay[] = [];
+  for (const h of hosts.hosts) {
+    const kube = kubeState(h);
+    if (!kube) continue;
+    if (!h.online) way.push({ name: h.name, state: "drift", detail: "has gone quiet; the hosts page says when it was last heard" });
+    else if (kube.state === "up") way.push({ name: h.name, state: "reconciling", detail: "runs Kubernetes; its cluster shows up here in a moment" });
+    else if (kube.state === "trouble") way.push({ name: h.name, state: "failed", detail: kube.detail });
+    else way.push({ name: h.name, state: "reconciling", detail: "is setting up Kubernetes (k3s), a minute or two" });
+  }
+  for (const s of hosts.coming ?? []) {
+    if (!s.closing) way.push({ name: s.name, state: "reconciling", detail: `is booting at ${providerLabel(s.provider)} and installing the uzcode daemon` });
+  }
+  return way;
+}
+
+/**
+ * No workspaces yet: make the first one here, or get a cluster to make it
+ * on. While there's none, it says which host is on its way to being one and
+ * how far it got, and looks again (`onChanged` lists the clusters again) so
+ * the form to make one is here as soon as the cluster is.
+ */
+function Empty({ clusters, user, onMade, onChanged }: { clusters: WorkspaceCluster[]; user: string; onMade: () => void; onChanged: () => void }) {
+  const [way, setWay] = useState<OnItsWay[]>([]);
+  const [tick, setTick] = useState(0);
+  const none = clusters.length === 0;
+  useEffect(() => {
+    if (!none) return;
+    const ctl = new AbortController();
+    get<HostList>(hostsPath({ search: "", filter: "all", sort: "name", offset: 0, limit: 50 }), ctl.signal)
+      .then((l) => setWay(onItsWay(l)))
+      .catch(() => {});
+    return () => ctl.abort();
+  }, [none, tick]);
+  useEffect(() => {
+    if (!none) return;
+    const t = setTimeout(
+      () => {
+        onChanged();
+        setTick((n) => n + 1);
+      },
+      way.length > 0 ? COMING_EVERY_MS : IDLE_EVERY_MS,
+    );
+    return () => clearTimeout(t);
+  }, [none, tick, way.length, onChanged]);
+
   return (
     <div className="mx-auto max-w-xl p-6 text-sm">
       <Boxes className="mb-3 size-6 text-[#a89984]" strokeWidth={1.5} />
@@ -997,6 +1054,28 @@ function Empty({ clusters, user, onMade }: { clusters: WorkspaceCluster[]; user:
         <div className="max-w-sm rounded-md border border-white/10 p-1 text-xs">
           <MakeWorkspace clusters={clusters} list={[]} user={user} onMade={onMade} />
         </div>
+      ) : way.length > 0 ? (
+        <div aria-live="polite" aria-label="Your cluster on its way">
+          <p className="mb-2 text-[#d5c4a1]">Your cluster is on its way:</p>
+          <ul className="mb-4 space-y-1.5">
+            {way.map((w) => (
+              <li key={w.name} className="flex items-start gap-2 text-[#a89984]">
+                <Dot state={w.state} className="mt-1.5 size-1.5 shrink-0" />
+                <span>
+                  <span className="font-mono text-[#ebdbb2]">{w.name}</span> {w.detail}
+                </span>
+              </li>
+            ))}
+          </ul>
+          <p className="text-[#928374]">
+            The form for your first workspace shows up here by itself once it&apos;s ready; this page looks again every few
+            seconds. The{" "}
+            <a href="/hosts" className="text-[#83a598] hover:underline">
+              hosts page
+            </a>{" "}
+            has the details.
+          </p>
+        </div>
       ) : (
         <ol className="list-decimal space-y-2 pl-5 text-[#a89984]">
           <li>
@@ -1004,9 +1083,10 @@ function Empty({ clusters, user, onMade }: { clusters: WorkspaceCluster[]; user:
             <a href="/hosts" className="text-[#83a598] hover:underline">
               hosts page
             </a>
-            ; its uzcode daemon calls home by itself.
+            , with &ldquo;Run workspaces on it&rdquo; ticked: a cloud server made there, or a machine of your own with one
+            command.
           </li>
-          <li>Once it runs Kubernetes, it shows up here within a minute, ready to make your first workspace on.</li>
+          <li>It sets up Kubernetes by itself, and shows up here within a few minutes, ready for your first workspace.</li>
         </ol>
       )}
     </div>

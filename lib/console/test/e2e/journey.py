@@ -5,9 +5,12 @@ A new user's whole journey in the console, on a fresh browser profile,
 against the real API built from this checkout (scripts/e2e.sh starts it
 with its database, and the console, and says where with CONSOLE, API and
 API_LOG): sign up and log in with the mailed codes (read from the API's
-log), get a host by its one command (fake_host.FakeHost runs it),
-make a host at their cloud provider with their own token (fake_cloud.FakeCloud
-is Hetzner) and close it again, make a workspace, work in its shell with
+log), get a host by its one command (fake_host.FakeHost runs it), which
+runs workspaces as the page asks by default and says so while its
+Kubernetes comes up, make a host at their cloud provider with their own
+token (fake_cloud.FakeCloud is Hetzner) and close it again, see the empty
+workspaces page wait for the cluster and offer a workspace once it's there,
+make a workspace, work in its shell with
 split panes, stop and start it, open the admin shell on the bastion, and
 close the workspace. No page may tell them to run `uz`.
 """
@@ -112,10 +115,14 @@ async def main():
         found = await soon(lambda: cdp.js(r"(document.body.innerText.match(/curl -fsSL (\S+)\/hosts\/install \| sh -s ([A-Za-z0-9._-]+)/) || []).slice(1)"))
         check("the hosts page gives the command", bool(found) and found[0] == API, str(found))
         await no_uz("the hosts page")
+        ticked = "document.querySelector('input[name=run-workspaces]')?.checked"
+        check("with no cluster yet, it runs workspaces by default", await cdp.js(ticked) is True, str(await cdp.js(ticked)))
         host = FakeHost(API)
         running = asyncio.create_task(host.run(found[1] if found else ""))
         check("the host registers with it and connects", await soon(lambda: asyncio.sleep(0, "connected" in host.events)), str(host.events))
+        check("its token asks for a cluster of its own", "registered for a cluster" in host.events, str(host.events))
         check("the page lists it", await soon(has("e2e-box"), 20))
+        check("and says its Kubernetes is coming up", await soon(lambda: cdp.js("!!document.querySelector('[data-kube=coming]')"), 20))
 
         # A host made at their cloud provider, with their own token, then closed.
         cloud = FakeCloud(API)
@@ -133,11 +140,14 @@ async def main():
             check("the smallest x86 size comes first", size == "2 vCPU · 4 GB · 40 GB disk", size)
             box = await cdp.js(f"document.querySelector('{form} input').value")
             check("the new host has a name", bool(box), box)
+            check("it runs workspaces by default, with no cluster yet", await cdp.js(f"document.querySelector('{form} input[name=run-workspaces]')?.checked") is True)
             await cdp.js(f"[...document.querySelectorAll('{form} button')].find(b => b.innerText.startsWith('Make'))?.click()")
             check("the provider makes a server that installs the daemon on its first boot",
                   await soon(lambda: asyncio.sleep(0, f"create {box} cx22 fsn1 host" in cloud.events), 10), str(cloud.events))
             row = f"[...document.querySelectorAll('li > button[aria-expanded]')].find(b => b.innerText.includes({box!r}))"
             check("it calls home and is listed as a host", await soon(lambda: cdp.js(f"!!{row}"), 40), await cdp.js("document.body.innerText.slice(0, 600)"))
+            booted = cloud.booted.get(box)
+            check("its token asks for a cluster of its own", bool(booted) and "registered for a cluster" in booted.events, str(booted and booted.events))
             await no_uz("the hosts page")
             await cdp.js(f"{row}.click()")
             check("it offers to close it", await soon(lambda: button("Close")))
@@ -147,8 +157,16 @@ async def main():
         finally:
             await cloud.stop()
 
-        # Make a workspace on it.
+        # The workspaces page waits for its cluster, and offers a workspace once it's there.
         await goto("/workspaces")
+        check("the workspaces page says the cluster is on its way", await soon(has("e2e-box is setting up Kubernetes"), 20),
+              await cdp.js("document.body.innerText.slice(0, 600)"))
+        await no_uz("the empty workspaces page")
+        await host.come_up()
+        check("once k3s is up, a new workspace is offered by itself", await soon(lambda: cdp.js(
+            "[...document.querySelectorAll('button')].some(b => b.innerText.trim() === 'New workspace')"), 20))
+
+        # Make a workspace on it.
         check("the bastion is offered", await soon(has("on e2e-box, recorded")))
         await button("New workspace")
         form = 'form[aria-label="New workspace"]'

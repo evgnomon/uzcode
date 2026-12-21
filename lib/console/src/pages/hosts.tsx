@@ -5,12 +5,15 @@
 // One command pasted on a host adds it (GET /hosts/install with a
 // one-time token from POST /hosts/enrollments); "New host" makes one at
 // your cloud provider with your own token (POST /servers with `host`),
-// whose first boot runs the same script. Made for many: the API pages, filters and
+// whose first boot runs the same script. Either can run workspaces: the
+// token then asks for a cluster of its own (`cluster: "single"`), which
+// the host's kube module sets up by itself, and its row says how that
+// goes. It's on by default until you have a cluster. Made for many: the API pages, filters and
 // searches, so a thousand hosts are fifty rows at a time, and the counts
 // on top say where to look first.
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Check, ChevronDown, ChevronRight, Cloud, Copy, Plus, Search, Server, SquareTerminal } from "lucide-react";
+import { Boxes, Check, ChevronDown, ChevronRight, Cloud, Copy, Plus, Search, Server, SquareTerminal } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Dot, List, Pill, type State } from "@/components/console";
@@ -21,6 +24,7 @@ import { adminShellHref } from "@/lib/workspaces";
 import {
   ago,
   cityLabel,
+  clusterAsked,
   duration,
   freeHostName,
   HOST_FILTERS,
@@ -29,6 +33,7 @@ import {
   hostsPath,
   installCommand,
   isHostName,
+  kubeState,
   pageRange,
   PROVIDERS,
   providerLabel,
@@ -82,8 +87,21 @@ export function Hosts() {
   const [newHost, setNewHost] = useState(false);
   const onWaiting = useCallback((on: boolean) => setWaiting(on), []);
   const coming = list?.coming ?? [];
-  const settling = waiting || making.length > 0 || coming.length > 0 || Boolean(list?.hosts.some((h) => h.server?.closing));
+  const settling =
+    waiting ||
+    making.length > 0 ||
+    coming.length > 0 ||
+    Boolean(list?.hosts.some((h) => h.server?.closing || (h.online && kubeState(h)?.state === "coming")));
   const searchBox = useRef<HTMLInputElement>(null);
+  // Whether you have a cluster to make workspaces on: a new host runs one
+  // of its own by default until you do.
+  const [hasCluster, setHasCluster] = useState<boolean | null>(null);
+  useEffect(() => {
+    if (!me?.user) return;
+    get<{ clusters?: unknown[] }>("/workspaces")
+      .then((l) => setHasCluster((l.clusters ?? []).length > 0))
+      .catch(() => setHasCluster(false));
+  }, [me]);
 
   // Search once typing pauses, from the first page.
   useEffect(() => {
@@ -186,12 +204,12 @@ export function Hosts() {
         </div>
         {error ? <ErrorNote>{error}</ErrorNote> : null}
         {list === null && !error ? <p className="text-muted-foreground">Loading your hosts…</p> : null}
-        {none ? <FirstHost hosts={0} taken={taken} onMade={made} onWaiting={onWaiting} /> : null}
+        {none ? <FirstHost hosts={0} taken={taken} hasCluster={hasCluster} onMade={made} onWaiting={onWaiting} /> : null}
         {list !== null && !none ? (
           <>
             {newHost ? (
               <div className="mb-6 rounded-lg border bg-card px-4 py-4">
-                <NewHost taken={taken} onMade={made} onCancel={() => setNewHost(false)} />
+                <NewHost taken={taken} hasCluster={hasCluster} onMade={made} onCancel={() => setNewHost(false)} />
               </div>
             ) : null}
             <div className="mb-3 flex flex-wrap items-center gap-2">
@@ -285,7 +303,7 @@ export function Hosts() {
               <summary className="cursor-pointer">Add a machine of your own</summary>
               {adding ? (
                 <div className="pt-3">
-                  <Connect hosts={counts?.all ?? 0} onWaiting={onWaiting} />
+                  <Connect hosts={counts?.all ?? 0} hasCluster={hasCluster} onWaiting={onWaiting} />
                 </div>
               ) : null}
             </details>
@@ -303,6 +321,9 @@ function HostRow({ host: h, onRemoved }: { host: Host; onRemoved: () => void }) 
   const health = HEALTH[hostHealth(h)];
   // A module that's off on this host isn't broken.
   const broken = h.modules.filter((m) => m.status === "error");
+  // A host asked to run workspaces says how its Kubernetes comes up; an
+  // error of its kube module is among the broken ones already.
+  const kube = kubeState(h);
   const Chevron = open ? ChevronDown : ChevronRight;
   const server = h.server ?? null;
   const closing = Boolean(server?.closing);
@@ -337,6 +358,12 @@ function HostRow({ host: h, onRemoved }: { host: Host; onRemoved: () => void }) 
           {broken.length > 0 && h.online ? (
             <div className="truncate font-mono text-xs text-failed">
               {broken.map((m) => `${m.name}: ${m.detail ?? m.status}`).join(" · ")}
+            </div>
+          ) : null}
+          {kube && kube.state !== "trouble" && h.online ? (
+            <div className="flex items-center gap-1.5 truncate text-xs text-muted-foreground" data-kube={kube.state}>
+              <Dot state={kube.state === "up" ? "settled" : "reconciling"} className="size-1.5" />
+              {kube.detail}
             </div>
           ) : null}
         </div>
@@ -399,6 +426,14 @@ function HostRow({ host: h, onRemoved }: { host: Host; onRemoved: () => void }) 
           </div>
           <div className="flex flex-col items-start gap-2 sm:items-end">
             {error ? <ErrorNote>{error}</ErrorNote> : null}
+            {kube?.state === "up" ? (
+              <Button asChild size="sm" variant="secondary" className="gap-2">
+                <a href="/workspaces" title={`Your workspaces, and a new one on ${h.name}'s cluster`}>
+                  <Boxes />
+                  Workspaces
+                </a>
+              </Button>
+            ) : null}
             {h.shell ? (
               <Button asChild size="sm" variant="secondary" className="gap-2">
                 <a href={adminShellHref(h.id)} title={`A shell on ${h.name} for cluster admin work, recorded in its session logs`}>
@@ -439,26 +474,41 @@ function HostRow({ host: h, onRemoved }: { host: Host; onRemoved: () => void }) 
  * How to get a host here: one command, pasted on the host itself. It
  * carries a one-time token, made as this shows, so nothing is needed on
  * your own machine. `hosts` is how many there are now: once one more
- * calls home, the token is spent and the next host gets a new one.
+ * calls home, the token is spent and the next host gets a new one. The
+ * token asks for the host to run workspaces when that's ticked: on by
+ * default while you have no cluster (`hasCluster`, null while unknown).
+ * Ticking it or not makes a new command.
  */
-function Connect({ hosts, onWaiting }: { hosts: number; onWaiting: (on: boolean) => void }) {
+function Connect({ hosts, hasCluster, onWaiting }: { hosts: number; hasCluster: boolean | null; onWaiting: (on: boolean) => void }) {
   const [enrollment, setEnrollment] = useState<(Enrollment & { hosts: number }) | null>(null);
   const [error, setError] = useState("");
   const [copied, setCopied] = useState(false);
+  const [run, setRun] = useState<boolean | null>(null);
+  const asked = useRef(0);
   const arrived = enrollment !== null && hosts > enrollment.hosts;
   const command = enrollment ? installCommand(apiUrl(), enrollment.token) : "";
 
-  const make = async () => {
+  // Only the last one asked for is shown, should two cross.
+  const make = async (on: boolean) => {
+    const n = ++asked.current;
     try {
-      const made = await post<Enrollment>("/hosts/enrollments");
+      const made = await post<Enrollment>("/hosts/enrollments", clusterAsked(on));
+      if (n !== asked.current) return;
       setEnrollment({ ...made, hosts });
       setError("");
     } catch (err) {
-      setError((err as Error).message);
+      if (n === asked.current) setError((err as Error).message);
     }
   };
-  // The first command comes with the page; the next one on a click.
-  useEffect(() => void make(), []);
+  // Whether it runs workspaces is settled once, when it's known whether you
+  // have a cluster, so the command doesn't change under you after that.
+  useEffect(() => {
+    if (run === null && hasCluster !== null) setRun(!hasCluster);
+  }, [hasCluster, run]);
+  // The first command comes with the page, a new one with the choice; the next one on a click.
+  useEffect(() => {
+    if (run !== null) void make(run);
+  }, [run]);
   // Look often while a host may be on its way.
   useEffect(() => {
     onWaiting(enrollment !== null && !arrived);
@@ -477,6 +527,7 @@ function Connect({ hosts, onWaiting }: { hosts: number; onWaiting: (on: boolean)
         Paste this on the host, as root or a user with sudo. It installs the uzcode daemon (Linux with systemd, x86_64) and
         registers the host, which shows up here within a minute. Nothing to install on your own machine.
       </p>
+      {run !== null ? <RunWorkspaces on={run} onChange={setRun} className="mb-3" /> : null}
       {error ? <ErrorNote>{error}</ErrorNote> : null}
       {enrollment === null && !error ? <p className="mb-3 text-muted-foreground">Making your command…</p> : null}
       {enrollment !== null ? (
@@ -500,7 +551,7 @@ function Connect({ hosts, onWaiting }: { hosts: number; onWaiting: (on: boolean)
           </span>
         ) : null}
         {enrollment !== null || error ? (
-          <Button variant={arrived ? "default" : "outline"} size="sm" onClick={make}>
+          <Button variant={arrived ? "default" : "outline"} size="sm" onClick={() => void make(run ?? false)}>
             {arrived ? "Add another host" : "New command"}
           </Button>
         ) : null}
@@ -512,15 +563,54 @@ function Connect({ hosts, onWaiting }: { hosts: number; onWaiting: (on: boolean)
   );
 }
 
+/**
+ * "Run workspaces on it": the host sets up a single-node Kubernetes by
+ * itself (its token asks for `cluster: "single"`), and your workspaces go
+ * on it.
+ */
+function RunWorkspaces({
+  on,
+  disabled,
+  onChange,
+  className,
+}: {
+  on: boolean;
+  disabled?: boolean;
+  onChange: (on: boolean) => void;
+  className?: string;
+}) {
+  return (
+    <label className={cn("flex max-w-[70ch] cursor-pointer items-start gap-2", className)}>
+      <input
+        type="checkbox"
+        name="run-workspaces"
+        checked={on}
+        disabled={disabled}
+        onChange={(e) => onChange(e.target.checked)}
+        className="mt-1 accent-primary"
+      />
+      <span>
+        Run workspaces on it
+        <span className="block text-xs text-muted-foreground">
+          It sets up Kubernetes by itself (k3s, on this one machine) a minute or two after it shows up here, and your
+          workspaces can go on it. Leave it off for a host that only checks in.
+        </span>
+      </span>
+    </label>
+  );
+}
+
 /** The page with no host yet: make one at your cloud provider, or add a machine you have. */
 function FirstHost({
   hosts,
   taken,
+  hasCluster,
   onMade,
   onWaiting,
 }: {
   hosts: number;
   taken: string[];
+  hasCluster: boolean | null;
   onMade: (m: Making) => void;
   onWaiting: (on: boolean) => void;
 }) {
@@ -539,7 +629,7 @@ function FirstHost({
       </h3>
       <div className="mb-8">
         {newHost ? (
-          <NewHost taken={taken} onMade={onMade} onCancel={() => setNewHost(false)} />
+          <NewHost taken={taken} hasCluster={hasCluster} onMade={onMade} onCancel={() => setNewHost(false)} />
         ) : (
           <>
             <p className="mb-3 max-w-[70ch] text-muted-foreground">
@@ -556,7 +646,7 @@ function FirstHost({
         <Server className="size-4 text-muted-foreground" />
         Or add a machine you have
       </h3>
-      <Connect hosts={hosts} onWaiting={onWaiting} />
+      <Connect hosts={hosts} hasCluster={hasCluster} onWaiting={onWaiting} />
     </div>
   );
 }
@@ -568,9 +658,22 @@ type Step = "loading" | "token" | "checking" | "form";
  * it asks for one the first time (PUT /providers/{name}/credentials),
  * checks it and fills the catalog (POST /servers/sync), offers the sizes
  * and cities (GET /servers/types), and makes the server (POST /servers
- * with `host`). The provider bills the user's own account for it.
+ * with `host`, and `cluster` when it runs workspaces: on by default while
+ * you have no cluster). The provider bills the user's own account for it.
  */
-function NewHost({ taken, onMade, onCancel }: { taken: string[]; onMade: (m: Making) => void; onCancel?: () => void }) {
+function NewHost({
+  taken,
+  hasCluster,
+  onMade,
+  onCancel,
+}: {
+  taken: string[];
+  hasCluster: boolean | null;
+  onMade: (m: Making) => void;
+  onCancel?: () => void;
+}) {
+  const [run, setRun] = useState<boolean | null>(null);
+  const runs = run ?? hasCluster !== true;
   const [step, setStep] = useState<Step>("loading");
   const [error, setError] = useState("");
   const [configured, setConfigured] = useState<string[]>([]);
@@ -661,7 +764,7 @@ function NewHost({ taken, onMade, onCancel }: { taken: string[]; onMade: (m: Mak
     setBusy(true);
     setError("");
     try {
-      const task = await post<Task>("/servers", { name, type: `${chosen.type}-${city}`, host: true });
+      const task = await post<Task>("/servers", { name, type: `${chosen.type}-${city}`, host: true, ...clusterAsked(runs) });
       onMade({ task: task.id, name, provider, error: task.error });
     } catch (err) {
       setError((err as Error).message);
@@ -795,6 +898,7 @@ function NewHost({ taken, onMade, onCancel }: { taken: string[]; onMade: (m: Mak
           </select>
         </label>
       </div>
+      <RunWorkspaces on={runs} disabled={busy} onChange={setRun} />
       <p className="max-w-[70ch] text-xs text-muted-foreground">
         Debian 13, with the uzcode daemon installed on its first boot; it shows up here in a minute or two.{" "}
         {providerLabel(provider)} bills your own account for it by the hour until you close it here.
