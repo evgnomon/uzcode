@@ -40,6 +40,8 @@ pub const CHECK: &str = "ha/check";
 /// two on one node while another node can take one, and across locations
 /// where it can. Nodes the pod can't go to (other zones' taints, a
 /// cordoned node) don't count, so a drain doesn't leave a copy pending.
+/// Only the copies of the same revision count: a rollout's old pods,
+/// about to go, would otherwise put both new ones on one node.
 pub fn spread(labels: &Value) -> Value {
     let one = |key: &str, when: &str| {
         json!({
@@ -48,6 +50,8 @@ pub fn spread(labels: &Value) -> Value {
             "whenUnsatisfiable": when,
             "nodeTaintsPolicy": "Honor",
             "labelSelector": {"matchLabels": labels},
+            // A Deployment's pods have the first, a StatefulSet's the second.
+            "matchLabelKeys": ["pod-template-hash", "controller-revision-hash"],
         })
     };
     json!([
@@ -124,6 +128,8 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>) {
             "ha/coredns-pdb",
             "envoy_gateway/install",
             "console/install",
+            "cnpg/install",
+            "cnpg/pdb",
             "autoscaler/install",
         ])
         .run(move |ctx| async move { check(&ctx, &c).await }),

@@ -15,8 +15,12 @@
 //! A deployment only names one storage class, `hcloud-volumes`, and needs
 //! nothing else: the class keeps its volumes in the primary location, and
 //! the scheduler keeps each pod with its volume, so on a Hetzner node in
-//! that location. Other locations get `hcloud-volumes-<location>`. None of
-//! the classes is the default: k3s keeps `local-path` the default.
+//! that location. Other locations get `hcloud-volumes-<location>`. A
+//! workload that spreads its own copies across locations, each with its
+//! own volume (console-db's Postgres instances), names `hcloud-volumes-any`:
+//! each volume is made in the location of the node its pod first lands on,
+//! and stays there. None of the classes is the default: k3s keeps
+//! `local-path` the default.
 //!
 //! Variables (`-e` or the user config):
 //!
@@ -67,6 +71,8 @@ const CHART: &str = "hcloud/hcloud-csi";
 const CHART_VERSION: &str = "2.23.0";
 const SECRET: &str = "hcloud";
 pub const GENERIC_CLASS: &str = "hcloud-volumes";
+/// The class whose volumes go where their pod first lands, in any location.
+pub const ANY_CLASS: &str = "hcloud-volumes-any";
 pub const DRIVER: &str = "csi.hetzner.cloud";
 
 const TEST_NAMESPACE: &str = "csi-test";
@@ -444,30 +450,39 @@ impl Layout {
         })
     }
 
-    /// One storage class per location, each keeping its volumes there.
+    /// One storage class per location, each keeping its volumes there, and
+    /// [`ANY_CLASS`], whose volumes go where their pod first lands.
     pub fn storage_classes(&self) -> Value {
-        let items: Vec<Value> = self
+        let class = |name: String| {
+            json!({
+                "apiVersion": "storage.k8s.io/v1",
+                "kind": "StorageClass",
+                "metadata": {
+                    "name": name,
+                    "annotations": {DEFAULT_CLASS: "false"},
+                    "labels": {"app.kubernetes.io/managed-by": "uzcode"},
+                },
+                "provisioner": DRIVER,
+                "reclaimPolicy": "Delete",
+                "volumeBindingMode": "WaitForFirstConsumer",
+                "allowVolumeExpansion": true,
+            })
+        };
+        let mut items: Vec<Value> = self
             .classes
             .keys()
             .map(|loc| {
-                json!({
-                    "apiVersion": "storage.k8s.io/v1",
-                    "kind": "StorageClass",
-                    "metadata": {
-                        "name": self.class(loc),
-                        "annotations": {DEFAULT_CLASS: "false"},
-                        "labels": {"app.kubernetes.io/managed-by": "uzcode"},
-                    },
-                    "provisioner": DRIVER,
-                    "reclaimPolicy": "Delete",
-                    "volumeBindingMode": "WaitForFirstConsumer",
-                    "allowVolumeExpansion": true,
-                    "allowedTopologies": [{"matchLabelExpressions": [
-                        {"key": TOPOLOGY_KEY, "values": [loc]}
-                    ]}],
-                })
+                let mut sc = class(self.class(loc));
+                sc["allowedTopologies"] = json!([{"matchLabelExpressions": [
+                    {"key": TOPOLOGY_KEY, "values": [loc]}
+                ]}]);
+                sc
             })
             .collect();
+        if !items.is_empty() {
+            // The volume is made where the scheduler put the pod.
+            items.push(class(ANY_CLASS.to_string()));
+        }
         json!({"apiVersion": "v1", "kind": "List", "items": items})
     }
 
@@ -1081,7 +1096,7 @@ async fn verify(ctx: &Ctx, cluster: &Cluster, layout: &Layout) -> Result<Outcome
                 problems.push(format!("{name} is a default storage class; it must not be"));
             }
         }
-        if name.starts_with(GENERIC_CLASS) && name != GENERIC_CLASS {
+        if name.starts_with(GENERIC_CLASS) && name != GENERIC_CLASS && name != ANY_CLASS {
             let loc = name
                 .trim_start_matches(GENERIC_CLASS)
                 .trim_start_matches('-');
@@ -1600,6 +1615,11 @@ mod tests {
             sc["allowedTopologies"][0]["matchLabelExpressions"][0]["values"][0],
             "fsn1"
         );
+        // And one for volumes that go where their pod lands.
+        let any = &classes["items"][1];
+        assert_eq!(any["metadata"]["name"], ANY_CLASS);
+        assert!(any["allowedTopologies"].is_null());
+        assert_eq!(any["volumeBindingMode"], "WaitForFirstConsumer");
     }
 
     #[test]

@@ -12,11 +12,24 @@
 //! Postgres, which it makes and migrates itself. The console's pages call
 //! it straight from the browser; the console only renders pages.
 //!
-//! Postgres keeps its data on one Hetzner Cloud Volume from
-//! [`hcloud_csi`](super::hcloud_csi), in the `hcloud-volumes` class, so it
-//! can move to any Hetzner worker in the primary location and keep it.
-//! Removing the deployment leaves the volume; only deleting the claim
-//! deletes it. The console itself holds nothing and runs as several
+//! Postgres, `console-db`, is a CloudNativePG `Cluster` (#109, the
+//! [`cnpg`](super::cnpg) operator): a primary and a streaming replica, each
+//! on its own Hetzner Cloud Volume (the `hcloud-volumes-any` class of
+//! [`hcloud_csi`](super::hcloud_csi)), on two workers in two locations
+//! where there are, with the operator's PodDisruptionBudgets. A node
+//! that's drained (`uz kube group`'s rotations) has its primary switched
+//! over to the replica first, in seconds; a primary that dies is failed
+//! over to the replica by itself. The API reaches whichever is primary at
+//! `console-db-rw`.
+//!
+//! A cluster from before had Postgres as one Deployment on one volume
+//! (claim `console-db-data`). The first run with the operator moves it
+//! over without losing a row: the API stops (it is the one writer), the
+//! new cluster imports every database and the `console` role from the old
+//! Postgres (`pg_dump`), the rows of every table are counted on both
+//! sides, and only when they match does the API come back on the new one;
+//! the old Deployment goes then. Its volume is kept, as the copy from
+//! before the move. The console itself holds nothing and runs as several
 //! replicas on the workers.
 //!
 //! It answers on `https://<console_host>` through the edge
@@ -46,9 +59,15 @@
 //!   `<registry_host>/uzcode-api:latest`, else
 //!   `ghcr.io/evgnomon/uzcode-api:latest`).
 //! * `console_api_replicas`: (default: 2).
-//! * `console_db_size`: the database volume size (default: 10Gi, Hetzner's
-//!   smallest). It can grow later, never shrink.
-//! * `console_storage_class`: (default: `hcloud-volumes`).
+//! * `console_db_size`: each database instance's volume size (default:
+//!   10Gi, Hetzner's smallest). It can grow later, never shrink.
+//! * `console_db_instances`: Postgres instances, a primary and its
+//!   replicas (default: 2).
+//! * `console_db_image`: the Postgres image (default: CloudNativePG's
+//!   PostgreSQL 17). A new minor version rolls out replica first, then a
+//!   switchover.
+//! * `console_storage_class`: (default: `hcloud-volumes-any`). A class
+//!   pinned to one location keeps both instances there.
 //! * `console_dns_target`, `console_dns_zone`: as `forgejo_dns_target` and
 //!   `forgejo_dns_zone` in [`forgejo`](super::forgejo).
 //!
@@ -66,7 +85,10 @@
 //! in console/console-smtp. Until it is there nobody can sign up or log in.
 //!
 //! The database password is made once, at random, and kept in
-//! console/console-db: the secret is the source of truth. So is the key the
+//! console/console-db: the secret is the source of truth, and
+//! console/console-db-auth is its copy in the form the operator reads
+//! (`kubernetes.io/basic-auth`), which it keeps the `console` role's
+//! password to. So is the key the
 //! API encrypts what it stores for users with, in console/api-secret.
 //!
 //! The sites that log in with uzcode.ai over OpenID Connect are the keys
@@ -79,10 +101,11 @@ use crate::configure::ctx::Ctx;
 use crate::configure::engine::{Outcome, Plan, Task};
 use crate::configure::vars::Vars;
 use crate::kube::cluster::{CONTROL_PLANE, Cluster};
+use crate::kube::roles::cnpg;
 use crate::kube::roles::envoy_gateway::{self, ISSUER, Leftovers, Site, forget_traefik};
 use crate::kube::roles::forgejo::{bytes, check_resolves, dns, volume_workers};
-use crate::kube::roles::ha;
-use crate::kube::roles::hcloud_csi::{DRIVER, GENERIC_CLASS, PROVIDER, PROVIDER_KEY};
+use crate::kube::roles::ha::{self, HOST_KEY, REGION_KEY};
+use crate::kube::roles::hcloud_csi::{ANY_CLASS, DRIVER, GENERIC_CLASS, PROVIDER, PROVIDER_KEY};
 use crate::kube::roles::registry::{AUTH_SECRET, NAMESPACE as REGISTRY_NAMESPACE};
 use crate::kube::{apply, get_json, kubectl, restricted_container, restricted_pod, unset, var};
 use crate::password::{self, Charset};
@@ -107,15 +130,24 @@ pub(super) const WAF_DIRECTIVES: &[&str] = &[
     r#"SecAction "id:10101,phase:1,pass,nolog,setvar:'tx.allowed_methods=GET HEAD POST OPTIONS PUT PATCH DELETE'""#,
 ];
 const NAME: &str = "console";
+/// The CloudNativePG Cluster; before it, a Deployment and its Service.
 const DB: &str = "console-db";
-const DB_IMAGE: &str = "postgres:17-alpine";
-/// The image's `postgres` user (Alpine's, not Debian's 999).
-const DB_UID: u32 = 70;
+/// CloudNativePG's PostgreSQL, the major version the Deployment had.
+const DB_IMAGE: &str = "ghcr.io/cloudnative-pg/postgresql:17.12-standard-trixie";
+/// The Service the operator keeps on the primary.
+const DB_HOST: &str = "console-db-rw";
+/// The CloudNativePG API.
+const DB_API: &str = "postgresql.cnpg.io/v1";
+/// console/console-db's password as the operator reads it.
+const DB_AUTH_SECRET: &str = "console-db-auth";
+/// The name the Cluster gives the Postgres from before, which it imports.
+const DB_SOURCE: &str = "deployment";
 /// The console image's `node` user.
 const UID: u32 = 1000;
 /// The API's: nobody.
 const API_UID: u32 = 65534;
 const DB_USER: &str = "console";
+/// The Deployment's claim, kept after the move.
 const CLAIM: &str = "console-db-data";
 const DB_SECRET: &str = "console-db";
 const STRIPE_SECRET: &str = "console-stripe";
@@ -176,6 +208,9 @@ pub struct Settings {
     pub api_replicas: u32,
     pub size: String,
     pub class: String,
+    /// `console_db_instances`: the primary and its replicas.
+    pub db_instances: u32,
+    pub db_image: String,
     /// The CNAME target for `host`, when the role manages its record.
     pub dns_target: Option<String>,
     pub dns_zone: String,
@@ -217,6 +252,10 @@ impl Settings {
         if api_replicas == 0 {
             bail!("console_api_replicas has to be at least 1");
         }
+        let db_instances = var(vars, "console_db_instances")?.unwrap_or(2);
+        if db_instances == 0 {
+            bail!("console_db_instances has to be at least 1");
+        }
         let registry = name(var(vars, "registry_host")?);
         let image = var(vars, "console_image")?.unwrap_or_else(|| match &registry {
             Some(registry) => format!("{registry}/uzcode-console:latest"),
@@ -238,7 +277,9 @@ impl Settings {
             api_image,
             api_replicas,
             size: var(vars, "console_db_size")?.unwrap_or_else(|| "10Gi".into()),
-            class: var(vars, "console_storage_class")?.unwrap_or_else(|| GENERIC_CLASS.into()),
+            class: var(vars, "console_storage_class")?.unwrap_or_else(|| ANY_CLASS.into()),
+            db_instances,
+            db_image: var(vars, "console_db_image")?.unwrap_or_else(|| DB_IMAGE.into()),
             dns_target,
             dns_zone,
             stripe: stripe_env(|k| std::env::var(k).ok()),
@@ -297,15 +338,17 @@ impl Settings {
         fingerprint(&self.smtp()?)
     }
 
-    /// Everything the console is, as one kubectl `List`, with the database
-    /// claim at `size`. `fingerprint` and `smtp_fingerprint` are those of
-    /// console/console-stripe and console/console-smtp, so a change to them
-    /// restarts the console.
+    /// Everything the console is, as one kubectl `List`, with each
+    /// database instance's volume at `size` and the Cluster's `bootstrap`
+    /// (see [`Bootstrap`]). `fingerprint` and `smtp_fingerprint` are those
+    /// of console/console-stripe and console/console-smtp, so a change to
+    /// them restarts the console.
     pub fn manifest(
         &self,
         size: &str,
         fingerprint: Option<&str>,
         smtp_fingerprint: Option<&str>,
+        bootstrap: &Bootstrap,
     ) -> Value {
         let host = self.host.as_deref().unwrap_or_default();
         let meta = |name: &str| json!({"name": name, "namespace": NAMESPACE});
@@ -321,65 +364,23 @@ impl Settings {
             }}})
         };
 
-        let claim = json!({
-            "apiVersion": "v1",
-            "kind": "PersistentVolumeClaim",
-            "metadata": meta(CLAIM),
+        let db = self.db_cluster(size, bootstrap, &workers(true)["nodeAffinity"]);
+        // The operator asks each instance for its status, and the
+        // namespace takes nothing from the rest of the cluster otherwise.
+        let db_operator = json!({
+            "apiVersion": "networking.k8s.io/v1",
+            "kind": "NetworkPolicy",
+            "metadata": meta("from-the-cnpg-operator"),
             "spec": {
-                "accessModes": ["ReadWriteOnce"],
-                "storageClassName": self.class,
-                "resources": {"requests": {"storage": size}},
-            },
-        });
-        let db = json!({
-            "apiVersion": "apps/v1",
-            "kind": "Deployment",
-            "metadata": {"name": DB, "namespace": NAMESPACE, "labels": {"app": DB}},
-            "spec": {
-                "replicas": 1,
-                // A Hetzner Volume is attached to one node at a time.
-                "strategy": {"type": "Recreate"},
-                "selector": {"matchLabels": {"app": DB}},
-                "template": {
-                    "metadata": {"labels": {"app": DB}},
-                    "spec": {
-                        "affinity": workers(true),
-                        // No Kubernetes API token: nothing here talks to it.
-                        "automountServiceAccountToken": false,
-                        // As postgres from the start, not root handing over to
-                        // it; the group makes a fresh volume writable for it.
-                        "securityContext": restricted_pod(DB_UID),
-                        "containers": [{
-                            "name": "postgres",
-                            "securityContext": restricted_container(),
-                            "image": DB_IMAGE,
-                            "ports": [{"containerPort": DB_PORT, "name": "postgres"}],
-                            "env": [
-                                {"name": "POSTGRES_USER", "value": DB_USER},
-                                {"name": "POSTGRES_DB", "value": DB_USER},
-                                {"name": "POSTGRES_PASSWORD", "valueFrom": db_password},
-                                // The volume's root has lost+found in it.
-                                {"name": "PGDATA", "value": "/var/lib/postgresql/data/pgdata"},
-                            ],
-                            "volumeMounts": [{"name": "data", "mountPath": "/var/lib/postgresql/data"}],
-                            "readinessProbe": {"exec": {"command": ["pg_isready", "-U", DB_USER, "-d", DB_USER]}},
-                            "resources": {
-                                "requests": {"cpu": "100m", "memory": "256Mi"},
-                                "limits": {"memory": "1Gi"},
-                            },
-                        }],
-                        "volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": CLAIM}}],
-                    },
-                },
-            },
-        });
-        let db_service = json!({
-            "apiVersion": "v1",
-            "kind": "Service",
-            "metadata": meta(DB),
-            "spec": {
-                "selector": {"app": DB},
-                "ports": [{"name": "postgres", "port": DB_PORT, "targetPort": DB_PORT}],
+                "podSelector": {"matchLabels": {"cnpg.io/cluster": DB}},
+                "policyTypes": ["Ingress"],
+                "ingress": [{
+                    "from": [{
+                        "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": cnpg::NAMESPACE}},
+                        "podSelector": {"matchLabels": cnpg::labels()},
+                    }],
+                    "ports": [{"port": 8000}, {"port": DB_PORT}],
+                }],
             },
         });
 
@@ -395,7 +396,7 @@ impl Settings {
             json!({"name": "API_INTERNAL_URL", "value": format!("http://{API}:{API_PORT}")}),
             // The rest is for consoles from before the API, until the new
             // one has rolled out; it no longer reads them.
-            json!({"name": "PGHOST", "value": DB}),
+            json!({"name": "PGHOST", "value": DB_HOST}),
             json!({"name": "PGPORT", "value": DB_PORT.to_string()}),
             json!({"name": "PGUSER", "value": DB_USER}),
             json!({"name": "PGDATABASE", "value": DB_USER}),
@@ -483,9 +484,8 @@ impl Settings {
         let [site, api_site] = self.sites(&api_host);
         let items = [
             vec![
-                claim,
                 db,
-                db_service,
+                db_operator,
                 api,
                 api_service,
                 ha::pdb(API, NAMESPACE, &json!({"app": API})),
@@ -536,7 +536,7 @@ impl Settings {
             json!({"name": "DB_PASSWORD", "valueFrom": secret(DB_SECRET, "password", false)}),
             json!({"name": "UZCODE_AGENT_NODE_NAME", "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}}}),
             json!({"name": "UZCODE_AGENT_DATABASE_URL",
-                   "value": format!("postgres://{DB_USER}:$(DB_PASSWORD)@{DB}:{DB_PORT}/{API}")}),
+                   "value": format!("postgres://{DB_USER}:$(DB_PASSWORD)@{DB_HOST}:{DB_PORT}/{API}")}),
             json!({"name": "UZCODE_AGENT_SECRET_KEY", "valueFrom": secret(API_SECRET, "secret_key", false)}),
             json!({"name": "UZCODE_AGENT_CONSOLE_URL", "value": format!("https://{host}")}),
             json!({"name": "UZCODE_AGENT_COOKIE_DOMAIN", "value": host}),
@@ -615,6 +615,121 @@ impl Settings {
     }
 }
 
+impl Settings {
+    /// console-db: the primary and its replicas, each on its own volume of
+    /// `size`, on Hetzner workers (`node_affinity`), never two on one node,
+    /// and in as many locations as the workers are in.
+    fn db_cluster(&self, size: &str, bootstrap: &Bootstrap, node_affinity: &Value) -> Value {
+        let instance = json!({"cnpg.io/cluster": DB, "cnpg.io/podRole": "instance"});
+        let spread = |key: &str| {
+            json!({
+                "maxSkew": 1,
+                "topologyKey": key,
+                "whenUnsatisfiable": "DoNotSchedule",
+                // Nodes the instances can't go to don't count.
+                "nodeTaintsPolicy": "Honor",
+                "labelSelector": {"matchLabels": instance},
+            })
+        };
+        let mut spec = json!({
+            "instances": self.db_instances,
+            "imageName": self.db_image,
+            // A new image or setting restarts the replicas first, then
+            // moves the primary to one of them: seconds, not a restart.
+            "primaryUpdateStrategy": "unsupervised",
+            "primaryUpdateMethod": "switchover",
+            // A drain of the primary's node waits for a switchover.
+            "enablePDB": true,
+            "storage": {"size": size, "storageClass": self.class},
+            "affinity": {
+                "nodeAffinity": node_affinity,
+                "enablePodAntiAffinity": true,
+                "topologyKey": HOST_KEY,
+                "podAntiAffinityType": "required",
+            },
+            // The jobs that make an instance's volume are placed the same
+            // way, so each volume is made in the location its instance
+            // goes to: a second instance in a second location.
+            "topologySpreadConstraints": [spread(REGION_KEY), spread(HOST_KEY)],
+            "resources": {
+                "requests": {"cpu": "100m", "memory": "256Mi"},
+                "limits": {"memory": "1Gi"},
+            },
+        });
+        if let Value::Object(fields) = bootstrap.spec() {
+            for (key, value) in fields {
+                spec[key] = value;
+            }
+        }
+        json!({
+            "apiVersion": DB_API,
+            "kind": "Cluster",
+            "metadata": {"name": DB, "namespace": NAMESPACE},
+            "spec": spec,
+        })
+    }
+}
+
+/// How console-db's first instance starts. It only counts when the
+/// Cluster is made; after that the role carries over what the Cluster has.
+#[derive(Debug, Clone)]
+pub enum Bootstrap {
+    /// An empty `api` database, owned by `console`.
+    Fresh,
+    /// Every database and the `console` role of the Postgres from before
+    /// CloudNativePG, the Deployment behind the Service `console-db`.
+    Import,
+    /// The Cluster's own `bootstrap` and `externalClusters`, from its spec.
+    Kept(Value),
+}
+
+impl Bootstrap {
+    /// The fields of the Cluster's spec it sets.
+    fn spec(&self) -> Value {
+        // The operator keeps the owner's password to console-db-auth's.
+        let initdb = json!({
+            "database": API,
+            "owner": DB_USER,
+            "secret": {"name": DB_AUTH_SECRET},
+        });
+        match self {
+            Bootstrap::Fresh => json!({"bootstrap": {"initdb": initdb}}),
+            Bootstrap::Import => {
+                let mut initdb = initdb;
+                initdb["import"] = json!({
+                    "type": "monolith",
+                    "databases": ["*"],
+                    "roles": [DB_USER],
+                    "source": {"externalCluster": DB_SOURCE},
+                });
+                json!({
+                    "bootstrap": {"initdb": initdb},
+                    "externalClusters": [{
+                        "name": DB_SOURCE,
+                        "connectionParameters": {
+                            "host": DB,
+                            "port": DB_PORT.to_string(),
+                            "user": DB_USER,
+                            "dbname": "postgres",
+                            "sslmode": "disable",
+                        },
+                        "password": {"name": DB_SECRET, "key": "password"},
+                    }],
+                })
+            }
+            Bootstrap::Kept(spec) => {
+                let mut kept = serde_json::Map::new();
+                for key in ["bootstrap", "externalClusters"] {
+                    if !spec[key].is_null() {
+                        kept.insert(key.to_string(), spec[key].clone());
+                    }
+                }
+                Value::Object(kept)
+            }
+        }
+    }
+}
+
 /// The console's and the API's containers: restricted, and writing
 /// nothing but their volumes.
 fn read_only() -> Value {
@@ -687,7 +802,7 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()>
     plan.add(
         Task::new(
             "console/db-secret",
-            "Keep the database password in console/console-db",
+            "Keep the database password in console/console-db, and its copy in console-db-auth",
         )
         .tags(&["console"])
         .after(["console/namespace"])
@@ -784,7 +899,7 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()>
     plan.add(
         Task::new(
             "console/install",
-            "Run the console, the API and their Postgres on a Hetzner Volume",
+            "Run the console, the API and their Postgres, two instances in two locations",
         )
         .tags(&["console"])
         .after([
@@ -796,8 +911,10 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()>
             // cert-manager asks Let's Encrypt as soon as the Gateway is
             // there, so the name has to resolve by then.
             "console/dns",
-            // Its volume needs the driver and the storage class.
+            // Its volumes need the driver and the storage class.
             "hcloud_csi/storage-classes",
+            // Its Postgres is the operator's.
+            cnpg::READY,
             // Its Gateways need the class.
             envoy_gateway::READY,
         ])
@@ -849,8 +966,8 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()>
 async fn report(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
     let host = s.host.clone().unwrap_or_default();
     ctx.note(&format!(
-        "https://{host}: {} x{}, Postgres on {} of {} (claim {NAMESPACE}/{CLAIM})",
-        s.image, s.replicas, s.size, s.class
+        "https://{host}: {} x{}, Postgres x{} ({}), {} of {} each",
+        s.image, s.replicas, s.db_instances, s.db_image, s.size, s.class
     ));
     ctx.note(&format!(
         "https://{}: {} x{}",
@@ -882,8 +999,8 @@ async fn report(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
 
     let mut problems = Vec::new();
     let class_known = cluster.storage_classes.iter().any(|c| c.name == s.class);
-    // hcloud_csi makes `hcloud-volumes` in the same run.
-    if !class_known && s.class != GENERIC_CLASS {
+    // hcloud_csi makes `hcloud-volumes` and `hcloud-volumes-any` in the same run.
+    if !class_known && s.class != GENERIC_CLASS && s.class != ANY_CLASS {
         problems.push(format!("the storage class {} does not exist", s.class));
     }
     if let Some(class) = cluster.storage_classes.iter().find(|c| c.name == s.class)
@@ -895,23 +1012,43 @@ async fn report(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
         ));
     }
 
+    // No claim is named console-db: each instance has its own, made where
+    // the instance first lands.
     let (usable, place) =
-        volume_workers(ctx, cluster, &s.class, class_known, (NAMESPACE, CLAIM)).await?;
-    match usable.len() {
-        0 => problems.push(format!(
+        volume_workers(ctx, cluster, &s.class, class_known, (NAMESPACE, DB)).await?;
+    let mut regions: Vec<&str> = usable
+        .iter()
+        .filter_map(|name| cluster.nodes.iter().find(|n| &n.name == name))
+        .filter_map(|n| n.label(REGION_KEY))
+        .collect();
+    regions.sort();
+    regions.dedup();
+    if usable.is_empty() {
+        problems.push(format!(
             "the console's database runs on Hetzner Cloud workers only, and there is none{place}: \
              add a worker there, or pick a class in a location that has one \
              (console_storage_class)"
-        )),
-        1 => ctx.note(&format!(
-            "warning: {} is the only worker{place}: if it goes down, sign ups and logins wait \
-             for it, since the database's volume never leaves that location",
-            usable[0]
-        )),
-        _ => ctx.note(&format!(
-            "the database runs on the workers{place}: {}",
+        ));
+    } else if (usable.len() as u32) < s.db_instances {
+        ctx.note(&format!(
+            "warning: {} worker(s) take volumes{place} ({}), for {} database instances: \
+             the rest wait for a worker, never two on one node",
+            usable.len(),
+            usable.join(", "),
+            s.db_instances
+        ));
+    } else if s.db_instances > 1 && regions.len() < 2 {
+        ctx.note(&format!(
+            "warning: the workers that take volumes are all in {}: the database's instances \
+             run there, and losing that location takes the database with it",
+            regions.join(", ")
+        ));
+    } else {
+        ctx.note(&format!(
+            "the database runs on the workers in {}: {}",
+            regions.join(", "),
             usable.join(", ")
-        )),
+        ));
     }
 
     // console/dns sees to the name when it manages the record.
@@ -935,7 +1072,7 @@ async fn db_secret(ctx: &Ctx, cluster: &Cluster) -> Result<Outcome> {
         .output()
         .await?;
     if found.success() {
-        return Ok(Outcome::Ok);
+        return db_auth_secret(ctx, cluster).await;
     }
     if ctx.check() {
         return Ok(Outcome::Changed);
@@ -958,6 +1095,48 @@ async fn db_secret(ctx: &Ctx, cluster: &Cluster) -> Result<Outcome> {
     });
     kubectl(ctx, cluster)
         .args(["create", "-f", "-"])
+        .stdin(secret.to_string())
+        .output()
+        .await?;
+    db_auth_secret(ctx, cluster).await?;
+    Ok(Outcome::Changed)
+}
+
+/// Copies console/console-db's password into console/console-db-auth, the
+/// `kubernetes.io/basic-auth` secret the operator keeps the `console`
+/// role's password to. The password is read straight from kubectl, so it
+/// is never logged.
+async fn db_auth_secret(ctx: &Ctx, cluster: &Cluster) -> Result<Outcome> {
+    let password = secret_field(cluster, NAMESPACE, DB_SECRET, "password").await;
+    let have = (
+        secret_field(cluster, NAMESPACE, DB_AUTH_SECRET, "username").await,
+        secret_field(cluster, NAMESPACE, DB_AUTH_SECRET, "password").await,
+    );
+    if password.is_some() && have == (Some(DB_USER.to_string()), password.clone()) {
+        return Ok(Outcome::Ok);
+    }
+    if ctx.check() {
+        return Ok(Outcome::Changed);
+    }
+    let Some(password) = password else {
+        bail!("{NAMESPACE}/{DB_SECRET} has no password");
+    };
+    let secret = json!({
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "type": "kubernetes.io/basic-auth",
+        "metadata": {"name": DB_AUTH_SECRET, "namespace": NAMESPACE},
+        "stringData": {"username": DB_USER, "password": password},
+    });
+    // `create` or `replace`, never `apply`, which would keep a copy of the
+    // password in the last-applied annotation.
+    let verb = if have.0.is_some() || have.1.is_some() {
+        "replace"
+    } else {
+        "create"
+    };
+    kubectl(ctx, cluster)
+        .args([verb, "-f", "-"])
         .stdin(secret.to_string())
         .output()
         .await?;
@@ -1189,25 +1368,9 @@ async fn keep_secret(
 }
 
 async fn install(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
-    // A claim can't shrink: one bigger than console_db_size keeps its size.
-    let claim = kubectl(ctx, cluster)
-        .args(["-n", NAMESPACE, "get", "pvc", CLAIM])
-        .args(["-o", "jsonpath={.spec.resources.requests.storage}"])
-        .any_code()
-        .read_only()
-        .output()
-        .await?;
-    let current = claim.stdout.trim();
-    let size = if claim.success() && bytes(current) > bytes(&s.size) {
-        ctx.note(&format!(
-            "{CLAIM} keeps its {current}: a volume grows, never shrinks, so console_db_size={} \
-             only applies to a new one",
-            s.size
-        ));
-        current
-    } else {
-        &s.size
-    };
+    let mut existing = db_spec(ctx, cluster).await?;
+    let deployment = has_deployment(ctx, cluster).await?;
+    let size = db_size(ctx, cluster, s, existing.as_ref()).await?;
     // This run's keys, else the ones the cluster already has.
     let fingerprint = match s.fingerprint() {
         Some(fp) => Some(fp),
@@ -1218,32 +1381,384 @@ async fn install(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> 
         None => smtp_fingerprint(ctx, cluster).await?,
     };
     let api_host = s.api_host();
-    let manifest = envoy_gateway::with_traefik(
-        s.manifest(size, fingerprint.as_deref(), smtp.as_deref()),
-        cluster,
-        &s.sites(&api_host),
-    );
-    let manifest = envoy_gateway::guarded(manifest, cluster, NAMESPACE, &[]);
-    let outcome = apply(ctx, cluster, &manifest.to_string()).await?;
-    if ctx.check() || outcome == Outcome::Ok {
+    let manifest = |bootstrap: &Bootstrap| {
+        let manifest = envoy_gateway::with_traefik(
+            s.manifest(&size, fingerprint.as_deref(), smtp.as_deref(), bootstrap),
+            cluster,
+            &s.sites(&api_host),
+        );
+        envoy_gateway::guarded(manifest, cluster, NAMESPACE, &[])
+    };
+
+    let mut outcome = Outcome::Ok;
+    // The Postgres from before CloudNativePG is still the API's.
+    if deployment && !switched(ctx, cluster).await? {
+        if ctx.check() {
+            return Ok(Outcome::Changed);
+        }
+        let db_only = only_db(&manifest(&Bootstrap::Import));
+        move_data(ctx, cluster, s, existing.is_some(), &db_only).await?;
+        existing = db_spec(ctx, cluster).await?;
+        outcome = Outcome::Changed;
+    }
+
+    let bootstrap = match existing {
+        Some(spec) => Bootstrap::Kept(spec),
+        None => Bootstrap::Fresh,
+    };
+    outcome = outcome.and(apply(ctx, cluster, &manifest(&bootstrap).to_string()).await?);
+    if ctx.check() || (outcome == Outcome::Ok && !deployment) {
         return Ok(outcome);
     }
-    // The first start attaches a new volume, and the console waits for the
+    // The first start attaches new volumes, and the API waits for the
     // database before it answers.
-    for (kind, name) in WORKLOADS {
-        if let Err(err) = wait_ready(ctx, cluster, kind, name).await {
-            bail!("{err:#}\n\n{}", logs(ctx, cluster).await);
+    let waited = async {
+        wait_db(ctx, cluster, 1, Duration::from_secs(600)).await?;
+        for (kind, name) in WORKLOADS {
+            wait_ready(ctx, cluster, kind, name).await?;
         }
+        anyhow::Ok(())
+    };
+    if let Err(err) = waited.await {
+        bail!("{err:#}\n\n{}", logs(ctx, cluster).await);
+    }
+    if deployment {
+        drop_deployment(ctx, cluster).await?;
+        outcome = Outcome::Changed;
     }
     Ok(outcome)
 }
 
-/// What runs, in the order it comes up: the database, the API, the console.
-const WORKLOADS: [(&str, &str); 3] = [
-    ("deployment", DB),
-    ("statefulset", API),
-    ("deployment", NAME),
-];
+/// console-db's Cluster's spec, once there is one.
+async fn db_spec(ctx: &Ctx, cluster: &Cluster) -> Result<Option<Value>> {
+    let found = get_json(
+        ctx,
+        cluster,
+        &[
+            "-n",
+            NAMESPACE,
+            "get",
+            "clusters.postgresql.cnpg.io",
+            "--field-selector",
+            &format!("metadata.name={DB}"),
+        ],
+    )
+    .await?;
+    Ok(found["items"]
+        .as_array()
+        .and_then(|items| items.first())
+        .map(|c| c["spec"].clone()))
+}
+
+/// Whether the Deployment that ran console-db before CloudNativePG is
+/// still there.
+async fn has_deployment(ctx: &Ctx, cluster: &Cluster) -> Result<bool> {
+    let found = kubectl(ctx, cluster)
+        .args([
+            "-n",
+            NAMESPACE,
+            "get",
+            "deployment",
+            DB,
+            "--ignore-not-found",
+        ])
+        .args(["-o", "name"])
+        .read_only()
+        .output()
+        .await?;
+    Ok(!found.stdout.trim().is_empty())
+}
+
+/// Whether the API already reaches the CloudNativePG primary.
+async fn switched(ctx: &Ctx, cluster: &Cluster) -> Result<bool> {
+    let found = get_json(
+        ctx,
+        cluster,
+        &[
+            "-n",
+            NAMESPACE,
+            "get",
+            "statefulsets",
+            "--field-selector",
+            &format!("metadata.name={API}"),
+        ],
+    )
+    .await?;
+    Ok(
+        found["items"][0]["spec"]["template"]["spec"]["containers"][0]["env"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|e| {
+                e["name"] == "UZCODE_AGENT_DATABASE_URL"
+                    && e["value"]
+                        .as_str()
+                        .is_some_and(|url| url.contains(&format!("@{DB_HOST}:")))
+            }),
+    )
+}
+
+/// The size each instance's volume gets: `console_db_size`, unless the
+/// Cluster's volumes (or, before it, the Deployment's) are bigger already.
+async fn db_size(
+    ctx: &Ctx,
+    cluster: &Cluster,
+    s: &Settings,
+    existing: Option<&Value>,
+) -> Result<String> {
+    let current = match existing.and_then(|spec| spec["storage"]["size"].as_str()) {
+        Some(size) => size.to_string(),
+        None => {
+            let claim = kubectl(ctx, cluster)
+                .args(["-n", NAMESPACE, "get", "pvc", CLAIM, "--ignore-not-found"])
+                .args(["-o", "jsonpath={.spec.resources.requests.storage}"])
+                .read_only()
+                .output()
+                .await?;
+            claim.stdout.trim().to_string()
+        }
+    };
+    if !current.is_empty() && bytes(&current) > bytes(&s.size) {
+        ctx.note(&format!(
+            "console-db keeps its {current}: a volume grows, never shrinks, so \
+             console_db_size={} only applies to a bigger one",
+            s.size
+        ));
+        return Ok(current);
+    }
+    Ok(s.size.clone())
+}
+
+/// The Cluster and the operator's way in, out of the whole manifest.
+fn only_db(manifest: &Value) -> Value {
+    let items: Vec<Value> = manifest["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|i| {
+            i["kind"] == "Cluster"
+                || (i["kind"] == "NetworkPolicy"
+                    && i["metadata"]["name"] == "from-the-cnpg-operator")
+        })
+        .cloned()
+        .collect();
+    json!({"apiVersion": "v1", "kind": "List", "items": items})
+}
+
+/// Moves console-db's data from the Deployment into the Cluster
+/// (`db_only`, made with [`Bootstrap::Import`]) with the API stopped, so
+/// nothing is written in between, and checks every table has as many
+/// rows on both. A Cluster from an earlier try that has fewer is made
+/// again. On any failure the API comes back on the Deployment.
+async fn move_data(
+    ctx: &Ctx,
+    cluster: &Cluster,
+    s: &Settings,
+    exists: bool,
+    db_only: &Value,
+) -> Result<()> {
+    ctx.log(&format!(
+        "moving console-db from its Deployment to CloudNativePG; the API stops until the \
+         data is over ({NAMESPACE}/{CLAIM} is kept)"
+    ));
+    scale_api(ctx, cluster, 0).await?;
+    let moved = async {
+        let before = row_counts(ctx, cluster, Side::Deployment).await?;
+        if exists {
+            wait_db(ctx, cluster, 1, Duration::from_secs(900)).await?;
+            let copied = row_counts(ctx, cluster, Side::Cluster).await?;
+            if copied == before {
+                return anyhow::Ok(());
+            }
+            ctx.log("the Cluster from an earlier try has older data; making it again");
+            drop_cluster(ctx, cluster).await?;
+        }
+        apply(ctx, cluster, &db_only.to_string()).await?;
+        wait_db(ctx, cluster, 1, Duration::from_secs(900)).await?;
+        let copied = row_counts(ctx, cluster, Side::Cluster).await?;
+        if copied != before {
+            bail!(
+                "the rows console-db's Cluster has are not the Deployment's:\n\
+                 Deployment:\n{before}\nCluster:\n{copied}"
+            );
+        }
+        ctx.log(&format!(
+            "every table has as many rows in the Cluster as in the Deployment ({} tables)",
+            before.lines().filter(|l| l.contains('\t')).count()
+        ));
+        Ok(())
+    };
+    if let Err(err) = moved.await {
+        // Back on the Deployment, which has everything still.
+        scale_api(ctx, cluster, s.api_replicas).await?;
+        bail!(
+            "{err:#}\nThe API runs on the Deployment's Postgres again.\n\n{}",
+            logs(ctx, cluster).await
+        );
+    }
+    Ok(())
+}
+
+/// Scales the API to `replicas`, and waits for its pods to go when that
+/// is none.
+async fn scale_api(ctx: &Ctx, cluster: &Cluster, replicas: u32) -> Result<()> {
+    kubectl(ctx, cluster)
+        .args(["-n", NAMESPACE, "scale", "statefulset", API])
+        .arg(format!("--replicas={replicas}"))
+        .output()
+        .await?;
+    if replicas == 0 {
+        kubectl(ctx, cluster)
+            .args(["-n", NAMESPACE, "wait", "--for=delete", "pod"])
+            .args(["-l", &format!("app={API}"), "--timeout=180s"])
+            // None left is fine too: kubectl says so with an error.
+            .any_code()
+            .output()
+            .await?;
+    }
+    Ok(())
+}
+
+/// Deletes console-db's Cluster and its volumes, a copy that didn't make
+/// it: the Deployment still has the data.
+async fn drop_cluster(ctx: &Ctx, cluster: &Cluster) -> Result<()> {
+    kubectl(ctx, cluster)
+        .args(["-n", NAMESPACE, "delete", "clusters.postgresql.cnpg.io", DB])
+        .args(["--ignore-not-found", "--wait", "--timeout=300s"])
+        .output()
+        .await?;
+    kubectl(ctx, cluster)
+        .args(["-n", NAMESPACE, "delete", "pvc", "-l"])
+        .arg(format!("cnpg.io/cluster={DB}"))
+        .args(["--ignore-not-found", "--wait", "--timeout=300s"])
+        .output()
+        .await?;
+    Ok(())
+}
+
+/// Deletes the Deployment and the Service console-db ran as before
+/// CloudNativePG, once the API is on the Cluster. Its claim stays.
+async fn drop_deployment(ctx: &Ctx, cluster: &Cluster) -> Result<()> {
+    ctx.log(&format!(
+        "the API runs on the Cluster: the Deployment {DB} goes, its claim {CLAIM} stays"
+    ));
+    kubectl(ctx, cluster)
+        .args([
+            "-n",
+            NAMESPACE,
+            "delete",
+            "deployment",
+            DB,
+            "--ignore-not-found",
+        ])
+        .output()
+        .await?;
+    kubectl(ctx, cluster)
+        .args([
+            "-n",
+            NAMESPACE,
+            "delete",
+            "service",
+            DB,
+            "--ignore-not-found",
+        ])
+        .output()
+        .await?;
+    Ok(())
+}
+
+/// Waits for `want` of console-db's instances to be ready, which the
+/// first is only once its data is in (an import included).
+async fn wait_db(ctx: &Ctx, cluster: &Cluster, want: u64, wait: Duration) -> Result<Value> {
+    let deadline = Instant::now() + wait;
+    loop {
+        let db = get_json(
+            ctx,
+            cluster,
+            &["-n", NAMESPACE, "get", "clusters.postgresql.cnpg.io", DB],
+        )
+        .await?;
+        let ready = db["status"]["readyInstances"].as_u64().unwrap_or(0);
+        if ready >= want && db["status"]["currentPrimary"].as_str().is_some() {
+            return Ok(db);
+        }
+        if Instant::now() > deadline {
+            bail!(
+                "console-db has {ready} ready instance(s) of {want} after {} minutes: {}",
+                wait.as_secs() / 60,
+                db["status"]["phase"].as_str().unwrap_or("no status yet")
+            );
+        }
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    }
+}
+
+/// Which Postgres [`row_counts`] asks.
+#[derive(Debug, Clone, Copy)]
+enum Side {
+    /// The Deployment from before CloudNativePG.
+    Deployment,
+    /// The Cluster's primary.
+    Cluster,
+}
+
+/// Every table of a database and its rows, one per line, the same on both
+/// sides when nothing was lost.
+const COUNT_ROWS: &str = "select n.nspname || '.' || c.relname || E'\\t' || \
+    (xpath('/row/c/text()', query_to_xml(format('select count(*) as c from %I.%I', \
+    n.nspname, c.relname), false, true, '')))[1]::text \
+    from pg_class c join pg_namespace n on n.oid = c.relnamespace \
+    where c.relkind in ('r', 'p') and n.nspname not in ('pg_catalog', 'information_schema') \
+    and n.nspname not like 'pg\\_%' order by 1";
+
+/// What [`COUNT_ROWS`] says in each database of `side`, but `postgres`.
+async fn row_counts(ctx: &Ctx, cluster: &Cluster, side: Side) -> Result<String> {
+    let target: Vec<String> = match side {
+        Side::Deployment => [&format!("deployment/{DB}"), "--", "psql", "-U", DB_USER]
+            .map(|a| a.to_string())
+            .to_vec(),
+        Side::Cluster => {
+            let db = wait_db(ctx, cluster, 1, Duration::from_secs(0)).await?;
+            let primary = db["status"]["currentPrimary"].as_str().unwrap_or_default();
+            [primary, "-c", "postgres", "--", "psql"]
+                .map(|a| a.to_string())
+                .to_vec()
+        }
+    };
+    let psql = |database: String, query: &'static str| {
+        kubectl(ctx, cluster)
+            .args(["-n", NAMESPACE, "exec"])
+            .args(target.iter().map(String::as_str))
+            .args(["-X", "-v", "ON_ERROR_STOP=1", "-At", "-d"])
+            .arg(database)
+            .args(["-c", query])
+            .read_only()
+            .output()
+    };
+    let databases = psql(
+        "postgres".into(),
+        "select datname from pg_database where datallowconn and not datistemplate \
+         and datname <> 'postgres' order by 1",
+    )
+    .await
+    .with_context(|| format!("listing the databases of console-db's {side:?}"))?;
+    let mut counts = String::new();
+    for database in databases
+        .stdout
+        .lines()
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+    {
+        let rows = psql(database.to_string(), COUNT_ROWS)
+            .await
+            .with_context(|| format!("counting the rows of {database} in console-db's {side:?}"))?;
+        counts.push_str(&format!("{database}:\n{}\n", rows.stdout.trim_end()));
+    }
+    Ok(counts)
+}
+
+/// What runs on the database, in the order it comes up: the API, the console.
+const WORKLOADS: [(&str, &str); 2] = [("statefulset", API), ("deployment", NAME)];
 
 /// Waits up to ten minutes for a deployment or statefulset to roll out, and
 /// gives up at once when its image can't be pulled, which waiting doesn't
@@ -1329,14 +1844,23 @@ fn pull_failure(pods: &Value, images: &[&str]) -> Option<String> {
 /// The tail of the console's and the database's logs and the claim's
 /// events, for a failure message.
 async fn logs(ctx: &Ctx, cluster: &Cluster) -> String {
-    let (console, db) = (format!("deployment/{NAME}"), format!("deployment/{DB}"));
+    let console = format!("deployment/{NAME}");
     let api = format!("statefulset/{API}");
+    let db = format!("cnpg.io/cluster={DB}");
     let mut text = String::new();
     for args in [
         vec!["logs", console.as_str(), "--all-containers", "--tail=30"],
         vec!["logs", api.as_str(), "--tail=30"],
-        vec!["logs", db.as_str(), "--tail=30"],
-        vec!["describe", "pvc", CLAIM],
+        vec!["get", "clusters.postgresql.cnpg.io", DB, "-o", "wide"],
+        vec!["get", "pods,pvc", "-l", db.as_str(), "-o", "wide"],
+        vec![
+            "logs",
+            "-l",
+            db.as_str(),
+            "--all-containers",
+            "--prefix",
+            "--tail=20",
+        ],
     ] {
         let out = kubectl(ctx, cluster)
             .args(["-n", NAMESPACE])
@@ -1354,6 +1878,44 @@ async fn logs(ctx: &Ctx, cluster: &Cluster) -> String {
         }
     }
     text
+}
+
+/// Each of console-db's instances: its pod, its node and the node's location.
+async fn db_places(ctx: &Ctx, cluster: &Cluster) -> Result<Vec<(String, String, String)>> {
+    let selector = format!("cnpg.io/cluster={DB},cnpg.io/podRole=instance");
+    let pods = get_json(
+        ctx,
+        cluster,
+        &["-n", NAMESPACE, "get", "pods", "-l", &selector],
+    )
+    .await?;
+    let nodes = get_json(ctx, cluster, &["get", "nodes"]).await?;
+    let region = |node: &str| {
+        nodes["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|n| n["metadata"]["name"] == node)
+            .and_then(|n| n["metadata"]["labels"][REGION_KEY].as_str())
+            .unwrap_or("an unknown location")
+            .to_string()
+    };
+    Ok(pods["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|p| {
+            let node = p["spec"]["nodeName"].as_str().unwrap_or("no node yet");
+            (
+                p["metadata"]["name"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+                node.to_string(),
+                region(node),
+            )
+        })
+        .collect())
 }
 
 async fn verify(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
@@ -1378,21 +1940,48 @@ async fn verify(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
         }
     }
 
-    let claim = get_json(ctx, cluster, &["-n", NAMESPACE, "get", "pvc", CLAIM]).await?;
-    let class = claim["spec"]["storageClassName"]
-        .as_str()
-        .unwrap_or_default();
-    if class != s.class {
-        problems.push(format!(
-            "the claim {CLAIM} is in class {class}, not {}; a claim's class can't change, \
-             so move the data to a new claim or set console_storage_class={class}",
-            s.class
-        ));
+    match wait_db(
+        ctx,
+        cluster,
+        s.db_instances.into(),
+        Duration::from_secs(300),
+    )
+    .await
+    {
+        Ok(db) => {
+            let primary = db["status"]["currentPrimary"].as_str().unwrap_or_default();
+            let places = db_places(ctx, cluster).await?;
+            ctx.log(&format!(
+                "console-db: {} (primary {primary})",
+                places
+                    .iter()
+                    .map(|(pod, node, region)| format!("{pod} on {node} in {region}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+            let regions: std::collections::BTreeSet<&str> =
+                places.iter().map(|(_, _, r)| r.as_str()).collect();
+            if s.db_instances > 1 && regions.len() < 2 {
+                ctx.note(&format!(
+                    "console-db's instances are all in {}: the workers that take volumes \
+                     are in one location, and losing it takes the database with it",
+                    regions.into_iter().collect::<Vec<_>>().join(", ")
+                ));
+            }
+        }
+        Err(err) => problems.push(format!("{err:#}")),
     }
-    if claim["status"]["phase"] != "Bound" {
-        problems.push(format!(
-            "the claim {CLAIM} is {}, not Bound",
-            claim["status"]["phase"].as_str().unwrap_or("unknown")
+    if kubectl(ctx, cluster)
+        .args(["-n", NAMESPACE, "get", "pvc", CLAIM, "-o", "name"])
+        .any_code()
+        .read_only()
+        .output()
+        .await?
+        .success()
+    {
+        ctx.note(&format!(
+            "{NAMESPACE}/{CLAIM}, the volume console-db had before CloudNativePG, is kept as \
+             the copy from before the move; nothing uses it"
         ));
     }
 
@@ -1466,7 +2055,9 @@ mod tests {
             api_image: "ghcr.io/evgnomon/uzcode-api:abc123".into(),
             api_replicas: 2,
             size: "10Gi".into(),
-            class: GENERIC_CLASS.into(),
+            class: ANY_CLASS.into(),
+            db_instances: 2,
+            db_image: DB_IMAGE.into(),
             dns_target: None,
             dns_zone: "uzcode.ai".into(),
             stripe: None,
@@ -1489,9 +2080,10 @@ mod tests {
     #[test]
     fn runs_under_restricted_pod_security() {
         let s = settings();
-        let m = s.manifest(&s.size, None, None);
+        let m = s.manifest(&s.size, None, None, &Bootstrap::Fresh);
         let pods = crate::kube::pod_specs(&m);
-        assert_eq!(pods.len(), 3);
+        // The console and the API; the operator makes console-db's.
+        assert_eq!(pods.len(), 2);
         for (name, pod) in pods {
             assert_eq!(
                 crate::kube::restricted_violations(pod),
@@ -1499,48 +2091,129 @@ mod tests {
                 "{name}"
             );
         }
-        let db = &item(&m, "Deployment", DB)["spec"]["template"]["spec"];
-        assert_eq!(db["securityContext"]["runAsUser"], DB_UID);
     }
 
     #[test]
     fn two_copies_on_two_nodes_with_budgets() {
         let s = settings();
-        let m = s.manifest(&s.size, None, None);
+        let m = s.manifest(&s.size, None, None, &Bootstrap::Fresh);
         let found = ha::findings(&m, &m);
         assert!(found.problems.is_empty(), "{:?}", found.problems);
         assert_eq!(found.ok, 2);
-        assert_eq!(found.single, [format!("{NAMESPACE}/deployment/{DB}")]);
+        assert!(found.single.is_empty(), "{:?}", found.single);
     }
 
     #[test]
     fn holds_no_kubernetes_api_token() {
         let s = settings();
-        let m = s.manifest(&s.size, None, None);
+        let m = s.manifest(&s.size, None, None, &Bootstrap::Fresh);
         for (name, pod) in crate::kube::pod_specs(&m) {
             assert_eq!(pod["automountServiceAccountToken"], false, "{name}");
         }
     }
 
     #[test]
-    fn keeps_the_database_on_a_hetzner_volume() {
+    fn two_database_instances_in_two_locations() {
         let s = settings();
-        let m = s.manifest(&s.size, None, None);
-        let claim = item(&m, "PersistentVolumeClaim", CLAIM);
-        assert_eq!(claim["spec"]["storageClassName"], "hcloud-volumes");
-        assert_eq!(claim["spec"]["resources"]["requests"]["storage"], "10Gi");
-        let db = item(&m, "Deployment", DB);
-        assert_eq!(db["spec"]["strategy"]["type"], "Recreate");
-        let exprs = &db["spec"]["template"]["spec"]["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]
+        let m = s.manifest(&s.size, None, None, &Bootstrap::Fresh);
+        let db = item(&m, "Cluster", DB);
+        assert_eq!(db["apiVersion"], DB_API);
+        let spec = &db["spec"];
+        assert_eq!(spec["instances"], 2);
+        assert_eq!(spec["imageName"], DB_IMAGE);
+        assert_eq!(spec["enablePDB"], true);
+        assert_eq!(spec["primaryUpdateMethod"], "switchover");
+        assert_eq!(spec["storage"]["storageClass"], ANY_CLASS);
+        assert_eq!(spec["storage"]["size"], "10Gi");
+        // Never two on one node, and one per location while there are two.
+        assert_eq!(spec["affinity"]["podAntiAffinityType"], "required");
+        assert_eq!(spec["affinity"]["topologyKey"], HOST_KEY);
+        let spread = spec["topologySpreadConstraints"].as_array().unwrap();
+        let region = spread
+            .iter()
+            .find(|c| c["topologyKey"] == REGION_KEY)
+            .unwrap();
+        assert_eq!(region["whenUnsatisfiable"], "DoNotSchedule");
+        assert_eq!(
+            region["labelSelector"]["matchLabels"]["cnpg.io/cluster"],
+            DB
+        );
+        assert_eq!(
+            region["labelSelector"]["matchLabels"]["cnpg.io/podRole"],
+            "instance"
+        );
+        let exprs = &spec["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]
             ["nodeSelectorTerms"][0]["matchExpressions"];
         assert!(exprs.as_array().unwrap().contains(&json!(
             {"key": PROVIDER_KEY, "operator": "In", "values": [PROVIDER]}
         )));
+        // The operator reaches the instances through the namespace's policy.
+        let policy = item(&m, "NetworkPolicy", "from-the-cnpg-operator");
+        assert_eq!(
+            policy["spec"]["podSelector"]["matchLabels"]["cnpg.io/cluster"],
+            DB
+        );
+        assert_eq!(
+            policy["spec"]["ingress"][0]["from"][0]["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"],
+            cnpg::NAMESPACE
+        );
+    }
+
+    #[test]
+    fn a_new_database_is_the_apis_owned_by_console() {
+        let spec = Bootstrap::Fresh.spec();
+        let initdb = &spec["bootstrap"]["initdb"];
+        assert_eq!(initdb["database"], API);
+        assert_eq!(initdb["owner"], DB_USER);
+        assert_eq!(initdb["secret"]["name"], DB_AUTH_SECRET);
+        assert!(initdb["import"].is_null());
+        assert!(spec["externalClusters"].is_null());
+    }
+
+    #[test]
+    fn the_deployments_data_is_imported_whole() {
+        let spec = Bootstrap::Import.spec();
+        let import = &spec["bootstrap"]["initdb"]["import"];
+        assert_eq!(import["type"], "monolith");
+        assert_eq!(import["databases"], json!(["*"]));
+        assert_eq!(import["roles"], json!([DB_USER]));
+        assert_eq!(import["source"]["externalCluster"], DB_SOURCE);
+        let source = &spec["externalClusters"][0];
+        assert_eq!(source["name"], DB_SOURCE);
+        assert_eq!(source["connectionParameters"]["host"], DB);
+        assert_eq!(source["connectionParameters"]["port"], "5432");
+        assert_eq!(source["password"]["name"], DB_SECRET);
+        // Only the Cluster and its policy are applied for the move.
+        let s = settings();
+        let db = only_db(&s.manifest(&s.size, None, None, &Bootstrap::Import));
+        let kinds: Vec<_> = db["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["kind"].clone())
+            .collect();
+        assert_eq!(kinds, [json!("Cluster"), json!("NetworkPolicy")]);
+    }
+
+    #[test]
+    fn a_clusters_bootstrap_is_carried_over() {
+        let spec = json!({
+            "instances": 2,
+            "bootstrap": {"initdb": {"database": "api", "import": {"type": "monolith"}}},
+            "externalClusters": [{"name": "deployment"}],
+        });
+        let s = settings();
+        let m = s.manifest(&s.size, None, None, &Bootstrap::Kept(spec.clone()));
+        let db = item(&m, "Cluster", DB);
+        assert_eq!(db["spec"]["bootstrap"], spec["bootstrap"]);
+        assert_eq!(db["spec"]["externalClusters"], spec["externalClusters"]);
+        let fresh = Bootstrap::Kept(json!({"bootstrap": {"initdb": {"database": "api"}}})).spec();
+        assert!(fresh.get("externalClusters").is_none());
     }
 
     #[test]
     fn the_console_finds_its_database_and_its_keys() {
-        let m = settings().manifest("10Gi", Some("abc"), Some("def"));
+        let m = settings().manifest("10Gi", Some("abc"), Some("def"), &Bootstrap::Fresh);
         let console = item(&m, "Deployment", NAME);
         assert_eq!(console["spec"]["replicas"], 2);
         let pod = &console["spec"]["template"];
@@ -1551,7 +2224,7 @@ mod tests {
         let env = container["env"].as_array().unwrap();
         let get = |name: &str| env.iter().find(|e| e["name"] == name).unwrap();
         assert_eq!(get("PUBLIC_URL")["value"], "https://uzcode.ai");
-        assert_eq!(get("PGHOST")["value"], DB);
+        assert_eq!(get("PGHOST")["value"], DB_HOST);
         assert_eq!(
             get("PGPASSWORD")["valueFrom"]["secretKeyRef"]["name"],
             DB_SECRET
@@ -1575,7 +2248,7 @@ mod tests {
             image: "ghcr.io/evgnomon/uzcode-console:latest".into(),
             ..settings()
         };
-        let m = s.manifest("10Gi", None, None);
+        let m = s.manifest("10Gi", None, None, &Bootstrap::Fresh);
         let c = &item(&m, "Deployment", NAME)["spec"]["template"]["spec"]["containers"][0];
         assert_eq!(c["imagePullPolicy"], "Always");
     }
@@ -1583,7 +2256,7 @@ mod tests {
     #[test]
     fn pulls_from_the_cluster_registry_with_its_login() {
         let pull_secrets = |s: &Settings| {
-            let m = s.manifest("10Gi", None, None);
+            let m = s.manifest("10Gi", None, None, &Bootstrap::Fresh);
             item(&m, "Deployment", NAME)["spec"]["template"]["spec"]["imagePullSecrets"].clone()
         };
         let ours = Settings {
@@ -1593,7 +2266,7 @@ mod tests {
         };
         assert_eq!(ours.pull_registry(), Some("registry.example.com"));
         assert_eq!(pull_secrets(&ours), json!([{"name": PULL_SECRET}]));
-        let m = ours.manifest("10Gi", None, None);
+        let m = ours.manifest("10Gi", None, None, &Bootstrap::Fresh);
         assert_eq!(
             item(&m, "StatefulSet", API)["spec"]["template"]["spec"]["imagePullSecrets"],
             json!([{"name": PULL_SECRET}])
@@ -1608,7 +2281,7 @@ mod tests {
 
     #[test]
     fn the_api_runs_named_on_its_own_database() {
-        let m = settings().manifest("10Gi", Some("abc"), Some("def"));
+        let m = settings().manifest("10Gi", Some("abc"), Some("def"), &Bootstrap::Fresh);
         let api = item(&m, "StatefulSet", API);
         assert_eq!(api["spec"]["replicas"], 2);
         assert_eq!(
@@ -1625,7 +2298,7 @@ mod tests {
         );
         assert_eq!(
             get("UZCODE_AGENT_DATABASE_URL")["value"],
-            "postgres://console:$(DB_PASSWORD)@console-db:5432/api"
+            "postgres://console:$(DB_PASSWORD)@console-db-rw:5432/api"
         );
         // DB_PASSWORD comes first, so the URL can use it.
         assert_eq!(env[0]["name"], "DB_PASSWORD");
@@ -1680,7 +2353,7 @@ mod tests {
 
     #[test]
     fn serves_https_on_the_host() {
-        let m = settings().manifest("10Gi", None, None);
+        let m = settings().manifest("10Gi", None, None, &Bootstrap::Fresh);
         let gateway = item(&m, "Gateway", NAME);
         assert_eq!(gateway["spec"]["listeners"][0]["hostname"], "uzcode.ai");
         assert_eq!(
@@ -1700,7 +2373,7 @@ mod tests {
             old_api_hosts: vec!["api.old.example".into()],
             ..settings()
         };
-        let m = s.manifest("10Gi", None, None);
+        let m = s.manifest("10Gi", None, None, &Bootstrap::Fresh);
         let moved = item(&m, "HTTPRoute", "console-moved");
         assert_eq!(moved["spec"]["hostnames"], json!(["old.example"]));
         assert_eq!(

@@ -43,6 +43,7 @@ pub fn plan(cluster: &Arc<Cluster>, vars: &Vars) -> Result<Plan> {
     roles::forgejo::tasks(&mut plan, cluster, vars)?;
     roles::registry::tasks(&mut plan, cluster, vars)?;
     roles::rustfs::tasks(&mut plan, cluster, vars)?;
+    roles::cnpg::tasks(&mut plan, cluster, vars)?;
     roles::console::tasks(&mut plan, cluster, vars)?;
     roles::mail::tasks(&mut plan, cluster, vars)?;
     roles::dns::tasks(&mut plan, cluster, vars, &layout)?;
