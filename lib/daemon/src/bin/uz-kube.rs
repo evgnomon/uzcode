@@ -2628,6 +2628,9 @@ fn take_out(old: &Leaving, rest: &mut [Node], drain: bool) -> Result<bool> {
                     )
                 })?;
             }
+            if node.control {
+                etcd_leave(&via.target, &old.name, &node.name)?;
+            }
             kubectl(&via.target, &["delete", "node", &node.name])?;
             println!("{}: node {} deleted", old.name, node.name);
             node.control
@@ -2703,84 +2706,224 @@ fn take_out(old: &Leaving, rest: &mut [Node], drain: bool) -> Result<bool> {
     Ok(was_control)
 }
 
-/// Where k3s keeps the certificates its own etcd client uses.
-const ETCD_TLS: &str = "/var/lib/rancher/k3s/server/tls/etcd";
+/// k3s's label on a controller's Node: its etcd member controller only
+/// looks at Nodes with it.
+const ETCD_ROLE_LABEL: &str = "node-role.kubernetes.io/etcd";
+/// The etcd member of a controller's Node, as k3s names it on the Node.
+const ETCD_NAME_ANNOTATION: &str = "etcd.k3s.cattle.io/node-name";
+/// The address of that member (its peer URL's host).
+const ETCD_ADDRESS_ANNOTATION: &str = "etcd.k3s.cattle.io/node-address";
+/// k3s removes a Node's etcd member once it has this, set to `true`...
+const ETCD_REMOVE_ANNOTATION: &str = "etcd.k3s.cattle.io/remove";
+/// ...and says it did with this, set to the member's name.
+const ETCD_REMOVED_ANNOTATION: &str = "etcd.k3s.cattle.io/removed-node-name";
+/// What marks the stand-in Node [`etcd_forget`] makes for a member left
+/// behind, and keeps pods off it.
+const STAND_IN_TAINT: &str = "uzcode.ai/etcd-member-left-behind";
 
 /// How long k3s gets to drop a deleted controller's etcd member itself.
 const ETCD_GRACE: Duration = Duration::from_secs(30);
+/// How long k3s gets to remove an etcd member it's asked to remove.
+const ETCD_REMOVAL_WAIT: Duration = Duration::from_secs(90);
 
-/// Make sure `old` is out of etcd. k3s drops the member when its node is
-/// deleted; if it hasn't in a while, or the node was gone already, the
-/// member is removed here, through `via`.
+/// Have k3s remove the etcd member of the controller Node `node` (of the
+/// host `name`) before the Node goes, and wait until it says it did: the
+/// way k3s documents, and the autoscaler takes (#101). Nothing to do when
+/// the Node has no member (its etcd never started, or it's out already).
+fn etcd_leave(via: &Target, name: &str, node: &str) -> Result<()> {
+    let annotation = |key: &str| {
+        kubectl(
+            via,
+            &[
+                "get",
+                "node",
+                node,
+                "--ignore-not-found",
+                "-o",
+                &format!("jsonpath={{.metadata.annotations.{}}}", jsonpath_key(key)),
+            ],
+        )
+    };
+    let member = annotation(ETCD_NAME_ANNOTATION)?;
+    if member.is_empty() {
+        return Ok(());
+    }
+    kubectl(
+        via,
+        &[
+            "annotate",
+            "node",
+            node,
+            "--overwrite",
+            &format!("{ETCD_REMOVE_ANNOTATION}=true"),
+        ],
+    )?;
+    println!("{name}: asked k3s to remove its etcd member {member}...");
+    wait_removed(via, name, node, &member)
+}
+
+/// Wait until k3s says it removed `member`, the etcd member of the Node
+/// `node` asked to go ([`ETCD_REMOVE_ANNOTATION`]).
+fn wait_removed(via: &Target, name: &str, node: &str, member: &str) -> Result<()> {
+    let started = Instant::now();
+    loop {
+        std::thread::sleep(Duration::from_secs(3));
+        let out = kubectl(
+            via,
+            &[
+                "get",
+                "node",
+                node,
+                "--ignore-not-found",
+                "-o",
+                &format!(
+                    "jsonpath={{.metadata.annotations.{}}}{{\"\\t\"}}{{.metadata.annotations.{}}}",
+                    jsonpath_key(ETCD_REMOVED_ANNOTATION),
+                    jsonpath_key(ETCD_REMOVE_ANNOTATION)
+                ),
+            ],
+        )?;
+        let (removed, asked) = out.split_once('\t').unwrap_or((out.as_str(), ""));
+        if removed == member {
+            println!("{name}: etcd member {member} removed");
+            return Ok(());
+        }
+        if out.is_empty() {
+            bail!("{name}: Node {node} went before k3s said it removed etcd member {member}");
+        }
+        if asked.is_empty() {
+            // k3s takes the annotation back when etcd refuses (#101).
+            bail!(
+                "{name}: etcd refused to remove member {member}: it can't lose it now \
+                 (the only voter, or too few started). `uz kube status` shows the members"
+            );
+        }
+        if started.elapsed() > ETCD_REMOVAL_WAIT {
+            bail!(
+                "{name}: k3s didn't remove etcd member {member} in {}s; the control plane may \
+                 not have quorum: `uz kube status`",
+                ETCD_REMOVAL_WAIT.as_secs()
+            );
+        }
+    }
+}
+
+/// An annotation's key as a kubectl jsonpath key (its dots escaped).
+fn jsonpath_key(key: &str) -> String {
+    key.replace('.', "\\.")
+}
+
+/// Make sure `old` is out of etcd, after its Node is deleted. k3s drops
+/// the member when the Node goes; if it hasn't in a while, or the Node
+/// was gone already, k3s is made to remove it all the same: through a
+/// stand-in Node naming the member, asked to have it removed
+/// ([`ETCD_REMOVE_ANNOTATION`]), deleted once k3s did. k3s's etcd serves
+/// no HTTP API, so this is the way to its member removal (#129).
 fn etcd_forget(via: &Node, old: &Leaving) -> Result<()> {
     if !via.settings.cluster_init && via.settings.server.is_empty() {
         return Ok(()); // a lone controller: no etcd to leave
     }
     let started = Instant::now();
-    let mut removed = false;
-    loop {
-        let members = etcd(&via.target, "list", "{}")?;
-        let Some(id) = etcd_member(&members, &old.addresses(), &old.names()) else {
-            if removed {
-                println!("{}: etcd member removed", old.name);
-            }
-            return Ok(());
-        };
-        if !removed && started.elapsed() > ETCD_GRACE {
-            etcd(&via.target, "remove", &format!(r#"{{"ID":"{id}"}}"#))?;
-            removed = true;
-        } else if started.elapsed() > ETCD_GRACE * 2 {
-            bail!(
-                "{}'s etcd member {id} is still there after removing it; the control plane \
-                 may not have quorum: `uz kube status {}`",
-                old.name,
-                via.name
-            );
+    let member = loop {
+        let members = etcd_members(&via.target)?;
+        match etcd_member(&members, &old.addresses(), &old.names()) {
+            None => return Ok(()),
+            Some(m) if started.elapsed() > ETCD_GRACE => break m,
+            Some(_) => std::thread::sleep(Duration::from_secs(3)),
         }
-        std::thread::sleep(Duration::from_secs(3));
+    };
+    println!(
+        "{}: k3s left its etcd member {} behind; having k3s remove it...",
+        old.name, member.name
+    );
+    let stand_in = stand_in_node(&member);
+    kubectl(&via.target, &["delete", "node", &member.name, "--ignore-not-found"])?;
+    via.target
+        .output_as_root(&sh_args(
+            "printf %s \"$1\" | k3s kubectl create -f -",
+            &[&stand_in.to_string()],
+        ))
+        .with_ctx(|| format!("make a stand-in Node for etcd member {}", member.name))?;
+    let removed = wait_removed(&via.target, &old.name, &member.name, &member.name);
+    let deleted = kubectl(&via.target, &["delete", "node", &member.name, "--ignore-not-found"]);
+    removed?;
+    deleted?;
+    if etcd_member(&etcd_members(&via.target)?, &old.addresses(), &old.names()).is_some() {
+        bail!(
+            "{}'s etcd member {} is still there after k3s removed it; `uz kube status {}`",
+            old.name,
+            member.name,
+            via.name
+        );
     }
+    Ok(())
 }
 
-/// Call the etcd cluster API on the controller `via` (`list`, `remove`),
-/// as k3s's own client.
-fn etcd(via: &Target, call: &str, body: &str) -> Result<Value> {
-    let argv: Vec<String> = [
-        "curl",
-        "-sSf",
-        "--cacert",
-        &format!("{ETCD_TLS}/server-ca.crt"),
-        "--cert",
-        &format!("{ETCD_TLS}/client.crt"),
-        "--key",
-        &format!("{ETCD_TLS}/client.key"),
-        "-X",
-        "POST",
-        &format!("https://127.0.0.1:2379/v3/cluster/member/{call}"),
-        "-d",
-        body,
-    ]
-    .iter()
-    .map(|a| a.to_string())
-    .collect();
-    let out = via
-        .output_as_root(&argv)
-        .with_ctx(|| format!("etcd member {call}"))?;
-    serde_yaml::from_str(&out).ctx("parse etcd's answer")
+/// A stand-in Node for the etcd member `member` left behind: named after
+/// it, with what k3s's etcd member controller needs to remove it, and
+/// asking it to. Pods stay off it.
+fn stand_in_node(member: &EtcdMember) -> serde_json::Value {
+    serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "Node",
+        "metadata": {
+            "name": member.name,
+            "labels": {ETCD_ROLE_LABEL: "true"},
+            "annotations": {
+                ETCD_NAME_ANNOTATION: member.name,
+                ETCD_ADDRESS_ANNOTATION: member.address,
+                ETCD_REMOVE_ANNOTATION: "true",
+            },
+        },
+        "spec": {
+            "unschedulable": true,
+            "taints": [
+                {"key": STAND_IN_TAINT, "effect": "NoSchedule"},
+                {"key": STAND_IN_TAINT, "effect": "NoExecute"},
+            ],
+        },
+    })
 }
 
-/// The ID of the etcd member, in a member list, of the node at one of
-/// `addresses` or named one of `names` (k3s names members
-/// `<node>-<random>`).
-fn etcd_member(list: &Value, addresses: &[&str], names: &[&str]) -> Option<String> {
-    let member = list.get("members")?.as_sequence()?.iter().find(|m| {
-        let peer = m
-            .get("peerURLs")
+/// `sh -c script sh args...`: the script reads its arguments as `$1`...,
+/// unquoted by nothing in between.
+fn sh_args(script: &str, args: &[&str]) -> Vec<String> {
+    let mut argv = sh(script);
+    argv.push("sh".into());
+    argv.extend(args.iter().map(|a| a.to_string()));
+    argv
+}
+
+/// etcd's members, as k3s lists them on the controller `via`
+/// (`/db/info`, which k3s answers for whoever asks from the host itself).
+fn etcd_members(via: &Target) -> Result<Value> {
+    let out = kubectl(via, &["get", "--raw", "/db/info"]).ctx("list etcd's members")?;
+    serde_yaml::from_str(&out).ctx("parse etcd's members")
+}
+
+/// An etcd member, as k3s's member controller knows it.
+#[derive(Debug, PartialEq)]
+struct EtcdMember {
+    /// `<node>-<random>`.
+    name: String,
+    /// Its peer URL's host.
+    address: String,
+}
+
+/// The etcd member, in a member list, of the node at one of `addresses`
+/// or named one of `names` (k3s names members `<node>-<random>`).
+fn etcd_member(list: &Value, addresses: &[&str], names: &[&str]) -> Option<EtcdMember> {
+    let peers = |m: &Value| -> Vec<String> {
+        m.get("peerURLs")
             .and_then(Value::as_sequence)
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
             .filter_map(server_address)
-            .any(|a| addresses.contains(&a.as_str()));
+            .collect()
+    };
+    let member = list.get("members")?.as_sequence()?.iter().find(|m| {
+        let peer = peers(m).iter().any(|a| addresses.contains(&a.as_str()));
         let named = m
             .get("name")
             .and_then(Value::as_str)
@@ -2788,11 +2931,10 @@ fn etcd_member(list: &Value, addresses: &[&str], names: &[&str]) -> Option<Strin
             .is_some_and(|(node, _)| names.iter().any(|w| w.eq_ignore_ascii_case(node)));
         peer || named
     })?;
-    match member.get("ID")? {
-        Value::String(id) => Some(id.clone()),
-        Value::Number(id) => Some(id.to_string()),
-        _ => None,
-    }
+    Some(EtcdMember {
+        name: member.get("name")?.as_str()?.to_string(),
+        address: peers(member).into_iter().next()?,
+    })
 }
 
 /// Point what in the local kubeconfig talked to `old` at `successor`, a
@@ -3607,21 +3749,44 @@ users:
 
     #[test]
     fn the_etcd_member_is_found_by_peer_address_or_node_name() {
+        // As k3s's /db/info answers: IDs are numbers, past i64's range too.
         let list: Value = serde_yaml::from_str(
-            r#"{"header":{},"members":[
-                {"ID":"11","name":"edge-1a2b3c4d","peerURLs":["https://10.10.0.2:2380"]},
-                {"ID":"12","name":"cave-5e6f7a8b","peerURLs":["https://10.10.0.3:2380"]}]}"#,
+            r#"{"members":[
+                {"ID":14251481378618324593,"name":"edge-1a2b3c4d","peerURLs":["https://10.10.0.2:2380"]},
+                {"ID":12,"name":"cave-5e6f7a8b","peerURLs":["https://[2001:db8::3]:2380"]}]}"#,
         )
         .unwrap();
+        let member = |name: &str, address: &str| {
+            Some(EtcdMember {
+                name: name.into(),
+                address: address.into(),
+            })
+        };
         assert_eq!(
-            etcd_member(&list, &["10.10.0.3"], &[]).as_deref(),
-            Some("12")
+            etcd_member(&list, &["2001:db8::3"], &[]),
+            member("cave-5e6f7a8b", "2001:db8::3")
         );
         assert_eq!(
-            etcd_member(&list, &["1.2.3.4"], &["EDGE"]).as_deref(),
-            Some("11")
+            etcd_member(&list, &["1.2.3.4"], &["EDGE"]),
+            member("edge-1a2b3c4d", "10.10.0.2")
         );
         assert_eq!(etcd_member(&list, &["1.2.3.4"], &["attic"]), None);
+    }
+
+    #[test]
+    fn a_member_left_behind_gets_a_stand_in_node_k3s_removes_it_through() {
+        let node = stand_in_node(&EtcdMember {
+            name: "cp-2-5c43cd37".into(),
+            address: "2001:db8::2".into(),
+        });
+        let meta = &node["metadata"];
+        assert_eq!(meta["name"], "cp-2-5c43cd37");
+        assert_eq!(meta["labels"][ETCD_ROLE_LABEL], "true");
+        assert_eq!(meta["annotations"][ETCD_NAME_ANNOTATION], "cp-2-5c43cd37");
+        assert_eq!(meta["annotations"][ETCD_ADDRESS_ANNOTATION], "2001:db8::2");
+        assert_eq!(meta["annotations"][ETCD_REMOVE_ANNOTATION], "true");
+        assert_eq!(node["spec"]["unschedulable"], true);
+        assert_eq!(jsonpath_key(ETCD_REMOVE_ANNOTATION), "etcd\\.k3s\\.cattle\\.io/remove");
     }
 
     #[test]
