@@ -158,6 +158,12 @@ pub struct Cluster {
     pub hardened: bool,
 }
 
+/// Taints that say a node is gone, whatever its Ready condition says yet.
+const DEAD_TAINTS: [&str; 2] = [
+    "node.kubernetes.io/out-of-service",
+    "node.kubernetes.io/unreachable",
+];
+
 /// The [`Cluster`] in `kubectl get nodes -o json`.
 pub fn cluster(nodes: &Value) -> Result<Cluster> {
     let items = nodes["items"].as_array().cloned().unwrap_or_default();
@@ -177,12 +183,23 @@ pub fn cluster(nodes: &Value) -> Result<Cluster> {
             .find(|a| a.contains('.') == ipv4)
             .map(str::to_string)
     };
+    // A controller that just died says Ready for up to a minute; the
+    // taint the autoscaler (out-of-service) or the node lifecycle
+    // controller (unreachable) puts on it says so sooner. A new controller
+    // joining through a dead one never joins (#98).
     let ready = |n: &Value| {
-        n["status"]["conditions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|c| c["type"] == "Ready" && c["status"] == "True")
+        let dead = n["metadata"]["deletionTimestamp"].is_string()
+            || n["spec"]["taints"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|t| DEAD_TAINTS.contains(&t["key"].as_str().unwrap_or_default()));
+        !dead
+            && n["status"]["conditions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|c| c["type"] == "Ready" && c["status"] == "True")
     };
     let mut all = Vec::new();
     for n in &controllers {
@@ -989,6 +1006,13 @@ floating_ips:
         assert_eq!(cluster(&n).unwrap().server, "https://2.31.7.49:6443");
         n["items"][0]["metadata"]["annotations"] = json!({});
         assert_eq!(cluster(&n).unwrap().server, "https://2.31.0.145:6443");
+        // Dead, though its Ready condition doesn't say so yet.
+        n["items"][0]["spec"]["taints"] =
+            json!([{"key": "node.kubernetes.io/out-of-service", "effect": "NoExecute"}]);
+        assert_eq!(cluster(&n).unwrap().server, "https://2.31.7.49:6443");
+        n["items"][0]["spec"]["taints"] = json!([]);
+        n["items"][0]["metadata"]["deletionTimestamp"] = json!("2026-12-21T06:41:39Z");
+        assert_eq!(cluster(&n).unwrap().server, "https://2.31.7.49:6443");
     }
 
     #[test]

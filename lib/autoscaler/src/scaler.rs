@@ -1644,7 +1644,15 @@ impl Scaler {
             .groups
             .get(group_name)
             .with_context(|| format!("no group {group_name}"))?;
-        let cluster = join::cluster(&json!({"items": world.nodes}))?;
+        // The nodes as they are now: earlier in this round a dead
+        // controller may have been tainted or its Node deleted, and a new
+        // one joining through it would never join (#98).
+        let nodes = items(
+            Api::<Node>::all(self.client.clone())
+                .list(&ListParams::default())
+                .await?,
+        )?;
+        let cluster = join::cluster(&json!({ "items": nodes }))?;
         // A bastion comes up with what `uz bastion apply` delivered, and
         // checks in once it's up (#111).
         let bastion = match group.role {
