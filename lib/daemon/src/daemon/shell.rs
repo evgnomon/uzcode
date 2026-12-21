@@ -21,7 +21,8 @@
 //!
 //! `kubectl` there (#140) holds no credential of its own. The cluster's
 //! API and CA come with the bastion's bundle ([`Settings`], public), and
-//! the module puts the kubectl of the cluster's version in [`KUBECTL`].
+//! the kubectl of the cluster's version goes in [`KUBECTL`] when a shell
+//! opens ([`keep_kubectl`]).
 //! Each admin shell gets a kubeconfig of its own in [`KUBE_DIR`] (in
 //! memory, owned by [`USER`]) with the ID token uzcode.ai minted for that
 //! session, which the API replaces with a fresh one before it runs out;
@@ -30,6 +31,7 @@
 
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -209,59 +211,44 @@ pub fn offered() -> bool {
 pub struct Shell {
     /// Whether it was on when it last converged, so a change is said once.
     on: Option<bool>,
-    /// When kubectl was last held against the cluster's version, and for
-    /// which settings.
-    kubectl_checked: Option<(Instant, Settings)>,
-    /// What it last said about kubectl, so it's said once.
-    kubectl_said: Option<String>,
 }
 
-impl Shell {
-    /// Put the kubectl of the cluster's version in [`KUBECTL`], once in a
-    /// while. What goes wrong is said in the journal only: the shell works
-    /// without it.
-    fn kubectl(&mut self, force: bool) {
-        let settings = match Settings::load(SETTINGS_PATH) {
-            Ok(Some(s)) => s,
-            Ok(None) => {
-                self.kubectl_say(format!(
-                    "no kubectl yet: {SETTINGS_PATH} doesn't say where the cluster's API is \
-                     (the bastion's bundle does)"
-                ));
-                return;
-            }
-            Err(e) => {
-                self.kubectl_say(format!("no kubectl: {e}"));
-                return;
-            }
-        };
-        let fresh = self
-            .kubectl_checked
-            .as_ref()
-            .is_some_and(|(at, s)| *s == settings && at.elapsed() < VERSION_EVERY);
-        if fresh && !force {
+/// When kubectl was last held against the cluster's version, and for
+/// which API.
+static KUBECTL_CHECKED: Mutex<Option<(Instant, String)>> = Mutex::new(None);
+
+/// Put the kubectl of the cluster's version in [`KUBECTL`], unless that
+/// was done for this cluster in the last [`VERSION_EVERY`]. On a session's
+/// open, with its `token`: k3s tells its version to no one else. What goes
+/// wrong is said in the journal only; the shell works without it.
+pub fn keep_kubectl(token: &str) {
+    let mut checked = KUBECTL_CHECKED.lock().unwrap_or_else(|e| e.into_inner());
+    let settings = match Settings::load(SETTINGS_PATH) {
+        Ok(Some(s)) => s,
+        Ok(None) => return,
+        Err(e) => {
+            eprintln!("shell: no kubectl: {e}");
             return;
         }
-        match ensure_kubectl(&settings) {
-            Ok(said) => {
-                self.kubectl_checked = Some((Instant::now(), settings));
-                self.kubectl_say(said);
-            }
-            Err(e) => self.kubectl_say(format!("kubectl: {e}; trying again")),
-        }
+    };
+    let fresh = checked
+        .as_ref()
+        .is_some_and(|(at, server)| *server == settings.server && at.elapsed() < VERSION_EVERY);
+    if fresh {
+        return;
     }
-
-    fn kubectl_say(&mut self, what: String) {
-        if self.kubectl_said.as_ref() != Some(&what) {
-            eprintln!("shell: {what}");
+    match ensure_kubectl(&settings, token) {
+        Ok(said) => {
+            eprintln!("shell: {said}");
+            *checked = Some((Instant::now(), settings.server));
         }
-        self.kubectl_said = Some(what);
+        Err(e) => eprintln!("shell: kubectl: {e}; trying again with the next shell"),
     }
 }
 
-/// The cluster's version (`/version`, which anyone may read), as
-/// kubectl's releases name it: `v1.36.5` for `v1.36.5+k3s1`.
-fn cluster_version(settings: &Settings) -> Result<String> {
+/// The cluster's version (`/version`, asked with `token`), as kubectl's
+/// releases name it: `v1.36.5` for `v1.36.5+k3s1`.
+fn cluster_version(settings: &Settings, token: &str) -> Result<String> {
     crate::tls::install();
     settings.validate()?;
     let roots = reqwest::Certificate::from_pem_bundle(settings.ca.as_bytes())
@@ -274,7 +261,11 @@ fn cluster_version(settings: &Settings) -> Result<String> {
         .build()
         .ctx("make an HTTP client")?;
     let url = format!("{}/version", settings.server.trim_end_matches('/'));
-    let answer = client.get(&url).send().map_err(|e| err!("{url}: {e}"))?;
+    let answer = client
+        .get(&url)
+        .bearer_auth(token)
+        .send()
+        .map_err(|e| err!("{url}: {e}"))?;
     if !answer.status().is_success() {
         bail!("{url} answered {}", answer.status());
     }
@@ -307,8 +298,8 @@ fn kubectl_version() -> Option<String> {
 
 /// Make [`KUBECTL`] the cluster's version, from Kubernetes' own releases
 /// (checked against their SHA-256). What it did, for the journal.
-fn ensure_kubectl(settings: &Settings) -> Result<String> {
-    let want = cluster_version(settings)?;
+fn ensure_kubectl(settings: &Settings, token: &str) -> Result<String> {
+    let want = cluster_version(settings, token)?;
     if kubectl_version().as_deref() == Some(want.as_str()) {
         return Ok(format!("kubectl {want} for {}", settings.server));
     }
@@ -382,7 +373,6 @@ impl Module for Shell {
                 "shell: admin shells from the console log in as {USER}, recorded in {LOG_DIR}"
             );
         }
-        self.kubectl(force);
         Ok(())
     }
 

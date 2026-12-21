@@ -582,7 +582,13 @@ impl Session {
         let recorder = Recorder::create(shell::LOG_DIR, session, who, size)
             .map_err(|e| err!("The session can't be recorded, so it doesn't open: {e}"))?;
         let kubeconfig = match kube_token.map(|t| shell::write_kubeconfig(None, t)) {
-            Some(Ok(path)) => path,
+            Some(Ok(path)) => {
+                if path.is_some() {
+                    let token = kube_token.unwrap_or_default().to_string();
+                    std::thread::spawn(move || shell::keep_kubectl(&token));
+                }
+                path
+            }
             Some(Err(e)) => {
                 eprintln!("relay: admin shell {session} opens without kubectl's login: {e}");
                 None
