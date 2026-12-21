@@ -152,6 +152,8 @@ pub fn singles<'a>(pods: &[&'a Value], world: &World) -> Vec<&'a Value> {
     let mut out: Vec<&Value> = scaledown::to_move(pods)
         .into_iter()
         .filter(|p| scaledown::movable(p) && !terminating(p))
+        // A Postgres instance has a replica: it's drained, not moved.
+        .filter(|p| !scaledown::replicated_db(p))
         .filter(|p| !single_claims(p, &world.pvcs, &world.pvs).is_empty())
         .collect();
     out.sort_by_key(|p| pod_name(p));
@@ -260,7 +262,7 @@ pub fn of_dead(world: &World, group_name: &str, node: &Value, pods: &[&Value]) -
     // Going already or not, each comes back on another node.
     let mut gone: Vec<&Value> = scaledown::to_move(pods)
         .into_iter()
-        .filter(|p| scaledown::movable(p))
+        .filter(|p| scaledown::movable(p) && !scaledown::replicated_db(p))
         .filter(|p| !single_claims(p, &world.pvcs, &world.pvs).is_empty())
         .collect();
     gone.sort_by_key(|p| pod_name(p));

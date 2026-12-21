@@ -84,21 +84,43 @@ pub fn keeps(pod: &Value) -> bool {
 }
 
 /// Whether a pod is one a controller makes again elsewhere once evicted:
-/// a ReplicaSet's, a StatefulSet's or a ReplicationController's. A Job's
-/// pod or a bare one would be lost.
+/// a ReplicaSet's, a StatefulSet's or a ReplicationController's, or a
+/// Postgres instance of a CloudNativePG Cluster (see [`replicated_db`]). A
+/// Job's pod or a bare one would be lost.
 pub fn movable(pod: &Value) -> bool {
     !keeps(pod)
-        && pod["metadata"]["ownerReferences"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|o| {
-                o["controller"] == true
-                    && matches!(
-                        o["kind"].as_str(),
-                        Some("ReplicaSet" | "StatefulSet" | "ReplicationController")
-                    )
-            })
+        && (replicated_db(pod)
+            || pod["metadata"]["ownerReferences"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|o| {
+                    o["controller"] == true
+                        && matches!(
+                            o["kind"].as_str(),
+                            Some("ReplicaSet" | "StatefulSet" | "ReplicationController")
+                        )
+                }))
+}
+
+/// Whether a pod is a Postgres instance of a CloudNativePG Cluster
+/// (console-db, #109): the operator makes it again on its own volume once
+/// it's evicted, and its PodDisruptionBudget holds a primary's eviction
+/// until the operator has switched it over to a replica. So it's evicted
+/// like any other copy, never deleted the way a single-pod workload is
+/// moved, which would fail the primary over instead.
+pub fn replicated_db(pod: &Value) -> bool {
+    pod["metadata"]["ownerReferences"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|o| {
+            o["controller"] == true
+                && o["kind"] == "Cluster"
+                && o["apiVersion"]
+                    .as_str()
+                    .is_some_and(|v| v.starts_with("postgresql.cnpg.io/"))
+        })
 }
 
 /// The pods on a node that a drain has to move: not a DaemonSet's, not
@@ -416,6 +438,20 @@ mod tests {
         assert!(idle(&[&ds, &small]));
         small["spec"]["containers"][0]["resources"]["requests"]["cpu"] = json!("500m");
         assert!(!idle(&[&small]));
+    }
+
+    #[test]
+    fn a_postgres_instance_is_evicted_like_a_copy() {
+        let db = json!({"metadata": {"ownerReferences": [{
+            "apiVersion": "postgresql.cnpg.io/v1", "kind": "Cluster", "name": "console-db",
+            "controller": true,
+        }]}});
+        assert!(replicated_db(&db) && movable(&db));
+        // Another operator's Cluster is not one.
+        let other = json!({"metadata": {"ownerReferences": [{
+            "apiVersion": "example.com/v1", "kind": "Cluster", "controller": true,
+        }]}});
+        assert!(!replicated_db(&other) && !movable(&other));
     }
 
     #[test]
