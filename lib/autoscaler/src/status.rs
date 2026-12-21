@@ -24,13 +24,15 @@ use crate::decide::{
     self, RETIRING_ANNOTATION, World, deleting, epoch, fenced, label, name, readiness, replacing,
     text,
 };
+use crate::placement::{self, Place};
 use crate::rotate;
 use crate::scaledown;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use uz::kube::groups::{
-    GROUP_LABEL, Group, Offer, REGION_LABEL, Role, SERVER_CLUSTER_LABEL, SERVER_GROUP_LABEL,
+    BoundVolume, GROUP_LABEL, Group, Offer, PlaceStatus, Placement, REGION_LABEL, Role,
+    SERVER_CLUSTER_LABEL, SERVER_GROUP_LABEL,
 };
 
 /// The most decisions kept.
@@ -76,6 +78,10 @@ pub struct GroupStatus {
     #[serde(default)]
     pub unpriced: u32,
     pub nodes: Vec<NodeStatus>,
+    /// Its places, what's bound to each, and why a node can't be placed
+    /// (#105).
+    #[serde(flatten)]
+    pub placement: Placement,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -201,13 +207,96 @@ fn state(node: &Value) -> &'static str {
     }
 }
 
+/// Whether a node in `state` serves its group: not dead, going or coming.
+fn serves(state: &str) -> bool {
+    !matches!(state, "dead" | "removing" | "creating")
+}
+
+/// Where group `gname` is and what's bound there: its places (and any
+/// other a node of it is in), each with its serving `nodes` there and the
+/// volumes of the group's pods a node there reaches; the volumes no place
+/// reaches; and `unplaced`, why this round found no place for a node. The
+/// pods are those on its serving nodes and the pending ones that fit it.
+/// A volume pinned to one host is no place's: it goes with its node.
+fn placement_of(
+    world: &World,
+    gname: &str,
+    group: &Group,
+    nodes: &[NodeStatus],
+    unplaced: Vec<String>,
+) -> Placement {
+    let serving: Vec<&NodeStatus> = nodes.iter().filter(|n| serves(&n.state)).collect();
+    let mut places: Vec<Place> = placement::places(group);
+    for n in &serving {
+        let here = (n.provider.clone(), n.location.clone());
+        if !n.provider.is_empty() && !n.location.is_empty() && !places.contains(&here) {
+            places.push(here);
+        }
+    }
+    let on_group: Vec<&Value> = world
+        .pods
+        .iter()
+        .filter(|p| !decide::finished(p))
+        .filter(|p| match text(p, &["spec", "nodeName"]) {
+            Some(node) => serving.iter().any(|n| n.name == node),
+            None => {
+                p["status"]["phase"] == "Pending"
+                    && places.iter().any(|(pr, l)| {
+                        placement::fits(p, group, &placement::labels_at(gname, group, pr, l))
+                    })
+            }
+        })
+        .collect();
+    let needs: Vec<_> = placement::needs_of(&on_group, &world.pvcs, &world.pvs, &world.classes)
+        .into_iter()
+        .filter(|n| !n.local())
+        .collect();
+    let bound = |n: &placement::Need| BoundVolume {
+        volume: n.volume.clone(),
+        pod: n.pod.clone(),
+    };
+    let mut unreached = Vec::new();
+    let mut out: Vec<PlaceStatus> = places
+        .iter()
+        .map(|(p, l)| PlaceStatus {
+            provider: p.clone(),
+            location: l.clone(),
+            nodes: serving
+                .iter()
+                .filter(|n| n.provider == *p && n.location == *l)
+                .count() as u32,
+            volumes: Vec::new(),
+        })
+        .collect();
+    for need in &needs {
+        let mut met = false;
+        for place in out.iter_mut() {
+            let labels = placement::labels_at(gname, group, &place.provider, &place.location);
+            if need.met_by(&labels) {
+                place.volumes.push(bound(need));
+                met = true;
+            }
+        }
+        if !met {
+            unreached.push(bound(need));
+        }
+    }
+    Placement {
+        places: out,
+        unreached,
+        unplaced,
+    }
+}
+
 /// The status of every group in `world`, priced with `prices`, this
-/// month's cost running on from `last`, with `events` (newest first).
+/// month's cost running on from `last`, with `events` (newest first) and
+/// why this round found no place for a node of a group (`unplaced`).
 pub fn build(
     world: &World,
     prices: &BTreeMap<String, Vec<cloud::Price>>,
     last: Option<&Status>,
     events: Vec<Decision>,
+    unplaced: &BTreeMap<String, Vec<String>>,
 ) -> Status {
     let now = world.now;
     let (month_name, month_start) = month(now);
@@ -312,7 +401,17 @@ pub fn build(
                 })
                 .sum(),
         };
+        let placement = if group.role == Role::Bastion {
+            Placement {
+                unplaced: unplaced.get(gname).cloned().unwrap_or_default(),
+                ..Placement::default()
+            }
+        } else {
+            let why = unplaced.get(gname).cloned().unwrap_or_default();
+            placement_of(world, gname, group, &nodes, why)
+        };
         groups.push(GroupStatus {
+            placement,
             name: gname.clone(),
             role: role(group.role),
             zone: group.zone.clone(),
@@ -434,7 +533,7 @@ mod tests {
             vec![node("ci-a", "ci", "2026-10-01T00:00:00Z")],
             vec![server("ci-a", "ci"), server("ci-b", "ci")],
         );
-        let s = build(&w, &prices(), None, vec![]);
+        let s = build(&w, &prices(), None, vec![], &BTreeMap::new());
         let g = &s.groups[0];
         assert_eq!((g.min, g.max, g.size), (Some(1), Some(3), None));
         assert_eq!(g.nodes.len(), 2);
@@ -466,19 +565,22 @@ mod tests {
             vec![server("w-a", "w")],
         );
         let (name, start) = month(w.now);
-        let mut last = build(&w, &prices(), None, vec![]);
+        let mut last = build(&w, &prices(), None, vec![], &BTreeMap::new());
         last.at = w.now - 3600;
         last.groups[0].month_cost = 5.0;
         last.groups[0].hourly = 1.0;
-        let s = build(&w, &prices(), Some(&last), vec![]);
+        let s = build(&w, &prices(), Some(&last), vec![], &BTreeMap::new());
         assert!((s.groups[0].month_cost - 6.0).abs() < 1e-9);
         last.month = "1999-01".into();
         last.at = start - 100;
-        let s = build(&w, &prices(), Some(&last), vec![]);
+        let s = build(&w, &prices(), Some(&last), vec![], &BTreeMap::new());
         assert_eq!(s.month, name);
         let want = (w.now - start) as f64 / 3600.0;
         assert!((s.groups[0].month_cost - want).abs() < 1e-9);
-        assert!(same(&s, &build(&w, &prices(), Some(&last), vec![])));
+        assert!(same(
+            &s,
+            &build(&w, &prices(), Some(&last), vec![], &BTreeMap::new())
+        ));
     }
 
     #[test]
@@ -497,6 +599,7 @@ mod tests {
             &prices(),
             None,
             vec![said(5, "ci: made ci-b"), said(4, "x: y")],
+            &BTreeMap::new(),
         );
         assert_eq!(s.events[0].group, "ci");
         assert_eq!(s.events[0].message, "made ci-b");
@@ -504,6 +607,62 @@ mod tests {
         let merged = merge(&s, &[said(1, "old"), said(w.now + 1, "new")]);
         assert_eq!(merged[0].message, "new");
         assert_eq!(merged.len(), 3);
+    }
+
+    #[test]
+    fn each_place_shows_its_nodes_and_the_volumes_bound_there() {
+        let groups = json!({"workers": {"role": "worker", "size": 2, "providers": [
+            {"name": "hetzner", "server_type": "cx23", "locations": ["nbg1", "fsn1"]},
+            {"name": "upcloud", "server_type": "2xCPU-4GB", "locations": ["de-fra1"]}]}});
+        let mut a = node("w-a", "workers", "2026-11-01T00:00:00Z");
+        a["metadata"]["labels"][REGION_LABEL] = json!("fsn1");
+        let mut w = world(groups, vec![a], vec![server("w-a", "workers")]);
+        let pod = |name: &str, node: Option<&str>| {
+            let mut p = json!({"metadata": {"namespace": "db", "name": name},
+                "spec": {"volumes": [{"name": "data",
+                    "persistentVolumeClaim": {"claimName": format!("data-{name}")}}]},
+                "status": {"phase": if node.is_some() { "Running" } else { "Pending" }}});
+            if let Some(n) = node {
+                p["spec"]["nodeName"] = json!(n);
+            }
+            p
+        };
+        let pvc = |name: &str| {
+            json!({"metadata": {"namespace": "db", "name": format!("data-{name}")},
+            "spec": {"volumeName": format!("pv-{name}")}})
+        };
+        let pv = |name: &str, key: &str, at: &str| {
+            json!({"metadata": {"name": format!("pv-{name}")},
+            "spec": {"nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [
+                {"key": key, "operator": "In", "values": [at]}]}]}}}})
+        };
+        // pg-0 runs in fsn1; pg-1 waits for a node in nbg1, where the
+        // group has none; pg-2's volume is in hel1, which no place reaches.
+        w.pods = vec![
+            pod("pg-0", Some("w-a")),
+            pod("pg-1", None),
+            pod("pg-2", None),
+        ];
+        w.pvcs = vec![pvc("pg-0"), pvc("pg-1"), pvc("pg-2")];
+        w.pvs = vec![
+            pv("pg-0", "csi.hetzner.cloud/location", "fsn1"),
+            pv("pg-1", "csi.hetzner.cloud/location", "nbg1"),
+            pv("pg-2", "csi.hetzner.cloud/location", "hel1"),
+        ];
+        let why = BTreeMap::from([("workers".to_string(), vec!["no room".to_string()])]);
+        let s = build(&w, &prices(), None, vec![], &why);
+        let p = &s.groups[0].placement;
+        let at = |l: &str| p.places.iter().find(|x| x.location == l).unwrap();
+        assert_eq!(at("fsn1").nodes, 1);
+        assert_eq!(at("fsn1").volumes[0].volume, "pv-pg-0");
+        assert_eq!(at("nbg1").nodes, 0);
+        assert_eq!(at("nbg1").volumes[0].pod, "db/pg-1");
+        assert!(at("de-fra1").volumes.is_empty());
+        assert_eq!(p.unreached[0].volume, "pv-pg-2");
+        assert_eq!(p.unplaced, ["no room"]);
+        // It reads back as `uz kube group` reads it.
+        let text = serde_json::to_value(&s).unwrap();
+        assert_eq!(uz::kube::groups::placements(&text)["workers"], *p);
     }
 
     #[test]

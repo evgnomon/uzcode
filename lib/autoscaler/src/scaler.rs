@@ -190,6 +190,8 @@ impl Scaler {
         let actions = decide::decide(&world);
         // The IPs given this round, for where the egress IPs are now.
         let mut moved = BTreeMap::new();
+        // Why a group's node found no place this round, for the status.
+        let mut unplaced: BTreeMap<String, Vec<String>> = BTreeMap::new();
         // One change per group per round for a new node, so two rounds
         // never race to fill the same gap.
         for action in actions {
@@ -199,24 +201,44 @@ impl Scaler {
                 decide::Action::Assign { ip, node, .. } => Some((ip.clone(), node.clone())),
                 _ => None,
             };
+            let creating = match &action {
+                decide::Action::Create { group, .. } => Some(group.clone()),
+                decide::Action::Report {
+                    group,
+                    reason,
+                    message,
+                } if matches!(*reason, "NoPlace" | "VolumeWaits") => {
+                    unplaced
+                        .entry(group.clone())
+                        .or_default()
+                        .push(message.clone());
+                    None
+                }
+                _ => None,
+            };
             match self.act(&world, action).await {
                 Ok(()) => moved.extend(given),
-                Err(e) => log(&format!(
-                    "failed: {e:#} ({})",
-                    what.chars().take(200).collect::<String>()
-                )),
+                Err(e) => {
+                    if let Some(group) = creating {
+                        unplaced.entry(group).or_default().push(format!("{e:#}"));
+                    }
+                    log(&format!(
+                        "failed: {e:#} ({})",
+                        what.chars().take(200).collect::<String>()
+                    ))
+                }
             }
         }
         self.leading()?;
         self.egress(&world, &moved).await;
-        self.publish(&world).await;
+        self.publish(&world, &unplaced).await;
         Ok(())
     }
 
     /// Says how each group is doing in the status ConfigMap, for the
     /// console (#97): when something but the clock changed, else once a
     /// [`status::WRITE_EVERY`].
-    async fn publish(&mut self, world: &World) {
+    async fn publish(&mut self, world: &World, unplaced: &BTreeMap<String, Vec<String>>) {
         let api: Api<ConfigMap> = Api::namespaced(self.client.clone(), NAMESPACE);
         // Leading again, or for the first time: what the last leader
         // said and spent runs on.
@@ -250,7 +272,7 @@ impl Scaler {
             recent.truncate(status::KEEP);
             recent.iter().cloned().collect()
         };
-        let next = status::build(world, &prices, self.status.as_ref(), events);
+        let next = status::build(world, &prices, self.status.as_ref(), events, unplaced);
         let due = match &self.written {
             Some((at, last)) => {
                 !status::same(last, &next)

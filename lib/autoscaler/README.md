@@ -18,8 +18,11 @@ that runs on the controllers and keeps every node group
   deleted, so they and their volumes move at once instead of after the
   5 + 6 minutes Kubernetes waits by itself, and never with two writers.
 - **In the right place.** The new node goes where the dead node's volumes
-  can follow (a Hetzner Volume's location), falling back to the group's
-  other places, or the next provider, only when nothing is stranded.
+  can follow (a Hetzner Volume's location, an UpCloud storage's zone),
+  falling back to the group's other places, or the next provider, only
+  when nothing is stranded. `uz kube group` shows each group's places with
+  the volumes bound to each, a place holding volumes with no node of the
+  group, and why a node can't be placed.
 - **Same address, new node.** A group's Floating IPs (`floating_ips` in
   `groups.yaml`; `uz kube group apply` makes the ones listed without an
   address) go to its nodes: a new node takes a free one the moment it's
@@ -123,8 +126,9 @@ that runs on the controllers and keeps every node group
 - **Shows on uzcode.ai.** It keeps how each group is doing in
   `uz-autoscaler/node-groups-status`: every node (and server still coming
   up) with its state, provider, location, type, age and whether it's up
-  to date, what the group costs per hour now and has cost this month
-  (from the providers' prices), and its last 200 decisions. A controller
+  to date, its places and what's bound to each, what the group costs per
+  hour now and has cost this month (from the providers' prices), and its
+  last 200 decisions. A controller
   that calls home hands it to uzcode.ai, whose Groups page shows it as it
   changes, with a button to rotate a group or one node.
 

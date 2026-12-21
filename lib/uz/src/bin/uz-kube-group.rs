@@ -39,7 +39,9 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Each group with its nodes: state, provider, location, age, and
-    /// whether each is up to date; then the nodes in no group.
+    /// whether each is up to date; its places, with the volumes bound to
+    /// each and a place holding volumes with no node of the group; why a
+    /// node can't be placed; then the nodes in no group.
     Ls,
     /// Check the groups in the user config and deliver them to the
     /// cluster, with the providers' credentials (from HCLOUD_TOKEN,
@@ -503,10 +505,41 @@ async fn ls(context: &str) -> Result<()> {
     }
     let now = chrono::Utc::now().timestamp();
     let bastions = bastion_servers(context, &groups, now).await;
-    for line in groups::report_with(&groups, &parse_group_nodes(&nodes, now), &bastions) {
+    let placements = placements(context).await;
+    for line in groups::report_with(
+        &groups,
+        &parse_group_nodes(&nodes, now),
+        &bastions,
+        &placements,
+    ) {
         println!("{line}");
     }
     Ok(())
+}
+
+/// Where each group is and what's bound there, as the autoscaler last
+/// said in its status ConfigMap (#105); none before it ran.
+async fn placements(context: &str) -> BTreeMap<String, groups::Placement> {
+    let out = kubectl(
+        context,
+        &[
+            "-n",
+            NAMESPACE,
+            "get",
+            "configmap",
+            groups::STATUS,
+            "--ignore-not-found",
+            "-o",
+            "json",
+        ],
+    )
+    .await
+    .unwrap_or_default();
+    serde_json::from_str::<Value>(&out)
+        .ok()
+        .and_then(|c| serde_json::from_str::<Value>(c["data"][groups::STATUS_KEY].as_str()?).ok())
+        .map(|s| groups::placements(&s))
+        .unwrap_or_default()
 }
 
 /// The servers of each bastion group at its providers (#122), or why

@@ -1283,7 +1283,93 @@ pub fn in_window(window: Option<&str>, now: i64) -> bool {
 /// The lines of `uz kube group`: each group with its nodes, then the nodes
 /// in no group.
 pub fn report(groups: &Groups, nodes: &[GroupNode]) -> Vec<String> {
-    report_with(groups, nodes, &BTreeMap::new())
+    report_with(groups, nodes, &BTreeMap::new(), &BTreeMap::new())
+}
+
+/// A volume bound to a place, which a pod of a group uses (#105).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoundVolume {
+    /// The PV, or `namespace/claim` for a claim not bound yet.
+    pub volume: String,
+    /// `namespace/name` of the pod.
+    pub pod: String,
+}
+
+/// One place a group is in or may go to, with what's bound to it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaceStatus {
+    pub provider: String,
+    pub location: String,
+    /// The group's live nodes there.
+    pub nodes: u32,
+    /// The volumes of the group's pods a node there reaches.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<BoundVolume>,
+}
+
+/// Where a group is and what's bound there, as the autoscaler sees it each
+/// round (#105): in the status ConfigMap ([`STATUS`]), for `uz kube group`
+/// and the console.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Placement {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub places: Vec<PlaceStatus>,
+    /// Volumes of the group's pods no place of the group reaches.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreached: Vec<BoundVolume>,
+    /// Why a node the group needs can't be placed now.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unplaced: Vec<String>,
+}
+
+/// Each group's [`Placement`] in the status ConfigMap's JSON, by name.
+pub fn placements(status: &Value) -> BTreeMap<String, Placement> {
+    status["groups"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|g| {
+            let name = g["name"].as_str()?.to_string();
+            Some((name, serde_json::from_value(g.clone()).ok()?))
+        })
+        .collect()
+}
+
+fn volumes_text(volumes: &[BoundVolume]) -> String {
+    volumes
+        .iter()
+        .map(|v| format!("{} ({})", v.volume, v.pod))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The lines under group `name` for its places: each with its nodes and
+/// what's bound there, a place holding volumes with no node of the group
+/// said, then the volumes no place reaches and why a node can't be placed.
+fn placement_lines(name: &str, placement: &Placement) -> Vec<String> {
+    let mut lines = Vec::new();
+    for p in &placement.places {
+        let mut line = format!("  at {}:{}: {} node(s)", p.provider, p.location, p.nodes);
+        if !p.volumes.is_empty() {
+            line.push_str(&format!(", holds {}", volumes_text(&p.volumes)));
+            if p.nodes == 0 {
+                line.push_str(&format!(
+                    "; no node of {name} is there, so their pods wait for one"
+                ));
+            }
+        }
+        lines.push(line);
+    }
+    if !placement.unreached.is_empty() {
+        lines.push(format!(
+            "  no place of {name} reaches {}",
+            volumes_text(&placement.unreached)
+        ));
+    }
+    for why in &placement.unplaced {
+        lines.push(format!("  can't place a node: {why}"));
+    }
+    lines
 }
 
 /// A bastion group's server at its provider (#122): the bastion is no
@@ -1348,11 +1434,13 @@ pub fn created_epoch(created: &str) -> Option<i64> {
         .or_else(|| created.trim().parse().ok())
 }
 
-/// [`report`], with the servers of the bastion groups by group name.
+/// [`report`], with the servers of the bastion groups and the autoscaler's
+/// [`Placement`] of each group, by group name.
 pub fn report_with(
     groups: &Groups,
     nodes: &[GroupNode],
     bastions: &BTreeMap<String, Result<Vec<BastionServer>, String>>,
+    placements: &BTreeMap<String, Placement>,
 ) -> Vec<String> {
     let mut lines = Vec::new();
     for (name, group) in groups {
@@ -1413,6 +1501,9 @@ pub fn report_with(
                     "up to date".into()
                 },
             ));
+        }
+        if let Some(placement) = placements.get(name) {
+            lines.extend(placement_lines(name, placement));
         }
     }
     let loose: Vec<&str> = nodes
@@ -1890,7 +1981,11 @@ mod tests {
         .unwrap();
         assert_eq!(oidc.client_id, "kubernetes");
         controllers.oidc = Some(oidc.clone());
-        assert_ne!(controllers.template(), before, "turning it on replaces them");
+        assert_ne!(
+            controllers.template(),
+            before,
+            "turning it on replaces them"
+        );
         assert!(check_group("controllers", &controllers).is_ok());
         let mut bad = controllers.clone();
         bad.oidc.as_mut().unwrap().admins = vec!["ada\", true]".into()];
@@ -2081,12 +2176,48 @@ mod tests {
             &groups,
             &[],
             &[("bastion".to_string(), Ok(found))].into_iter().collect(),
+            &BTreeMap::new(),
         );
         assert!(lines[0].contains("2 server(s)"), "{lines:?}");
         assert!(lines[1].contains("holds no Floating IP"), "{lines:?}");
         assert!(
             lines[2].contains("the bastion on 198.51.100.7, up to date"),
             "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn each_place_shows_what_is_bound_there_and_a_gap() {
+        let g = group(Role::Worker, 2, vec![offer("hetzner", &["nbg1", "fsn1"])]);
+        let groups: Groups = [("workers".to_string(), g)].into_iter().collect();
+        let status = json!({"groups": [{
+            "name": "workers", "role": "worker", "hourly": 0.0, "month_cost": 0.0, "nodes": [],
+            "places": [
+                {"provider": "hetzner", "location": "nbg1", "nodes": 2,
+                 "volumes": [{"volume": "pvc-1", "pod": "forgejo/forgejo-0"}]},
+                {"provider": "hetzner", "location": "fsn1", "nodes": 0,
+                 "volumes": [{"volume": "pvc-2", "pod": "db/pg-0"}]},
+            ],
+            "unreached": [{"volume": "pvc-3", "pod": "db/pg-1"}],
+            "unplaced": ["no place for another"],
+        }]});
+        let lines = report_with(&groups, &[], &BTreeMap::new(), &placements(&status));
+        let text = lines.join("\n");
+        assert!(
+            text.contains("at hetzner:nbg1: 2 node(s), holds pvc-1 (forgejo/forgejo-0)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("at hetzner:fsn1: 0 node(s), holds pvc-2 (db/pg-0); no node of workers"),
+            "{text}"
+        );
+        assert!(
+            text.contains("no place of workers reaches pvc-3 (db/pg-1)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("can't place a node: no place for another"),
+            "{text}"
         );
     }
 }

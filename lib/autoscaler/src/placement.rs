@@ -29,6 +29,11 @@ pub type Labels = BTreeMap<String, String>;
 /// The label each node has its own value of.
 pub const HOST_LABEL: &str = "kubernetes.io/hostname";
 
+/// UpCloud, and the topology key its CSI driver (UpCloudLtd/upcloud-csi)
+/// puts on its nodes and in its volumes' node affinity: the zone.
+const UPCLOUD: &str = "upcloud";
+pub const UPCLOUD_TOPOLOGY_KEY: &str = "region";
+
 /// The zones whose nodes are tainted so only their own pods run there
 /// (`uz_daemon::kube::TAINTED_ZONES`), and the taint's key.
 const TAINTED_ZONES: [&str; 3] = ["ingress", "workspace", "ci"];
@@ -248,6 +253,11 @@ pub fn labels_at(group_name: &str, group: &Group, provider: &str, location: &str
     if provider == hcloud_csi::PROVIDER {
         labels.insert(hcloud_csi::TOPOLOGY_KEY.into(), location.into());
     }
+    // UpCloud's CSI driver says its zone under a bare `region` key, on its
+    // nodes and in its volumes' node affinity.
+    if provider == UPCLOUD {
+        labels.insert(UPCLOUD_TOPOLOGY_KEY.into(), location.into());
+    }
     // The kubelet's own, which charts select on.
     let arm = provider == hcloud_csi::PROVIDER
         && group
@@ -450,6 +460,23 @@ mod tests {
         let upcloud = labels_at("workers", &g, "upcloud", "de-fra1");
         assert!(!hetzner_volume("nbg1").met_by(&upcloud));
         assert_eq!(labels[ZONE_LABEL], "worker");
+    }
+
+    #[test]
+    fn an_upcloud_storage_picks_its_zone() {
+        let g = group();
+        let storage = Need {
+            volume: "pvc-up".into(),
+            pod: "db/pg-0".into(),
+            terms: json!([{"matchExpressions": [
+                {"key": UPCLOUD_TOPOLOGY_KEY, "operator": "In", "values": ["de-fra1"]}
+            ]}]),
+        };
+        assert!(storage.met_by(&labels_at("workers", &g, "upcloud", "de-fra1")));
+        assert!(!storage.met_by(&labels_at("workers", &g, "hetzner", "nbg1")));
+        let need = [storage];
+        let places = choose("workers", &g, |_| 0, &need, &need).unwrap();
+        assert_eq!(places, vec![("upcloud".into(), "de-fra1".into())]);
     }
 
     #[test]
