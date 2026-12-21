@@ -304,6 +304,18 @@ pub fn bastion_groups(text: &str) -> Result<Vec<String>> {
         .collect())
 }
 
+/// The mesh address of bastion group `name` in a groups file: where its
+/// host is reached through the tunnel. None when `name` isn't a bastion
+/// group or has no mesh address.
+pub fn bastion_address(text: &str, name: &str) -> Result<Option<String>> {
+    let doc: Value = serde_yaml::from_str(text).ctx("parse the groups")?;
+    Ok(groups_of(&doc)
+        .and_then(|groups| groups.get(name))
+        .filter(|g| g.get("role").and_then(Value::as_str) == Some("bastion"))
+        .and_then(|g| g.get("mesh")?.get("address")?.as_str())
+        .map(str::to_string))
+}
+
 /// The address in an API URL like `https://[2001:db8::1]:6443`.
 fn server_host(url: &str) -> Option<&str> {
     let rest = url.strip_prefix("https://")?;
@@ -365,6 +377,15 @@ mod tests {
         assert_eq!(bastion_groups(GROUPS).unwrap(), ["bastion"]);
         assert!(bastion_groups("groups: {}\n").unwrap().is_empty());
         assert_eq!(bastion_key("bastion"), "bastion.toml");
+    }
+
+    #[test]
+    fn a_bastion_is_reached_at_its_mesh_address() {
+        let groups = "groups:\n  gate:\n    role: bastion\n    mesh:\n      address: 10.10.0.1\n";
+        assert_eq!(bastion_address(groups, "gate").unwrap().as_deref(), Some("10.10.0.1"));
+        assert_eq!(bastion_address(GROUPS, "bastion").unwrap(), None, "no mesh");
+        assert_eq!(bastion_address(GROUPS, "controllers").unwrap(), None, "not a bastion");
+        assert_eq!(bastion_address(groups, "nope").unwrap(), None);
     }
 
     #[test]

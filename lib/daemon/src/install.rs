@@ -364,6 +364,10 @@ fn group(args: &[String]) -> Result<()> {
         .filter_map(Node::parse)
         .collect();
     if nodes.is_empty() {
+        // A bastion isn't a node of the cluster: it is reached through the tunnel.
+        if let Some(address) = bastion_of(context, name)? {
+            return bastion(name, &address, &mut builds);
+        }
         bail!("no node of the cluster is in a group {name}");
     }
     nodes.sort_by(|a, b| a.name.cmp(&b.name));
@@ -400,6 +404,65 @@ fn group(args: &[String]) -> Result<()> {
     }
     println!("{name}: {done} node(s) updated, {had} had it already");
     Ok(())
+}
+
+/// The mesh address of `name`, when it is a bastion group of `context`.
+fn bastion_of(context: Option<&str>, name: &str) -> Result<Option<String>> {
+    let home = std::env::var("HOME").ctx("HOME is not set")?;
+    let path = crate::kube_groups::groups_path(Path::new(&home), context.unwrap_or_default());
+    match fs::read_to_string(&path) {
+        Ok(text) => crate::kube_groups::bastion_address(&text, name)
+            .with_ctx(|| format!("in {}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => bail!("read {}: {e}", path.display()),
+    }
+}
+
+/// Roll `builds` out to bastion group `name`'s host, at its mesh
+/// `address` (this machine reaches it through the tunnel), and wait until
+/// its uzcode service runs the new binary.
+fn bastion(name: &str, address: &str, builds: &mut Builds) -> Result<()> {
+    let target = Target::ssh_unattended(
+        &format!("root@{address}"),
+        &[
+            format!("HostKeyAlias=uzcode-bastion-{name}"),
+            "StrictHostKeyChecking=accept-new".into(),
+        ],
+        Duration::from_secs(30),
+    )
+    .with_ctx(|| format!("ssh to bastion {name} at {address}"))?;
+    let arch = target.output("uname -m")?;
+    let binary = builds.get(Path::new(""), &arch)?;
+    let sum = sha256(&fs::read(&binary).with_ctx(|| format!("read {}", binary.display()))?);
+    let installed = format!("sha256sum {}", crate::setup::BINARY_PATH);
+    let runs = |target: &Target| {
+        target
+            .output(&installed)
+            .is_ok_and(|out| out.split_whitespace().next() == Some(sum.as_str()))
+    };
+    if runs(&target) {
+        println!("{name} ({address}): runs it already");
+        return Ok(());
+    }
+    println!("\n== bastion {name} ({address}) ==");
+    let dir = target.stage(&[("uzcoded", binary.as_path())])?;
+    let result = target.run_as_root(&[format!("{dir}/uzcoded"), "setup".to_string()]);
+    target.remove_all(&dir);
+    result.with_ctx(|| format!("install on bastion {name}"))?;
+    let started = std::time::Instant::now();
+    while started.elapsed() < ROLLOUT_WAIT {
+        let active = target.output("systemctl is-active uzcode").unwrap_or_default();
+        if active == "active" && runs(&target) {
+            println!("{name}: runs the new uzcoded");
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_secs(5));
+    }
+    bail!(
+        "bastion {name} didn't come back with the new uzcoded within {}s: see \
+         `journalctl -u uzcode` on it",
+        ROLLOUT_WAIT.as_secs()
+    )
 }
 
 /// How long a node gets to come back with the new uzcoded, Ready.
