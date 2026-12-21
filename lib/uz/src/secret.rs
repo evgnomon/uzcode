@@ -97,7 +97,11 @@ pub fn store_names() -> Result<Vec<String>> {
         .filter_map(|entry| {
             let name = entry.ok()?.file_name().into_string().ok()?;
             let stem = name.strip_suffix(".yaml")?;
-            Some(if stem == "secrets" { String::new() } else { stem.to_string() })
+            Some(if stem == "secrets" {
+                String::new()
+            } else {
+                stem.to_string()
+            })
         })
         .collect();
     names.sort();
@@ -335,6 +339,21 @@ impl Store {
             file,
             key(&password),
         )?))
+    }
+
+    /// Adds the top-level keys of `yaml` (a mapping) to the store, without
+    /// an editor, so a secret can be put in with nobody at a terminal: the
+    /// text is appended as it is, so the store keeps its comments and
+    /// order. A key the store has already is never overwritten; that stays
+    /// `edit`'s. Gives back the keys added.
+    pub fn add(&self, yaml: &str) -> Result<Vec<String>> {
+        self.require()?;
+        let plain = self.decrypt(&self.secret_file)?;
+        let text = String::from_utf8_lossy(&plain).into_owned();
+        let (merged, added) = appended(&text, yaml)?;
+        let password = self.password()?;
+        ansible_vault::encrypt_file(&self.secret_file, merged.as_bytes(), key(&password))?;
+        Ok(added)
     }
 
     /// The decrypted secrets as JSON, in file order.
@@ -582,6 +601,35 @@ pub fn yaml_to_json(yaml: &str) -> Result<serde_json::Value> {
     serde_json::to_value(value).context("converting the secrets to JSON")
 }
 
+/// `store` (the secrets' YAML) with the top-level keys of `yaml` appended,
+/// and those keys; an error when `yaml` isn't a mapping, is empty, or has
+/// a key `store` has already.
+pub fn appended(store: &str, yaml: &str) -> Result<(String, Vec<String>)> {
+    let have = yaml_to_json(if store.trim().is_empty() { "{}" } else { store })?;
+    let new: serde_yaml::Value = serde_yaml::from_str(yaml).context("parsing what to add")?;
+    let Some(new) = new.as_mapping().filter(|m| !m.is_empty()) else {
+        bail!("give a YAML mapping to add, e.g. `namecheap: {{key: ...}}`");
+    };
+    let mut added = Vec::new();
+    for k in new.keys() {
+        let k = k
+            .as_str()
+            .with_context(|| format!("a key to add isn't text: {k:?}"))?;
+        if have.get(k).is_some() {
+            bail!("the store has '{k}' already; `uz secret edit` changes it");
+        }
+        added.push(k.to_string());
+    }
+    let mut merged = store.to_string();
+    if !merged.is_empty() && !merged.ends_with('\n') {
+        merged.push('\n');
+    }
+    merged.push_str(yaml.trim_end());
+    merged.push('\n');
+    yaml_to_json(&merged).context("the store with it added")?;
+    Ok((merged, added))
+}
+
 /// The value at a dotted path such as `hetzner.prod`, like jq's `.hetzner.prod`.
 pub fn field<'a>(value: &'a serde_json::Value, path: &str) -> Option<&'a serde_json::Value> {
     path.trim_start_matches('.')
@@ -605,6 +653,20 @@ pub fn raw(value: &serde_json::Value) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn adding_appends_new_keys_and_never_overwrites() {
+        let store = "# my secrets\nhetzner:\n  prod: abc";
+        let (merged, added) = appended(store, "namecheap:\n  user: u\n  key: k\n").unwrap();
+        assert_eq!(added, ["namecheap"]);
+        assert!(merged.starts_with("# my secrets\nhetzner:\n  prod: abc\nnamecheap:\n"));
+        let v = yaml_to_json(&merged).unwrap();
+        assert_eq!(field(&v, "namecheap.key"), Some(&json!("k")));
+        assert_eq!(field(&v, "hetzner.prod"), Some(&json!("abc")));
+        assert!(appended(store, "hetzner:\n  dev: x\n").is_err());
+        assert!(appended(store, "just text").is_err());
+        assert!(appended("", "a: 1").unwrap().0 == "a: 1\n");
+    }
 
     #[test]
     fn names_the_default_and_named_stores() {

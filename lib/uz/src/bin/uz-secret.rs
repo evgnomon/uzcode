@@ -92,6 +92,14 @@ enum Cmd {
         #[command(flatten)]
         name: Name,
     },
+    /// Add secrets to a store without an editor: a YAML mapping on stdin,
+    /// whose top-level keys are appended (never on the command line, where
+    /// it would land in the shell's history). A key the store has already
+    /// is left alone: that's `edit`'s.
+    Add {
+        #[command(flatten)]
+        name: Name,
+    },
     /// Create a store's password and secret file if missing, then print the
     /// secret file's path (was `ensure_secret`, `ensure_vault`).
     Ensure {
@@ -356,6 +364,13 @@ fn run(cmd: Cmd) -> anyhow::Result<ExitCode> {
             }
         }
         Cmd::Edit { name } => name.store()?.edit()?,
+        Cmd::Add { name } => {
+            let mut yaml = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut yaml)?;
+            let store = name.store()?;
+            let added = store.add(&yaml)?;
+            println!("added {} to {}", added.join(", "), store.label());
+        }
         Cmd::Ensure { name, print } => {
             let store = name.store()?;
             store.ensure()?;
