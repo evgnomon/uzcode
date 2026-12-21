@@ -1,0 +1,184 @@
+# License-Identifier: HGL
+# Copyright (C) The uzcode Authors (see AUTHORS)
+"""
+A host for the journey test, speaking to the real API what uzcoded speaks
+(lib/daemon/src/relay.rs, lib/api/src/relay.rs): it registers with the
+token from the console's hosts page, checks in as a cluster controller and
+a bastion, and keeps the relay socket open. On it, workspaces are made,
+stopped, started and closed (as `uz ws` would, but only in its own list),
+and each shell, a workspace's or an admin one, is a real `/bin/sh` on a
+pseudo-terminal in a scratch directory. `events` says what it was asked,
+`output` what each shell printed.
+"""
+import asyncio
+import fcntl
+import json
+import os
+import pty
+import shutil
+import signal
+import struct
+import subprocess
+import tempfile
+import termios
+
+import aiohttp
+
+CLUSTER = "e2e-cluster"
+
+
+class FakeHost:
+    def __init__(self, api, name="e2e-box"):
+        self.api, self.name = api.rstrip("/"), name
+        self.events, self.output = [], {}
+        self.spaces = {}
+        self.shells = {}
+        self.secret = None
+        self.home = tempfile.mkdtemp(prefix="uz-e2e-host-")
+        self.ws = None
+
+    def listing(self):
+        return [{"name": n, "state": s, "user": u, "image": "e2e"} for n, (s, u) in sorted(self.spaces.items())]
+
+    async def register(self, http, token):
+        body = {"token": token, "name": self.name, "machine_id": "e2e-" + os.urandom(6).hex(), "version": "e2e", "arch": "x86_64", "os": "e2e Linux"}
+        async with http.post(f"{self.api}/hosts/register", json=body) as r:
+            r.raise_for_status()
+            self.secret = (await r.json())["secret"]
+        self.events.append("registered")
+        await self.heartbeat(http)
+
+    async def heartbeat(self, http):
+        modules = [{"name": "relay", "status": "ok"}, {"name": "shell", "status": "ok"}, {"name": "kube", "status": "ok"}]
+        body = {"version": "e2e", "uptime_seconds": 60, "modules": modules, "workspaces": self.listing(), "cluster_id": CLUSTER}
+        async with http.post(f"{self.api}/hosts/heartbeat", json=body, headers=self.auth()) as r:
+            r.raise_for_status()
+
+    def auth(self):
+        return {"Authorization": f"Bearer {self.secret}"}
+
+    async def run(self, token):
+        """Registers with `token`, then carries the relay socket until cancelled."""
+        async with aiohttp.ClientSession() as http:
+            await self.register(http, token)
+            url = self.api.replace("http", "ws", 1) + "/hosts/connect"
+            async with http.ws_connect(url, headers=self.auth(), heartbeat=20) as ws:
+                self.ws = ws
+                self.events.append("connected")
+                await self.report()
+                try:
+                    async for msg in ws:
+                        if msg.type == aiohttp.WSMsgType.TEXT:
+                            await self.on(json.loads(msg.data))
+                finally:
+                    for s in list(self.shells.values()):
+                        s.kill()
+                    shutil.rmtree(self.home, ignore_errors=True)
+
+    async def report(self):
+        await self.ws.send_str(json.dumps({"type": "workspaces", "cluster_id": CLUSTER, "workspaces": self.listing()}))
+
+    async def on(self, m):
+        kind = m.get("type")
+        if kind == "workspace":
+            await self.act(m)
+        elif kind == "open":
+            who = f"admin {m.get('who', '')}" if m.get("host") else f"ws {m.get('workspace')}"
+            self.events.append(f"open {m['session']} {who}")
+            if not m.get("host") and self.spaces.get(m.get("workspace"), ("",))[0] != "running":
+                await self.ws.send_str(json.dumps({"type": "closed", "session": m["session"], "reason": "it isn't running"}))
+                return
+            self.shells[m["session"]] = Shell(self, m["session"], m.get("cols", 80), m.get("rows", 24))
+        elif kind == "input" and m.get("session") in self.shells:
+            self.shells[m["session"]].write(m.get("data", ""))
+        elif kind == "resize" and m.get("session") in self.shells:
+            self.shells[m["session"]].resize(m.get("cols", 80), m.get("rows", 24))
+        elif kind == "close" and m.get("session") in self.shells:
+            self.events.append(f"close {m['session']}")
+            self.shells.pop(m["session"]).kill()
+
+    async def act(self, m):
+        name, do = m.get("workspace", ""), m.get("do", "")
+        self.events.append(f"{do} {name}" + (f" {m['user']}" if m.get("user") else ""))
+        error = None
+        if do == "make":
+            if name in self.spaces:
+                error = f"there's a workspace {name} already"
+            else:
+                self.spaces[name] = ("starting", m.get("user", ""))
+        elif name not in self.spaces:
+            error = f"no workspace {name}"
+        elif do in ("close", "purge"):
+            del self.spaces[name]
+        elif do == "stop":
+            self.spaces[name] = ("stopped", self.spaces[name][1])
+        elif do == "start":
+            self.spaces[name] = ("starting", self.spaces[name][1])
+        await self.ws.send_str(json.dumps({"type": "done", "request": m["request"], **({"error": error} if error else {})}))
+        await self.report()
+        if not error and do in ("make", "start"):
+            # It comes up a moment later, as a pod would.
+            await asyncio.sleep(1)
+            if self.spaces.get(name, ("",))[0] == "starting":
+                self.spaces[name] = ("running", self.spaces[name][1])
+                await self.report()
+
+    async def send(self, frame):
+        """Sends `frame` (bytes or a dict), unless the socket is gone."""
+        try:
+            if isinstance(frame, bytes):
+                await self.ws.send_bytes(frame)
+            else:
+                await self.ws.send_str(json.dumps(frame))
+        except (aiohttp.ClientError, ConnectionError, RuntimeError):
+            pass
+
+    def said(self, session):
+        return self.output.get(session, b"").decode(errors="replace")
+
+
+class Shell:
+    """`/bin/sh -i` on a pseudo-terminal, its output going back on the socket."""
+
+    def __init__(self, host, session, cols, rows):
+        self.host, self.session = host, session
+        self.master, slave = pty.openpty()
+        self.resize(cols, rows)
+        env = {"PATH": "/usr/bin:/bin", "HOME": host.home, "PS1": "$ ", "TERM": "xterm-256color"}
+        self.proc = subprocess.Popen(
+            ["/bin/sh", "-i"], stdin=slave, stdout=slave, stderr=slave, cwd=host.home, env=env, start_new_session=True,
+            preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0),
+        )
+        os.close(slave)
+        os.set_blocking(self.master, False)
+        asyncio.get_running_loop().add_reader(self.master, self.readable)
+
+    def readable(self):
+        try:
+            data = os.read(self.master, 65536)
+        except BlockingIOError:
+            return
+        except OSError:
+            data = b""
+        if data:
+            self.host.output[self.session] = self.host.output.get(self.session, b"") + data
+            asyncio.ensure_future(self.host.send(struct.pack(">I", self.session) + data))
+            return
+        asyncio.get_running_loop().remove_reader(self.master)
+        code = self.proc.wait()
+        os.close(self.master)
+        if self.host.shells.pop(self.session, None) is self:
+            self.host.events.append(f"exited {self.session}")
+            asyncio.ensure_future(self.host.send({"type": "closed", "session": self.session, "code": code}))
+
+    def write(self, data):
+        os.write(self.master, data.encode())
+
+    def resize(self, cols, rows):
+        fcntl.ioctl(self.master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+
+    def kill(self):
+        try:
+            os.killpg(self.proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass

@@ -2,23 +2,99 @@
 # License-Identifier: HGL
 # Copyright (C) The uzcode Authors (see AUTHORS)
 #
-# The browser tests on the built console (`make build` first), against a
-# mock API: starts test/e2e/mock_api.py on :8000 and the console on :8080,
-# runs each test/e2e test in headless Chromium, and stops them both.
+# The browser tests on the built console (`make build` first), each in
+# headless Chromium on a fresh profile:
+#
+#   e2e.sh [mock|journey]   (both, by default)
+#
+# mock:    the pages against test/e2e/mock_api.py, the console on :8080
+#          and the mock on :8000: split panes, workspace power, admin shell.
+# journey: a new user's whole journey (test/e2e/journey.py) against the
+#          real API built from this checkout, on a Postgres of its own in
+#          podman, with mail going to its log; the console on :8081, the
+#          API on :8001, and test/e2e/fake_host.py as the host.
+#
+# Everything it starts is stopped again, pass or fail.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-python3 test/e2e/mock_api.py &
-api=$!
-API_URL=http://localhost:8000 PORT=8080 PUBLIC_URL=http://localhost:8080 node dist/server/main.js >/dev/null &
-console=$!
-trap 'kill $api $console 2>/dev/null || true' EXIT
+pids=()
+db=""
+tmp=$(mktemp -d)
+cleanup() {
+    kill "${pids[@]}" 2>/dev/null || true
+    [ -z "$db" ] || podman rm -f "$db" >/dev/null 2>&1 || true
+    rm -rf "$tmp"
+}
+trap cleanup EXIT
 
-for _ in $(seq 50); do
-  curl -sf -o /dev/null http://localhost:8000/account && curl -sf -o /dev/null http://localhost:8080/ && break
-  sleep 0.2
-done
+# wait_for URL...: until each answers, for up to 30 seconds.
+wait_for() {
+    for url in "$@"; do
+        for _ in $(seq 150); do
+            curl -s -o /dev/null "$url" && break
+            sleep 0.2
+        done
+        curl -s -o /dev/null "$url" || { echo "e2e: $url never answered" >&2; return 1; }
+    done
+}
 
-python3 test/e2e/split_panes.py
-python3 test/e2e/workspace_power.py
-python3 test/e2e/admin_shell.py
+mock() {
+    python3 test/e2e/mock_api.py &
+    pids+=($!)
+    API_URL=http://localhost:8000 PORT=8080 PUBLIC_URL=http://localhost:8080 node dist/server/main.js >/dev/null &
+    pids+=($!)
+    wait_for http://localhost:8000/account http://localhost:8080/
+    python3 test/e2e/split_panes.py
+    python3 test/e2e/workspace_power.py
+    python3 test/e2e/admin_shell.py
+}
+
+journey() {
+    echo "e2e: building the API"
+    make -s -C ../api build
+    local profile=fast
+    [ "${RELEASE:-0}" != 1 ] || profile=release
+    local api_bin
+    api_bin="$(git rev-parse --show-toplevel)/target/$profile/uz-agent-api"
+
+    db="uz-console-e2e-$$"
+    podman run -d --rm --name "$db" -e POSTGRES_PASSWORD=test -e POSTGRES_DB=api \
+        -p 127.0.0.1::5432 docker.io/library/postgres:17-alpine >/dev/null
+    for _ in $(seq 60); do
+        podman exec "$db" pg_isready -U postgres -q 2>/dev/null && break
+        sleep 0.5
+    done
+    local port
+    port=$(podman port "$db" 5432 | head -n 1)
+    port=${port##*:}
+
+    # Only these settings: none of the shell's UZCODE_AGENT_* (Stripe,
+    # SMTP) and no .env, so codes go to the log and billing is off.
+    (cd "$tmp" && exec env -i PATH="$PATH" HOME="$HOME" RUST_LOG=info NO_COLOR=1 \
+        UZCODE_AGENT_NODE_NAME=e2e \
+        UZCODE_AGENT_BIND=127.0.0.1:8001 \
+        UZCODE_AGENT_INTERNAL_URL=http://127.0.0.1:8001 \
+        UZCODE_AGENT_PUBLIC_URL=http://localhost:8001 \
+        UZCODE_AGENT_CONSOLE_URL=http://localhost:8081 \
+        UZCODE_AGENT_DATABASE_URL="postgres://postgres:test@127.0.0.1:$port/api" \
+        UZCODE_AGENT_SECRET_KEY="e2e-$RANDOM$RANDOM$RANDOM" \
+        "$api_bin" >"$tmp/api.log" 2>&1) &
+    pids+=($!)
+    API_URL=http://localhost:8001 PORT=8081 PUBLIC_URL=http://localhost:8081 node dist/server/main.js >"$tmp/console.log" 2>&1 &
+    pids+=($!)
+    wait_for http://localhost:8001/health http://localhost:8081/ || { tail -n 30 "$tmp/api.log" >&2; return 1; }
+
+    CONSOLE=http://localhost:8081 API=http://localhost:8001 API_LOG="$tmp/api.log" python3 test/e2e/journey.py ||
+        { echo "e2e: the API's log ends:" >&2; tail -n 30 "$tmp/api.log" >&2; return 1; }
+}
+
+case "${1:-all}" in
+mock) mock ;;
+journey) journey ;;
+all)
+    mock
+    journey
+    ;;
+*) echo "usage: e2e.sh [mock|journey]" >&2; exit 2 ;;
+esac

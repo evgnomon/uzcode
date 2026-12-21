@@ -97,8 +97,10 @@ async def until(fn, want, timeout=10):
 
 
 @contextlib.asynccontextmanager
-async def browser(url, port):
-    """A logged-in page on `url`, Chromium's debugging on `port`: (cdp, http)."""
+async def browser(url, port, cookie=True):
+    """A page on `url` in a fresh profile, Chromium's debugging on `port`:
+    (cdp, http). Logged in to the mock API with a session cookie, unless
+    `cookie` is False."""
     prof = tempfile.mkdtemp()
     chrome = subprocess.Popen(
         [CHROME, f"--remote-debugging-port={port}", f"--user-data-dir={prof}", "--enable-unsafe-swiftshader", "--use-angle=swiftshader", "--window-size=1400,900", "about:blank"],
@@ -121,7 +123,8 @@ async def browser(url, port):
                 pump = asyncio.create_task(cdp.pump())
                 await cdp("Runtime.enable")
                 await cdp("Network.enable")
-                await cdp("Network.setCookie", name="uz_session", value="x", domain="localhost", path="/")
+                if cookie:
+                    await cdp("Network.setCookie", name="uz_session", value="x", domain="localhost", path="/")
                 await cdp("Page.enable")
                 await cdp("Page.navigate", url=url)
                 try:

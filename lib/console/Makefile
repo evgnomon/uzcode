@@ -28,7 +28,9 @@ build: node_modules
 test: node_modules
 	pnpm test
 
-# The browser tests, in headless Chromium against a mock API.
+# The browser tests, in headless Chromium on a fresh profile: the pages
+# against a mock API, then a new user's whole journey against the real API
+# built from this checkout, with a Postgres in podman and a stand-in host.
 e2e: build
 	./scripts/e2e.sh
 
@@ -46,8 +48,12 @@ image:
 push: image
 	./scripts/push.sh $(IMAGE) $(TAG) $(REGISTRY)
 
-# Builds, pushes and rolls out the latest push, then checks the site answers.
-deploy:
+# What has to pass before a deploy; `make deploy E2E=` when it already did.
+E2E ?= e2e
+
+# Runs the browser tests, and only when they pass builds, pushes and rolls
+# out the latest push, then checks the site answers.
+deploy: $(E2E)
 	./scripts/deploy.sh $(REGISTRY)
 
 # Only rolls the console out at the latest push; `make push` it first.

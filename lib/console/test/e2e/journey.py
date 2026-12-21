@@ -1,0 +1,195 @@
+# License-Identifier: HGL
+# Copyright (C) The uzcode Authors (see AUTHORS)
+"""
+A new user's whole journey in the console, on a fresh browser profile,
+against the real API built from this checkout (scripts/e2e.sh starts it
+with its database, and the console, and says where with CONSOLE, API and
+API_LOG): sign up and log in with the mailed codes (read from the API's
+log), get a host by its one command (fake_host.FakeHost runs it), make a
+workspace, work in its shell with split panes, stop and start it, open
+the admin shell on the bastion, and close the workspace. No page may tell
+them to run `uz`.
+"""
+import asyncio
+import os
+import re
+import sys
+
+from browser import browser, check, failures
+from fake_host import FakeHost
+
+CONSOLE = os.environ.get("CONSOLE", "http://localhost:8081")
+API = os.environ.get("API", "http://localhost:8001")
+API_LOG = os.environ["API_LOG"]
+CTRL, SHIFT = 2, 8
+TAG = os.urandom(3).hex()
+USER, EMAIL, PASSWORD = f"e2e-{TAG}", f"e2e-{TAG}@example.com", f"a long password {TAG}"
+
+
+async def soon(fn, timeout=15):
+    """`fn()` once it is truthy, else its last value."""
+    for _ in range(int(timeout * 10)):
+        got = await fn()
+        if got:
+            return got
+        await asyncio.sleep(0.1)
+    return got
+
+
+async def mailed(n):
+    """The `n`th code the API mailed EMAIL, from its log."""
+
+    async def codes():
+        with open(API_LOG, errors="replace") as f:
+            found = re.findall(re.escape(f"mail to {EMAIL}: ") + r"(\d+) is your uzcode\.ai code", f.read())
+        return found[n - 1] if len(found) >= n else None
+
+    return await soon(codes, 10)
+
+
+async def main():
+    async with browser(f"{CONSOLE}/signup", 9340, cookie=False) as (cdp, _):
+        page = lambda: cdp.js("location.pathname")
+        has = lambda s: (lambda: cdp.js(f"document.body.innerText.includes({s!r})"))
+        exists = lambda sel: (lambda: cdp.js(f"!!document.querySelector({sel!r})"))
+        click = lambda sel: cdp.js(f"(() => {{ const e = document.querySelector({sel!r}); e?.click(); return !!e; }})()")
+        button = lambda text, within="document": cdp.js(
+            f"(() => {{ const b = [...({within}).querySelectorAll('button')].find(b => b.innerText.trim() === {text!r}); b?.click(); return !!b; }})()"
+        )
+
+        async def goto(path):
+            await cdp("Page.navigate", url=CONSOLE + path)
+            await soon(lambda: cdp.js(f"location.pathname === {path!r} && document.readyState === 'complete'"))
+
+        async def fill(sel, text):
+            await soon(exists(sel))
+            await cdp.js(f"(() => {{ const e = document.querySelector({sel!r}); e.focus(); e.select(); }})()")
+            await cdp.type(text)
+
+        async def no_uz(where):
+            text = await cdp.js("document.body.innerText")
+            check(f"{where} tells nobody to run uz", not re.search(r"(^|\s)uz\s", text or ""), (re.search(r".{0,40}(^|\s)uz\s.{0,40}", text or "") or [""])[0])
+
+        async def enter(text):
+            await cdp.type(text)
+            await cdp.key("Enter", "Enter", 0, "\r")
+
+        async def focus_terminal():
+            await cdp("Input.dispatchMouseEvent", type="mousePressed", x=700, y=450, button="left", clickCount=1)
+            await cdp("Input.dispatchMouseEvent", type="mouseReleased", x=700, y=450, button="left", clickCount=1)
+
+        # Sign up: the code comes by mail, and it lands on the account page.
+        await fill("#username", USER)
+        await fill("#email", EMAIL)
+        await fill("#password", PASSWORD)
+        await button("Sign up")
+        code = await mailed(1)
+        check("signing up mails a code", bool(code))
+        await fill("#code", code or "")
+        await button("Make my account")
+        check("the code makes the account", await soon(lambda: cdp.js("location.pathname === '/account'")), await page())
+        check("the account page knows them", await soon(has(USER)))
+        await no_uz("the account page")
+
+        # Log out from the menu, then back in.
+        await click('summary[aria-label="Menu"]')
+        check("the menu logs out", await button("Log out", "document.querySelector('nav[aria-label=\"Site\"]')"))
+        await asyncio.sleep(1)
+        await goto("/login")
+        await fill("#email", EMAIL)
+        await fill("#password", PASSWORD)
+        await button("Log in")
+        code = await mailed(2)
+        check("logging in mails a code", bool(code))
+        await fill("#code", code or "")
+        await button("Log in")
+        check("the code logs in", await soon(lambda: cdp.js("location.pathname === '/account'")), await page())
+
+        # Get a host: the hosts page gives one command, and the host it's run on shows up.
+        await goto("/hosts")
+        found = await soon(lambda: cdp.js(r"(document.body.innerText.match(/curl -fsSL (\S+)\/hosts\/install \| sh -s ([A-Za-z0-9._-]+)/) || []).slice(1)"))
+        check("the hosts page gives the command", bool(found) and found[0] == API, str(found))
+        await no_uz("the hosts page")
+        host = FakeHost(API)
+        running = asyncio.create_task(host.run(found[1] if found else ""))
+        check("the host registers with it and connects", await soon(lambda: asyncio.sleep(0, "connected" in host.events)), str(host.events))
+        check("the page lists it", await soon(has("e2e-box"), 20))
+
+        # Make a workspace on it.
+        await goto("/workspaces")
+        check("the bastion is offered", await soon(has("on e2e-box, recorded")))
+        await button("New workspace")
+        form = 'form[aria-label="New workspace"]'
+        name = await soon(lambda: cdp.js(f"document.querySelector('{form} input')?.value"))
+        user = await cdp.js(f"document.querySelectorAll('{form} input')[1]?.value")
+        check("the new workspace has a name and you as its user", bool(name) and bool(user), f"{name} {user}")
+        await cdp.js(f"[...document.querySelectorAll('{form} button')].find(b => b.innerText.startsWith('Make'))?.click()")
+        check("making it goes to the host", await soon(lambda: asyncio.sleep(0, f"make {name} {user}" in host.events)), str(host.events))
+        shell_button = f'button[title^="A shell in {name},"]'
+        check("it comes up by itself", await soon(lambda: cdp.js(f"document.querySelector({shell_button!r})?.disabled === false"), 20))
+        await no_uz("the workspaces page")
+
+        def sessions(kind):
+            return [int(e.split()[1]) for e in host.events if e.startswith("open ") and e.split()[2:3] == [kind]]
+
+        # Its shell, then split into a second pane with a shell of its own.
+        await click(shell_button)
+        panes = lambda: cdp.js("document.querySelectorAll('.pane').length")
+        check("a shell opens in it", await soon(lambda: asyncio.sleep(0, len(sessions("ws")) == 1)), str(host.events))
+        await soon(lambda: cdp.js("!document.body.innerText.includes('Loading the terminal')"))
+        await asyncio.sleep(1)
+        await focus_terminal()
+        await enter("echo e2e-$((6*7))")
+        first = (sessions("ws") or [0])[0]
+        check("what's typed runs in the workspace's shell", await soon(lambda: asyncio.sleep(0, "e2e-42" in host.said(first)), 10), host.said(first)[-200:])
+        await cdp.key("KeyO", "O", CTRL | SHIFT)
+        check("Ctrl+Shift+O splits it", await soon(lambda: cdp.js("document.querySelectorAll('.pane').length === 2")))
+        check("the new pane opens a shell of its own", await soon(lambda: asyncio.sleep(0, len(sessions("ws")) == 2)), str(host.events))
+        await asyncio.sleep(1)
+        second = (sessions("ws") + [0, 0])[1]
+        await enter("echo pane-$((1+1))")
+        check("typing goes to the new pane's shell", await soon(lambda: asyncio.sleep(0, "pane-2" in host.said(second)), 10), host.said(second)[-200:])
+        check("and not the first's", "pane-2" not in host.said(first))
+        await enter("exit")
+        check("exiting its shell closes the pane", await soon(lambda: cdp.js("document.querySelectorAll('.pane').length === 1")), str(await panes()))
+
+        # Stop and start it from the bar's list.
+        async def picker():
+            if not await cdp.js(f"!!document.querySelector('[aria-label=\"Stop the workspace {name}\"], [aria-label=\"Start the workspace {name}\"]')"):
+                await click('[aria-label="New shell"]')
+
+        await picker()
+        check("the list offers Stop", await click(f'[aria-label="Stop the workspace {name}"]'))
+        check("stopping goes to the host", await soon(lambda: asyncio.sleep(0, f"stop {name}" in host.events)), str(host.events))
+        check("it says it's stopped", await soon(has("Stopped. Start it for a shell."), 20))
+        await picker()
+        check("and offers Start", await click(f'[aria-label="Start the workspace {name}"]'))
+        check("starting goes to the host", await soon(lambda: asyncio.sleep(0, f"start {name}" in host.events)), str(host.events))
+        check("it runs again", await soon(lambda: cdp.js(f"document.querySelector({shell_button!r})?.disabled === false"), 20))
+
+        # The admin shell on the bastion, as this account.
+        await picker()
+        check("the bastion's admin shell is offered", await click('button[title^="An admin shell on e2e-box"]'))
+        check("it opens on the host as you", await soon(lambda: asyncio.sleep(0, any(e.endswith(f"admin {EMAIL}") for e in host.events))), str(host.events))
+        await asyncio.sleep(2)
+        await focus_terminal()
+        admin = (sessions("admin") or [0])[0]
+        await enter("echo admin-$((2+3))")
+        check("what's typed runs in the admin shell", await soon(lambda: asyncio.sleep(0, "admin-5" in host.said(admin)), 10), host.said(admin)[-200:])
+
+        # Close the workspace.
+        await picker()
+        check("the list offers Close", await click(f'[aria-label="Close the workspace {name}"]'))
+        asked = f"document.querySelector('[role=\"group\"][aria-label=\"Close {name}\"]')"
+        check("it asks first", await soon(lambda: cdp.js(f"!!{asked}")))
+        await button(f"Close {name}", asked)
+        check("closing goes to the host", await soon(lambda: asyncio.sleep(0, f"close {name}" in host.events)), str(host.events))
+        check("it's gone from the list", await soon(lambda: cdp.js(f"!document.querySelector({shell_button!r})"), 20))
+        await no_uz("the workspaces page")
+
+        running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
+    sys.exit(1 if failures else 0)
+
+
+asyncio.run(main())
