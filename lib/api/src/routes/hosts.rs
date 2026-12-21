@@ -3,8 +3,10 @@
 
 //! /hosts: uzcoded calling home.
 //!
-//! `uz daemon install` asks for a one-time enrollment token with the
-//! user's API key and hands it to the host. The daemon there registers
+//! The console (or `uz daemon register`) asks for a one-time enrollment
+//! token and hands it to the host: the console inside one command the user
+//! pastes there, which runs the script at `GET /hosts/install`
+//! (install-host.sh) to put uzcoded on it. The daemon there registers
 //! with it (`POST /hosts/register`) and gets a secret of its own, which it
 //! sends with a heartbeat every few minutes (`POST /hosts/heartbeat`). The
 //! user's key never goes on the host. Deleting a host here makes its secret
@@ -14,6 +16,7 @@ use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::{Duration, Utc};
@@ -53,10 +56,34 @@ pub(crate) fn online_window() -> Duration {
 pub fn router() -> Router<Arc<App>> {
     Router::new()
         .route("/hosts", get(list_hosts))
+        .route("/hosts/install", get(install_script))
         .route("/hosts/enrollments", post(create_enrollment))
         .route("/hosts/register", post(register))
         .route("/hosts/heartbeat", post(heartbeat))
         .route("/hosts/{host_id}", delete(delete_host))
+}
+
+/// The script that puts uzcoded on a host and leaves it the token it is
+/// run with: `curl -fsSL <api>/hosts/install | sh -s TOKEN`. Plain text, so
+/// it reads in a browser before anyone pipes it into a shell.
+const INSTALL_SCRIPT: &str = include_str!("install-host.sh");
+
+async fn install_script(State(app): State<Arc<App>>) -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=300"),
+        ],
+        render_install_script(&app.settings.public_url, &app.settings.console_url),
+    )
+}
+
+/// The install script calling home to `endpoint`, sending people to
+/// `console` for a token.
+fn render_install_script(endpoint: &str, console: &str) -> String {
+    INSTALL_SCRIPT
+        .replace("@ENDPOINT@", endpoint)
+        .replace("@CONSOLE@", console)
 }
 
 async fn create_enrollment(
@@ -106,7 +133,7 @@ async fn register(
         .ok_or_else(|| {
             AppError::unauthorized(
                 "That enrollment token is unknown, used or ran out; \
-                 `uz daemon install` hands the host a new one.",
+                 the hosts page in the console gives you a new one.",
             )
         })?;
     tracing::info!(host = %row.id, name = %row.name, "host registered");
@@ -543,6 +570,16 @@ mod tests {
 
         let bad = call(app, "GET", "/hosts?state=sleepy", as_user, None).await;
         assert_eq!(bad.status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[test]
+    fn the_install_script_calls_home_to_this_api() {
+        let script = render_install_script("https://api.example.test", "https://example.test");
+        assert!(script.starts_with("#!/bin/sh\n"));
+        assert!(!script.contains('@'), "a placeholder is left: {script}");
+        assert!(script.contains(r#"ENDPOINT="${UZ_UZCODE_API:-https://api.example.test}""#));
+        assert!(script.contains(r#"CONSOLE="https://example.test""#));
+        assert!(script.contains("curl -fsSL https://api.example.test/hosts/install | sh -s TOKEN"));
     }
 
     #[test]

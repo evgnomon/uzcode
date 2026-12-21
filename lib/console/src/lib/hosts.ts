@@ -78,3 +78,11 @@ export function pageRange(offset: number, shown: number, total: number): string 
   if (total === 0) return "none";
   return `${n(offset + 1)}–${n(offset + shown)} of ${n(total)}`;
 }
+
+/** POST /hosts/enrollments: a token one host registers with, once. */
+export type Enrollment = { token: string; expires_at: number };
+
+/** The one command that puts the daemon on a host and registers it with `token`. */
+export function installCommand(api: string, token: string): string {
+  return `curl -fsSL ${api.replace(/\/+$/, "")}/hosts/install | sh -s ${token}`;
+}

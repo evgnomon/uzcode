@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { withApi } from "../server/app.js";
 import { load } from "../server/config.js";
 import { safeNext } from "../src/lib/safe-next.js";
-import { ago, duration, hostHealth, hostsPath, pageRange, type Host } from "../src/lib/hosts.js";
+import { ago, duration, hostHealth, hostsPath, installCommand, pageRange, type Host } from "../src/lib/hosts.js";
 import { filter, opensPalette, score } from "../src/lib/palette.js";
 import {
   closePath,
@@ -98,6 +98,13 @@ test("a page of hosts is asked for with only what differs from the defaults", ()
   assert.equal(
     hostsPath({ search: " web 1 ", filter: "offline", sort: "quiet", offset: 100, limit: 50 }),
     "/hosts?q=web+1&state=offline&sort=quiet&offset=100&limit=50",
+  );
+});
+
+test("a host is added with one command pasted on it", () => {
+  assert.equal(
+    installCommand("https://api.uzcode.ai/", "00a1.Zx_9-q"),
+    "curl -fsSL https://api.uzcode.ai/hosts/install | sh -s 00a1.Zx_9-q",
   );
 });
 

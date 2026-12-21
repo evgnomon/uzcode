@@ -1,26 +1,29 @@
 // License-Identifier: HGL
 // Copyright (C) The uzcode Authors (see AUTHORS)
 
-// Your hosts: every machine running the uzcode daemon that calls home
-// (`uz daemon register`). Made for many: the API pages, filters and
+// Your hosts: every machine running the uzcode daemon that calls home.
+// One command pasted on a host adds it (GET /hosts/install with a
+// one-time token from POST /hosts/enrollments). Made for many: the API pages, filters and
 // searches, so a thousand hosts are fifty rows at a time, and the counts
 // on top say where to look first.
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Check, ChevronDown, ChevronRight, Copy, Search, Server } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Dot, List, Pill, type State } from "@/components/console";
 import { KeyLegend } from "@/components/kbd";
 import { ErrorNote, Section } from "@/components/layout";
-import { del, get, post, useMe } from "@/lib/api";
+import { apiUrl, del, get, post, useMe } from "@/lib/api";
 import {
   ago,
   duration,
   HOST_FILTERS,
   hostHealth,
   hostsPath,
+  installCommand,
   pageRange,
+  type Enrollment,
   type Host,
   type HostFilter,
   type HostList,
@@ -32,6 +35,8 @@ import { cn } from "@/lib/utils";
 const PAGE = 50;
 /** How often the list looks again while the page is in view; hosts call every five minutes. */
 const REFRESH_MS = 30_000;
+/** How often while a host you just gave the command may call for the first time. */
+const WAITING_MS = 5_000;
 
 const HEALTH: Record<ReturnType<typeof hostHealth>, { state: State; label: string }> = {
   online: { state: "settled", label: "Online" },
@@ -53,6 +58,9 @@ export function Hosts() {
   const [tick, setTick] = useState(0);
   const [list, setList] = useState<HostList | null>(null);
   const [error, setError] = useState("");
+  const [waiting, setWaiting] = useState(false);
+  const [adding, setAdding] = useState(false);
+  const onWaiting = useCallback((on: boolean) => setWaiting(on), []);
   const searchBox = useRef<HTMLInputElement>(null);
 
   // Search once typing pauses, from the first page.
@@ -81,13 +89,13 @@ export function Hosts() {
   // Look again now and then, and when the tab comes back into view.
   useEffect(() => {
     const again = () => document.visibilityState === "visible" && setTick((n) => n + 1);
-    const t = setInterval(again, REFRESH_MS);
+    const t = setInterval(again, waiting ? WAITING_MS : REFRESH_MS);
     document.addEventListener("visibilitychange", again);
     return () => {
       clearInterval(t);
       document.removeEventListener("visibilitychange", again);
     };
-  }, []);
+  }, [waiting]);
 
   // "/" jumps to the search, as on most sites with one.
   useEffect(() => {
@@ -123,7 +131,7 @@ export function Hosts() {
         </div>
         {error ? <ErrorNote>{error}</ErrorNote> : null}
         {list === null && !error ? <p className="text-muted-foreground">Loading your hosts…</p> : null}
-        {none ? <Connect first /> : null}
+        {none ? <Connect first hosts={0} onWaiting={onWaiting} /> : null}
         {list !== null && !none ? (
           <>
             <div className="mb-3 flex flex-wrap items-center gap-2">
@@ -200,11 +208,13 @@ export function Hosts() {
               </div>
             ) : null}
 
-            <details className="mt-8 rounded-lg border bg-card px-4 py-3">
-              <summary className="cursor-pointer">Add more hosts</summary>
-              <div className="pt-3">
-                <Connect />
-              </div>
+            <details className="mt-8 rounded-lg border bg-card px-4 py-3" onToggle={(e) => setAdding(e.currentTarget.open)}>
+              <summary className="cursor-pointer">Add a host</summary>
+              {adding ? (
+                <div className="pt-3">
+                  <Connect hosts={counts?.all ?? 0} onWaiting={onWaiting} />
+                </div>
+              ) : null}
             </details>
           </>
         ) : null}
@@ -312,21 +322,36 @@ function HostRow({ host: h, onRemoved }: { host: Host; onRemoved: () => void }) 
   );
 }
 
-/** How to get hosts here: an API key, and one command on your machine. */
-function Connect({ first = false }: { first?: boolean }) {
-  const [key, setKey] = useState("");
+/**
+ * How to get a host here: one command, pasted on the host itself. It
+ * carries a one-time token, made as this shows, so nothing is needed on
+ * your own machine. `hosts` is how many there are now: once one more
+ * calls home, the token is spent and the next host gets a new one.
+ */
+function Connect({ first = false, hosts, onWaiting }: { first?: boolean; hosts: number; onWaiting: (on: boolean) => void }) {
+  const [enrollment, setEnrollment] = useState<(Enrollment & { hosts: number }) | null>(null);
   const [error, setError] = useState("");
   const [copied, setCopied] = useState(false);
-  const command = `export UZ_UZCODE_API_KEY=${key || "<your API key>"}\nuz daemon register --all`;
+  const arrived = enrollment !== null && hosts > enrollment.hosts;
+  const command = enrollment ? installCommand(apiUrl(), enrollment.token) : "";
 
-  const makeKey = async () => {
+  const make = async () => {
     try {
-      const made = await post<{ api_key: string }>("/auth/api-keys", { label: "uz daemon register" });
-      setKey(made.api_key);
+      const made = await post<Enrollment>("/hosts/enrollments");
+      setEnrollment({ ...made, hosts });
+      setError("");
     } catch (err) {
       setError((err as Error).message);
     }
   };
+  // The first command comes with the page; the next one on a click.
+  useEffect(() => void make(), []);
+  // Look often while a host may be on its way.
+  useEffect(() => {
+    onWaiting(enrollment !== null && !arrived);
+    return () => onWaiting(false);
+  }, [enrollment, arrived, onWaiting]);
+
   const copy = async () => {
     await navigator.clipboard.writeText(command);
     setCopied(true);
@@ -345,27 +370,41 @@ function Connect({ first = false }: { first?: boolean }) {
           </p>
         </>
       ) : null}
-      <ol className="mb-4 list-decimal space-y-2 pl-5 text-muted-foreground">
-        <li>
-          Put the daemon on your hosts, if it isn't there yet: <code className="font-mono text-foreground">uz daemon install NAME</code>
-        </li>
-        <li>Make an API key for it. It stays on your machine; each host gets a one-time token instead.</li>
-        <li>Run this where you run uz. Hosts show up within a minute.</li>
-      </ol>
+      <p className="mb-3 max-w-[70ch] text-muted-foreground">
+        Paste this on the host, as root or a user with sudo. It installs the uzcode daemon (Linux with systemd, x86_64) and
+        registers the host, which shows up here within a minute. Nothing to install on your own machine.
+      </p>
       {error ? <ErrorNote>{error}</ErrorNote> : null}
-      <div className="relative mb-3 rounded-lg border bg-background px-4 py-3 pr-12 font-mono text-xs break-all whitespace-pre-wrap">
-        {command}
-        <Button variant="ghost" size="icon-xs" aria-label="Copy the commands" onClick={copy} className="absolute top-2 right-2">
-          {copied ? <Check /> : <Copy />}
-        </Button>
+      {enrollment === null && !error ? <p className="mb-3 text-muted-foreground">Making your command…</p> : null}
+      {enrollment !== null ? (
+        <div className="relative mb-3 rounded-lg border bg-background px-4 py-3 pr-12 font-mono text-xs break-all whitespace-pre-wrap">
+          {command}
+          <Button variant="ghost" size="icon-xs" aria-label="Copy the command" onClick={copy} className="absolute top-2 right-2">
+            {copied ? <Check /> : <Copy />}
+          </Button>
+        </div>
+      ) : null}
+      <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
+        {arrived ? (
+          <span className="text-foreground" aria-live="polite">
+            Your host is here. That command is spent; the next host gets a new one.
+          </span>
+        ) : enrollment !== null ? (
+          <span aria-live="polite">
+            Good for one host until{" "}
+            {new Date(enrollment.expires_at * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}. Waiting
+            for it to call…
+          </span>
+        ) : null}
+        {enrollment !== null || error ? (
+          <Button variant={arrived ? "default" : "outline"} size="sm" onClick={make}>
+            {arrived ? "Add another host" : "New command"}
+          </Button>
+        ) : null}
+        <a href={`${apiUrl()}/hosts/install`} target="_blank" rel="noreferrer" className="underline underline-offset-2">
+          Read the script first
+        </a>
       </div>
-      {key ? (
-        <p className="text-xs text-muted-foreground">That key is only shown this once; keep it somewhere safe.</p>
-      ) : (
-        <Button variant={first ? "default" : "outline"} size="sm" onClick={makeKey}>
-          Make an API key
-        </Button>
-      )}
     </div>
   );
 }
