@@ -46,6 +46,21 @@ pub fn router() -> Router<Arc<App>> {
         )
 }
 
+/// An OpenSSH ed25519 public key whose private half is thrown away.
+fn throwaway_ssh_key() -> String {
+    use base64::Engine;
+    let key = ed25519_dalek::SigningKey::from_bytes(&rand::random::<[u8; 32]>());
+    let mut wire = Vec::new();
+    for part in [&b"ssh-ed25519"[..], key.verifying_key().as_bytes()] {
+        wire.extend_from_slice(&(part.len() as u32).to_be_bytes());
+        wire.extend_from_slice(part);
+    }
+    format!(
+        "ssh-ed25519 {} uzcode-host",
+        base64::engine::general_purpose::STANDARD.encode(wire)
+    )
+}
+
 /// `datetime.isoformat()` of a UTC timestamp: microseconds only when
 /// non-zero, and an explicit "+00:00" offset.
 fn isoformat(value: DateTime<Utc>) -> String {
@@ -57,12 +72,14 @@ fn isoformat(value: DateTime<Utc>) -> String {
     value.format(format).to_string()
 }
 
-fn server_out(server: ServerRow) -> ServerOut {
+pub(crate) fn server_out(server: ServerRow) -> ServerOut {
     ServerOut {
         id: server.id.to_string(),
+        provider: server.provider,
         name: server.name,
         r#type: server.r#type,
         status: normalize_server_status(&server.status),
+        closing: server.status == "deleting",
         public_ip4: server.public_ip4,
         public_ip6: server.public_ip6,
         created: isoformat(server.created_at),
@@ -144,6 +161,13 @@ async fn create_server(
     JsonBody(payload): JsonBody<ServerCreateIn>,
 ) -> AppResult<(StatusCode, Json<TaskOut>)> {
     let (provider, provider_server_type, location) = resolve_type(&app, &payload.r#type).await?;
+    if payload.host && !super::hosts::is_host_name(&payload.name) {
+        return Err(AppError::invalid(
+            &["body", "name"],
+            "A host's name is up to 63 lowercase letters, digits and dashes, \
+             not starting or ending with a dash.",
+        ));
+    }
     let name = provider.name();
     if app
         .decrypted_credentials(&client.partition, &client.user_id, name)
@@ -155,9 +179,25 @@ async fn create_server(
         )));
     }
 
+    // A host's first boot installs uzcoded with a token of its own; the
+    // create step tells the token which server it went on.
+    let enrollment = match payload.host {
+        true => Some(super::hosts::enroll(&app, &client.user_id).await?),
+        false => None,
+    };
+    let user_data = enrollment
+        .as_ref()
+        .map(|token| super::hosts::host_user_data(&app.settings.public_url, token, &payload.name));
+    // UpCloud makes no server you can't log in to with a key; a host is
+    // run from the console, so one nobody holds does.
+    let ssh_public_key = payload.ssh_public_key.or_else(|| {
+        (payload.host && provider == Provider::UpCloud && payload.ssh_keys.is_empty())
+            .then(throwaway_ssh_key)
+    });
     let requested = CreateRequested {
         provider: name.to_string(),
         r#type: payload.r#type,
+        enrollment,
         spec: CloudServerCreateIn {
             provider: name.to_string(),
             name: payload.name,
@@ -165,8 +205,9 @@ async fn create_server(
             image: payload.image,
             location: Some(location),
             ssh_keys: payload.ssh_keys,
-            ssh_public_key: payload.ssh_public_key,
+            ssh_public_key,
             ssh_key_name: payload.ssh_key_name,
+            user_data,
             ..CloudServerCreateIn::default()
         },
     };
@@ -271,6 +312,11 @@ async fn list_server_types(
             let cities = app.store.get_server_type_cities(&series).await?;
             types.push(ServerTypeOut {
                 r#type: series,
+                provider: provider.name().to_string(),
+                architecture: raw
+                    .get("architecture")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
                 cpu: number(&raw, "cpu") as i64,
                 memory_gb: number(&raw, "memory_gb"),
                 disk_gb: number(&raw, "disk_gb"),
@@ -531,6 +577,20 @@ mod tests {
         assert_eq!(isoformat(whole), "2026-08-10T12:00:05+00:00");
         let fractional = whole + chrono::Duration::microseconds(1234);
         assert_eq!(isoformat(fractional), "2026-08-10T12:00:05.001234+00:00");
+    }
+
+    #[test]
+    fn a_throwaway_key_is_an_openssh_ed25519_key() {
+        use base64::Engine;
+        let key = throwaway_ssh_key();
+        let parts: Vec<&str> = key.split(' ').collect();
+        assert_eq!(parts[0], "ssh-ed25519");
+        let wire = base64::engine::general_purpose::STANDARD
+            .decode(parts[1])
+            .unwrap();
+        assert_eq!(wire.len(), 4 + 11 + 4 + 32);
+        assert_eq!(&wire[4..15], b"ssh-ed25519");
+        assert_ne!(throwaway_ssh_key(), key);
     }
 
     #[test]

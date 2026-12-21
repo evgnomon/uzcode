@@ -5,10 +5,11 @@ A new user's whole journey in the console, on a fresh browser profile,
 against the real API built from this checkout (scripts/e2e.sh starts it
 with its database, and the console, and says where with CONSOLE, API and
 API_LOG): sign up and log in with the mailed codes (read from the API's
-log), get a host by its one command (fake_host.FakeHost runs it), make a
-workspace, work in its shell with split panes, stop and start it, open
-the admin shell on the bastion, and close the workspace. No page may tell
-them to run `uz`.
+log), get a host by its one command (fake_host.FakeHost runs it),
+make a host at their cloud provider with their own token (fake_cloud.FakeCloud
+is Hetzner) and close it again, make a workspace, work in its shell with
+split panes, stop and start it, open the admin shell on the bastion, and
+close the workspace. No page may tell them to run `uz`.
 """
 import asyncio
 import os
@@ -16,6 +17,7 @@ import re
 import sys
 
 from browser import browser, check, failures
+from fake_cloud import TOKEN as CLOUD_TOKEN, FakeCloud
 from fake_host import FakeHost
 
 CONSOLE = os.environ.get("CONSOLE", "http://localhost:8081")
@@ -114,6 +116,36 @@ async def main():
         running = asyncio.create_task(host.run(found[1] if found else ""))
         check("the host registers with it and connects", await soon(lambda: asyncio.sleep(0, "connected" in host.events)), str(host.events))
         check("the page lists it", await soon(has("e2e-box"), 20))
+
+        # A host made at their cloud provider, with their own token, then closed.
+        cloud = FakeCloud(API)
+        await cloud.start()
+        try:
+            check("the hosts page offers a new host", await soon(lambda: button("New host")))
+            tokens = 'form[aria-label="Your provider token"]'
+            check("it asks for their provider token", await soon(exists(tokens)))
+            await no_uz("the provider token form")
+            await fill(f"{tokens} input[type=password]", CLOUD_TOKEN)
+            await button("Use this token", f"document.querySelector('{tokens}')")
+            form = 'form[aria-label="New host"]'
+            check("the token is taken and sizes offered", await soon(exists(f"{form} select[aria-label=Size]"), 20), await cdp.js("document.body.innerText.slice(0, 400)"))
+            size = await cdp.js(f"document.querySelector('{form} select[aria-label=Size]').selectedOptions[0]?.innerText")
+            check("the smallest x86 size comes first", size == "2 vCPU · 4 GB · 40 GB disk", size)
+            box = await cdp.js(f"document.querySelector('{form} input').value")
+            check("the new host has a name", bool(box), box)
+            await cdp.js(f"[...document.querySelectorAll('{form} button')].find(b => b.innerText.startsWith('Make'))?.click()")
+            check("the provider makes a server that installs the daemon on its first boot",
+                  await soon(lambda: asyncio.sleep(0, f"create {box} cx22 fsn1 host" in cloud.events), 10), str(cloud.events))
+            row = f"[...document.querySelectorAll('li > button[aria-expanded]')].find(b => b.innerText.includes({box!r}))"
+            check("it calls home and is listed as a host", await soon(lambda: cdp.js(f"!!{row}"), 40), await cdp.js("document.body.innerText.slice(0, 600)"))
+            await no_uz("the hosts page")
+            await cdp.js(f"{row}.click()")
+            check("it offers to close it", await soon(lambda: button("Close")))
+            check("and asks first", await soon(lambda: button(f"Close {box} for good")))
+            check("closing it deletes the server", await soon(lambda: asyncio.sleep(0, f"delete {box}" in cloud.events), 20), str(cloud.events))
+            check("and it's gone from the page", await soon(lambda: cdp.js(f"!{row} && !document.body.innerText.includes({box!r})"), 40))
+        finally:
+            await cloud.stop()
 
         # Make a workspace on it.
         await goto("/workspaces")

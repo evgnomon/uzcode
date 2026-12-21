@@ -28,8 +28,9 @@ CLUSTER = "e2e-cluster"
 
 
 class FakeHost:
-    def __init__(self, api, name="e2e-box"):
-        self.api, self.name = api.rstrip("/"), name
+    def __init__(self, api, name="e2e-box", controller=True):
+        """`controller`: a cluster controller and a bastion; else a plain host."""
+        self.api, self.name, self.controller = api.rstrip("/"), name, controller
         self.events, self.output = [], {}
         self.spaces = {}
         self.shells = {}
@@ -49,8 +50,11 @@ class FakeHost:
         await self.heartbeat(http)
 
     async def heartbeat(self, http):
-        modules = [{"name": "relay", "status": "ok"}, {"name": "shell", "status": "ok"}, {"name": "kube", "status": "ok"}]
-        body = {"version": "e2e", "uptime_seconds": 60, "modules": modules, "workspaces": self.listing(), "cluster_id": CLUSTER}
+        modules = [{"name": "relay", "status": "ok"}]
+        body = {"version": "e2e", "uptime_seconds": 60, "modules": modules}
+        if self.controller:
+            modules += [{"name": "shell", "status": "ok"}, {"name": "kube", "status": "ok"}]
+            body.update(workspaces=self.listing(), cluster_id=CLUSTER)
         async with http.post(f"{self.api}/hosts/heartbeat", json=body, headers=self.auth()) as r:
             r.raise_for_status()
 
@@ -76,6 +80,8 @@ class FakeHost:
                     shutil.rmtree(self.home, ignore_errors=True)
 
     async def report(self):
+        if not self.controller:
+            return
         await self.ws.send_str(json.dumps({"type": "workspaces", "cluster_id": CLUSTER, "workspaces": self.listing()}))
 
     async def on(self, m):

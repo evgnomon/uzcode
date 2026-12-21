@@ -276,6 +276,9 @@ pub struct HostOut {
     pub failing: bool,
     pub last_seen_at: f64,
     pub created_at: f64,
+    /// The cloud server it is, when it was made as one from the console:
+    /// closing it deletes the server.
+    pub server: Option<ServerOut>,
 }
 
 #[derive(Serialize)]
@@ -295,6 +298,8 @@ pub struct HostListOut {
     pub counts: HostCountsOut,
     pub limit: i64,
     pub offset: i64,
+    /// Servers made to be hosts that haven't called home yet.
+    pub coming: Vec<ServerOut>,
 }
 
 #[derive(Serialize)]
@@ -337,6 +342,10 @@ pub struct ServerCreateIn {
     /// default).
     #[serde(default)]
     pub ssh_key_name: Option<String>,
+    /// Make it a host: its first boot installs uzcoded, which registers
+    /// it with a one-time enrollment token (as GET /hosts/install does).
+    #[serde(default)]
+    pub host: bool,
 }
 
 fn default_image() -> String {
@@ -346,10 +355,14 @@ fn default_image() -> String {
 #[derive(Serialize)]
 pub struct ServerOut {
     pub id: String,
+    pub provider: String,
     pub name: String,
     #[serde(rename = "type")]
     pub r#type: String,
     pub status: &'static str,
+    /// Being deleted: DELETE /servers/{id} started and the provider hasn't
+    /// finished.
+    pub closing: bool,
     pub public_ip4: Option<String>,
     pub public_ip6: Option<String>,
     pub created: String,
@@ -366,6 +379,9 @@ pub struct ServerTypeOut {
     // vary by city, only by series).
     #[serde(rename = "type")]
     pub r#type: String,
+    pub provider: String,
+    /// `x86` or `arm`, when the provider says.
+    pub architecture: Option<String>,
     pub cpu: i64,
     pub memory_gb: f64,
     pub disk_gb: f64,

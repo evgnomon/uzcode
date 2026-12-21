@@ -1025,6 +1025,8 @@ mod tests {
             ),
             cluster_id: cluster.into(),
             relay_url: relay.then(|| "http://10.0.0.1:8000".to_string()),
+            provider: None,
+            provider_server_id: None,
         }
     }
 

@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
+use axum::http::StatusCode;
 use axum::routing::get;
 use axum::{Json, Router};
 
@@ -18,7 +19,7 @@ use crate::models::{TaskListOut, TaskOut};
 pub fn router() -> Router<Arc<App>> {
     Router::new()
         .route("/tasks", get(list_tasks))
-        .route("/tasks/{task_id}", get(get_task))
+        .route("/tasks/{task_id}", get(get_task).delete(cancel_task))
 }
 
 /// The caller's in-flight background tasks (e.g. the create_server /
@@ -47,4 +48,25 @@ async fn get_task(
         .await?
         .map(|task| Json(task_out(task)))
         .ok_or_else(|| AppError::not_found("Task not found"))
+}
+
+/// Stop making a server the provider keeps turning down: a create_server
+/// task that hasn't made its server yet.
+async fn cancel_task(
+    State(app): State<Arc<App>>,
+    Client(client): Client,
+    Path(task_id): Path<String>,
+) -> AppResult<StatusCode> {
+    let task = app
+        .store
+        .get_user_task(&client.user_id, &task_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("Task not found"))?;
+    if !crate::tasks::cancel_create(&app, &task).await? {
+        return Err(AppError::new(
+            StatusCode::CONFLICT,
+            "The server is being made right now; close it once it shows up.",
+        ));
+    }
+    Ok(StatusCode::NO_CONTENT)
 }

@@ -190,8 +190,7 @@ impl Settings {
         // without one.
         let node_name = var("NODE_NAME").unwrap_or_default().trim().to_string();
 
-        let smtp_user =
-            non_empty("SMTP_USER").unwrap_or_else(|| "no-reply@uzcode.ai".to_string());
+        let smtp_user = non_empty("SMTP_USER").unwrap_or_else(|| "no-reply@uzcode.ai".to_string());
         let smtp = non_empty("SMTP_PASSWORD").map(|password| Smtp {
             host: non_empty("SMTP_HOST").unwrap_or_else(|| "mail.clusterlean.net".to_string()),
             port: non_empty("SMTP_PORT")

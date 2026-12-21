@@ -200,6 +200,9 @@ pub struct ServerRow {
     pub public_ip6: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// Made from the console's hosts page, to be a host (`POST /servers`
+    /// with `host`).
+    pub made_as_host: bool,
 }
 
 /// A host running uzcoded that called home.
@@ -222,6 +225,9 @@ pub struct HostRow {
     pub cluster_id: String,
     /// The API instance its relay socket is open to, if it is.
     pub relay_url: Option<String>,
+    /// The cloud server it is, when it was made as one from the console.
+    pub provider: Option<String>,
+    pub provider_server_id: Option<String>,
 }
 
 /// What a host says about itself when it registers.
@@ -403,9 +409,10 @@ pub struct NewServer<'a> {
 }
 
 const SERVER_COLUMNS: &str = "id, user_id, provider, provider_server_id, type, name, status, \
-                              public_ip4, public_ip6, created_at, updated_at";
+                              public_ip4, public_ip6, created_at, updated_at, made_as_host";
 const HOST_COLUMNS: &str = "id, user_id, name, version, arch, os, modules, uptime_seconds, \
-                            last_ip, last_seen_at, created_at, workspaces, cluster_id, relay_url";
+                            last_ip, last_seen_at, created_at, workspaces, cluster_id, relay_url, \
+                            provider, provider_server_id";
 const TASK_COLUMNS: &str =
     "id, user_id, kind, assignee, state, resources, payload, error, created_at, updated_at";
 
@@ -1233,6 +1240,49 @@ impl Store {
         }
     }
 
+    /// Mark the user's server `(provider, provider_server_id)` as made to be
+    /// a host.
+    pub async fn mark_server_made_as_host(
+        &self,
+        partition: &Partition,
+        user_id: &Uuid,
+        provider: &str,
+        provider_server_id: &str,
+    ) -> Result<()> {
+        let pool = self.db.pool(partition).await?;
+        sqlx::query(
+            "UPDATE servers SET made_as_host = true
+             WHERE user_id = $1 AND provider = $2 AND provider_server_id = $3",
+        )
+        .bind(user_id)
+        .bind(provider)
+        .bind(provider_server_id)
+        .execute(&pool)
+        .await?;
+        Ok(())
+    }
+
+    /// The user's servers made to be hosts that no host has registered
+    /// from yet: still booting and installing uzcoded, or never managed to.
+    pub async fn host_servers_coming(
+        &self,
+        partition: &Partition,
+        user_id: &Uuid,
+    ) -> Result<Vec<ServerRow>> {
+        let pool = self.db.pool(partition).await?;
+        Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {SERVER_COLUMNS} FROM servers s
+             WHERE user_id = $1 AND made_as_host AND NOT EXISTS (
+                 SELECT 1 FROM hosts h WHERE h.user_id = s.user_id
+                     AND h.provider = s.provider
+                     AND h.provider_server_id = s.provider_server_id)
+             ORDER BY created_at"
+        )))
+        .bind(user_id)
+        .fetch_all(&pool)
+        .await?)
+    }
+
     // -- Hosts (partitioned, routed by the token's shard prefix) -----------
     // uzcoded on a host calls home: it registers once with an enrollment
     // token, then sends heartbeats with a secret of its own. Both arrive
@@ -1267,6 +1317,51 @@ impl Store {
         Ok(token)
     }
 
+    /// Say which of the user's cloud servers the enrollment `token` went
+    /// on, so the host registering with it knows its server.
+    pub async fn bind_host_enrollment(
+        &self,
+        user_id: &Uuid,
+        token: &str,
+        provider: &str,
+        provider_server_id: &str,
+    ) -> Result<()> {
+        let pool = self.pool_for_user(user_id).await?;
+        sqlx::query(
+            "UPDATE host_enrollments SET provider = $3, provider_server_id = $4
+             WHERE token_hash = $1 AND user_id = $2",
+        )
+        .bind(hash(token))
+        .bind(user_id)
+        .bind(provider)
+        .bind(provider_server_id)
+        .execute(&pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Forget the user's hosts that are the server `(provider,
+    /// provider_server_id)`, once it is deleted.
+    pub async fn delete_hosts_on_server(
+        &self,
+        partition: &Partition,
+        user_id: &Uuid,
+        provider: &str,
+        provider_server_id: &str,
+    ) -> Result<u64> {
+        let pool = self.db.pool(partition).await?;
+        Ok(sqlx::query(
+            "DELETE FROM hosts
+             WHERE user_id = $1 AND provider = $2 AND provider_server_id = $3",
+        )
+        .bind(user_id)
+        .bind(provider)
+        .bind(provider_server_id)
+        .execute(&pool)
+        .await?
+        .rows_affected())
+    }
+
     /// Use up the enrollment `token` to register a host, and return it with
     /// its new secret; `None` when the token is unknown, used or ran out.
     /// The same machine registering again for the same user gets its row
@@ -1280,26 +1375,29 @@ impl Store {
         let pool = self.db.pool(&partition).await?;
         let now = Utc::now();
         let mut tx = pool.begin().await?;
-        let user_id: Option<Uuid> = sqlx::query_scalar(
+        let enrolled: Option<(Uuid, Option<String>, Option<String>)> = sqlx::query_as(
             "DELETE FROM host_enrollments WHERE token_hash = $1 AND expires_at > $2
-             RETURNING user_id",
+             RETURNING user_id, provider, provider_server_id",
         )
         .bind(hash(token))
         .bind(now)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some(user_id) = user_id else {
+        let Some((user_id, provider, provider_server_id)) = enrolled else {
             return Ok(None);
         };
         let secret = mint_session_token(&user_id);
         let row: HostRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "INSERT INTO hosts (id, user_id, name, machine_id, secret_hash, version, arch, os,
-                                last_ip, last_seen_at, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10)
+                                last_ip, last_seen_at, created_at, provider, provider_server_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10, $11, $12)
              ON CONFLICT (user_id, machine_id) DO UPDATE SET
                  name = EXCLUDED.name, secret_hash = EXCLUDED.secret_hash,
                  version = EXCLUDED.version, arch = EXCLUDED.arch, os = EXCLUDED.os,
-                 last_ip = EXCLUDED.last_ip, last_seen_at = EXCLUDED.last_seen_at
+                 last_ip = EXCLUDED.last_ip, last_seen_at = EXCLUDED.last_seen_at,
+                 provider = COALESCE(EXCLUDED.provider, hosts.provider),
+                 provider_server_id = COALESCE(EXCLUDED.provider_server_id,
+                                               hosts.provider_server_id)
              RETURNING {HOST_COLUMNS}"
         )))
         .bind(Uuid::new_v4())
@@ -1312,6 +1410,8 @@ impl Store {
         .bind(host.os)
         .bind(host.ip)
         .bind(now)
+        .bind(provider)
+        .bind(provider_server_id)
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;

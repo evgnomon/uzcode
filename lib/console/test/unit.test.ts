@@ -6,7 +6,21 @@ import assert from "node:assert/strict";
 import { withApi } from "../server/app.js";
 import { load } from "../server/config.js";
 import { safeNext } from "../src/lib/safe-next.js";
-import { ago, duration, hostHealth, hostsPath, installCommand, pageRange, type Host } from "../src/lib/hosts.js";
+import {
+  ago,
+  cityLabel,
+  duration,
+  freeHostName,
+  hostHealth,
+  hostSizes,
+  hostsPath,
+  installCommand,
+  isHostName,
+  pageRange,
+  sizeLabel,
+  type Host,
+  type ServerType,
+} from "../src/lib/hosts.js";
 import { filter, opensPalette, score } from "../src/lib/palette.js";
 import {
   ADMIN,
@@ -117,6 +131,31 @@ test("a host is added with one command pasted on it", () => {
     installCommand("https://api.uzcode.ai/", "00a1.Zx_9-q"),
     "curl -fsSL https://api.uzcode.ai/hosts/install | sh -s 00a1.Zx_9-q",
   );
+});
+
+test("a new host is offered in the smallest size first, and named like no other", () => {
+  const t = (type: string, provider: string, cpu: number, memory_gb: number, architecture: string | null = "x86", cities = ["fsn"]): ServerType => ({
+    type,
+    provider,
+    architecture,
+    cpu,
+    memory_gb,
+    disk_gb: 40,
+    cities,
+  });
+  const types = [t("x4", "hetzner", 8, 16), t("x2", "hetzner", 2, 4, "arm"), t("x1", "hetzner", 2, 4), t("u1", "upcloud", 1, 1), t("x9", "hetzner", 1, 2, "x86", [])];
+  assert.deepEqual(
+    hostSizes(types, "hetzner").map((x) => x.type),
+    ["x1", "x2", "x4"],
+  );
+  assert.equal(sizeLabel(types[1]!), "2 vCPU · 4 GB · 40 GB disk · Arm");
+  assert.equal(sizeLabel(types[2]!), "2 vCPU · 4 GB · 40 GB disk");
+  assert.equal(cityLabel("fsn"), "Falkenstein");
+  assert.equal(cityLabel("xyz"), "XYZ");
+  assert.equal(freeHostName([]), "host-1");
+  assert.equal(freeHostName(["host-1", "host-2", "web"]), "host-3");
+  assert.ok(isHostName("box-1"));
+  for (const bad of ["", "-a", "a-", "Box", "a_b", "a.b", "x".repeat(64)]) assert.ok(!isHostName(bad), bad);
 });
 
 test("hosts read as online, failing or offline, with times people say", () => {

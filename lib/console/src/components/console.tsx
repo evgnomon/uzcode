@@ -64,8 +64,12 @@ export function AgentStatus({ tasks }: { tasks: number }) {
 }
 
 /** Rows of nodes or options, in one bordered box. */
-export function List({ children }: { children: ReactNode }) {
-  return <ul className="divide-y overflow-hidden rounded-lg border bg-card">{children}</ul>;
+export function List({ children, className, "aria-label": label }: { children: ReactNode; className?: string; "aria-label"?: string }) {
+  return (
+    <ul aria-label={label} className={cn("divide-y overflow-hidden rounded-lg border bg-card", className)}>
+      {children}
+    </ul>
+  );
 }
 
 export type Node = {

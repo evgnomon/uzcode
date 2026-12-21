@@ -12,7 +12,8 @@
 # journey: a new user's whole journey (test/e2e/journey.py) against the
 #          real API built from this checkout, on a Postgres of its own in
 #          podman, with mail going to its log; the console on :8081, the
-#          API on :8001, and test/e2e/fake_host.py as the host.
+#          API on :8001, test/e2e/fake_host.py as the host, and
+#          test/e2e/fake_cloud.py on :8002 as Hetzner.
 #
 # Everything it starts is stopped again, pass or fail.
 set -euo pipefail
@@ -79,6 +80,7 @@ journey() {
         UZCODE_AGENT_CONSOLE_URL=http://localhost:8081 \
         UZCODE_AGENT_DATABASE_URL="postgres://postgres:test@127.0.0.1:$port/api" \
         UZCODE_AGENT_SECRET_KEY="e2e-$RANDOM$RANDOM$RANDOM" \
+        UZCODE_AGENT_HETZNER_API_BASE=http://127.0.0.1:8002 \
         "$api_bin" >"$tmp/api.log" 2>&1) &
     pids+=($!)
     API_URL=http://localhost:8001 PORT=8081 PUBLIC_URL=http://localhost:8081 node dist/server/main.js >"$tmp/console.log" 2>&1 &

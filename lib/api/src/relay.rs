@@ -459,7 +459,10 @@ mod tests {
         assert_eq!(t.who(), "ada.l@example.com");
         let raw = t.encode_for(ADMIN_SHELL, "key");
         assert_eq!(raw.split('.').count(), 6, "no dot of its own");
-        assert_eq!(Ticket::decode_for(&raw, ADMIN_SHELL, "key"), Some(t.clone()));
+        assert_eq!(
+            Ticket::decode_for(&raw, ADMIN_SHELL, "key"),
+            Some(t.clone())
+        );
         // Not a workspace's shell, nor the other way round.
         assert_eq!(Ticket::decode(&raw, "key"), None);
         let shell = t.encode("key");

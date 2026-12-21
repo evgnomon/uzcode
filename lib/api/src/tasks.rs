@@ -41,7 +41,7 @@ use uuid::Uuid;
 
 use crate::App;
 use crate::db::Partition;
-use crate::server_tasks::Step;
+use crate::server_tasks::{CREATE_SERVER, REQUESTED, Step};
 use crate::store::TaskRecord;
 
 pub struct TaskContext {
@@ -193,6 +193,24 @@ pub async fn advance(app: &App, assignee: &str, task_id: &Uuid) -> Result<Option
             app.store.get_task(assignee, &task.id).await
         }
     }
+}
+
+/// Drop a `create_server` task that hasn't made its server yet, one the
+/// provider keeps turning down (a read-only token, a full quota), so it
+/// stops trying. `false` when it can't be: its create runs here just now,
+/// or the server is made already, and is closed like any other then.
+pub async fn cancel_create(app: &App, task: &TaskRecord) -> Result<bool> {
+    let Some(_running) = Running::claim(task.id) else {
+        return Ok(false);
+    };
+    let Some(now) = app.store.get_task(&task.assignee, &task.id).await? else {
+        return Ok(true);
+    };
+    if now.kind != CREATE_SERVER || now.state != REQUESTED {
+        return Ok(false);
+    }
+    app.store.delete_task(&task.assignee, &task.id).await?;
+    Ok(true)
 }
 
 // How long the request that created a task waits for its first step before

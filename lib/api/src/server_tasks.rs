@@ -39,6 +39,10 @@ pub struct CreateRequested {
     pub provider: String,
     #[serde(rename = "type")]
     pub r#type: String,
+    /// For a server made to be a host: the one-time enrollment token its
+    /// first boot registers with (also in `spec.user_data`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enrollment: Option<String>,
     pub spec: CloudServerCreateIn,
 }
 
@@ -104,6 +108,11 @@ async fn create_requested(app: &App, ctx: &TaskContext) -> Result<Next> {
     let created = provider
         .create_server(&credentials, &requested.spec)
         .await?;
+    if let Some(token) = &requested.enrollment {
+        app.store
+            .bind_host_enrollment(&ctx.user_id, token, provider.name(), &created.id)
+            .await?;
+    }
     let next = CreateConfirming {
         requested,
         provider_server_id: created.id,
@@ -130,8 +139,9 @@ async fn create_confirming(app: &App, ctx: &TaskContext) -> Result<Next> {
         });
     };
 
+    // An upsert: POST /servers/sync may have found it first.
     app.store
-        .create_server(
+        .upsert_server_by_provider_id(
             &ctx.user_partition,
             &ctx.user_id,
             NewServer {
@@ -145,6 +155,16 @@ async fn create_confirming(app: &App, ctx: &TaskContext) -> Result<Next> {
             },
         )
         .await?;
+    if confirming.requested.enrollment.is_some() {
+        app.store
+            .mark_server_made_as_host(
+                &ctx.user_partition,
+                &ctx.user_id,
+                provider.name(),
+                &server.id,
+            )
+            .await?;
+    }
     Ok(Next::Done)
 }
 
@@ -186,6 +206,15 @@ async fn delete_confirming(app: &App, ctx: &TaskContext) -> Result<Next> {
                 .await?;
         }
     }
+    // A host that was this server is gone with it.
+    app.store
+        .delete_hosts_on_server(
+            &ctx.user_partition,
+            &ctx.user_id,
+            &delete.provider,
+            &delete.provider_server_id,
+        )
+        .await?;
     Ok(Next::Done)
 }
 

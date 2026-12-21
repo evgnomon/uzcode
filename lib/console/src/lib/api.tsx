@@ -58,6 +58,9 @@ export const post = <T = unknown,>(path: string, body: unknown = {}) => call<T>(
 /** GETs from the API; `signal` lets a newer request cancel this one. */
 export const get = <T = unknown,>(path: string, signal?: AbortSignal) => call<T>("GET", path, undefined, signal);
 
+/** PUTs `body` as JSON to the API. */
+export const put = <T = unknown,>(path: string, body: unknown) => call<T>("PUT", path, body);
+
 /** DELETEs on the API. */
 export const del = (path: string) => call<unknown>("DELETE", path);
 

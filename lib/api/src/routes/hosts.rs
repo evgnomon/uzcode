@@ -28,8 +28,10 @@ use crate::error::{AppError, AppResult};
 use crate::extract::{Client, JsonBody, MaybeClient};
 use crate::models::{
     HeartbeatIn, HeartbeatOut, HostCountsOut, HostEnrollmentOut, HostListOut, HostOut,
-    HostRegisterIn, HostRegisterOut,
+    HostRegisterIn, HostRegisterOut, ServerOut,
 };
+#[cfg(test)]
+use crate::store::NewServer;
 use crate::store::{Heartbeat, HostQuery, HostRow, HostSort, HostState, NewHost, ts};
 
 /// How often a host is asked to call.
@@ -116,6 +118,45 @@ async fn create_enrollment(
         token,
         expires_at: ts(expires_at),
     }))
+}
+
+/// A one-time token for a cloud server the user is making to be a host.
+pub(crate) async fn enroll(app: &App, user_id: &uuid::Uuid) -> AppResult<String> {
+    Ok(app
+        .store
+        .issue_host_enrollment(user_id, Utc::now() + ENROLLMENT_TTL)
+        .await?)
+}
+
+/// The cloud-init user data of a server made to be a host: on its first
+/// boot it runs the install script with `token`, as someone pasting the
+/// hosts page's command would, and registers as `name`.
+pub(crate) fn host_user_data(endpoint: &str, token: &str, name: &str) -> String {
+    let endpoint = endpoint.trim_end_matches('/');
+    format!(
+        "#!/bin/sh
+# From uzcode.ai: put the uzcode daemon on this server and register it as
+# one of your hosts with a one-time token. The script is {endpoint}/hosts/install.
+command -v curl >/dev/null 2>&1 ||
+  {{ apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q curl; }}
+for i in 1 2 3 4 5 6 7 8 9 10; do
+  curl -fsSL -o /run/uzcode-install.sh {endpoint}/hosts/install && break
+  sleep 10
+done
+UZ_HOST_NAME={name} exec sh /run/uzcode-install.sh {token}
+"
+    )
+}
+
+/// Whether `name` does as a cloud server's name and its hostname: a DNS
+/// label, lowercase.
+pub(crate) fn is_host_name(name: &str) -> bool {
+    (1..=63).contains(&name.len())
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 async fn register(
@@ -240,6 +281,14 @@ async fn list_hosts(
     let limit = query.limit.unwrap_or(PAGE).clamp(1, MAX_PAGE);
     let offset = query.offset.unwrap_or(0).max(0);
     let search = clip(&query.q, 100);
+    let servers = app
+        .store
+        .list_servers(&client.partition, &client.user_id)
+        .await?;
+    let coming = app
+        .store
+        .host_servers_coming(&client.partition, &client.user_id)
+        .await?;
     let (rows, counts) = app
         .store
         .list_hosts(
@@ -255,8 +304,25 @@ async fn list_hosts(
             },
         )
         .await?;
+    let server_of = |row: &HostRow| {
+        servers
+            .iter()
+            .find(|s| {
+                Some(&s.provider) == row.provider.as_ref()
+                    && Some(&s.provider_server_id) == row.provider_server_id.as_ref()
+            })
+            .cloned()
+            .map(super::servers::server_out)
+    };
     Ok(Json(HostListOut {
-        hosts: rows.into_iter().map(host_out).collect(),
+        hosts: rows
+            .into_iter()
+            .map(|row| {
+                let server = server_of(&row);
+                host_out(row, server)
+            })
+            .collect(),
+        coming: coming.into_iter().map(super::servers::server_out).collect(),
         total: counts.of(state),
         counts: HostCountsOut {
             all: counts.all,
@@ -284,7 +350,7 @@ async fn delete_host(
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn host_out(row: HostRow) -> HostOut {
+fn host_out(row: HostRow, server: Option<ServerOut>) -> HostOut {
     let online = Utc::now() - row.last_seen_at < online_window();
     let modules = match row.modules.0 {
         Value::Array(items) => items,
@@ -307,6 +373,7 @@ fn host_out(row: HostRow) -> HostOut {
         failing,
         last_seen_at: ts(row.last_seen_at),
         created_at: ts(row.created_at),
+        server,
     }
 }
 
@@ -649,6 +716,111 @@ mod tests {
         assert!(script.contains(r#"ENDPOINT="${UZ_UZCODE_API:-https://api.example.test}""#));
         assert!(script.contains(r#"CONSOLE="https://example.test""#));
         assert!(script.contains("curl -fsSL https://api.example.test/hosts/install | sh -s TOKEN"));
+    }
+
+    #[tokio::test]
+    async fn a_host_made_as_a_server_knows_it_and_goes_with_it() {
+        let Some(t) = testing::app(|_| {}).await else {
+            return;
+        };
+        let app = &t.app;
+        let (user, _) = app.store.get_or_create_user("+14155552673").await.unwrap();
+        let key = app.store.issue_api_key(&user, "test").await.unwrap();
+        let as_user = ("x-api-key", key.as_str());
+        let partition = app.store.db().partition_for_user(&user).await.unwrap();
+
+        // POST /servers with `host` makes the token; the create step binds
+        // it to the server the provider made, confirming marks the server.
+        let token = enroll(app, &user).await.unwrap();
+        app.store
+            .bind_host_enrollment(&user, &token, "hetzner", "4711")
+            .await
+            .unwrap();
+        let server = NewServer {
+            provider: "hetzner",
+            provider_server_id: "4711",
+            r#type: "x1-fsn",
+            name: "box-1",
+            status: "running",
+            public_ip4: Some("198.51.100.9"),
+            public_ip6: None,
+        };
+        let (row, _) = app
+            .store
+            .upsert_server_by_provider_id(&partition, &user, server)
+            .await
+            .unwrap();
+        app.store
+            .mark_server_made_as_host(&partition, &user, "hetzner", "4711")
+            .await
+            .unwrap();
+
+        // Booting, it's coming.
+        let listed = call(app, "GET", "/hosts", as_user, None).await.body;
+        assert_eq!(listed["hosts"], json!([]));
+        assert_eq!(listed["coming"][0]["name"], "box-1");
+        assert_eq!(listed["coming"][0]["provider"], "hetzner");
+
+        // Registered, it's a host that knows its server.
+        let registered = call(
+            app,
+            "POST",
+            "/hosts/register",
+            ("x-real-ip", "198.51.100.9"),
+            Some(json!({"token": token, "name": "box-1", "machine_id": "m-box"})),
+        )
+        .await;
+        assert_eq!(registered.status, StatusCode::OK, "{}", registered.body);
+        let listed = call(app, "GET", "/hosts", as_user, None).await.body;
+        assert_eq!(listed["coming"], json!([]));
+        assert_eq!(listed["hosts"][0]["server"]["id"], row.id.to_string());
+        assert_eq!(listed["hosts"][0]["server"]["type"], "x1-fsn");
+
+        // A host added by its command has none.
+        let other = enroll(app, &user).await.unwrap();
+        let mut body = register_body(&other, "m-own");
+        body["name"] = json!("own");
+        call(
+            app,
+            "POST",
+            "/hosts/register",
+            ("x-real-ip", "203.0.113.1"),
+            Some(body),
+        )
+        .await;
+        let listed = call(app, "GET", "/hosts", as_user, None).await.body;
+        assert_eq!(listed["hosts"][1]["name"], "own");
+        assert_eq!(listed["hosts"][1]["server"], Value::Null);
+
+        // The server deleted, the host goes with it.
+        let gone = app
+            .store
+            .delete_hosts_on_server(&partition, &user, "hetzner", "4711")
+            .await
+            .unwrap();
+        assert_eq!(gone, 1);
+        let listed = call(app, "GET", "/hosts", as_user, None).await.body;
+        assert_eq!(listed["total"], 1);
+    }
+
+    #[test]
+    fn a_server_made_as_a_host_installs_uzcoded_on_first_boot() {
+        let data = host_user_data("https://api.example.test/", "0001.tok-en", "box-1");
+        assert!(data.starts_with("#!/bin/sh\n"));
+        assert!(data.contains(
+            "curl -fsSL -o /run/uzcode-install.sh https://api.example.test/hosts/install"
+        ));
+        assert!(data.contains("UZ_HOST_NAME=box-1 exec sh /run/uzcode-install.sh 0001.tok-en\n"));
+    }
+
+    #[test]
+    fn a_host_name_is_a_dns_label() {
+        for good in ["a", "box-1", "web01", &"x".repeat(63)] {
+            assert!(is_host_name(good), "{good}");
+        }
+        for bad in ["", "-a", "a-", "Box", "a_b", "a.b", "a b", &"x".repeat(64)] {
+            assert!(!is_host_name(bad), "{bad}");
+        }
     }
 
     #[test]
