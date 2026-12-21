@@ -7,9 +7,11 @@
 //! `cnpg-system`.
 //!
 //! The operator is what fails a dead primary over and switches a primary
-//! off a node that's drained, so it runs twice, on two workers, spread by
-//! location, with a PodDisruptionBudget: the copy that isn't the leader
-//! takes over within seconds when the leader's node goes.
+//! off a node that's drained, so it runs twice, on two controllers, spread
+//! by location, with a PodDisruptionBudget. On the controllers, not the
+//! workers the databases run on: a worker that dies with a primary on it
+//! would otherwise take the operator's leader along, and the failover would
+//! wait for the other copy to take the lead (15 s) before it starts.
 //!
 //! It is on as soon as a role needs it: today [`console`](super::console)
 //! (`console_host`). Its tasks have the `console` tag too, so
@@ -45,15 +47,20 @@ pub fn labels() -> Value {
     json!({"app.kubernetes.io/name": "cloudnative-pg", "app.kubernetes.io/instance": RELEASE})
 }
 
-/// The chart values: two copies, on two workers, spread by location.
+/// The chart values: two copies, on two controllers, spread by location.
 pub fn values() -> Value {
     json!({
         "replicaCount": 2,
         "affinity": {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {
             "nodeSelectorTerms": [{"matchExpressions": [
-                {"key": CONTROL_PLANE, "operator": "DoesNotExist"},
+                {"key": CONTROL_PLANE, "operator": "Exists"},
             ]}]
         }}},
+        // Where the controllers keep other pods off.
+        "tolerations": [
+            {"key": CONTROL_PLANE, "operator": "Exists", "effect": "NoSchedule"},
+            {"key": "CriticalAddonsOnly", "operator": "Exists"},
+        ],
         "topologySpreadConstraints": ha::spread(&labels()),
         "resources": {
             "requests": {"cpu": "50m", "memory": "128Mi"},
@@ -85,7 +92,7 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()>
     plan.add(
         Task::new(
             READY,
-            "Install the CloudNativePG operator, twice, on two workers",
+            "Install the CloudNativePG operator, twice, on two controllers",
         )
         .tags(&["cnpg", "console"])
         .after(["cnpg/namespace"])
@@ -168,6 +175,16 @@ async fn install(ctx: &Ctx, cluster: &Cluster, version: &str) -> Result<Outcome>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_operator_runs_on_the_controllers() {
+        let terms = &values()["affinity"]["nodeAffinity"]
+            ["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"];
+        assert_eq!(
+            terms[0]["matchExpressions"][0],
+            json!({"key": CONTROL_PLANE, "operator": "Exists"})
+        );
+    }
 
     #[test]
     fn two_operators_on_two_nodes_with_a_budget() {

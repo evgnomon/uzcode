@@ -640,6 +640,16 @@ impl Settings {
             "primaryUpdateMethod": "switchover",
             // A drain of the primary's node waits for a switchover.
             "enablePDB": true,
+            // The replica takes over a dead primary's lease once it has
+            // seen it unrenewed this long: 8 s, not 15, so the API has a
+            // primary again within 30 s of its node dying (detection takes
+            // up to 15 s). The primary gives up its lease if it can't renew
+            // it for 6 s, which the API server answers well within.
+            "primaryLease": {
+                "leaseDurationSeconds": 8,
+                "renewDeadlineSeconds": 6,
+                "retryPeriodSeconds": 1,
+            },
             "storage": {"size": size, "storageClass": self.class},
             "affinity": {
                 "nodeAffinity": node_affinity,
@@ -2123,6 +2133,10 @@ mod tests {
         assert_eq!(spec["imageName"], DB_IMAGE);
         assert_eq!(spec["enablePDB"], true);
         assert_eq!(spec["primaryUpdateMethod"], "switchover");
+        // Shorter than the operator's 15 s, longer than the renew deadline.
+        let lease = &spec["primaryLease"];
+        assert!(lease["leaseDurationSeconds"].as_u64() < Some(15));
+        assert!(lease["leaseDurationSeconds"].as_u64() > lease["renewDeadlineSeconds"].as_u64());
         assert_eq!(spec["storage"]["storageClass"], ANY_CLASS);
         assert_eq!(spec["storage"]["size"], "10Gi");
         // Never two on one node, and one per location while there are two.
