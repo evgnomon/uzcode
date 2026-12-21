@@ -1290,6 +1290,20 @@ pub fn group_back(
         if !snap.etcd_ok {
             return Some("etcd isn't healthy yet".into());
         }
+        // A new controller is whole once its uzcoded watches quorum, or
+        // the two-controllers drill after it would be blocked on it.
+        let unwatched: Vec<&str> = up
+            .iter()
+            .filter(|n| !before.contains(name(n)))
+            .filter(|n| n["metadata"]["annotations"][QUORUM_RECOVERY_ANNOTATION].is_null())
+            .map(|n| name(n))
+            .collect();
+        if !unwatched.is_empty() {
+            return Some(format!(
+                "{}: uzcoded doesn't watch quorum yet ({QUORUM_RECOVERY_ANNOTATION})",
+                unwatched.join(", ")
+            ));
+        }
     }
     None
 }
@@ -2558,6 +2572,11 @@ mod tests {
             "controllers: two controllers share a location"
         );
         snap.nodes[3] = node("controllers-d", "controllers", "fsn1", true);
+        assert_eq!(
+            group_back(&snap, "controllers", &killed, &before, None).unwrap(),
+            "controllers-d: uzcoded doesn't watch quorum yet (uzcode.ai/quorum-recovery)"
+        );
+        snap.nodes[3]["metadata"]["annotations"] = json!({QUORUM_RECOVERY_ANNOTATION: "on"});
         assert_eq!(
             group_back(&snap, "controllers", &killed, &before, None),
             None
