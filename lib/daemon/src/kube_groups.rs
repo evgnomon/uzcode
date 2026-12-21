@@ -316,6 +316,19 @@ pub fn bastion_address(text: &str, name: &str) -> Result<Option<String>> {
         .map(str::to_string))
 }
 
+/// The mesh address of the first bastion group with one: the nodes of a
+/// cluster that has a bastion are reached through it.
+pub fn any_bastion_address(text: &str) -> Result<Option<String>> {
+    let doc: Value = serde_yaml::from_str(text).ctx("parse the groups")?;
+    Ok(groups_of(&doc).and_then(|groups| {
+        groups
+            .iter()
+            .filter(|(_, g)| g.get("role").and_then(Value::as_str) == Some("bastion"))
+            .find_map(|(_, g)| g.get("mesh")?.get("address")?.as_str())
+            .map(str::to_string)
+    }))
+}
+
 /// The address in an API URL like `https://[2001:db8::1]:6443`.
 fn server_host(url: &str) -> Option<&str> {
     let rest = url.strip_prefix("https://")?;
@@ -386,6 +399,8 @@ mod tests {
         assert_eq!(bastion_address(GROUPS, "bastion").unwrap(), None, "no mesh");
         assert_eq!(bastion_address(GROUPS, "controllers").unwrap(), None, "not a bastion");
         assert_eq!(bastion_address(groups, "nope").unwrap(), None);
+        assert_eq!(any_bastion_address(groups).unwrap().as_deref(), Some("10.10.0.1"));
+        assert_eq!(any_bastion_address(GROUPS).unwrap(), None, "no mesh");
     }
 
     #[test]

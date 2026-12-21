@@ -53,7 +53,8 @@ sets the mesh up itself once `uz net mesh add NAME` and
   --all     reinstall every host in the inventory, e.g. to roll out a
             new version of the daemon
   --group   roll the cluster's uzcoded out to the running nodes of a
-            node group, one at a time: the build `uz daemon publish`
+            node group, one at a time (through the cluster's bastion,
+            when it has one): the build `uz daemon publish`
             gave the cluster, else the latest release. A node that runs
             it already is left alone; the rollout stops at a node whose
             uzcoded doesn't come back with it, or whose node isn't Ready
@@ -371,6 +372,15 @@ fn group(args: &[String]) -> Result<()> {
         bail!("no node of the cluster is in a group {name}");
     }
     nodes.sort_by(|a, b| a.name.cmp(&b.name));
+    // A cluster with a bastion keeps its nodes' SSH off the internet: they
+    // are reached through it, over the tunnel.
+    let jump = groups_text(context)?
+        .map(|text| crate::kube_groups::any_bastion_address(&text))
+        .transpose()?
+        .flatten();
+    if let Some(address) = &jump {
+        println!("reaching the nodes through the bastion at {address}");
+    }
     let (mut done, mut had) = (0, 0);
     for node in &nodes {
         let binary = builds.get(Path::new(""), &node.arch)?;
@@ -386,12 +396,14 @@ fn group(args: &[String]) -> Result<()> {
             node.address,
             node.uzcoded.as_deref().unwrap_or("?")
         );
+        let mut options = vec![
+            format!("HostKeyAlias=uzcode-node-{}", node.name),
+            "StrictHostKeyChecking=accept-new".into(),
+        ];
+        options.extend(jump.iter().map(|a| format!("ProxyJump=root@{a}")));
         let target = Target::ssh_unattended(
             &format!("root@{}", node.address),
-            &[
-                format!("HostKeyAlias=uzcode-node-{}", node.name),
-                "StrictHostKeyChecking=accept-new".into(),
-            ],
+            &options,
             Duration::from_secs(30),
         )
         .with_ctx(|| format!("ssh to {} at {}", node.name, node.address))?;
@@ -408,11 +420,18 @@ fn group(args: &[String]) -> Result<()> {
 
 /// The mesh address of `name`, when it is a bastion group of `context`.
 fn bastion_of(context: Option<&str>, name: &str) -> Result<Option<String>> {
+    groups_text(context)?
+        .map(|text| crate::kube_groups::bastion_address(&text, name))
+        .transpose()
+        .map(Option::flatten)
+}
+
+/// The groups of `context` in the user config, if it has them.
+fn groups_text(context: Option<&str>) -> Result<Option<String>> {
     let home = std::env::var("HOME").ctx("HOME is not set")?;
     let path = crate::kube_groups::groups_path(Path::new(&home), context.unwrap_or_default());
     match fs::read_to_string(&path) {
-        Ok(text) => crate::kube_groups::bastion_address(&text, name)
-            .with_ctx(|| format!("in {}", path.display())),
+        Ok(text) => Ok(Some(text)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => bail!("read {}: {e}", path.display()),
     }
