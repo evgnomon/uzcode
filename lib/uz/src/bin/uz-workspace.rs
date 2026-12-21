@@ -41,7 +41,7 @@ enum Command {
         #[arg(default_value = "dev")]
         name: String,
         /// The image [default: workspace_image, else uzcode-base:latest
-        /// on registry_host, else on ghcr.io].
+        /// on registry_host, else the released one on git.clusterlean.com].
         #[arg(long)]
         image: Option<String>,
         /// The home volume's size, when it is made [default:
@@ -212,7 +212,7 @@ async fn run(cli: Cli) -> Result<()> {
                     .or(var(&vars, "workspace_image")?)
                     .unwrap_or_else(|| match &registry {
                         Some(r) => format!("{r}/uzcode-base:latest"),
-                        None => "ghcr.io/evgnomon/uzcode-base:latest".into(),
+                        None => ws::DEFAULT_IMAGE.into(),
                     });
             let pull_from = registry.filter(|r| image.starts_with(&format!("{r}/")));
             let nodes = nodes(&context).await?;

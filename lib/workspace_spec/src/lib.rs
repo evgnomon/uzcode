@@ -52,8 +52,10 @@ pub const OWNING_CLASS: &str = "gateway.envoyproxy.io/owning-gatewayclass";
 /// The name of [`network_policy`].
 pub const POLICY: &str = "workspaces";
 
-/// The image when nothing says another: lib/base, as released.
-pub const DEFAULT_IMAGE: &str = "ghcr.io/evgnomon/uzcode-base:latest";
+/// The image when nothing says another: lib/base, as released
+/// (`make -C lib/base release`), where anyone can pull it without a login,
+/// so a host with no registry of its own starts its first workspace.
+pub const DEFAULT_IMAGE: &str = "git.clusterlean.com/uzcode/uzcode-base:latest";
 /// The home volume's size when nothing says another.
 pub const DEFAULT_SIZE: &str = "20Gi";
 /// The uid of a workspace's user when there's no laptop's to copy.

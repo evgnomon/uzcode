@@ -35,6 +35,18 @@ make push REGISTRY=registry.example.com
 
 `uz ws up` uses `<registry_host>/uzcode-base:latest` when your config has a
 `registry_host`, so after a push `uz ws up` again picks up the new image.
+No registry of your own? Then it's the released one,
+`git.clusterlean.com/uzcode/uzcode-base:latest`, which anyone can pull
+without a login; it's also what a host you get from uzcode.ai runs its first
+workspace on.
+
+```sh
+make release                      # build on the newest v* tag's uz, push as <version> and latest
+```
+
+`make release` waits for the tag's release to have its uz on it, builds,
+and pushes to the uzcode org's registry on git.clusterlean.com, with your
+`fj` token (or `FORGEJO_TOKEN`, with `write:package`).
 Another image of your own? `uz ws up --image ...` or `workspace_image` in
 your config; anything with sshd on port 22 that starts the way
 `entrypoint.sh` does will do.

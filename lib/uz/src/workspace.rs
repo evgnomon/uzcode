@@ -41,7 +41,7 @@ use std::path::Path;
 use crate::kube::cluster::{Node, ZONE_TAINT_KEY};
 
 pub use workspace_spec::{
-    LABEL, NAMESPACE, POLICY, PULL_SECRET, SSH_PORT, Spec, User, ZONE, claim, edge_ports,
+    DEFAULT_IMAGE, LABEL, NAMESPACE, POLICY, PULL_SECRET, SSH_PORT, Spec, User, ZONE, claim, edge_ports,
     manifests, namespace, object,
 };
 

@@ -6,6 +6,8 @@
 # install downloads) with make dist on a v* tag, and attaches them, with
 # their SHA256SUMS, to the tag's release on git.clusterlean.com
 # (scripts/ci_release.sh). alacritty, python and vim aren't released.
+# The workspace image isn't built here, the jobs have no container
+# runtime: make -C lib/base release publishes it once this is done.
 #
 # Runs on core's `uzcode` pool (`uz ci up uzcode`) in the uzcode-build
 # image, with the compile cache the build fills, x86_64 only for now.
