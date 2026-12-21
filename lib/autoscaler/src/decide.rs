@@ -32,7 +32,8 @@
 //! and its etcd member removed before a new one joins. Out-of-date nodes are
 //! rotated, one per group at a time, new before old ([`rotate`]). The
 //! bastion, no node, is replaced add first by its server and Floating IP
-//! ([`bastion`]).
+//! ([`bastion`]). Copies piled up on one node by a death are spread
+//! again, one at a time ([`spread`]).
 
 use crate::bastion;
 use crate::moves::{self, Moving};
@@ -40,6 +41,7 @@ use crate::placement::{self, Labels, Need, Place};
 use crate::rotate;
 use crate::scaledown;
 use crate::scaleup::{self, Size};
+use crate::spread;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use uz::kube::groups::{
@@ -279,6 +281,16 @@ pub enum Action {
         /// A new one that never checked in (with the vault's keys).
         missed: bool,
     },
+    /// Evict a copy of a workload from a node with more of its copies
+    /// than its host spread allows, so the scheduler puts it on one of
+    /// `to` ([`spread`], #158).
+    Spread {
+        workload: String,
+        pod: String,
+        node: String,
+        to: Vec<String>,
+        why: String,
+    },
     /// Say something on the group's events, with no change.
     Report {
         group: String,
@@ -336,6 +348,12 @@ pub struct World {
     /// goes elsewhere, so the controller holding it never takes the Lease
     /// down with it (#112).
     pub leader_node: Option<String>,
+    /// The pod of the autoscaler acting now (`namespace/name`): moved to
+    /// spread its workload only when no other copy can go ([`spread`]).
+    pub leader_pod: Option<String>,
+    /// When a copy of each workload was last moved to spread it
+    /// ([`spread`]), which the autoscaler remembers.
+    pub spread_at: BTreeMap<String, i64>,
 }
 
 /// Whether a controller's API answers, as far as this round knows: one
@@ -1593,6 +1611,7 @@ pub fn decide(world: &World) -> Vec<Action> {
         .chain(scale_downs)
         .chain(orphans)
         .chain(finalizers)
+        .chain(spread::step(world))
         .chain(reports)
         .collect()
 }
@@ -2174,6 +2193,7 @@ mod tests {
                     moving.workload,
                     to.as_deref().unwrap_or("-")
                 ),
+                Action::Spread { pod, node, .. } => format!("spread {pod} off {node}"),
                 Action::Report { reason, .. } => format!("report {reason}"),
             })
             .collect()

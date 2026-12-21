@@ -141,6 +141,11 @@ const METRICS: &[(&str, &str, &str)] = &[
         "How long a single-pod workload was down in its last move: pod deleted (planned) or node down (unplanned) to Ready again",
     ),
     (
+        "uz_autoscaler_spread_total",
+        "counter",
+        "Copies evicted from a node with more of their workload's copies than its host spread allows, so the scheduler spreads them again",
+    ),
+    (
         "uz_etcd_snapshot_newest_timestamp_seconds",
         "gauge",
         "When the newest etcd snapshot in the bucket outside the cluster was taken",

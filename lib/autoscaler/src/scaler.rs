@@ -92,6 +92,9 @@ pub struct Scaler {
     prices: BTreeMap<String, (Instant, Vec<cloud::Price>)>,
     /// The decisions said lately, newest first ([`crate::status`]).
     recent: std::sync::Mutex<std::collections::VecDeque<status::Decision>>,
+    /// When a copy of each workload was last moved to spread it
+    /// ([`crate::spread`]).
+    spread_at: BTreeMap<String, i64>,
     /// The last status made, and the last one written with when.
     status: Option<status::Status>,
     written: Option<(Instant, status::Status)>,
@@ -143,6 +146,7 @@ impl Scaler {
             watched: crate::api::Watched::default(),
             prices: BTreeMap::new(),
             recent: Default::default(),
+            spread_at: BTreeMap::new(),
             status: None,
             written: None,
         }
@@ -535,6 +539,12 @@ impl Scaler {
             bastion_misses: self.bastion_misses.clone(),
             api_ready: BTreeMap::new(),
             leader_node: None,
+            leader_pod: Some(format!("{NAMESPACE}/{}", self.identity)),
+            spread_at: {
+                self.spread_at
+                    .retain(|_, at| now - *at < crate::spread::AGAIN_AFTER);
+                self.spread_at.clone()
+            },
         };
         // Where this copy runs, and which controllers' APIs answer (#112).
         world.leader_node = world
@@ -825,6 +835,13 @@ impl Scaler {
                 }
                 Ok(())
             }
+            Action::Spread {
+                workload,
+                pod,
+                node,
+                to,
+                why,
+            } => self.spread(&workload, &pod, &node, &to, &why).await,
             Action::Report {
                 group,
                 reason,
@@ -1063,6 +1080,52 @@ impl Scaler {
                 )),
                 Err(e) => log(&format!("{group}: {node}: evicting {pod}: {e}")),
             }
+        }
+    }
+
+    /// Evicts a copy piled up with others of its workload on `node`, so
+    /// the scheduler puts it on one of `to` ([`crate::spread`], #158). A
+    /// budget that keeps it now, like a move done, makes the workload
+    /// wait [`crate::spread::AGAIN_AFTER`].
+    async fn spread(
+        &mut self,
+        workload: &str,
+        pod: &str,
+        node: &str,
+        to: &[String],
+        why: &str,
+    ) -> Result<()> {
+        let Some((ns, name)) = pod.split_once('/') else {
+            return Ok(());
+        };
+        let evicted = Api::<Pod>::namespaced(self.client.clone(), ns)
+            .evict(name, &EvictParams::default())
+            .await;
+        let now = chrono::Utc::now().timestamp();
+        match evicted {
+            Ok(_) => {
+                self.spread_at.insert(workload.into(), now);
+                self.metrics.add("uz_autoscaler_spread_total", &[]);
+                self.event(
+                    "Normal",
+                    "Spread",
+                    &format!(
+                        "{workload}: evicted {pod} from {node}, so the scheduler puts it on {}: {why}",
+                        to.join(" or ")
+                    ),
+                )
+                .await;
+                Ok(())
+            }
+            Err(e) if status(&e) == Some(404) => Ok(()),
+            Err(e) if status(&e) == Some(429) => {
+                self.spread_at.insert(workload.into(), now);
+                log(&format!(
+                    "{workload}: {pod}'s disruption budget keeps it on {node} for now"
+                ));
+                Ok(())
+            }
+            Err(e) => Err(e).with_context(|| format!("evicting {pod} to spread {workload}")),
         }
     }
 

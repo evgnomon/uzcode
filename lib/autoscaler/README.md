@@ -122,6 +122,16 @@ that runs on the controllers and keeps every node group
   node dies instead, the fencing moves them at once. Each move's gap
   (pod deleted, or node down, to Ready again) is a `PodMoved` event and
   `uz_autoscaler_pod_move_gap_seconds`.
+- **Spreads the copies again.** When a node dies, its copies come back
+  on the nodes left, and the host spread only counts when a pod is
+  scheduled: they'd stay piled up after the replacement is Ready, one
+  death away from losing every copy. So a Deployment or StatefulSet
+  whose copies break their host spread, while another node could take
+  one (Ready a minute, with room, its taints tolerated), has one copy
+  evicted from the node with the most, PodDisruptionBudgets holding, and
+  the scheduler puts it on the other. One copy at a time, only while
+  every copy of it is Ready, never a pod with a volume. Each is a
+  `Spread` event and `uz_autoscaler_spread_total` (#158).
 - **Tidy.** A server with a group's labels that never became a node is
   deleted after 10 minutes.
 - **Says what it does.** Every decision is an Event on
