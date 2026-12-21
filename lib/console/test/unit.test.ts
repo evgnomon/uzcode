@@ -18,9 +18,49 @@ import {
   shellsHref,
   shellsIn,
   shellSocketUrl,
+  paneAfter,
+  paneKey,
+  paneKeyLabel,
+  tabLife,
   ticketPath,
   type Workspace,
 } from "../src/lib/workspaces.js";
+
+test("a shell splits on Ghostty's keys and leaves Ctrl+D to the shell", () => {
+  const k = (code: string, mods: { ctrl?: boolean; shift?: boolean; alt?: boolean; meta?: boolean } = {}) => ({
+    code,
+    ctrlKey: Boolean(mods.ctrl),
+    shiftKey: Boolean(mods.shift),
+    altKey: Boolean(mods.alt),
+    metaKey: Boolean(mods.meta),
+  });
+  assert.equal(paneKey(k("KeyD", { ctrl: true }), false), null, "Ctrl+D is end of input");
+  assert.equal(paneKey(k("KeyO", { ctrl: true, shift: true }), false), "split-right");
+  assert.equal(paneKey(k("KeyE", { ctrl: true, shift: true }), false), "split-down");
+  assert.equal(paneKey(k("BracketRight", { ctrl: true, shift: true }), false), "next");
+  assert.equal(paneKey(k("BracketLeft", { ctrl: true, shift: true }), false), "previous");
+  assert.equal(paneKey(k("KeyO", { ctrl: true }), false), null, "Ctrl+O is the shell's");
+  assert.equal(paneKey(k("KeyO", { ctrl: true, shift: true, alt: true }), false), null);
+  assert.equal(paneKey(k("KeyD", { meta: true }), true), "split-right");
+  assert.equal(paneKey(k("KeyD", { meta: true, shift: true }), true), "split-down");
+  assert.equal(paneKey(k("BracketRight", { meta: true }), true), "next");
+  assert.equal(paneKey(k("KeyD", { ctrl: true }), true), null, "Ctrl+D on a Mac is the shell's too");
+  assert.equal(paneKeyLabel("split-right", false), "Ctrl+Shift+O");
+  assert.equal(paneKeyLabel("split-down", true), "Cmd+Shift+D");
+});
+
+test("panes go round, and a tab is as alive as its liveliest pane", () => {
+  assert.equal(paneAfter([1, 2, 3], 3, 1), 1);
+  assert.equal(paneAfter([1, 2, 3], 1, -1), 3);
+  assert.equal(paneAfter([1, 2, 3], null, 1), 1);
+  assert.equal(paneAfter([], 1, 1), null);
+  const over = (clean: boolean) => ({ phase: "over" as const, why: clean ? "exited" : "dropped", clean });
+  assert.equal(tabLife([]), null);
+  assert.deepEqual(tabLife([over(false), { phase: "open" }]), { phase: "open" });
+  assert.deepEqual(tabLife([over(false), { phase: "opening" }]), { phase: "opening" });
+  assert.deepEqual(tabLife([over(true), over(false)]), { phase: "over", why: "exited", clean: false });
+  assert.deepEqual(tabLife([over(true)]), { phase: "over", why: "exited", clean: true });
+});
 
 test("a login only sends you somewhere on this site", () => {
   assert.equal(safeNext("/pricing"), "/pricing");

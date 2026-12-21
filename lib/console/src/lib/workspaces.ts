@@ -121,3 +121,68 @@ export function noShell(w: Workspace): string | null {
 export function endedWith(code: number): string {
   return code === 0 ? "The shell exited." : `The shell exited with status ${code}.`;
 }
+
+/** Where a shell is: opening, open, or over (and why; clean when it exited 0). */
+export type ShellLife = { phase: "opening" } | { phase: "open" } | { phase: "over"; why: string; clean: boolean };
+
+/**
+ * A tab's life, from the shells in its panes: open while any is, opening
+ * while any is on its way, else over, clean only when they all exited 0.
+ * Null before it has a pane.
+ */
+export function tabLife(panes: ShellLife[]): ShellLife | null {
+  if (panes.length === 0) return null;
+  if (panes.some((l) => l.phase === "open")) return { phase: "open" };
+  if (panes.some((l) => l.phase === "opening")) return { phase: "opening" };
+  const over = panes as Extract<ShellLife, { phase: "over" }>[];
+  return { phase: "over", why: over[0]!.why, clean: over.every((l) => l.clean) };
+}
+
+/** What a key does to a shell's panes. */
+export type PaneAction = "split-right" | "split-down" | "next" | "previous";
+
+type PaneKeys = Pick<KeyboardEvent, "code" | "ctrlKey" | "shiftKey" | "altKey" | "metaKey">;
+
+/**
+ * The pane key `e` is, on a Mac or elsewhere; null when the key is the
+ * shell's. Ghostty's keys: on a Mac Cmd+D splits right, Cmd+Shift+D down,
+ * Cmd+] and Cmd+[ go to the next and previous pane. Elsewhere Ctrl+D is the
+ * shell's (end of input), so it's Ctrl+Shift+O right, Ctrl+Shift+E down,
+ * Ctrl+Shift+] and Ctrl+Shift+[ to go.
+ */
+export function paneKey(e: PaneKeys, mac: boolean): PaneAction | null {
+  if (e.altKey) return null;
+  if (mac) {
+    if (!e.metaKey || e.ctrlKey) return null;
+    if (e.code === "KeyD") return e.shiftKey ? "split-down" : "split-right";
+    if (e.shiftKey) return null;
+    return e.code === "BracketRight" ? "next" : e.code === "BracketLeft" ? "previous" : null;
+  }
+  if (!e.ctrlKey || !e.shiftKey || e.metaKey) return null;
+  const keys: Record<string, PaneAction> = {
+    KeyO: "split-right",
+    KeyE: "split-down",
+    BracketRight: "next",
+    BracketLeft: "previous",
+  };
+  return keys[e.code] ?? null;
+}
+
+/** The key for `action`, as a menu shows it. */
+export function paneKeyLabel(action: PaneAction, mac: boolean): string {
+  const labels: Record<PaneAction, [string, string]> = {
+    "split-right": ["Cmd+D", "Ctrl+Shift+O"],
+    "split-down": ["Cmd+Shift+D", "Ctrl+Shift+E"],
+    next: ["Cmd+]", "Ctrl+Shift+]"],
+    previous: ["Cmd+[", "Ctrl+Shift+["],
+  };
+  return labels[action][mac ? 0 : 1];
+}
+
+/** The pane after (or before, `step` -1) `at` among `ids`, round the end. */
+export function paneAfter(ids: number[], at: number | null, step: 1 | -1): number | null {
+  if (ids.length === 0) return null;
+  const i = at === null ? -1 : ids.indexOf(at);
+  if (i < 0) return ids[0]!;
+  return ids[(i + step + ids.length) % ids.length]!;
+}

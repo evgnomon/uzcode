@@ -8,11 +8,14 @@
 // Each shell is a restty
 // (https://github.com/wiedymi/restty), libghostty-vt in WebAssembly drawn
 // with WebGPU or WebGL2, as `uz agent serve` has it, kept running while
-// another is in front. The API hands out a ticket for each shell and relays
+// another is in front, and split into panes (right-click, or Ctrl+Shift+O
+// and Ctrl+Shift+E; Cmd+D and Cmd+Shift+D on a Mac), each pane a shell of
+// its own. The API hands out a ticket for each shell and relays
 // it to the uzcode daemon on the workspace's cluster (lib/api's relay.rs).
 // The address names the open shells, so a reload opens them again.
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { Boxes, Maximize2, Minimize2, PanelLeft, Pencil, Plus, RotateCcw, SquareTerminal, Trash2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dot, type State } from "@/components/console";
@@ -29,7 +32,13 @@ import {
   shellsHref,
   shellsIn,
   shellSocketUrl,
+  paneAfter,
+  paneKey,
+  paneKeyLabel,
+  tabLife,
   ticketPath,
+  type PaneAction,
+  type ShellLife,
   type ShellRef,
   type Workspace,
   type WorkspaceList,
@@ -199,8 +208,8 @@ function useWorkspaces(enabled: boolean, tick: number) {
 /** One open shell; `id` tells two in the same workspace apart. */
 type Tab = ShellRef & { id: number };
 
-/** Where a shell is: opening, open, or over (and why). */
-type Life = { phase: "opening" } | { phase: "open" } | { phase: "over"; why: string; clean: boolean };
+/** Where a tab's shells are, all its panes taken together. */
+type Life = ShellLife;
 
 const DOT: Record<Life["phase"], State> = { opening: "reconciling", open: "settled", over: "failed" };
 const dotOf = (life: Life | undefined): State =>
@@ -717,9 +726,19 @@ function Empty() {
   );
 }
 
+/** One pane of a shell tab, as the page shows it over the pane. */
+type Sub = { container: HTMLDivElement; life: ShellLife; status: string };
+
+type MenuItems = ReturnType<NonNullable<import("restty").ResttySurfaceConfig["contextMenu"]>["getItems"]>;
+
+const MAC = typeof navigator !== "undefined" && /mac/i.test(navigator.platform);
+
 /**
- * One shell: its terminal, kept running when another is in front (hidden,
- * not taken down, so it keeps its size and what it showed).
+ * One shell tab: its terminal, kept running when another is in front
+ * (hidden, not taken down, so it keeps its size and what it showed). It
+ * splits into panes, from the right-click menu or the keys (`paneKey`), and
+ * each pane is a shell of its own in the same workspace, on a ticket of its
+ * own. A pane whose shell exits closes, unless it's the last.
  */
 function Pane({
   tab,
@@ -737,83 +756,139 @@ function Pane({
   const { id, host, ws } = tab;
   const root = useRef<HTMLDivElement>(null);
   const term = useRef<Restty | null>(null);
-  /** Why the shell is over, the first reason heard; null while it isn't. */
-  const ended = useRef<string | null>(null);
-  const [status, setStatus] = useState("Loading the terminal…");
-  const [over, setOver] = useState<string | null>(null);
+  const [loading, setLoading] = useState<string | null>("Loading the terminal…");
+  const [subs, setSubs] = useState<Record<number, Sub>>({});
+  /** Opens a pane's shell again; the terminal sets it once it's made. */
+  const reopen = useRef<(pane: number) => void>(() => {});
+  /** Does what a pane key says; the terminal sets it once it's made. */
+  const act = useRef<(what: PaneAction) => void>(() => {});
 
-  const end = useCallback(
-    (why: string, clean = false) => {
-      ended.current ??= why;
-      setOver(ended.current);
-      setStatus("");
-      onLife(id, { phase: "over", why: ended.current, clean });
-    },
-    [id, onLife],
-  );
-
-  const open = useCallback(async () => {
-    const t = term.current;
-    if (!t) return;
-    ended.current = null;
-    setOver(null);
-    setStatus("Connecting…");
-    onLife(id, { phase: "opening" });
-    try {
-      const { ticket } = await post<{ ticket: string }>(ticketPath(host, ws));
-      t.clearScreen();
-      t.connectPty(shellSocketUrl(apiUrl(), ticket));
-    } catch (err) {
-      end((err as Error).message);
-    }
-  }, [id, host, ws, end, onLife]);
+  // The tab's dot: its panes taken together.
+  useEffect(() => {
+    const life = tabLife(Object.values(subs).map((s) => s.life));
+    if (life) onLife(id, life);
+  }, [id, subs, onLife]);
 
   useEffect(() => {
     if (!root.current) return;
     let gone = false;
     let made: Restty | null = null;
+    /** How each pane's shell ended, the first word heard; while it's over. */
+    const ended = new Map<number, { why: string; clean: boolean }>();
+    /** Panes on their way out: what their sockets say as they go is no news. */
+    const closing = new Set<number>();
+    const patch = (pane: number, sub: Partial<Sub>) =>
+      setSubs((ss) => (ss[pane] ? { ...ss, [pane]: { ...ss[pane]!, ...sub } } : ss));
+
+    const close = (pane: number) => {
+      if (!made || made.getPanes().length <= 1) return false;
+      closing.add(pane);
+      return made.closePane(pane);
+    };
+    const end = (pane: number, why: string, clean = false) => {
+      if (gone || closing.has(pane) || !made?.getPaneById(pane)) return;
+      // A shell that exited takes its pane with it, while there are others.
+      if (clean && close(pane)) return;
+      if (!ended.has(pane)) ended.set(pane, { why, clean });
+      const first = ended.get(pane)!;
+      patch(pane, { life: { phase: "over", ...first }, status: "" });
+    };
+    const open = async (pane: number) => {
+      ended.delete(pane);
+      patch(pane, { life: { phase: "opening" }, status: "Connecting…" });
+      try {
+        const { ticket } = await post<{ ticket: string }>(ticketPath(host, ws));
+        const p = made?.pane(pane);
+        if (gone || !p || closing.has(pane)) return;
+        p.clearScreen();
+        p.connectPty(shellSocketUrl(apiUrl(), ticket));
+      } catch (err) {
+        end(pane, (err as Error).message);
+      }
+    };
+    const split = (pane: number, direction: "vertical" | "horizontal") => made?.splitPane(pane, direction);
+
+    const items = (pane: number): MenuItems => {
+      const p = made?.pane(pane);
+      const more: MenuItems = ended.has(pane) ? ["separator", { label: "Open Again", action: () => void open(pane) }] : [];
+      return [
+        { label: "Copy", action: () => void p?.copySelectionToClipboard() },
+        { label: "Paste", action: () => void p?.pasteFromClipboard() },
+        "separator",
+        { label: "Split Right", shortcut: paneKeyLabel("split-right", MAC), action: () => void split(pane, "vertical") },
+        { label: "Split Down", shortcut: paneKeyLabel("split-down", MAC), action: () => void split(pane, "horizontal") },
+        { label: "Close Pane", enabled: (made?.getPanes().length ?? 0) > 1, danger: true, action: () => void close(pane) },
+        "separator",
+        { label: "Find", action: () => p?.openSearch() },
+        { label: "Clear Screen", action: () => p?.clearScreen() },
+        ...more,
+      ];
+    };
+
     import("restty")
       .then(({ Restty, getBuiltinTheme, createWebSocketPtyTransport }) => {
         if (gone || !root.current) return;
-        // restty's own transport, told apart so the page knows why it ended.
-        const base = createWebSocketPtyTransport();
-        const transport: typeof base = {
-          ...base,
-          connect(options) {
-            const cb = options.callbacks;
-            return base.connect({
-              ...options,
-              callbacks: {
-                ...cb,
-                onConnect() {
-                  setStatus("");
-                  onLife(id, { phase: "open" });
-                  cb.onConnect?.();
+        // restty's own transport, one per pane, told apart so the page
+        // knows which shell ended and why.
+        const transportFor = (pane: number) => {
+          const base = createWebSocketPtyTransport();
+          const transport: typeof base = {
+            ...base,
+            connect(options) {
+              const cb = options.callbacks;
+              return base.connect({
+                ...options,
+                callbacks: {
+                  ...cb,
+                  onConnect() {
+                    patch(pane, { life: { phase: "open" }, status: "" });
+                    cb.onConnect?.();
+                  },
+                  onError(message, errors) {
+                    end(pane, message || "The shell couldn't open.");
+                    cb.onError?.(message, errors);
+                  },
+                  onExit(code) {
+                    end(pane, endedWith(code), code === 0);
+                    cb.onExit?.(code);
+                  },
+                  onDisconnect() {
+                    end(pane, "The connection dropped.");
+                    cb.onDisconnect?.();
+                  },
                 },
-                onError(message, errors) {
-                  end(message || "The shell couldn't open.");
-                  cb.onError?.(message, errors);
-                },
-                onExit(code) {
-                  end(endedWith(code), code === 0);
-                  cb.onExit?.(code);
-                },
-                onDisconnect() {
-                  end("The connection dropped.");
-                  cb.onDisconnect?.();
-                },
-              },
-            });
-          },
+              });
+            },
+          };
+          return transport;
         };
         made = new Restty({
           root: root.current,
           surface: {
             createInitialPane: { focus: false },
-            // One shell, one pane: no splits.
+            // Our own keys (`paneKey`): restty's Ctrl+D would take the
+            // shell's end of input.
             shortcuts: false,
             searchUi: true,
-            defaultContextMenu: true,
+            contextMenu: { getItems: (pane) => items(pane.id) },
+            paneStyles: {
+              splitBackground: "#282828",
+              paneBackground: "#282828",
+              dividerColor: "#504945",
+              dividerThicknessPx: 2,
+              inactivePaneOpacity: 0.8,
+            },
+            events: {
+              onPaneCreated(pane) {
+                setSubs((ss) => ({ ...ss, [pane.id]: { container: pane.container, life: { phase: "opening" }, status: "Connecting…" } }));
+                void open(pane.id);
+              },
+              onPaneClosed(pane) {
+                closing.delete(pane.id);
+                ended.delete(pane.id);
+                setSubs(({ [pane.id]: _, ...others }) => others);
+              },
+            },
           },
           terminal: {
             renderer: "auto",
@@ -823,18 +898,33 @@ function Pane({
             theme: getBuiltinTheme("Gruvbox Dark") ?? undefined,
             maxScrollbackBytes: 10_000_000,
           },
-          services: { ptyTransport: transport },
+          services: ({ id: pane }) => ({ ptyTransport: transportFor(pane) }),
         });
         term.current = made;
-        void open();
+        reopen.current = (pane) => void open(pane);
+        act.current = (what) => {
+          if (!made) return;
+          const at = made.getFocusedPane() ?? made.getActivePane();
+          if (what === "split-right" || what === "split-down") {
+            if (at) split(at.id, what === "split-right" ? "vertical" : "horizontal");
+            return;
+          }
+          const to = paneAfter(made.getPanes().map((p) => p.id), at?.id ?? null, what === "next" ? 1 : -1);
+          if (to !== null) made.markPaneFocused(to, { focus: true });
+        };
+        setLoading(null);
       })
-      .catch((err: Error) => end(`The terminal didn't load: ${err.message}`));
+      .catch((err: Error) => {
+        const why = `The terminal didn't load: ${err.message}`;
+        setLoading(why);
+        onLife(id, { phase: "over", why, clean: false });
+      });
     return () => {
       gone = true;
       made?.destroy();
       term.current = null;
     };
-    // Made once per shell; `open` and `end` only change with it.
+    // Made once per shell tab; the tab's workspace never changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -844,23 +934,50 @@ function Pane({
     if (!active) return;
     const t = setTimeout(() => term.current?.focus(), 0);
     return () => clearTimeout(t);
-  }, [active, focusTick, status]);
+  }, [active, focusTick, loading]);
+
+  // In front: the pane keys split and go between panes, before the shell
+  // sees them.
+  useEffect(() => {
+    if (!active) return;
+    const key = (e: KeyboardEvent) => {
+      if (!(e.target instanceof Node) || !root.current?.contains(e.target)) return;
+      const what = paneKey(e, MAC);
+      if (!what) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (e.repeat && what.startsWith("split")) return;
+      act.current(what);
+    };
+    window.addEventListener("keydown", key, { capture: true });
+    return () => window.removeEventListener("keydown", key, { capture: true });
+  }, [active]);
 
   return (
     <div className={`absolute inset-0 ${active ? "" : "pointer-events-none invisible"}`} aria-hidden={!active}>
       <div ref={root} className="absolute inset-0 p-1.5" aria-label={`A shell in ${label}`} />
-      {status ? <Note>{status}</Note> : null}
-      {over ? (
-        <div className="absolute right-3 bottom-3 z-10 flex max-w-[min(90%,48ch)] items-center gap-3 rounded-md border border-white/10 bg-[#1d2021]/95 px-3 py-2 text-sm text-[#d5c4a1] shadow">
-          <span role="status">{over}</span>
-          <Button size="sm" variant="secondary" onClick={() => void open()} className="shrink-0 gap-2">
-            <RotateCcw />
-            Open again
-          </Button>
-        </div>
-      ) : null}
+      {loading ? <Note>{loading}</Note> : null}
+      {Object.entries(subs).map(([pane, sub]) =>
+        createPortal(<PaneNote sub={sub} onOpen={() => reopen.current(Number(pane))} />, sub.container, pane),
+      )}
     </div>
   );
+}
+
+/** Over one pane: how its shell is coming along, or why it's over and a way back. */
+function PaneNote({ sub, onOpen }: { sub: Sub; onOpen: () => void }) {
+  if (sub.life.phase === "over") {
+    return (
+      <div className="absolute right-3 bottom-3 z-10 flex max-w-[min(90%,48ch)] items-center gap-3 rounded-md border border-white/10 bg-[#1d2021]/95 px-3 py-2 text-sm text-[#d5c4a1] shadow">
+        <span role="status">{sub.life.why}</span>
+        <Button size="sm" variant="secondary" onClick={onOpen} className="shrink-0 gap-2">
+          <RotateCcw />
+          Open again
+        </Button>
+      </div>
+    );
+  }
+  return sub.status ? <Note>{sub.status}</Note> : null;
 }
 
 /**

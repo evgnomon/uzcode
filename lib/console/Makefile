@@ -12,7 +12,7 @@ PORT ?= 8080
 # The API the pages call; `make -C lib/api run` starts one here.
 API_URL ?= http://localhost:8000
 
-.PHONY: all build test serve dev image push deploy rollout clean
+.PHONY: all build test e2e serve dev image push deploy rollout clean
 
 all: build
 
@@ -27,6 +27,10 @@ build: node_modules
 
 test: node_modules
 	pnpm test
+
+# The browser tests, in headless Chromium against a mock API.
+e2e: build
+	./scripts/e2e.sh
 
 serve: build
 	API_URL=$(API_URL) PORT=$(PORT) PUBLIC_URL=http://localhost:$(PORT) node dist/server/main.js
