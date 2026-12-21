@@ -18,14 +18,14 @@
 //!   reach it behind the edge, so the mail ports get cert-manager's
 //!   certificate from `/tls` instead. It also gets a submission listener on
 //!   587, which the mail apps that don't do 465 use. Once the mail ports
-//!   are on the edge, its mail listeners take the PROXY protocol from the
-//!   Envoys' pod networks, so it sees who connected. It resolves through
+//!   are on the edge, its mail listeners take the Envoys' PROXY protocol
+//!   from the cluster's pod network, so it sees who connected. It resolves through
 //!   the unbound the mail role runs next to it, which asks the DNS
 //!   blocklists (Spamhaus, ...) itself: they refuse public resolvers.
 //!
-//! On the edge the mail name points at the nodes the edge answers on (the
-//! ingress nodes), while reverse DNS and SPF stay with the workers Stalwart
-//! sends from.
+//! On the edge the mail name points at its ingress Floating IPs, like the
+//! web names, else at the nodes the edge answers on (the ingress nodes),
+//! while reverse DNS and SPF stay with the workers Stalwart sends from.
 //!
 //! Nothing changes before the plan is shown and confirmed.
 
@@ -35,15 +35,15 @@ use crate::dns::{self, pdns::RRset};
 use crate::kube::Cluster;
 use crate::kube::cloudflare::{self, Cloudflare, client, send};
 use crate::kube::groups::{
-    EGRESS_ANNOTATION, EgressEntry, FloatingIp, Groups, Purpose, Traffic, check_groups,
+    EGRESS_ANNOTATION, EgressEntry, FloatingIp, Groups, Purpose, Traffic, check_groups, edge_ips,
     groups_path, read_groups, write_groups,
 };
 use crate::kube::remote::{kubectl, kubectl_json};
 use crate::kube::roles::envoy_gateway;
 use crate::kube::roles::hcloud_csi::{LOCATION_LABEL, PROVIDER, PROVIDER_KEY, cluster_token};
 use crate::kube::roles::mail::{
-    MAIL_SERVICE, NAME, NAMESPACE, RESOLVER_PORT, TLS_SECRET, dns_resolver, has_resolver,
-    listener_networks, mail_port, proxy_networks, uses_resolver,
+    MAIL_SERVICE, NAME, NAMESPACE, RESOLVER_PORT, TLS_SECRET, dns_resolver, edge_targets,
+    has_resolver, listener_networks, mail_port, proxy_networks, uses_resolver,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
@@ -716,7 +716,15 @@ pub async fn run(opts: Options) -> Result<bool> {
     } else {
         service
     };
-    let answers_on: Vec<Ipv4Addr> = envoy_gateway::answers(&answering)
+    // On the edge, its Floating IPs when it has them: they stay when the
+    // ingress nodes are replaced, their own addresses don't (#148).
+    let answering = envoy_gateway::answers(&answering);
+    let answering = if edge {
+        edge_targets(context, answering)?
+    } else {
+        answering
+    };
+    let answers_on: Vec<Ipv4Addr> = answering
         .into_iter()
         .filter_map(|ip| match ip {
             IpAddr::V4(v4) => Some(v4),
@@ -786,6 +794,14 @@ pub async fn run(opts: Options) -> Result<bool> {
         context,
     );
     let mut groups = read_groups(&groups_file)?;
+    if edge && edge_ips(&groups).is_empty() {
+        notes.push(format!(
+            "{host} points at the ingress nodes' own addresses, which change when they're \
+             replaced: give the ingress groups a Floating IP (`for: ingress` in {}), and it \
+             points there instead",
+            groups_file.display()
+        ));
+    }
     let mut egress_line: Option<String> = None;
     let mut egress = mail_egress(&groups);
     let mut made_now = false;
@@ -1087,8 +1103,8 @@ pub async fn run(opts: Options) -> Result<bool> {
     }
     if edge && proxies.is_empty() {
         notes.push(
-            "the nodes the Envoys run on have no pod networks (spec.podCIDRs), so Stalwart \
-             can't be told to take their PROXY protocol"
+            "no node has a pod network (spec.podCIDRs), so Stalwart can't be told to take \
+             the Envoys' PROXY protocol"
                 .into(),
         );
     }
@@ -1101,7 +1117,7 @@ pub async fn run(opts: Options) -> Result<bool> {
         }
         changes.push(Change::Stalwart {
             what: format!(
-                "{} on {port}: take the PROXY protocol from the Envoys ({})",
+                "{} on {port}: take the Envoys' PROXY protocol from the pod network ({})",
                 l["name"].as_str().unwrap_or("a listener"),
                 proxies.join(", ")
             ),

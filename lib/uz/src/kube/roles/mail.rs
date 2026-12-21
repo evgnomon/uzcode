@@ -18,10 +18,12 @@
 //! and no mail key sits in the ingress zone. Envoy opens each connection
 //! with the PROXY protocol (v2), so Stalwart still sees the senders' real
 //! addresses for SPF, DMARC and its spam checks. Stalwart's mail listeners
-//! take it from the Envoys' pod networks ([`proxy_networks`]): `mail/install`
-//! sets that right after the ports move (and whenever those networks
-//! change), [`uz mail configure`](crate::mail::configure) too, and
-//! `mail/verify` tells when they don't. The mail name points at the edge, while
+//! take it from the cluster's pod network ([`proxy_networks`]), which
+//! stays when the ingress nodes are replaced: `mail/install` sets that
+//! right after the ports move, [`uz mail configure`](crate::mail::configure)
+//! too, and `mail/verify` tells when they don't. The mail name points at the
+//! edge (its ingress Floating IPs when it has them, which outlive the
+//! nodes), while
 //! Stalwart sends from the worker it runs on, which keeps the reverse DNS
 //! and SPF. A NetworkPolicy keeps the namespace to the Envoys. Web
 //! requests reach Stalwart from the Envoys themselves, so it takes the
@@ -80,7 +82,7 @@ use crate::configure::engine::{Outcome, Plan, Task};
 use crate::configure::vars::Vars;
 use crate::kube::cloudflare;
 use crate::kube::cluster::{CONTROL_PLANE, Cluster};
-use crate::kube::groups::{EGRESS_ANNOTATION, EgressEntry};
+use crate::kube::groups::{self, EGRESS_ANNOTATION, EgressEntry};
 use crate::kube::roles::envoy_gateway::{
     self, ISSUER, Leftovers, Passthrough, Port, Site, forget_traefik, release_lb,
 };
@@ -453,24 +455,98 @@ fn resolver_hash() -> String {
         .collect()
 }
 
+/// Where the mail name points on the edge of `context`: its ingress
+/// Floating IPs in groups.yaml ([`groups::edge_ips`]), where the web names
+/// point too, which go to each replacement node and which the Envoys'
+/// Service answers on itself ([`envoy_gateway::Settings::edge_ips`]), else
+/// `answering`, the Envoys' `LoadBalancer` addresses: the ingress nodes'
+/// own, which a replacement changes (#148).
+pub fn edge_targets(context: &str, answering: Vec<IpAddr>) -> Result<Vec<IpAddr>> {
+    let ips = groups::context_edge_ips(context)?;
+    Ok(if ips.is_empty() { answering } else { ips })
+}
+
+/// k3s's `--cluster-cidr` when it isn't given, for each family.
+const K3S_CLUSTER_CIDR: [&str; 2] = ["10.42.0.0/16", "fd00:42::/56"];
+
 /// The networks Stalwart's mail listeners take the PROXY protocol from:
-/// the pod networks of the nodes the Envoys run on (the ingress nodes, else
-/// the workers). Every connection from there has to start with it, and
-/// the NetworkPolicy lets nothing else from there in.
+/// the cluster's whole pod network ([`cluster_networks`]), which stays when
+/// nodes are replaced. Trusting the Envoys' nodes' own pod networks broke
+/// mail each time the ingress nodes were (#148): the new Envoys' got cut
+/// off mid-handshake. Who may connect is the NetworkPolicy's to say
+/// ([`envoy_gateway::edge_only`]): the Envoys and the namespace's own
+/// pods, so every connection from the pod network has to start with it.
+/// Empty when no node has a pod network yet.
 pub fn proxy_networks(cluster: &Cluster) -> Vec<String> {
-    let ingress = cluster.ingress_nodes();
-    let envoys: Vec<_> = if ingress.is_empty() {
-        cluster.nodes.iter().filter(|n| !n.control_plane).collect()
-    } else {
-        ingress
-    };
-    let mut nets: Vec<String> = envoys
+    cluster_networks(cluster)
+}
+
+/// The cluster's pod networks: k3s's `--cluster-cidr`, as a server's
+/// `k3s.io/node-args` names it, else k3s's default for each family the
+/// nodes' pods have, plus any node's pod network outside those. Empty when
+/// no node has a pod network.
+pub fn cluster_networks(cluster: &Cluster) -> Vec<String> {
+    let pods = pod_networks(cluster);
+    if pods.is_empty() {
+        return pods;
+    }
+    let given: Vec<String> = cluster
+        .nodes
         .iter()
-        .flat_map(|n| n.pod_cidrs.iter().cloned())
-        .collect();
+        .filter(|n| n.control_plane)
+        .find_map(|n| cluster_cidr(n.annotations.get("k3s.io/node-args")?))
+        .unwrap_or_else(|| {
+            K3S_CLUSTER_CIDR
+                .iter()
+                .filter(|net| pods.iter().any(|p| same_family(p, net)))
+                .map(|net| net.to_string())
+                .collect()
+        });
+    let mut nets = given.clone();
+    nets.extend(
+        pods.into_iter()
+            .filter(|p| !given.iter().any(|net| covers(net, p))),
+    );
     nets.sort();
     nets.dedup();
     nets
+}
+
+/// `--cluster-cidr` in k3s's `k3s.io/node-args` annotation (a JSON list
+/// of the server's arguments, its config file's included).
+fn cluster_cidr(args: &str) -> Option<Vec<String>> {
+    let args: Vec<String> = serde_json::from_str(args).ok()?;
+    let value = args.iter().enumerate().find_map(|(i, a)| {
+        if a == "--cluster-cidr" {
+            args.get(i + 1).cloned()
+        } else {
+            a.strip_prefix("--cluster-cidr=").map(str::to_string)
+        }
+    })?;
+    let nets: Vec<String> = value
+        .split(',')
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(str::to_string)
+        .collect();
+    (!nets.is_empty()).then_some(nets)
+}
+
+/// Whether two networks are of one family (IPv4 or IPv6).
+fn same_family(a: &str, b: &str) -> bool {
+    a.contains(':') == b.contains(':')
+}
+
+/// Whether network `net` holds all of network `cidr`.
+fn covers(net: &str, cidr: &str) -> bool {
+    let len = |n: &str| n.split_once('/').and_then(|(_, l)| l.parse::<u32>().ok());
+    let (Some(outer), Some(inner)) = (len(net), len(cidr)) else {
+        return false;
+    };
+    let Some(Ok(start)) = cidr.split_once('/').map(|(a, _)| a.parse::<IpAddr>()) else {
+        return false;
+    };
+    inner >= outer && in_network(start, net)
 }
 
 /// The trusted networks a Stalwart listener has (`overrideProxyTrustedNetworks`).
@@ -984,8 +1060,8 @@ async fn trust_proxies(ctx: &Ctx, cluster: &Cluster, moved: bool) -> Result<Outc
     let want = proxy_networks(cluster);
     if want.is_empty() {
         ctx.note(
-            "the nodes the Envoys run on have no pod networks (spec.podCIDRs), so Stalwart \
-             can't be told to take their PROXY protocol",
+            "no node has a pod network (spec.podCIDRs), so Stalwart can't be told to take \
+             the Envoys' PROXY protocol",
         );
         return Ok(Outcome::Ok);
     }
@@ -1273,7 +1349,10 @@ async fn dns_follows(
     host: &str,
 ) -> Result<Option<String>> {
     let answers: BTreeSet<IpAddr> = if s.edge {
-        envoy_gateway::edge_addresses(ctx, cluster).await?
+        edge_targets(
+            &cluster.context,
+            envoy_gateway::edge_addresses(ctx, cluster).await?,
+        )?
     } else {
         let service = get_json(
             ctx,
@@ -1392,7 +1471,8 @@ async fn proxy_trusted(ctx: &Ctx, cluster: &Cluster) -> Vec<String> {
         ));
     } else {
         problems.push(format!(
-            "Stalwart's listeners on {} don't take the PROXY protocol from the Envoys ({}), \
+            "Stalwart's listeners on {} don't take the Envoys' PROXY protocol from the pod \
+             network ({}), \
              so mail through the edge fails there: run `uz mail configure`",
             wrong.join(", "),
             want.join(", ")
@@ -1598,30 +1678,54 @@ mod tests {
     }
 
     #[test]
-    fn stalwart_trusts_the_envoys_pod_networks() {
+    fn stalwart_trusts_the_clusters_pod_network() {
         use crate::kube::cluster::{Node, ZONE_INGRESS, ZONE_LABEL};
-        let node = |name: &str, cidr: &str, control: bool, zone: Option<&str>| Node {
+        let node = |name: &str, cidrs: &[&str], control: bool, zone: Option<&str>| Node {
             name: name.into(),
             control_plane: control,
             labels: zone
                 .map(|z| [(ZONE_LABEL.to_string(), z.to_string())].into())
                 .unwrap_or_default(),
-            pod_cidrs: vec![cidr.into()],
+            pod_cidrs: cidrs.iter().map(|c| c.to_string()).collect(),
             ..Node::default()
         };
         let mut cluster = Cluster {
             nodes: vec![
-                node("cp-1", "10.42.0.0/24", true, None),
-                node("worker-1", "10.42.3.0/24", false, None),
-                node("worker-2", "10.42.4.0/24", false, None),
+                node("cp-1", &["10.42.0.0/24"], true, None),
+                node("worker-1", &["10.42.3.0/24"], false, None),
+                node("ingress-1", &["10.42.5.0/24"], false, Some(ZONE_INGRESS)),
             ],
             ..Cluster::default()
         };
-        assert_eq!(proxy_networks(&cluster), ["10.42.3.0/24", "10.42.4.0/24"]);
-        cluster
-            .nodes
-            .push(node("ingress-1", "10.42.5.0/24", false, Some(ZONE_INGRESS)));
-        assert_eq!(proxy_networks(&cluster), ["10.42.5.0/24"]);
+        assert_eq!(proxy_networks(&cluster), ["10.42.0.0/16"]);
+        // A replaced ingress node gets another pod network: still trusted.
+        cluster.nodes[2] = node("ingress-2", &["10.42.20.0/24"], false, Some(ZONE_INGRESS));
+        assert_eq!(proxy_networks(&cluster), ["10.42.0.0/16"]);
+        // Dual-stack pods: k3s's IPv6 default too.
+        cluster.nodes[1] = node(
+            "worker-1",
+            &["10.42.3.0/24", "fd00:42:0:3::/64"],
+            false,
+            None,
+        );
+        assert_eq!(proxy_networks(&cluster), ["10.42.0.0/16", "fd00:42::/56"]);
+        // The server's own --cluster-cidr wins, and a pod network outside
+        // it is trusted on its own.
+        cluster.nodes[0].annotations.insert(
+            "k3s.io/node-args".into(),
+            r#"["server","--node-name","cp-1","--cluster-cidr","10.42.0.0/20,fd00:42::/56"]"#
+                .into(),
+        );
+        assert_eq!(
+            proxy_networks(&cluster),
+            ["10.42.0.0/20", "10.42.20.0/24", "fd00:42::/56"]
+        );
+        assert_eq!(
+            cluster_cidr(r#"["server","--cluster-cidr=10.100.0.0/16"]"#),
+            Some(vec!["10.100.0.0/16".to_string()])
+        );
+        assert_eq!(cluster_cidr(r#"["agent","--node-name","w-1"]"#), None);
+        assert!(proxy_networks(&Cluster::default()).is_empty());
 
         let listener = json!({
             "bind": {"[::]:993": true},

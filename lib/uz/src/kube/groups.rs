@@ -652,6 +652,31 @@ impl Group {
 /// The groups by name.
 pub type Groups = BTreeMap<String, Group>;
 
+/// Where the edge answers for good: the ingress groups' Floating IPs that
+/// are made, which go to each replacement node (#100), so names pointing
+/// at them outlive the nodes. Empty when no ingress group has one.
+pub fn edge_ips(groups: &Groups) -> Vec<std::net::IpAddr> {
+    let mut ips: Vec<std::net::IpAddr> = groups
+        .values()
+        .flat_map(|g| &g.floating_ips)
+        .filter(|ip| ip.purpose == Purpose::Ingress)
+        .filter_map(|ip| ip.ip.parse().ok())
+        .collect();
+    ips.sort();
+    ips.dedup();
+    ips
+}
+
+/// [`edge_ips`] of `context`'s groups in the user config; none without
+/// a groups.yaml.
+pub fn context_edge_ips(context: &str) -> Result<Vec<std::net::IpAddr>> {
+    let home = std::env::var_os("HOME").context("HOME is not set")?;
+    Ok(edge_ips(&read_groups(&groups_path(
+        Path::new(&home),
+        context,
+    ))?))
+}
+
 /// `30s`, `10m`, `2h`, `30d` or plain seconds, as seconds.
 pub fn parse_duration(text: &str) -> Result<u64> {
     let text = text.trim();
@@ -1760,6 +1785,31 @@ mod tests {
         check_group("bastion", &up).unwrap();
         up.providers.push(offer("hetzner", &["fsn1"]));
         assert!(err("bastion", &up).contains("can only go to upcloud servers"));
+    }
+
+    #[test]
+    fn the_edge_answers_on_the_ingress_ips_that_are_made() {
+        let mut a = group(Role::Ingress, 1, vec![offer("hetzner", &["fsn1"])]);
+        a.floating_ips
+            .push(ip("91.98.103.115", Purpose::Ingress, "hetzner", "fsn1"));
+        let mut b = group(Role::Ingress, 1, vec![offer("hetzner", &["nbg1"])]);
+        b.floating_ips
+            .push(ip("", Purpose::Ingress, "hetzner", "nbg1"));
+        let mut workers = group(Role::Worker, 1, vec![offer("hetzner", &["nbg1"])]);
+        workers
+            .floating_ips
+            .push(ip("167.233.183.152", Purpose::Egress, "hetzner", "nbg1"));
+        let mut groups = Groups::from([
+            ("ingress-a".to_string(), a),
+            ("ingress-b".to_string(), b),
+            ("workers".to_string(), workers),
+        ]);
+        assert_eq!(
+            edge_ips(&groups),
+            ["91.98.103.115".parse::<std::net::IpAddr>().unwrap()]
+        );
+        groups.remove("ingress-a");
+        assert!(edge_ips(&groups).is_empty());
     }
 
     #[test]

@@ -91,6 +91,7 @@ use crate::configure::vars::Vars;
 use crate::kube::cluster::{
     CONTROL_PLANE, Cluster, TRAEFIK_CLASS, ZONE_INGRESS, ZONE_LABEL, ZONE_TAINT_KEY,
 };
+use crate::kube::groups;
 use crate::kube::oci::Repo;
 use crate::kube::roles::ha;
 use crate::kube::{apply, files_dir, get_json, helm, kubectl, var};
@@ -227,6 +228,15 @@ pub struct Settings {
     pub waf_directives: BTreeMap<String, Vec<String>>,
     /// The Envoys' memory limit.
     pub memory: String,
+    /// The ingress groups' Floating IPs ([`groups::edge_ips`]). The Envoys'
+    /// Service answers on them itself (`externalIPs`), like on its
+    /// `LoadBalancer` addresses: kube-proxy hands what comes to one
+    /// straight to the Envoy on the node holding it, keeping the client's
+    /// address. Without that it went through ServiceLB's pod on the node,
+    /// which masquerades: every client looked like that pod to the
+    /// backends (spam checks, bans, rate limits), and one such pod dropped
+    /// the mail ports altogether (#148).
+    pub edge_ips: Vec<IpAddr>,
 }
 
 impl Settings {
@@ -256,6 +266,7 @@ impl Settings {
             waf,
             waf_sites,
             waf_directives: var(vars, "envoy_gateway_waf_directives")?.unwrap_or_default(),
+            edge_ips: groups::context_edge_ips(&cluster.context)?,
         }
         .with_memory(var(vars, "envoy_gateway_memory")?))
     }
@@ -440,6 +451,12 @@ impl Settings {
             // ServiceLB's pods run in kube-system, which may tolerate it.
             service["annotations"] =
                 json!({LB_TOLERATIONS: json!([ingress_toleration]).to_string()});
+        }
+        if !self.edge_ips.is_empty() {
+            service["patch"] = json!({
+                "type": "StrategicMerge",
+                "value": {"spec": {"externalIPs": self.edge_ips}},
+            });
         }
         let mut spec = json!({
                 // One fleet and one LoadBalancer for every role's Gateway.
@@ -2080,6 +2097,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(lb[0]["value"], ZONE_INGRESS);
+        assert!(k8s["envoyService"].get("patch").is_none());
+    }
+
+    #[test]
+    fn the_envoys_answer_on_the_ingress_floating_ips_themselves() {
+        let mut s = settings(true, false);
+        s.edge_ips = vec!["91.98.103.115".parse().unwrap(), "167.233.186.224".parse().unwrap()];
+        let m = s.manifest();
+        let service = &item(&m, "EnvoyProxy")["spec"]["provider"]["kubernetes"]["envoyService"];
+        assert_eq!(service["patch"]["type"], "StrategicMerge");
+        assert_eq!(
+            service["patch"]["value"]["spec"]["externalIPs"],
+            json!(["91.98.103.115", "167.233.186.224"])
+        );
+        assert_eq!(service["externalTrafficPolicy"], "Local");
     }
 
     #[test]
