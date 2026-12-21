@@ -1561,7 +1561,20 @@ pub struct Probed {
     pub tries: u32,
     pub fails: u32,
     pub longest: Duration,
-    pub last_fail: Option<Instant>,
+    /// Each outage: when it started and how long it lasted.
+    pub outages: Vec<(Instant, Duration)>,
+}
+
+impl Probed {
+    /// How long after `from` the first outage since then ended, and the
+    /// longest outage after it: kubectl coming back once its Floating IP
+    /// moved, then a blip like etcd's when the dead member is taken out.
+    pub fn back_after(&self, from: Instant) -> Option<(Duration, Duration)> {
+        let mut after = self.outages.iter().filter(|(at, _)| *at >= from);
+        let (at, lasted) = after.next()?;
+        let later = after.map(|(_, d)| *d).max().unwrap_or_default();
+        Some(((*at + *lasted).saturating_duration_since(from), later))
+    }
 }
 
 type Ask = Box<dyn Fn() -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
@@ -1585,16 +1598,17 @@ impl Probe {
                 if ask().await {
                     if let Some(since) = down_since.take() {
                         p.longest = p.longest.max(at - since);
+                        p.outages.push((since, at - since));
                     }
                 } else {
                     p.fails += 1;
-                    p.last_fail = Some(at);
                     down_since.get_or_insert(at);
                 }
                 tokio::time::sleep(every.saturating_sub(at.elapsed())).await;
             }
             if let Some(since) = down_since {
                 p.longest = p.longest.max(since.elapsed());
+                p.outages.push((since, since.elapsed()));
             }
             p
         });
@@ -1981,23 +1995,38 @@ async fn drill(
                 plan.nodes[0],
                 plan.ips.join(", ")
             ));
-            // kubectl has 30 s; then the API must stay up.
+            // kubectl has 30 s; then the API stays up, but for a blip, as
+            // the controller drill allows: etcd stalls reads for a few
+            // seconds when the dead member is taken out (#98).
             tokio::time::sleep(API_BACK_WITHIN + Duration::from_secs(30)).await;
             let p = probe.finish().await;
-            let back = p.last_fail.map(|f| f.saturating_duration_since(killed));
+            let back = p.back_after(killed);
             seen.push(format!(
-                "kubectl: {} of {} probes failed, the last {} after the kill",
+                "kubectl: {} of {} probes failed; {}",
                 p.fails,
                 p.tries,
-                back.map(|d| format!("{}s", d.as_secs()))
-                    .unwrap_or_else(|| "never".into())
+                match back {
+                    Some((d, later)) if later.is_zero() =>
+                        format!("back {}s after the kill", d.as_secs()),
+                    Some((d, later)) => format!(
+                        "back {}s after the kill, then down {}s at most",
+                        d.as_secs(),
+                        later.as_secs()
+                    ),
+                    None => "never down".into(),
+                }
             ));
-            if back.is_some_and(|d| d >= API_BACK_WITHIN) {
-                bail!(
-                    "kubectl still failed {}s after the kill (#112: within {}s)",
-                    back.unwrap_or_default().as_secs(),
-                    API_BACK_WITHIN.as_secs()
-                );
+            if let Some((d, later)) = back {
+                if d >= API_BACK_WITHIN {
+                    bail!(
+                        "kubectl still failed {}s after the kill (#112: within {}s)",
+                        d.as_secs(),
+                        API_BACK_WITHIN.as_secs()
+                    );
+                }
+                if later >= BLIP {
+                    bail!("once back, the API was down {}s again", later.as_secs());
+                }
             }
             if t.kubectl(&["config", "view", "--raw"]).await? != kubeconfig {
                 bail!("the kubeconfig changed");
@@ -2533,6 +2562,20 @@ mod tests {
             group_back(&snap, "controllers", &killed, &before, None),
             None
         );
+    }
+
+    #[test]
+    fn the_api_is_back_when_its_first_outage_ends() {
+        let killed = Instant::now();
+        let s = Duration::from_secs;
+        let mut p = Probed::default();
+        assert_eq!(p.back_after(killed), None);
+        // Down 8 s while the IP moved, then 4 s while etcd dropped the
+        // dead member, 33 s after the kill.
+        p.outages = vec![(killed + s(1), s(8)), (killed + s(29), s(4))];
+        assert_eq!(p.back_after(killed), Some((s(9), s(4))));
+        p.outages.truncate(1);
+        assert_eq!(p.back_after(killed), Some((s(9), Duration::ZERO)));
     }
 
     #[test]
