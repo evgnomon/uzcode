@@ -768,6 +768,7 @@ fn said(notes: &[(&str, String)]) -> String {
                 kube::FLOATING_IPS_ANNOTATION => {
                     return format!("it answers on {}", state.replace(',', ", "));
                 }
+                kube::UZCODED_ANNOTATION => return format!("it runs uzcoded {state}"),
                 _ => "SSH",
             };
             format!("its {what} is {state}")
@@ -973,6 +974,10 @@ mod tests {
         assert_eq!(
             said(&[(kube::FLOATING_IPS_ANNOTATION, String::new())]),
             "it answers on no Floating IP"
+        );
+        assert_eq!(
+            said(&[(kube::UZCODED_ANNOTATION, "0.4.13 7af3e8127911".to_string())]),
+            "it runs uzcoded 0.4.13 7af3e8127911"
         );
     }
 }
