@@ -64,7 +64,10 @@ that runs on the controllers and keeps every node group
   that isn't done in 10 minutes, or a pod that mustn't move landing on
   the node meanwhile, is undone: the node is uncordoned and tried again
   after another `idle`. Annotate a pod `uzcode.ai/keep-node: "true"` (or
-  cluster-autoscaler's `safe-to-evict: "false"`) and its node stays.
+  cluster-autoscaler's `safe-to-evict: "false"`) and its node stays. A
+  node running a workspace (`uz ws`) is never idle either: it asks for
+  nothing, but someone may be in it, and nobody's SSH session is cut
+  just to save a node.
 - **Controllers swap without losing quorum.** `uz kube group remove cp-2`
   doesn't delete a controller: it marks it for replacement, and the
   autoscaler replaces it add first. A new controller joins etcd in a

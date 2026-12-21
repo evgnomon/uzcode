@@ -998,7 +998,7 @@ impl Scaler {
         let pods = self.pods_on(node).await?;
         let pods: Vec<&Value> = pods.iter().collect();
         let left = scaledown::to_move(&pods);
-        if let Some(p) = left.iter().find(|p| !scaledown::movable(p)) {
+        if let Some(p) = left.iter().find(|p| scaledown::stays(p)) {
             let pod = format!(
                 "{}/{}",
                 p["metadata"]["namespace"].as_str().unwrap_or_default(),

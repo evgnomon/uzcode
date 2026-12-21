@@ -14,7 +14,11 @@
 //! * one whose location has fewer of the group's nodes than another of
 //!   its locations: the spread only ever gets better;
 //! * one with a pod annotated [`KEEP_ANNOTATION`]`: "true"` (or
-//!   cluster-autoscaler's `safe-to-evict: "false"`).
+//!   cluster-autoscaler's `safe-to-evict: "false"`);
+//! * one running a workspace (`uz ws`, see [`workspace`]): it asks for
+//!   nothing, but someone may be in it, and moving it cuts their SSH
+//!   sessions just to save a node (#136). Rotation and a dead node still
+//!   move it.
 //!
 //! It's cordoned and marked [`REMOVING_ANNOTATION`], its single-pod
 //! services move one at a time ([`crate::moves`], only in the group's
@@ -83,6 +87,19 @@ pub fn keeps(pod: &Value) -> bool {
         || annotation(pod, SAFE_TO_EVICT) == Some("false")
 }
 
+/// Whether a pod is a workspace's (`uz ws`): its label, in its namespace.
+pub fn workspace(pod: &Value) -> bool {
+    pod["metadata"]["namespace"] == workspace_spec::NAMESPACE
+        && pod["metadata"]["labels"][workspace_spec::LABEL].is_string()
+}
+
+/// Whether a pod holds its node against scaling down: one that wouldn't
+/// be made again elsewhere ([`movable`]), or a workspace, which would but
+/// isn't moved just to save a node.
+pub fn stays(pod: &Value) -> bool {
+    !movable(pod) || workspace(pod)
+}
+
 /// Whether a pod is one a controller makes again elsewhere once evicted:
 /// a ReplicaSet's, a StatefulSet's or a ReplicationController's, or a
 /// Postgres instance of a CloudNativePG Cluster (see [`replicated_db`]). A
@@ -133,13 +150,14 @@ pub fn to_move<'a>(pods: &[&'a Value]) -> Vec<&'a Value> {
 }
 
 /// Whether what runs on a node leaves it idle: only DaemonSets, or pods
-/// that move and ask for less than [`IDLE_ASKS`] together.
+/// that move, aren't workspaces ([`stays`]) and ask for less than
+/// [`IDLE_ASKS`] together.
 pub fn idle(pods: &[&Value]) -> bool {
     let left = to_move(pods);
     let asks = left
         .iter()
         .fold(Size::default(), |s, p| s.plus(scaleup::requests(p)));
-    left.iter().all(|p| movable(p)) && asks.cpu < IDLE_ASKS.cpu && asks.memory < IDLE_ASKS.memory
+    !left.iter().any(|p| stays(p)) && asks.cpu < IDLE_ASKS.cpu && asks.memory < IDLE_ASKS.memory
 }
 
 /// The PVs pinned to this one node: local-path's and any other local
@@ -237,12 +255,14 @@ pub fn step(
         return undo(format!("{group_name} doesn't follow the load any more"));
     }
     let left = to_move(pods);
-    if let Some(p) = left.iter().find(|p| !movable(p)) {
+    if let Some(p) = left.iter().find(|p| stays(p)) {
         return undo(format!(
             "{} landed on it, and {}",
             pod_name(p),
             if keeps(p) {
                 "it asks to keep its node"
+            } else if workspace(p) {
+                "it's a workspace someone may be in"
             } else {
                 "nothing would make it again elsewhere"
             }
@@ -438,6 +458,24 @@ mod tests {
         assert!(idle(&[&ds, &small]));
         small["spec"]["containers"][0]["resources"]["requests"]["cpu"] = json!("500m");
         assert!(!idle(&[&small]));
+    }
+
+    #[test]
+    fn a_workspace_keeps_its_node_busy() {
+        let ws = json!({"metadata": {"namespace": "workspace", "labels": {"uzcode.ai/workspace": "dev"},
+            "ownerReferences": [{"kind": "ReplicaSet", "controller": true}]},
+            "spec": {"containers": [{"resources": {}}]}, "status": {"phase": "Running"}});
+        // It moves when it must (rotation, a dead node), but it isn't idle.
+        assert!(movable(&ws) && workspace(&ws) && stays(&ws));
+        assert!(!idle(&[&ws]));
+        // The label elsewhere is not a workspace.
+        let mut other = ws.clone();
+        other["metadata"]["namespace"] = json!("ci");
+        assert!(!stays(&other) && idle(&[&other]));
+        // Once it's gone the node is idle again.
+        let mut done = ws.clone();
+        done["status"]["phase"] = json!("Succeeded");
+        assert!(idle(&[&done]));
     }
 
     #[test]

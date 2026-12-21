@@ -6028,6 +6028,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "uz",
+ "workspace_spec",
 ]
 
 [[package]]

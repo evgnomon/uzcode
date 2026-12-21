@@ -148,7 +148,8 @@ the bastion have a fixed size.
   in a location with bound volumes, never one that breaks the spread
   (#95). Cordon, drain (PDBs respected), then delete; a drain that doesn't
   finish is undone and tried later. A pod annotated
-  `uzcode.ai/keep-node: "true"` keeps its node.
+  `uzcode.ai/keep-node: "true"` keeps its node, and so does a workspace
+  (`uz ws`, #136): it asks for nothing, but someone may be in it.
 
 ### Dead nodes are fenced
 

@@ -31,4 +31,6 @@ serde_json = { workspace = true, features = ["preserve_order"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "signal", "net", "sync"] }
 # The groups, the join bundle and the user-data, as `uz kube group` has them.
 uz = { path = "../uz" }
+# Which pods are workspaces: they keep their node from scaling down.
+workspace_spec = { path = "../workspace_spec" }
 
