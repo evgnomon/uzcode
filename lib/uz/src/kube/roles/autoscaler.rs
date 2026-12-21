@@ -233,6 +233,13 @@ pub fn manifest(s: &Settings, image: &str) -> Value {
             "imagePullPolicy": if image.ends_with(":latest") { "Always" } else { "IfNotPresent" },
             "env": [
                 {"name": "POD_NAME", "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}}},
+                // The API of its own controller, not the `kubernetes`
+                // Service: a controller just killed stays behind the Service
+                // for a while, and requests sent there time out while the
+                // API's Floating IP waits to move (#98, #112). Its own API
+                // goes only with the copy itself.
+                {"name": "KUBERNETES_SERVICE_HOST", "valueFrom": {"fieldRef": {"fieldPath": "status.hostIP"}}},
+                {"name": "KUBERNETES_SERVICE_PORT", "value": "6443"},
                 {"name": "RUST_LOG", "value": "info"},
             ],
             "ports": [{"name": "metrics", "containerPort": METRICS_PORT}],
@@ -454,6 +461,15 @@ mod tests {
         assert_eq!(pod["nodeSelector"][CONTROL_PLANE_LABEL], "true");
         assert_eq!(pod["tolerations"][0]["key"], CONTROLLER_TAINT_KEY);
         assert_eq!(pod["imagePullSecrets"][0]["name"], PULL_SECRET);
+        // Its own controller's API, not the Service.
+        let env = &pod["containers"][0]["env"];
+        assert!(
+            env.as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["name"] == "KUBERNETES_SERVICE_HOST"
+                    && e["valueFrom"]["fieldRef"]["fieldPath"] == "status.hostIP")
+        );
         assert!(
             restricted_violations(pod).is_empty(),
             "{:?}",
