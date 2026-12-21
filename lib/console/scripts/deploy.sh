@@ -15,6 +15,9 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
+# A console whose features new hosts' uzcoded can't do yet isn't shipped.
+./scripts/uzcoded.sh
+
 image=localhost/uzcode-console
 registry=${1:-${CONTAINER_REGISTRY:-${REGISTRY:-$(kubectl -n registry get ingress registry -o jsonpath='{.spec.rules[0].host}')}}}
 

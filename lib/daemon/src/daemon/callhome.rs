@@ -2,8 +2,9 @@
 // Copyright (C) The uzcode Authors (see AUTHORS)
 
 //! Calling home, as a daemon module: registering the host with
-//! uzcode.ai once `uz daemon register` (or a group node's join bundle,
-//! #139) delivered a token, then a
+//! uzcode.ai once the install command from the console's Hosts page (or
+//! `uz daemon register`, or a group node's join bundle, #139) delivered a
+//! token, then a
 //! heartbeat every few minutes with the daemon's version, the uptime,
 //! how every other module did and, from a Kubernetes controller, its
 //! cluster's workspaces. See [`crate::callhome`].
@@ -20,6 +21,10 @@ use std::time::Instant;
 use crate::callhome::{self, Answer, Facts, Settings, State};
 use crate::daemon::{Module, host};
 use crate::error::{Context, Result};
+
+/// Where a user gets the command that installs the daemon with a new
+/// enrollment token, which is what turns calling home on (#82, #86).
+const HOSTS: &str = "https://uzcode.ai/hosts";
 
 #[derive(Default)]
 pub struct CallHome {
@@ -40,7 +45,7 @@ impl Module for CallHome {
 
         let Some(state) = State::load(callhome::STATE_PATH)? else {
             if force {
-                eprintln!("callhome: off; `uz daemon register` turns it on");
+                eprintln!("callhome: off; the install command on {HOSTS} turns it on");
             }
             return Ok(());
         };
@@ -71,7 +76,7 @@ impl Module for CallHome {
                 forget(callhome::STATE_PATH)?;
                 eprintln!(
                     "callhome: {} doesn't know this host any more ({detail}); stopped calling. \
-                     `uz daemon register` registers it again",
+                     The install command on {HOSTS} registers it again",
                     state.endpoint
                 );
             }
@@ -98,7 +103,7 @@ fn register(settings: &Settings) -> Result<()> {
         }
         Answer::Refused(detail) => eprintln!(
             "callhome: {} turned the enrollment token down ({detail}); \
-             `uz daemon register` hands out a new one",
+             {HOSTS} hands out a new install command",
             settings.endpoint
         ),
     }
