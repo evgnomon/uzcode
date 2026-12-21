@@ -7,6 +7,7 @@
 //! [`sync`] puts one back in line with another after it missed some.
 //! [`names`] turns what you type into what PowerDNS wants.
 
+pub mod glue;
 pub mod names;
 pub mod pdns;
 

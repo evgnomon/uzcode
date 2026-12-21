@@ -62,6 +62,18 @@ enum Command {
         #[arg(short = 'C', long)]
         check: bool,
     },
+    /// The registry's glue for a zone's own name servers next to what ours
+    /// say, and moving it at the registrar (Namecheap) when they differ.
+    /// Exits non-zero while they differ.
+    Glue {
+        /// The zone, e.g. usecode.dev.
+        zone: String,
+        /// Move the glue at the registrar: Namecheap's API, with
+        /// NAMECHEAP_API_USER and NAMECHEAP_API_KEY (or namecheap.user and
+        /// namecheap.key in the secrets), from an address on its allowlist.
+        #[arg(long)]
+        apply: bool,
+    },
     /// Make the other name servers the same as one of them.
     Sync {
         /// The name server whose zones are right, e.g. pdns-1.
@@ -132,6 +144,8 @@ Examples:
   uz dns list example.com
   uz dns sync --from pdns-1 -C                what pdns-2 is missing
   uz dns soa -C                               zones whose SOA names another server
+  uz dns glue usecode.dev                     the registry's glue next to ours
+  uz dns glue usecode.dev --apply             move it at the registrar
 
 A name without a dot is in the zone (`mail` is mail.example.com), one with
 dots is a full name. TXT contents are quoted for you.
@@ -171,6 +185,7 @@ fn main() -> ExitCode {
                     contents,
                 } => dns::change(c, &zone, &name, &kind, &contents, None, Mode::Remove).await,
                 Command::Soa { zones, check } => dns::fix_soa(c, &zones, check).await,
+                Command::Glue { zone, apply } => dns::glue::glue(c, &zone, apply).await,
                 Command::Sync {
                     from,
                     zones,

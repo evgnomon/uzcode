@@ -670,12 +670,12 @@ enum Auth {
 /// passed over. Each store is read once, on the first credential the
 /// environment does not have.
 #[derive(Default)]
-struct Credentials {
+pub struct Credentials {
     secrets: std::collections::HashMap<String, Option<Value>>,
 }
 
 impl Credentials {
-    fn get(&mut self, env: &str, key: &str) -> Result<String> {
+    pub fn get(&mut self, env: &str, key: &str) -> Result<String> {
         self.find(env, key)?.with_context(|| {
             format!(
                 "no {key} in the {} secrets or the default ones (or set {env})",
@@ -684,7 +684,7 @@ impl Credentials {
         })
     }
 
-    fn find(&mut self, env: &str, key: &str) -> Result<Option<String>> {
+    pub fn find(&mut self, env: &str, key: &str) -> Result<Option<String>> {
         if let Some(value) = std::env::var(env).ok().filter(|value| !value.is_empty()) {
             return Ok(Some(value));
         }
