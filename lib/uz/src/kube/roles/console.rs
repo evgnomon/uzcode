@@ -98,9 +98,13 @@ pub(super) const NAMESPACE: &str = "console";
 /// body is uzcoded's own status JSON, sent with the host's token: its
 /// module names (`ssh`) and free-text details read as Unix commands to
 /// the CRS (932250), which would turn every host's heartbeat down. The
-/// URI and headers are still checked.
+/// URI and headers are still checked. The API takes `DELETE` (closing a
+/// workspace, removing a host), which the CRS turns down unless it is one
+/// of `tx.allowed_methods` (911100); set here, before the CRS's own
+/// default (901160) would be.
 pub(super) const WAF_DIRECTIVES: &[&str] = &[
     r#"SecRule REQUEST_FILENAME "@streq /hosts/heartbeat" "id:10100,phase:1,pass,nolog,ctl:requestBodyAccess=Off""#,
+    r#"SecAction "id:10101,phase:1,pass,nolog,setvar:'tx.allowed_methods=GET HEAD POST OPTIONS PUT PATCH DELETE'""#,
 ];
 const NAME: &str = "console";
 const DB: &str = "console-db";
