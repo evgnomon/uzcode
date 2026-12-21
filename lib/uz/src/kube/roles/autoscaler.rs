@@ -40,7 +40,7 @@ use crate::configure::engine::{Outcome, Plan, Task};
 use crate::configure::vars::Vars;
 use crate::kube::cluster::Cluster;
 use crate::kube::groups::{
-    BASTION_CHECKIN_GROUP, BASTION_KEYS, BASTION_READY, CONFIG, CONTROL_PLANE_LABEL,
+    BASTION_CHECKIN_GROUP, BASTION_KEYS, BASTION_READY, CALLHOME, CONFIG, CONTROL_PLANE_LABEL,
     CONTROLLER_JOIN, LEASE, NAMESPACE, TOKENS,
 };
 use crate::kube::join::PUBLISHED;
@@ -168,8 +168,14 @@ pub fn rbac() -> Value {
                 named(&[""], &["configmaps"], &[BASTION_READY], &["get", "patch"]),
                 // The providers' tokens, what a new controller joins with
                 // (#101), which the controllers keep, and the bastion's keys
-                // (#111).
-                named(&[""], &["secrets"], &[TOKENS, CONTROLLER_JOIN, BASTION_KEYS], &["get"]),
+                // (#111), and what a new node is enrolled with uzcode.ai
+                // with, which the controllers that call home keep (#139).
+                named(
+                    &[""],
+                    &["secrets"],
+                    &[TOKENS, CONTROLLER_JOIN, BASTION_KEYS, CALLHOME],
+                    &["get"],
+                ),
                 rule(&["coordination.k8s.io"], &["leases"], &["create"]),
                 named(&["coordination.k8s.io"], &["leases"], &[LEASE], &["get", "update", "patch"]),
                 rule(&["", "events.k8s.io"], &["events"], &["create", "patch"]),
@@ -507,7 +513,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             secrets["resourceNames"],
-            json!([TOKENS, CONTROLLER_JOIN, BASTION_KEYS])
+            json!([TOKENS, CONTROLLER_JOIN, BASTION_KEYS, CALLHOME])
         );
         // A new bastion's token may patch where it checks in, nothing more.
         let checkin = items

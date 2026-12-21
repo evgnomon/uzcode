@@ -473,6 +473,20 @@ pub fn admissions(records: &[JoinRecord], nodes: &serde_json::Value, now: u64) -
 /// (`uz::kube::groups::CONTROLLER_JOIN`), under its node's name.
 pub const AUTOSCALER_NAMESPACE: &str = "uz-autoscaler";
 pub const CONTROLLER_JOIN: &str = "controller-join";
+/// The Secret there each controller that calls home keeps its
+/// [`Enroller`] in, under its node's name (`uz::kube::groups::CALLHOME`),
+/// so the nodes made after it call home too (#139).
+pub const CALLHOME: &str = "uzcode-callhome";
+
+/// What a new node is enrolled with uzcode.ai with, as a controller that
+/// calls home has it: `uz::kube::join::Enroller`, the same shape (a test on
+/// each side pins it). Whoever makes the node asks the API with it for a
+/// one-time token its bundle carries.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Enroller {
+    pub endpoint: String,
+    pub secret: String,
+}
 
 /// What a new controller joins with (#101), as this controller has it:
 /// `uz::kube::join::ControllerJoin`, the same shape (a test on each side
@@ -1639,6 +1653,20 @@ mod tests {
                 .any(|r| r.contains(&peer.to_string()) && r.contains(&ETCD_PORTS.to_string()))
         };
         assert!(etcd("10.0.0.7") && !etcd("10.0.0.5"));
+    }
+
+    /// What the autoscaler enrolls a new node with
+    /// (`uz::kube::join::Enroller`, whose test reads the same shape).
+    #[test]
+    fn a_controller_that_calls_home_keeps_where_and_its_secret() {
+        let kept = Enroller {
+            endpoint: "https://api.uzcode.ai".into(),
+            secret: "1a2b.s".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(&kept).unwrap(),
+            serde_json::json!({"endpoint": "https://api.uzcode.ai", "secret": "1a2b.s"})
+        );
     }
 
     /// What the autoscaler reads (`uz::kube::join::ControllerJoin`, whose

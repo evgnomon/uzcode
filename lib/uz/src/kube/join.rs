@@ -28,6 +28,12 @@
 //! live controllers keep), and its record says `controller`, so the
 //! controllers let it in on etcd's ports too.
 //!
+//! A node of a cluster that calls home to uzcode.ai calls home too (#139):
+//! whoever makes it asks the uzcode API for a one-time enrollment token
+//! with what a controller keeps in [`crate::kube::groups::CALLHOME`]
+//! ([`enroll`]), and its bundle carries it ([`with_callhome`]), so it shows
+//! up in the console with nothing run by hand.
+//!
 //! The bundle is the daemon's (`uz_daemon::bundle::Bundle`, a TOML file);
 //! uz can't link the daemon (it isn't pure Rust), so its shape is written
 //! down here again, and a test on each side pins it.
@@ -528,6 +534,101 @@ fn encode(
     toml::to_string(&bundle).context("encode the join bundle")
 }
 
+/// What a controller that calls home keeps in
+/// [`crate::kube::groups::CALLHOME`] under its node's name
+/// (`uz_daemon::kube::Enroller`, the same shape): the uzcode API it calls
+/// and its host secret, which may ask for a token for one more host.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, serde::Deserialize)]
+pub struct Enroller {
+    pub endpoint: String,
+    pub secret: String,
+}
+
+/// A bundle's `callhome` section (`uz_daemon::callhome::Settings`): where
+/// to call and the one-time token to register with. The name is left out,
+/// so the host is listed under its hostname.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CallHome {
+    pub endpoint: String,
+    pub token: String,
+}
+
+/// The enrollers a controller keeps in a Secret's data, by node name;
+/// a key that doesn't read is left out.
+pub fn enrollers(data: impl IntoIterator<Item = (String, Vec<u8>)>) -> BTreeMap<String, Enroller> {
+    data.into_iter()
+        .filter_map(|(name, value)| Some((name, serde_json::from_slice(&value).ok()?)))
+        .filter(|(_, e): &(String, Enroller)| !e.endpoint.is_empty() && !e.secret.is_empty())
+        .collect()
+}
+
+/// A one-time enrollment token for a new node, asked for with the
+/// controllers' `enrollers` (the ones named in `first` before the rest,
+/// as a gone controller's secret no longer works); why not, when no
+/// controller calls home or none was let in.
+pub async fn enroll(enrollers: &BTreeMap<String, Enroller>, first: &[&str]) -> Result<CallHome> {
+    if enrollers.is_empty() {
+        bail!(
+            "no controller of the cluster calls home (`uz daemon register` one of them, and the \
+             nodes made after it do too)"
+        );
+    }
+    let _ = rustls_graviola::default_provider().install_default();
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(30))
+        .build()?;
+    let mut order: Vec<(&String, &Enroller)> = enrollers.iter().collect();
+    order.sort_by_key(|(name, _)| !first.contains(&name.as_str()));
+    let mut failed = Vec::new();
+    for (name, enroller) in order {
+        let url = format!(
+            "{}/hosts/enrollments",
+            enroller.endpoint.trim_end_matches('/')
+        );
+        let answer = client
+            .post(&url)
+            .bearer_auth(&enroller.secret)
+            .json(&json!({}))
+            .send()
+            .await
+            .and_then(|r| r.error_for_status());
+        let token = match answer {
+            Ok(r) => r.json::<Value>().await.ok().and_then(|v| {
+                v["token"]
+                    .as_str()
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_string)
+            }),
+            Err(e) => {
+                failed.push(format!("{name}: {e}"));
+                continue;
+            }
+        };
+        match token {
+            Some(token) => {
+                return Ok(CallHome {
+                    endpoint: enroller.endpoint.clone(),
+                    token,
+                });
+            }
+            None => failed.push(format!("{name}: {url} gave no token")),
+        }
+    }
+    bail!("no enrollment token: {}", failed.join("; "))
+}
+
+/// `bundle` with `callhome` as its `callhome` section, to register with
+/// uzcode.ai once it's up; as it is without one.
+pub fn with_callhome(bundle: &str, callhome: Option<&CallHome>) -> Result<String> {
+    let Some(callhome) = callhome else {
+        return Ok(bundle.to_string());
+    };
+    let mut table: toml::Table = toml::from_str(bundle).context("read the bundle")?;
+    table.insert("callhome".into(), toml::Value::try_from(callhome)?);
+    toml::to_string(&table).context("encode the bundle")
+}
+
 /// Where a new bastion checks in once it's up (`uz_daemon::daemon::
 /// checkin::Settings`, the same shape).
 #[derive(Serialize)]
@@ -977,6 +1078,60 @@ max: 3
             parsed["address"]["floating_ips"],
             toml::Value::Array(vec!["203.0.113.7".into()])
         );
+    }
+
+    /// A node of a cluster that calls home registers with its one-time
+    /// token (`uz_daemon::callhome::Settings` reads the section), under its
+    /// hostname; without one its bundle is as it was.
+    #[test]
+    fn a_bundle_carries_the_token_to_call_home_with() {
+        let g = group();
+        let node = Node {
+            name: "ci-3f9a1c".into(),
+            group_name: "ci",
+            group: &g,
+            provider: "hetzner",
+            location: "fsn1",
+        };
+        let text = bundle(&node, &cluster(&nodes()).unwrap(), "K10::a.b").unwrap();
+        assert_eq!(with_callhome(&text, None).unwrap(), text);
+        let call = CallHome {
+            endpoint: "https://api.uzcode.ai".into(),
+            token: "1a2b.t".into(),
+        };
+        let parsed: toml::Value =
+            toml::from_str(&with_callhome(&text, Some(&call)).unwrap()).unwrap();
+        assert_eq!(
+            parsed["callhome"]["endpoint"].as_str(),
+            Some("https://api.uzcode.ai")
+        );
+        assert_eq!(parsed["callhome"]["token"].as_str(), Some("1a2b.t"));
+        assert!(parsed["callhome"].get("name").is_none());
+        assert_eq!(parsed["kube"]["node_name"].as_str(), Some("ci-3f9a1c"));
+        // What a controller keeps (`uz_daemon::kube::Enroller`, whose test
+        // writes the same).
+        let kept: Enroller = serde_json::from_value(
+            json!({"endpoint": "https://api.uzcode.ai", "secret": "1a2b.s"}),
+        )
+        .unwrap();
+        assert_eq!(kept.secret, "1a2b.s");
+        let all = enrollers([
+            (
+                "cp-1".to_string(),
+                br#"{"endpoint":"https://a","secret":"s"}"#.to_vec(),
+            ),
+            ("cp-2".to_string(), b"not json".to_vec()),
+            (
+                "cp-3".to_string(),
+                br#"{"endpoint":"https://a","secret":""}"#.to_vec(),
+            ),
+        ]);
+        assert_eq!(all.keys().collect::<Vec<_>>(), ["cp-1"]);
+    }
+
+    #[tokio::test]
+    async fn no_controller_calling_home_is_no_token() {
+        assert!(enroll(&BTreeMap::new(), &[]).await.is_err());
     }
 
     fn controllers() -> Group {

@@ -130,14 +130,15 @@ fn register(inv: Option<&Inventory>, name: &str, endpoint: &str, api_key: &str) 
         None => Target::ssh(name)?,
     };
     let token = callhome::enroll(endpoint, api_key).ctx("get an enrollment token")?;
-    // An ssh destination's host part is the best name it has.
     let short = name.rsplit_once('@').map_or(name, |(_, host)| host);
     let bundle = Bundle {
         host: short.to_string(),
+        // No name: the host is listed under its own hostname, as the nodes
+        // its cluster makes are (#139), not an address it was reached at.
         callhome: Some(Settings {
             endpoint: endpoint.to_string(),
             token,
-            name: short.to_string(),
+            name: String::new(),
         }),
         ..Bundle::default()
     };

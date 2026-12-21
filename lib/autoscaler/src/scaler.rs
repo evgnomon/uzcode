@@ -1676,6 +1676,8 @@ impl Scaler {
         let cacerts = self.cacerts().await?;
         let ca_hash = join::ca_hash(cacerts.as_bytes());
         let release = self.uzcoded().await?;
+        // It calls home when its cluster does (#139).
+        let callhome = self.callhome(world).await;
         let records: Api<Secret> = Api::namespaced(self.client.clone(), "kube-system");
         let mut full = Vec::new();
         for (provider_name, location) in places {
@@ -1708,6 +1710,7 @@ impl Scaler {
                 }
                 (None, None) => join::bundle(&node, &cluster, &token.k3s(&ca_hash))?,
             };
+            let bundle = join::with_callhome(&bundle, callhome.as_ref())?;
             let spec = cloud::ServerSpec {
                 provider: provider_name.clone(),
                 name: name.clone(),
@@ -1798,6 +1801,58 @@ impl Scaler {
             "no room for a {group_name} node in any place it may go: {}",
             full.join(", ")
         )
+    }
+
+    /// A one-time token for a new node to register with uzcode.ai, asked
+    /// for with what the controllers that call home keep in
+    /// [`groups::CALLHOME`], the Ready ones first; none when no controller
+    /// calls home, or (said once) when the API can't be reached or turns
+    /// them all down: the node joins all the same.
+    async fn callhome(&mut self, world: &World) -> Option<join::CallHome> {
+        let secret = Api::<Secret>::namespaced(self.client.clone(), NAMESPACE)
+            .get_opt(groups::CALLHOME)
+            .await;
+        let enrollers = match secret {
+            Ok(secret) => join::enrollers(
+                secret
+                    .and_then(|s| s.data)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(k, v)| (k, v.0)),
+            ),
+            Err(e) => {
+                let why = format!("can't read {NAMESPACE}/{}: {e}", groups::CALLHOME);
+                self.report(
+                    "",
+                    "NoCallHome",
+                    &format!("new nodes won't call home: {why}"),
+                )
+                .await;
+                return None;
+            }
+        };
+        // A cluster that doesn't call home: nothing to say.
+        if enrollers.is_empty() {
+            return None;
+        }
+        let ready: Vec<&str> = world
+            .nodes
+            .iter()
+            .filter(|n| decide::readiness(n).0)
+            .filter_map(|n| n["metadata"]["name"].as_str())
+            .collect();
+        match join::enroll(&enrollers, &ready).await {
+            Ok(callhome) => Some(callhome),
+            Err(e) => {
+                self.report(
+                    "",
+                    "NoCallHome",
+                    &format!("new nodes won't call home: {e:#}"),
+                )
+                .await;
+                None
+            }
+        }
     }
 
     /// What a new controller of `group_name` joins with: what its live

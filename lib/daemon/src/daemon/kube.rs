@@ -21,6 +21,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::callhome;
 use crate::config::{self, Config};
 use crate::daemon::{Module, host, quorum};
 use crate::error::{Context, Result};
@@ -112,6 +113,9 @@ pub struct Kube {
     kept: Option<Instant>,
     /// What keeping it last said went wrong, to say it once.
     keep_failed: Option<String>,
+    /// The host secret a controller that calls home last kept for the
+    /// nodes made after it ([`keep_callhome`]); `None` for none kept.
+    kept_callhome: Option<Option<String>>,
     /// On a controller with etcd: the watch on its quorum, which resets
     /// the cluster when this is the only controller left (#104).
     quorum: quorum::Watch,
@@ -196,6 +200,14 @@ impl Module for Kube {
         }
         if self.controller && SERVER.active() {
             admit()?;
+            // A registration that came or went is kept right away.
+            let calling = callhome::State::load(callhome::STATE_PATH)
+                .ok()
+                .flatten()
+                .map(|s| s.secret);
+            if self.kept_callhome.as_ref().is_some_and(|k| *k != calling) {
+                self.kept = None;
+            }
             if self.kept.is_none_or(|at| at.elapsed() > KEEP_EVERY) {
                 match keep_join(&self.settings, &self.node) {
                     Ok(kept) => {
@@ -208,6 +220,33 @@ impl Module for Kube {
                         }
                         self.kept = Some(Instant::now());
                         self.keep_failed = None;
+                        if kept {
+                            match keep_callhome(&self.node) {
+                                Ok(secret) => {
+                                    if secret.is_some()
+                                        && self.kept_callhome.as_ref() != Some(&secret)
+                                    {
+                                        eprintln!(
+                                            "kube: the nodes made from now on call home too \
+                                             ({}/{})",
+                                            kube::AUTOSCALER_NAMESPACE,
+                                            kube::CALLHOME
+                                        );
+                                    }
+                                    self.kept_callhome = Some(secret);
+                                }
+                                Err(e) => {
+                                    self.kept = None;
+                                    let e = format!("calling home: {e}");
+                                    if self.keep_failed.as_ref() != Some(&e) {
+                                        eprintln!(
+                                            "kube: can't keep how a new node calls home yet ({e})"
+                                        );
+                                    }
+                                    self.keep_failed = Some(e);
+                                }
+                            }
+                        }
                     }
                     Err(e) => {
                         let e = e.to_string();
@@ -480,6 +519,94 @@ fn keep_join(settings: &Settings, node: &str) -> Result<bool> {
         eprintln!("kube: {key} is no controller any more; its join settings dropped");
     }
     Ok(true)
+}
+
+/// On a controller of a cluster with the autoscaler: keep where this host
+/// calls home and its secret under its node's name in [`kube::CALLHOME`],
+/// so a node made from now on is enrolled with uzcode.ai too (#139); take
+/// its key out once it doesn't call home, and drop those of nodes that
+/// are no controllers any more. The secret kept, if any.
+fn keep_callhome(node: &str) -> Result<Option<String>> {
+    use base64::Engine as _;
+    let admin = |args: &[&str]| kubectl(kube::KUBECONFIG_PATH, args);
+    let ns = kube::AUTOSCALER_NAMESPACE;
+    let state = callhome::State::load(callhome::STATE_PATH)?;
+    if let Some(state) = &state {
+        let enroller = kube::Enroller {
+            endpoint: state.endpoint.clone(),
+            secret: state.secret.clone(),
+        };
+        let value = serde_json::to_vec(&enroller).ctx("encode the enroller")?;
+        let secret = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "type": "Opaque",
+            "metadata": {"name": kube::CALLHOME, "namespace": ns},
+            "data": {node: base64::engine::general_purpose::STANDARD.encode(value)},
+        });
+        let manager = format!("--field-manager=uzcoded-{node}");
+        kubectl_input(
+            kube::KUBECONFIG_PATH,
+            &[
+                "apply",
+                "--server-side",
+                "--force-conflicts",
+                &manager,
+                "-f",
+                "-",
+            ],
+            &secret.to_string(),
+        )?;
+    }
+    let have = admin(&[
+        "-n",
+        ns,
+        "get",
+        "secret",
+        kube::CALLHOME,
+        "--ignore-not-found",
+        "-o",
+        "json",
+    ])?;
+    if have.trim().is_empty() {
+        return Ok(None);
+    }
+    let have: serde_json::Value = serde_json::from_str(&have).ctx("parse the enrollers")?;
+    let nodes: serde_json::Value =
+        serde_json::from_str(&admin(&["get", "nodes", "-o", "json"])?).ctx("parse the nodes")?;
+    let controllers: Vec<&str> = nodes["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|n| n["metadata"]["labels"][kube::CONTROL_PLANE_LABEL] == "true")
+        .filter_map(|n| n["metadata"]["name"].as_str())
+        .collect();
+    for key in have["data"].as_object().into_iter().flat_map(|d| d.keys()) {
+        let mine = key == node;
+        if (mine && state.is_some()) || (!mine && controllers.contains(&key.as_str())) {
+            continue;
+        }
+        let patch = serde_json::json!([{"op": "remove", "path": format!("/data/{key}")}]);
+        admin(&[
+            "-n",
+            ns,
+            "patch",
+            "secret",
+            kube::CALLHOME,
+            "--type=json",
+            "-p",
+            &patch.to_string(),
+        ])?;
+        eprintln!(
+            "kube: {key} {}; nodes aren't enrolled with its secret any more",
+            if mine {
+                "doesn't call home"
+            } else {
+                "is no controller any more"
+            }
+        );
+    }
+    Ok(state.map(|s| s.secret))
 }
 
 fn now() -> u64 {

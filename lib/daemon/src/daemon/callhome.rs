@@ -2,7 +2,8 @@
 // Copyright (C) The uzcode Authors (see AUTHORS)
 
 //! Calling home, as a daemon module: registering the host with
-//! uzcode.ai once `uz daemon register` delivered a token, then a
+//! uzcode.ai once `uz daemon register` (or a group node's join bundle,
+//! #139) delivered a token, then a
 //! heartbeat every few minutes with the daemon's version, the uptime,
 //! how every other module did and, from a Kubernetes controller, its
 //! cluster's workspaces. See [`crate::callhome`].

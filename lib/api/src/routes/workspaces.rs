@@ -25,7 +25,7 @@
 //! - `POST /workspaces/act?do=...&ticket=...`: what the instance a host's
 //!   relay socket isn't on hands on to the one it is on.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -188,20 +188,25 @@ fn clusters(rows: &[HostRow], now: DateTime<Utc>) -> Vec<WorkspaceClusterOut> {
     all
 }
 
-/// Each workspace once per cluster, every controller of which reports it:
-/// from the host best placed to carry a shell (connected, then online,
-/// then the one heard from last).
+/// Each workspace once per cluster: every controller of a cluster reports
+/// all of its workspaces, so a cluster's come from its best placed host
+/// only (connected, then online, then the one heard from last), the one
+/// [`clusters`] picks. A replaced controller, gone but still on the books,
+/// then never shows a workspace closed since, or one nothing can reach.
 fn listed(rows: Vec<HostRow>, now: DateTime<Utc>) -> Vec<WorkspaceOut> {
-    let mut best: BTreeMap<(String, String), WorkspaceOut> = BTreeMap::new();
+    let best: BTreeSet<String> = clusters(&rows, now)
+        .into_iter()
+        .map(|c| c.host_id)
+        .collect();
+    let mut all = Vec::new();
     for row in rows {
+        if !row.cluster_id.is_empty() && !best.contains(&row.id.to_string()) {
+            continue;
+        }
         let online = online(&row, now);
         let connected = online && row.relay_url.is_some();
-        let cluster = match row.cluster_id.as_str() {
-            "" => row.id.to_string(),
-            id => id.to_string(),
-        };
         for w in workspaces_of(&row) {
-            let out = WorkspaceOut {
+            all.push(WorkspaceOut {
                 name: w.name,
                 state: w.state,
                 user: w.user,
@@ -212,19 +217,9 @@ fn listed(rows: Vec<HostRow>, now: DateTime<Utc>) -> Vec<WorkspaceOut> {
                 online,
                 connected,
                 last_seen_at: ts(row.last_seen_at),
-            };
-            let rank = |w: &WorkspaceOut| (w.connected, w.online);
-            let key = (cluster.clone(), out.name.clone());
-            let better = best.get(&key).is_none_or(|have| {
-                rank(&out) > rank(have)
-                    || (rank(&out) == rank(have) && out.last_seen_at > have.last_seen_at)
             });
-            if better {
-                best.insert(key, out);
-            }
         }
     }
-    let mut all: Vec<WorkspaceOut> = best.into_values().collect();
     all.sort_by(|a, b| (&a.name, &a.host_name).cmp(&(&b.name, &b.host_name)));
     all
 }
@@ -1354,7 +1349,12 @@ mod tests {
             json!([{"name": "shell", "status": "ok"}, {"name": "relay", "status": "ok"}]),
         )
         .await;
-        let (plain, _) = register("web-1", "m-web", json!([{"name": "shell", "status": "off"}])).await;
+        let (plain, _) = register(
+            "web-1",
+            "m-web",
+            json!([{"name": "shell", "status": "off"}]),
+        )
+        .await;
 
         let call = |path: String| {
             let request = Request::builder()
@@ -1379,7 +1379,12 @@ mod tests {
         // A host that isn't a bastion takes none; the bastion not before it connects.
         let none: Answer = call(format!("/hosts/{}/shell", plain.id)).await;
         assert_eq!(none.status, StatusCode::CONFLICT, "{}", none.body);
-        assert!(none.body["detail"].as_str().unwrap().contains("a bastion does"));
+        assert!(
+            none.body["detail"]
+                .as_str()
+                .unwrap()
+                .contains("a bastion does")
+        );
         let early: Answer = call(format!("/hosts/{}/shell", bastion.id)).await;
         assert_eq!(early.status, StatusCode::CONFLICT, "{}", early.body);
 
@@ -1400,7 +1405,12 @@ mod tests {
         }
 
         let listed = get("/workspaces").await;
-        assert_eq!(listed.body["bastions"].as_array().unwrap().len(), 1, "{}", listed.body);
+        assert_eq!(
+            listed.body["bastions"].as_array().unwrap().len(),
+            1,
+            "{}",
+            listed.body
+        );
         assert_eq!(listed.body["bastions"][0]["host_name"], "bastion-1");
         assert_eq!(listed.body["bastions"][0]["connected"], true);
         assert_eq!(listed.body["workspaces"], json!([]));
@@ -1429,7 +1439,11 @@ mod tests {
         };
         assert_eq!(open["type"], "open");
         assert_eq!(open["host"], true);
-        assert_eq!(open["who"], user.to_string(), "no email or username: the account's id");
+        assert_eq!(
+            open["who"],
+            user.to_string(),
+            "no email or username: the account's id"
+        );
         assert!(open.get("workspace").is_none());
         assert_eq!(open["cols"], 120);
 
@@ -1460,5 +1474,23 @@ mod tests {
             .map(|w| (w.name.as_str(), w.host_name.as_str(), w.connected))
             .collect();
         assert_eq!(got, [("dev", "c2", true), ("dev", "solo", false)]);
+    }
+
+    /// The controllers were replaced: the new one, connected, reports the
+    /// cluster without `old`, which the gone ones still list.
+    #[test]
+    fn a_replaced_controllers_list_never_shows() {
+        let now = Utc::now();
+        let mut gone = row("c-old", "k1", false, now - chrono::Duration::hours(3));
+        gone.workspaces = SqlJson(json!([
+            {"name": "dev", "state": "running", "user": "ada", "image": "i"},
+            {"name": "old", "state": "running", "user": "ada", "image": "i"},
+        ]));
+        let listed = listed(vec![gone, row("c-new", "k1", true, now)], now);
+        let got: Vec<(&str, &str, bool)> = listed
+            .iter()
+            .map(|w| (w.name.as_str(), w.host_name.as_str(), w.connected))
+            .collect();
+        assert_eq!(got, [("dev", "c-new", true)]);
     }
 }

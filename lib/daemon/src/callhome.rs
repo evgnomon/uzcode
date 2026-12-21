@@ -12,7 +12,7 @@
 //! it, keeps the host's own secret in [`STATE_PATH`] and drops the token.
 //! The user's API key never goes on the host.
 //!
-//! What a host sends: the name it has in the inventory, a hash of its
+//! What a host sends: its hostname, a hash of its
 //! machine id (so the same machine registering again is the same host, not
 //! the id itself), the daemon's version, the architecture, the OS's name,
 //! the uptime and each module's `ok` or error; a Kubernetes controller adds
@@ -43,7 +43,8 @@ pub const DEFAULT_ENDPOINT: &str = "https://api.uzcode.ai";
 pub struct Settings {
     pub endpoint: String,
     pub token: String,
-    /// The host's name in the inventory, what it is listed as.
+    /// What the host is listed as; empty (as `uz daemon register` and a
+    /// group's join bundle leave it) for its hostname.
     #[serde(default)]
     pub name: String,
 }
@@ -126,8 +127,8 @@ pub struct Facts {
 }
 
 impl Facts {
-    /// This host's facts; `name` is what it is called in the inventory,
-    /// the hostname when that is empty.
+    /// This host's facts; `name` is what it is listed as, the hostname
+    /// when that is empty.
     pub fn gather(name: &str) -> Result<Facts> {
         let machine_id = ["/etc/machine-id", "/var/lib/dbus/machine-id"]
             .iter()

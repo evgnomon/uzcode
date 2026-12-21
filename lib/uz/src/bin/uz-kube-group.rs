@@ -416,6 +416,36 @@ async fn cluster_groups(context: &str) -> Result<Option<Groups>> {
 
 /// The uzcoded build `uz daemon publish` gave `context`'s new nodes, if
 /// it gave them one (#132).
+/// What the controllers that call home keep in [`groups::CALLHOME`], to
+/// enroll a new node with; none when it can't be read.
+async fn enrollers(context: &str) -> std::collections::BTreeMap<String, join::Enroller> {
+    use base64::Engine as _;
+    let secret = kubectl(
+        context,
+        &[
+            "-n",
+            groups::NAMESPACE,
+            "get",
+            "secret",
+            groups::CALLHOME,
+            "--ignore-not-found",
+            "-o",
+            "json",
+        ],
+    )
+    .await
+    .ok()
+    .and_then(|out| serde_json::from_str::<Value>(&out).ok())
+    .unwrap_or_default();
+    let data = secret["data"].as_object().into_iter().flatten();
+    join::enrollers(data.filter_map(|(name, value)| {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(value.as_str()?)
+            .ok()?;
+        Some((name.clone(), bytes))
+    }))
+}
+
 async fn published(context: &str) -> Result<Option<Release>> {
     let out = kubectl(
         context,
@@ -829,6 +859,15 @@ async fn add(
     };
     let token = Token::new()?;
     let bundle = join::bundle(&node, &cluster, &token.k3s(&ca_hash))?;
+    // It calls home when its cluster does (#139).
+    let callhome = match join::enroll(&enrollers(context).await, &[]).await {
+        Ok(callhome) => Some(callhome),
+        Err(e) => {
+            println!("{name} won't call home to uzcode.ai: {e:#}");
+            None
+        }
+    };
+    let bundle = join::with_callhome(&bundle, callhome.as_ref())?;
     let user_data = join::user_data(&bundle, &release);
     let cluster_id = groups::cluster_id(&serde_json::from_str(
         &kubectl(context, &["get", "namespace", "kube-system", "-o", "json"]).await?,

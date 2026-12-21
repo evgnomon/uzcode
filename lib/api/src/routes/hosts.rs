@@ -25,7 +25,7 @@ use serde_json::Value;
 
 use crate::App;
 use crate::error::{AppError, AppResult};
-use crate::extract::{Client, JsonBody};
+use crate::extract::{Client, JsonBody, MaybeClient};
 use crate::models::{
     HeartbeatIn, HeartbeatOut, HostCountsOut, HostEnrollmentOut, HostListOut, HostOut,
     HostRegisterIn, HostRegisterOut,
@@ -86,14 +86,31 @@ fn render_install_script(endpoint: &str, console: &str) -> String {
         .replace("@CONSOLE@", console)
 }
 
+/// A one-time token for one more host: asked for with your API key (the
+/// console, `uz daemon register`), or with a registered host's secret, so
+/// a cluster whose controller calls home enrolls its new nodes by itself
+/// (the autoscaler, `uz kube group add`). The token is the owner's either
+/// way, and good for one host, for an hour.
 async fn create_enrollment(
     State(app): State<Arc<App>>,
-    Client(client): Client,
+    MaybeClient(client): MaybeClient,
+    headers: HeaderMap,
 ) -> AppResult<Json<HostEnrollmentOut>> {
+    let user_id = match (client, bearer(&headers)) {
+        (Some(client), _) => client.user_id,
+        (None, Some(secret)) => {
+            app.store
+                .host_by_secret(&secret)
+                .await?
+                .ok_or_else(|| AppError::unauthorized("This host is not registered"))?
+                .user_id
+        }
+        (None, None) => return Err(AppError::unauthorized("Missing X-API-Key header")),
+    };
     let expires_at = Utc::now() + ENROLLMENT_TTL;
     let token = app
         .store
-        .issue_host_enrollment(&client.user_id, expires_at)
+        .issue_host_enrollment(&user_id, expires_at)
         .await?;
     Ok(Json(HostEnrollmentOut {
         token,
@@ -296,9 +313,10 @@ fn host_out(row: HostRow) -> HostOut {
 /// Whether a host with these module statuses takes admin shells: its
 /// daemon's `shell` module is on, as on a bastion.
 pub(crate) fn takes_admin_shells(modules: &Value) -> bool {
-    modules
-        .as_array()
-        .is_some_and(|all| all.iter().any(|m| m["name"] == "shell" && m["status"] == "ok"))
+    modules.as_array().is_some_and(|all| {
+        all.iter()
+            .any(|m| m["name"] == "shell" && m["status"] == "ok")
+    })
 }
 
 /// The token in `Authorization: Bearer ...`.
@@ -423,6 +441,46 @@ mod tests {
         .await;
         assert_eq!(beat.status, StatusCode::OK, "{}", beat.body);
         assert_eq!(beat.body["id"], id.as_str());
+
+        // A registered host enrolls one more of its owner's, a node of its
+        // cluster; a secret nobody has gets nothing.
+        let more = call(
+            app,
+            "POST",
+            "/hosts/enrollments",
+            ("authorization", &bearer),
+            None,
+        )
+        .await;
+        assert_eq!(more.status, StatusCode::OK, "{}", more.body);
+        let sibling = call(
+            app,
+            "POST",
+            "/hosts/register",
+            ("x-real-ip", "203.0.113.8"),
+            Some(register_body(more.body["token"].as_str().unwrap(), "m2")),
+        )
+        .await;
+        assert_eq!(sibling.status, StatusCode::OK, "{}", sibling.body);
+        let sibling_id = sibling.body["id"].as_str().unwrap().to_string();
+        let nobody = call(
+            app,
+            "POST",
+            "/hosts/enrollments",
+            ("authorization", "Bearer 0000.nobody"),
+            None,
+        )
+        .await;
+        assert_eq!(nobody.status, StatusCode::UNAUTHORIZED);
+        let removed = call(
+            app,
+            "DELETE",
+            &format!("/hosts/{sibling_id}"),
+            as_user,
+            None,
+        )
+        .await;
+        assert_eq!(removed.status, StatusCode::NO_CONTENT);
 
         let listed = call(app, "GET", "/hosts", as_user, None).await;
         let hosts = listed.body["hosts"].as_array().unwrap();

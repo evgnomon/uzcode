@@ -31,6 +31,13 @@ pub const TOKENS: &str = "provider-tokens";
 /// name, holding a [`crate::kube::join::ControllerJoin`] as JSON (the
 /// cluster's server token, the API's allow-list, the shared TLS names).
 pub const CONTROLLER_JOIN: &str = "controller-join";
+/// The Secret in [`NAMESPACE`] a new node is enrolled with uzcode.ai from
+/// (#139): each controller that calls home keeps its own key there, the
+/// node's name, holding a [`crate::kube::join::Enroller`] as JSON (where it
+/// calls and its host secret). Whoever makes a node (the autoscaler, `uz
+/// kube group add`) asks with it for a one-time token, which the node's
+/// bundle carries ([`crate::kube::join::with_callhome`]).
+pub const CALLHOME: &str = "uzcode-callhome";
 /// The Secret in [`NAMESPACE`] with each bastion group's keys and
 /// settings (#111), `<group>.toml` ([`bastion_key`]): the bundle its
 /// bastion comes up with (`uz_daemon::bundle::Bundle::bastion`: its mesh
