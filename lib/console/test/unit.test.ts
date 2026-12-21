@@ -171,7 +171,9 @@ test("a shell is a page of its own, paid for with a ticket", () => {
   // Stopped, it says to start it, which the page's Start button does: no `uz` in it.
   assert.equal(noShell({ ...w, state: "stopped" }), "Stopped. Start it for a shell.");
   assert.match(noShell({ ...w, state: "starting" }) ?? "", /Starting on ctl-1/);
-  assert.match(noShell({ ...w, connected: false }) ?? "", /uz daemon install ctl-1/);
+  // Not connected, it points at the install command on Hosts, not at `uz`.
+  assert.match(noShell({ ...w, connected: false }) ?? "", /ctl-1 .*the command on Hosts/);
+  assert.doesNotMatch(noShell({ ...w, connected: false }) ?? "", /\buz /);
   assert.match(noShell({ ...w, online: false, connected: false }) ?? "", /gone quiet/);
   assert.equal(endedWith(0), "The shell exited.");
   assert.equal(endedWith(130), "The shell exited with status 130.");

@@ -212,7 +212,8 @@ export function noShell(w: Workspace): string | null {
   if (w.state === "stopped") return "Stopped. Start it for a shell.";
   if (!w.online) return `${w.host_name} has gone quiet.`;
   if (w.state === "starting") return `Starting on ${w.host_name}…`;
-  if (!w.connected) return `${w.host_name} isn't connected for shells; \`uz daemon install ${w.host_name}\` brings its daemon up to date.`;
+  if (!w.connected)
+    return `${w.host_name} isn't connected for shells yet; if it stays so, its daemon is too old: the command on Hosts, pasted on it, brings it up to date.`;
   return null;
 }
 

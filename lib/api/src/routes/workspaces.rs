@@ -259,9 +259,9 @@ fn connected(host: &HostRow) -> AppResult<()> {
         StatusCode::CONFLICT,
         format!(
             "{} isn't connected just now. It connects by itself while \
-             its uzcode daemon runs and is new enough to; `uz daemon install {}` \
-             brings it up to date.",
-            host.name, host.name
+             its uzcode daemon runs and is new enough to; the command on the \
+             console's Hosts page, pasted on it, brings it up to date.",
+            host.name
         ),
     ))
 }
