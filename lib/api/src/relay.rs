@@ -27,8 +27,14 @@
 //! The browser's side is restty's own PTY protocol, as `uz agent serve`
 //! speaks it: output in binary frames, keys and sizes as JSON text.
 //!
+//! On a bastion, the daemon's socket carries admin shells: a login on the
+//! host itself, which the daemon records in the bastion's session logs.
+//! Their `open` has `"host": true` and `"who"`, the account it is for (its
+//! email, else its username), in place of a workspace.
+//!
 //! A shell is paid for with a [`Ticket`]: the console asks for one with the
-//! session cookie (`POST /workspaces/{host}/{name}/shell`) and opens the
+//! session cookie (`POST /workspaces/{host}/{name}/shell`, or
+//! `POST /hosts/{host}/shell` for an admin shell) and opens the
 //! socket with it. It names the user, the host and the workspace, is good
 //! for a minute and only once, and is signed with the API's secret key, so
 //! any instance can check it. The instance the browser lands on hands the
@@ -290,6 +296,9 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// What a ticket for an admin shell is signed for.
+pub const ADMIN_SHELL: &str = "admin shell";
+
 /// What a ticket is good for.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Ticket {
@@ -318,6 +327,22 @@ impl Ticket {
             expires_at: Utc::now().timestamp() + TICKET_SECONDS,
             nonce: URL_SAFE_NO_PAD.encode(nonce),
         }
+    }
+
+    /// One for an admin shell on `host_id`, for `who`, which the host's
+    /// session log names: it goes where a workspace's name does, base64url
+    /// so it has no dot. Encode it for [`ADMIN_SHELL`].
+    pub fn admin(user_id: Uuid, host_id: Uuid, who: &str) -> Ticket {
+        Ticket::new(user_id, host_id, &URL_SAFE_NO_PAD.encode(who))
+    }
+
+    /// Who an admin shell's ticket is for.
+    pub fn who(&self) -> String {
+        URL_SAFE_NO_PAD
+            .decode(&self.workspace)
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok())
+            .unwrap_or_default()
     }
 
     /// `user.host.workspace.expires.nonce.signature`: no field has a dot
@@ -426,6 +451,19 @@ mod tests {
         assert_eq!(Ticket::decode_for(&make, &ada.purpose(), "key"), Some(t));
         assert_eq!(Act::parse("start", "ada"), Some(Act::Start));
         assert_eq!(Act::parse("explode", ""), None);
+    }
+
+    #[test]
+    fn an_admin_shell_ticket_names_who_and_is_good_for_that_only() {
+        let t = Ticket::admin(Uuid::new_v4(), Uuid::new_v4(), "ada.l@example.com");
+        assert_eq!(t.who(), "ada.l@example.com");
+        let raw = t.encode_for(ADMIN_SHELL, "key");
+        assert_eq!(raw.split('.').count(), 6, "no dot of its own");
+        assert_eq!(Ticket::decode_for(&raw, ADMIN_SHELL, "key"), Some(t.clone()));
+        // Not a workspace's shell, nor the other way round.
+        assert_eq!(Ticket::decode(&raw, "key"), None);
+        let shell = t.encode("key");
+        assert_eq!(Ticket::decode_for(&shell, ADMIN_SHELL, "key"), None);
     }
 
     #[test]

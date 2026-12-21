@@ -14,6 +14,8 @@ export type Host = {
   arch: string;
   os: string;
   modules: HostModule[];
+  /** It takes an admin shell from here just now: a bastion, connected. */
+  shell?: boolean;
   uptime_seconds: number | null;
   last_ip: string | null;
   online: boolean;

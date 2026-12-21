@@ -23,9 +23,12 @@ import { TopBar } from "@/components/layout";
 import { apiUrl, del, get, post, useMe } from "@/lib/api";
 import { navigate, useLocation, useTitle } from "@/lib/router";
 import {
+  ADMIN,
   closePath,
   defaultUser,
   endedWith,
+  isAdmin,
+  noAdminShell,
   freeName,
   makePath,
   noClose,
@@ -46,6 +49,7 @@ import {
   ticketPath,
   type PaneAction,
   type ShellLife,
+  type Bastion,
   type ShellRef,
   type Workspace,
   type WorkspaceCluster,
@@ -197,6 +201,7 @@ function useFullscreen(onChange: () => void) {
 function useWorkspaces(enabled: boolean, tick: number) {
   const [list, setList] = useState<Workspace[] | null>(null);
   const [clusters, setClusters] = useState<WorkspaceCluster[]>([]);
+  const [bastions, setBastions] = useState<Bastion[]>([]);
   const [error, setError] = useState("");
   useEffect(() => {
     if (!enabled) return;
@@ -205,6 +210,7 @@ function useWorkspaces(enabled: boolean, tick: number) {
       .then((l) => {
         setList(l.workspaces);
         setClusters(l.clusters ?? []);
+        setBastions(l.bastions ?? []);
         setError("");
       })
       .catch((err: Error) => {
@@ -212,8 +218,11 @@ function useWorkspaces(enabled: boolean, tick: number) {
       });
     return () => ctl.abort();
   }, [enabled, tick]);
-  return { list, clusters, error };
+  return { list, clusters, bastions, error };
 }
+
+/** What a shell is in, as the page says it: its workspace, or "admin" for an admin shell on its host. */
+const inName = (s: Pick<ShellRef, "ws">) => (isAdmin(s) ? "admin" : s.ws);
 
 /** How often the list is looked at again while a workspace is starting. */
 const STARTING_EVERY_MS = 4000;
@@ -246,15 +255,18 @@ export function Workspaces() {
   const [navHidden, setNavHidden] = useState(() => typeof localStorage !== "undefined" && localStorage.getItem(NAV_HIDDEN) === "1");
 
   const front = tabs.find((t) => t.id === active) ?? null;
-  useTitle(front ? `${front.ws} · uzcode.ai` : "Your workspaces · uzcode.ai");
+  useTitle(front ? `${inName(front)} · uzcode.ai` : "Your workspaces · uzcode.ai");
 
   useEffect(() => {
     const here = `${location.pathname}${query.size ? `?${query}` : ""}`;
     if (me && !me.user) navigate(`/login?next=${encodeURIComponent(here)}`, { replace: true });
   }, [me, query]);
 
-  const { list, clusters, error } = useWorkspaces(Boolean(me?.user), listTick);
-  const hostName = useCallback((host: string) => list?.find((w) => w.host_id === host)?.host_name ?? "", [list]);
+  const { list, clusters, bastions, error } = useWorkspaces(Boolean(me?.user), listTick);
+  const hostName = useCallback(
+    (host: string) => list?.find((w) => w.host_id === host)?.host_name ?? bastions.find((b) => b.host_id === host)?.host_name ?? "",
+    [list, bastions],
+  );
   const relist = useCallback(() => setListTick((n) => n + 1), []);
   // One starting is looked at again until it runs, so a shell is a click away once it does.
   const starting = list?.some((w) => w.state === "starting") ?? false;
@@ -364,15 +376,18 @@ export function Workspaces() {
     const key = `${t.host}/${t.ws}`;
     const n = (seen.get(key) ?? 0) + 1;
     seen.set(key, n);
-    const plain = n > 1 ? `${t.ws} ${n}` : t.ws;
+    const plain = n > 1 ? `${inName(t)} ${n}` : inName(t);
     defaults.set(t.id, plain);
     labels.set(t.id, t.name ?? plain);
   }
   // What a new shell in `ws` is called when you don't name it.
   const nextDefault = (host: string, ws: string) => {
     const n = (seen.get(`${host}/${ws}`) ?? 0) + 1;
-    return n > 1 ? `${ws} ${n}` : ws;
+    const plain = inName({ ws });
+    return n > 1 ? `${plain} ${n}` : plain;
   };
+  // Nothing to open a shell in, nor to make a workspace on.
+  const nothing = list?.length === 0 && bastions.length === 0;
 
   return (
     <div className="flex h-full flex-col bg-[#282828] text-[#d5c4a1]">
@@ -415,7 +430,7 @@ export function Workspaces() {
           <PanelLeft className="size-3.5" />
         </button>
         {front && editing === front.id && navHidden ? (
-          <NameInput value={front.name ?? ""} placeholder={defaults.get(front.id) ?? front.ws} onDone={(n) => rename(front.id, n)} />
+          <NameInput value={front.name ?? ""} placeholder={defaults.get(front.id) ?? inName(front)} onDone={(n) => rename(front.id, n)} />
         ) : front ? (
           <button
             type="button"
@@ -430,7 +445,7 @@ export function Workspaces() {
         )}
         {front && (front.name || hostName(front.host)) ? (
           <span className="truncate">
-            {front.name ? front.ws : null}
+            {front.name ? inName(front) : null}
             {front.name && hostName(front.host) ? " " : null}
             {hostName(front.host) ? `on ${hostName(front.host)}` : null}
           </span>
@@ -447,7 +462,7 @@ export function Workspaces() {
                 onClick={() => pick(!picking)}
                 // Not a click away from the picker: this button toggles it.
                 onMouseDown={(e) => e.stopPropagation()}
-                title="Open a shell in one of your workspaces"
+                title="Open a shell in one of your workspaces, or an admin shell on a bastion"
                 aria-label="New shell"
                 aria-expanded={picking}
                 className="hover:text-[#ebdbb2]"
@@ -466,7 +481,7 @@ export function Workspaces() {
                     {editing === t.id ? (
                       <div className="flex min-w-0 flex-1 items-center gap-2">
                         <Dot state={dotOf(lives[t.id])} />
-                        <NameInput value={t.name ?? ""} placeholder={defaults.get(t.id) ?? t.ws} onDone={(n) => rename(t.id, n)} />
+                        <NameInput value={t.name ?? ""} placeholder={defaults.get(t.id) ?? inName(t)} onDone={(n) => rename(t.id, n)} />
                       </div>
                     ) : (
                       <button
@@ -482,7 +497,7 @@ export function Workspaces() {
                           <span className="block truncate font-mono">{labels.get(t.id)}</span>
                           {t.name || hostName(t.host) ? (
                             <span className="block truncate text-[11px] text-[#928374]">
-                              {[t.name ? t.ws : "", hostName(t.host)].filter(Boolean).join(" on ")}
+                              {[t.name ? inName(t) : "", hostName(t.host)].filter(Boolean).join(" on ")}
                             </span>
                           ) : null}
                         </span>
@@ -517,10 +532,12 @@ export function Workspaces() {
                 <Picker
                   list={list}
                   clusters={clusters}
+                  bastions={bastions}
                   user={defaultUser(me.user)}
                   error={error}
                   nameFor={(w) => nextDefault(w.host_id, w.name)}
                   onPick={(w) => add(w.host_id, w.name)}
+                  onPickAdmin={(b) => add(b.host_id, ADMIN)}
                   onClosed={closed}
                   onChanged={relist}
                   onClose={() => pick(false)}
@@ -535,14 +552,14 @@ export function Workspaces() {
             <Pane
               key={t.id}
               tab={t}
-              label={labels.get(t.id) ?? t.ws}
+              label={labels.get(t.id) ?? inName(t)}
               active={t.id === active}
               focusTick={focusTick}
               onLife={setLife}
             />
           ))}
-          {tabs.length === 0 && list?.length === 0 ? <Empty clusters={clusters} user={defaultUser(me.user)} onMade={relist} /> : null}
-          {tabs.length === 0 && list?.length !== 0 ? (
+          {tabs.length === 0 && nothing ? <Empty clusters={clusters} user={defaultUser(me.user)} onMade={relist} /> : null}
+          {tabs.length === 0 && list !== null && !nothing ? (
             <div className="mx-auto max-w-md p-6 text-sm">
               <h1 className="mb-1 text-base text-[#ebdbb2]">Your workspaces</h1>
               <p className="mb-4 text-[#a89984]">Pick one for a shell in it, logged in as you. The + in the bar opens more, in any of them.</p>
@@ -550,10 +567,12 @@ export function Workspaces() {
                 <Picker
                   list={list}
                   clusters={clusters}
+                  bastions={bastions}
                   user={defaultUser(me.user)}
                   error={error}
                   nameFor={(w) => nextDefault(w.host_id, w.name)}
                   onPick={(w) => add(w.host_id, w.name)}
+                  onPickAdmin={(b) => add(b.host_id, ADMIN)}
                   onClosed={closed}
                   onChanged={relist}
                 />
@@ -588,27 +607,33 @@ export function Workspaces() {
 /**
  * Your workspaces to open a shell in; the ones without a shell to be had say
  * why. Each can be stopped, started and closed (once you say so) from here,
- * and a new one made.
+ * and a new one made. Your bastions come first, for an admin shell.
  */
 function Picker({
   list,
   clusters,
+  bastions,
   user,
   error,
   nameFor,
   onPick,
+  onPickAdmin,
   onClosed,
   onChanged,
   onClose,
 }: {
   list: Workspace[] | null;
   clusters: WorkspaceCluster[];
+  /** The hosts that take an admin shell. */
+  bastions: Bastion[];
   /** Who you'd be in a new one. */
   user: string;
   error: string;
   /** What a shell in `w` is called unless you name it. */
   nameFor: (w: Workspace) => string;
   onPick: (w: Workspace) => void;
+  /** An admin shell on `b`. */
+  onPickAdmin: (b: Bastion) => void;
   /** `w` was closed. */
   onClosed: (w: Workspace) => void;
   /** One was made, stopped or started: the list is looked up again. */
@@ -652,7 +677,27 @@ function Picker({
     <div ref={box} className="text-xs">
       {error ? <p className="px-2 py-1.5 text-[#fb4934]">{error}</p> : null}
       {list === null && !error ? <p className="px-2 py-1.5 text-[#a89984]">Loading your workspaces…</p> : null}
-      {list !== null && list.length === 0 && clusters.length === 0 ? (
+      {bastions.map((b) => {
+        const why = noAdminShell(b);
+        return (
+          <button
+            key={`admin/${b.host_id}`}
+            type="button"
+            disabled={Boolean(why)}
+            onClick={() => onPickAdmin(b)}
+            title={why ?? `An admin shell on ${b.host_name} for kubectl and the cluster's logs; it is recorded in the bastion's session logs`}
+            className="flex w-full min-w-0 items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            <SquareTerminal className="size-3.5 shrink-0 text-[#dc9723]" />
+            <span className="min-w-0">
+              <span className="block truncate font-mono text-[#ebdbb2]">admin</span>
+              <span className="block truncate text-[11px] text-[#928374]">{why ?? `on ${b.host_name}, recorded`}</span>
+            </span>
+          </button>
+        );
+      })}
+      {bastions.length > 0 && list !== null && (list.length > 0 || clusters.length > 0) ? <div className="mx-2 my-1 border-t border-white/10" /> : null}
+      {list !== null && list.length === 0 && clusters.length === 0 && bastions.length === 0 ? (
         <p className="px-2 py-1.5 text-[#a89984]">
           No workspaces yet. Add a host with Kubernetes on the{" "}
           <a href="/hosts" className="text-[#83a598] hover:underline">

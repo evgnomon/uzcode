@@ -219,6 +219,19 @@ pub struct WorkspaceListOut {
     pub workspaces: Vec<WorkspaceOut>,
     /// Your clusters, each with the controller a new workspace is made on.
     pub clusters: Vec<WorkspaceClusterOut>,
+    /// Your bastions, which take admin shells.
+    pub bastions: Vec<BastionOut>,
+}
+
+/// A host that takes admin shells (`POST /hosts/{host}/shell`).
+#[derive(Serialize)]
+pub struct BastionOut {
+    pub host_id: String,
+    pub host_name: String,
+    pub online: bool,
+    /// Its relay socket is open: a shell can be had.
+    pub connected: bool,
+    pub last_seen_at: f64,
 }
 
 #[derive(Serialize)]
@@ -254,6 +267,8 @@ pub struct HostOut {
     pub arch: String,
     pub os: String,
     pub modules: Value,
+    /// It takes an admin shell from here just now: a bastion, connected.
+    pub shell: bool,
     pub uptime_seconds: Option<i64>,
     pub last_ip: Option<String>,
     pub online: bool,

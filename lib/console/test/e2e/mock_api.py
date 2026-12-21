@@ -62,7 +62,10 @@ async def workspaces(_):
             if looks[name] > 1:
                 w["state"] = "running"
     cluster = {"cluster_id": "c-1", "host_id": "h-1", "host_name": "box", "online": True, "connected": True, "last_seen_at": 0}
-    return web.json_response({"workspaces": sorted(spaces.values(), key=lambda w: w["name"]), "clusters": [cluster]})
+    bastion = {"host_id": "b-1", "host_name": "gate", "online": True, "connected": True, "last_seen_at": 0}
+    return web.json_response(
+        {"workspaces": sorted(spaces.values(), key=lambda w: w["name"]), "clusters": [cluster], "bastions": [bastion]}
+    )
 
 
 async def make(request):
@@ -89,6 +92,12 @@ async def power(request):
 async def ticket(_):
     t = f"t{next(tickets)}"
     log.append(f"ticket {t}")
+    return web.json_response({"ticket": t})
+
+
+async def admin_ticket(request):
+    t = f"a{next(tickets)}"
+    log.append(f"admin ticket {t} {request.match_info['host']}")
     return web.json_response({"ticket": t})
 
 
@@ -133,6 +142,7 @@ app.router.add_route("OPTIONS", "/{tail:.*}", lambda r: web.Response())
 app.router.add_get("/account", account)
 app.router.add_get("/workspaces", workspaces)
 app.router.add_post("/workspaces/{host}/{ws}/shell", ticket)
+app.router.add_post("/hosts/{host}/shell", admin_ticket)
 app.router.add_post("/workspaces/{host}/{ws}/{act:stop|start}", power)
 app.router.add_post("/workspaces/{host}/{ws}", make)
 app.router.add_get("/workspaces/shell", shell)

@@ -35,7 +35,40 @@ export type WorkspaceCluster = {
   last_seen_at: number;
 };
 
-export type WorkspaceList = { workspaces: Workspace[]; clusters?: WorkspaceCluster[] };
+/** One of your bastions, which takes admin shells. */
+export type Bastion = {
+  host_id: string;
+  host_name: string;
+  online: boolean;
+  /** Its relay is open: a shell can be had. */
+  connected: boolean;
+  last_seen_at: number;
+};
+
+export type WorkspaceList = { workspaces: Workspace[]; clusters?: WorkspaceCluster[]; bastions?: Bastion[] };
+
+/**
+ * What a shell names in place of a workspace when it's an admin shell on
+ * its host, a bastion: no workspace name has an @.
+ */
+export const ADMIN = "@admin";
+
+/** Whether `s` is an admin shell on its host rather than a shell in a workspace. */
+export function isAdmin(s: Pick<ShellRef, "ws">): boolean {
+  return s.ws === ADMIN;
+}
+
+/** The console's page with an admin shell on bastion `host`. */
+export function adminShellHref(host: string): string {
+  return `/workspaces?${new URLSearchParams({ host, ws: ADMIN })}`;
+}
+
+/** Why there's no admin shell on `b` just now; null when there is. */
+export function noAdminShell(b: Bastion): string | null {
+  if (!b.online) return `${b.host_name} has gone quiet.`;
+  if (!b.connected) return `${b.host_name} isn't connected just now; it connects again by itself within a minute.`;
+  return null;
+}
 
 /** The API path that makes `name` on `host`'s cluster, as `uz ws up` does. */
 export function makePath(host: string, name: string): string {
@@ -144,8 +177,9 @@ export function shellsHref(shells: ShellRef[], at: number): string {
   return s ? `/workspaces?${s}` : "/workspaces";
 }
 
-/** The API path that hands out a ticket for a shell in `name` on `host`. */
+/** The API path that hands out a ticket for a shell in `name` on `host`, or an admin shell on it. */
 export function ticketPath(host: string, name: string): string {
+  if (name === ADMIN) return `/hosts/${encodeURIComponent(host)}/shell`;
   return `/workspaces/${encodeURIComponent(host)}/${encodeURIComponent(name)}/shell`;
 }
 

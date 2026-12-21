@@ -9,8 +9,12 @@ import { safeNext } from "../src/lib/safe-next.js";
 import { ago, duration, hostHealth, hostsPath, installCommand, pageRange, type Host } from "../src/lib/hosts.js";
 import { filter, opensPalette, score } from "../src/lib/palette.js";
 import {
+  ADMIN,
+  adminShellHref,
   closePath,
   defaultUser,
+  isAdmin,
+  noAdminShell,
   endedWith,
   freeName,
   makePath,
@@ -131,6 +135,19 @@ test("hosts read as online, failing or offline, with times people say", () => {
   assert.equal(pageRange(0, 50, 1000), "1–50 of 1,000");
   assert.equal(pageRange(950, 50, 1000), "951–1,000 of 1,000");
   assert.equal(pageRange(0, 0, 0), "none");
+});
+
+test("an admin shell on a bastion is a shell like any other, with a ticket of its own", () => {
+  assert.equal(adminShellHref("b-1"), "/workspaces?host=b-1&ws=%40admin");
+  assert.deepEqual(shellsIn(new URLSearchParams(adminShellHref("b-1").split("?")[1])).shells, [{ host: "b-1", ws: ADMIN }]);
+  assert.equal(ticketPath("b-1", ADMIN), "/hosts/b-1/shell");
+  assert.ok(isAdmin({ ws: ADMIN }));
+  assert.ok(!isAdmin({ ws: "admin" }), "a workspace called admin is a workspace");
+  const b = { host_id: "b-1", host_name: "bastion", online: true, connected: true, last_seen_at: 0 };
+  assert.equal(noAdminShell(b), null);
+  assert.match(noAdminShell({ ...b, connected: false }) ?? "", /connects again by itself/);
+  assert.doesNotMatch(noAdminShell({ ...b, connected: false }) ?? "", /\buz\b/, "no `uz` to run");
+  assert.match(noAdminShell({ ...b, online: false }) ?? "", /gone quiet/);
 });
 
 test("a shell is a page of its own, paid for with a ticket", () => {

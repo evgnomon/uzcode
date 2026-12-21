@@ -8,13 +8,14 @@
 // on top say where to look first.
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Check, ChevronDown, ChevronRight, Copy, Search, Server } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, Copy, Search, Server, SquareTerminal } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Dot, List, Pill, type State } from "@/components/console";
 import { KeyLegend } from "@/components/kbd";
 import { ErrorNote, Section } from "@/components/layout";
 import { apiUrl, del, get, post, useMe } from "@/lib/api";
+import { adminShellHref } from "@/lib/workspaces";
 import {
   ago,
   duration,
@@ -228,7 +229,8 @@ function HostRow({ host: h, onRemoved }: { host: Host; onRemoved: () => void }) 
   const [sure, setSure] = useState(false);
   const [error, setError] = useState("");
   const health = HEALTH[hostHealth(h)];
-  const broken = h.modules.filter((m) => m.status !== "ok");
+  // A module that's off on this host isn't broken.
+  const broken = h.modules.filter((m) => m.status === "error");
   const Chevron = open ? ChevronDown : ChevronRight;
 
   const remove = async () => {
@@ -293,9 +295,9 @@ function HostRow({ host: h, onRemoved }: { host: Host; onRemoved: () => void }) 
               <ul className="space-y-1 font-mono">
                 {h.modules.map((m) => (
                   <li key={m.name} className="flex gap-2">
-                    <Dot state={m.status === "ok" ? "settled" : "failed"} className="mt-1.5 size-1.5" />
+                    <Dot state={m.status === "error" ? "failed" : m.status === "off" ? "desired" : "settled"} className="mt-1.5 size-1.5" />
                     <span>
-                      {m.name}: <span className={m.status === "ok" ? "text-muted-foreground" : "text-failed"}>{m.detail ?? m.status}</span>
+                      {m.name}: <span className={m.status === "error" ? "text-failed" : "text-muted-foreground"}>{m.detail ?? m.status}</span>
                     </span>
                   </li>
                 ))}
@@ -311,6 +313,14 @@ function HostRow({ host: h, onRemoved }: { host: Host; onRemoved: () => void }) 
           </div>
           <div className="flex flex-col items-start gap-2 sm:items-end">
             {error ? <ErrorNote>{error}</ErrorNote> : null}
+            {h.shell ? (
+              <Button asChild size="sm" variant="secondary" className="gap-2">
+                <a href={adminShellHref(h.id)} title={`A shell on ${h.name} for cluster admin work, recorded in its session logs`}>
+                  <SquareTerminal />
+                  Admin shell
+                </a>
+              </Button>
+            ) : null}
             <Button variant={sure ? "destructive" : "outline"} size="sm" onClick={remove} onBlur={() => setSure(false)}>
               {sure ? "Remove it for good" : "Remove"}
             </Button>

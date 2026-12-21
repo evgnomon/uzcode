@@ -274,13 +274,16 @@ fn host_out(row: HostRow) -> HostOut {
         _ => Vec::new(),
     };
     let failing = online && modules.iter().any(|m| m["status"] == "error");
+    let modules = Value::Array(modules);
+    let shell = online && row.relay_url.is_some() && takes_admin_shells(&modules);
     HostOut {
         id: row.id.to_string(),
         name: row.name,
         version: row.version,
         arch: row.arch,
         os: row.os,
-        modules: Value::Array(modules),
+        modules,
+        shell,
         uptime_seconds: row.uptime_seconds,
         last_ip: row.last_ip,
         online,
@@ -288,6 +291,14 @@ fn host_out(row: HostRow) -> HostOut {
         last_seen_at: ts(row.last_seen_at),
         created_at: ts(row.created_at),
     }
+}
+
+/// Whether a host with these module statuses takes admin shells: its
+/// daemon's `shell` module is on, as on a bastion.
+pub(crate) fn takes_admin_shells(modules: &Value) -> bool {
+    modules
+        .as_array()
+        .is_some_and(|all| all.iter().any(|m| m["name"] == "shell" && m["status"] == "ok"))
 }
 
 /// The token in `Authorization: Bearer ...`.

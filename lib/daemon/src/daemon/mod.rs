@@ -31,6 +31,7 @@ pub mod legacy;
 pub mod mesh;
 pub mod quorum;
 pub mod relay;
+pub mod shell;
 pub mod ssh;
 
 use std::os::unix::net::UnixStream;
@@ -54,6 +55,12 @@ pub trait Module {
     /// nothing it depends on has changed since it last converged.
     fn reconcile(&mut self, force: bool) -> Result<()>;
 
+    /// Whether the module does anything on this host, as of its last
+    /// reconcile; one that is off says so in the heartbeat ("off").
+    fn on(&self) -> bool {
+        true
+    }
+
     /// Undo what the module set up, when the daemon stops.
     fn stop(&mut self) -> Result<()>;
 }
@@ -70,6 +77,8 @@ fn modules() -> Vec<Box<dyn Module>> {
         Box::new(kube::Kube::default()),
         // After kube: it reads the Nodes with kube-proxy's credentials.
         Box::new(egress::Egress::default()),
+        // Before the relay, which carries its shells on a bastion.
+        Box::new(shell::Shell::default()),
         Box::new(relay::Relay::default()),
         // Last, so its heartbeat says how every other module just did.
         Box::new(callhome::CallHome::default()),
@@ -84,10 +93,15 @@ pub fn statuses() -> Vec<ModuleStatus> {
     STATUSES.lock().map(|s| s.clone()).unwrap_or_default()
 }
 
-fn record(name: &str, result: &Result<()>) {
+fn record(name: &str, result: &Result<()>, on: bool) {
     let status = ModuleStatus {
         name: name.to_string(),
-        status: if result.is_ok() { "ok" } else { "error" }.to_string(),
+        status: match (result, on) {
+            (Err(_), _) => "error",
+            (Ok(()), true) => "ok",
+            (Ok(()), false) => "off",
+        }
+        .to_string(),
         detail: result.as_ref().err().map(|e| e.to_string()),
     };
     if let Ok(mut statuses) = STATUSES.lock() {
@@ -164,7 +178,7 @@ fn reconcile(modules: &mut [Box<dyn Module>], force: bool) -> String {
     let mut report = String::new();
     for m in modules.iter_mut() {
         let result = guarded(|| m.reconcile(force));
-        record(m.name(), &result);
+        record(m.name(), &result, m.on());
         match result {
             Ok(()) => report.push_str(&format!("{}: ok\n", m.name())),
             Err(e) => {

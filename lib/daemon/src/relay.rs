@@ -24,6 +24,12 @@
 //! pseudo-terminal of the daemon's, logged in as the workspace's user, as
 //! `ssh` would. Nothing listens on the host and nothing is exposed: the
 //! socket goes out, as the heartbeat does.
+//!
+//! On a bastion the socket carries admin shells instead
+//! ([`crate::daemon::shell`]): an `open` with `"host": true` and `"who"`
+//! (the console account it is for) is a login shell on the host itself, as
+//! [`shell::USER`], recorded into the session logs. A shell that can't be
+//! recorded doesn't open.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -33,10 +39,10 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -45,10 +51,13 @@ use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{HandshakeError, Message, WebSocket};
 
 use crate::callhome::State;
+use crate::daemon::shell;
 use crate::error::{Context, Result};
 
 /// k3s, which has kubectl in it.
 const K3S: &str = "/usr/local/bin/k3s";
+/// What logs an admin shell in.
+const SU: &str = "/bin/su";
 /// The workspaces' namespace and the label on their objects, as `uz ws`
 /// makes them.
 const NAMESPACE: &str = "workspace";
@@ -494,17 +503,20 @@ fn spawn_act(request: u32, act: Act, name: String, up: Sender<Up>) {
     });
 }
 
-/// One shell: kubectl exec on a terminal of its own.
+/// One shell: kubectl exec, or an admin's login, on a terminal of its own.
 struct Session {
     master: Arc<File>,
     input: Sender<Vec<u8>>,
     pid: libc::pid_t,
-    /// Set once kubectl exited and was reaped, so its pid isn't signalled.
+    /// Set once the command exited and was reaped, so its pid isn't signalled.
     done: Arc<AtomicBool>,
+    /// An admin shell's recording.
+    recorder: Option<Arc<Mutex<Recorder>>>,
 }
 
 impl Session {
-    fn open(session: u32, name: &str, (cols, rows): (u16, u16), up: Sender<Up>) -> Result<Session> {
+    /// A shell in workspace `name`.
+    fn open(session: u32, name: &str, size: (u16, u16), up: Sender<Up>) -> Result<Session> {
         if !valid_name(name) {
             bail!("{name:?} isn't a workspace name");
         }
@@ -518,6 +530,67 @@ impl Session {
             bail!("{name} is stopped; start it first");
         }
 
+        let pod = format!("deployment/{object}");
+        let mut command = Command::new(K3S);
+        command
+            .args([
+                "kubectl",
+                "exec",
+                "-i",
+                "-t",
+                "-n",
+                NAMESPACE,
+                &pod,
+                "-c",
+                "workspace",
+            ])
+            .args([
+                "--",
+                "env",
+                "TERM=xterm-256color",
+                "su",
+                "-l",
+                &workspace.user,
+            ])
+            .env("TERM", "xterm-256color");
+        Session::spawn(session, command, size, up, None)
+    }
+
+    /// An admin shell on this host, a bastion, for `who` (the console
+    /// account): a login as [`shell::USER`], recorded from the first byte.
+    fn open_admin(session: u32, who: &str, size: (u16, u16), up: Sender<Up>) -> Result<Session> {
+        if !shell::offered() {
+            bail!("This host takes no admin shells; a bastion does.");
+        }
+        let recorder = Recorder::create(shell::LOG_DIR, session, who, size)
+            .map_err(|e| err!("The session can't be recorded, so it doesn't open: {e}"))?;
+        eprintln!(
+            "relay: admin shell {session} for {who}, recorded in {}",
+            recorder.path
+        );
+        let mut command = Command::new(SU);
+        command
+            .args(["-l", shell::USER])
+            .env_clear()
+            .env("TERM", "xterm-256color");
+        Session::spawn(
+            session,
+            command,
+            size,
+            up,
+            Some(Arc::new(Mutex::new(recorder))),
+        )
+    }
+
+    /// Run `command` on a new pseudo-terminal of `cols` by `rows`, its
+    /// output going up as `session`'s.
+    fn spawn(
+        session: u32,
+        mut command: Command,
+        (cols, rows): (u16, u16),
+        up: Sender<Up>,
+        recorder: Option<Arc<Mutex<Recorder>>>,
+    ) -> Result<Session> {
         let size = libc::winsize {
             ws_row: rows.max(1),
             ws_col: cols.max(1),
@@ -546,38 +619,16 @@ impl Session {
         let (master, slave) =
             unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
         // SAFETY: close-on-exec on a descriptor we own, so other shells'
-        // kubectl don't hold this terminal open.
+        // commands don't hold this terminal open.
         unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
 
-        let pod = format!("deployment/{object}");
-        let mut command = Command::new(K3S);
         command
-            .args([
-                "kubectl",
-                "exec",
-                "-i",
-                "-t",
-                "-n",
-                NAMESPACE,
-                &pod,
-                "-c",
-                "workspace",
-            ])
-            .args([
-                "--",
-                "env",
-                "TERM=xterm-256color",
-                "su",
-                "-l",
-                &workspace.user,
-            ])
-            .env("TERM", "xterm-256color")
             .stdin(Stdio::from(slave.try_clone()?))
             .stdout(Stdio::from(slave.try_clone()?))
             .stderr(Stdio::from(slave));
-        // SAFETY: only async-signal-safe calls between fork and exec. kubectl
-        // leads a session of its own with the terminal as its controlling
-        // one, so it sees resizes as on any terminal.
+        // SAFETY: only async-signal-safe calls between fork and exec. The
+        // command leads a session of its own with the terminal as its
+        // controlling one, so it sees resizes as on any terminal.
         unsafe {
             command.pre_exec(|| {
                 if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY, 0) == -1 {
@@ -586,19 +637,41 @@ impl Session {
                 Ok(())
             });
         }
-        let mut child = command.spawn().ctx("start kubectl exec")?;
+        let mut child = command.spawn().ctx("start the shell")?;
         // Our ends of the terminal go with the command, so the master reads
-        // EOF once kubectl is gone.
+        // EOF once it is gone.
         drop(command);
 
         let master = Arc::new(File::from(master));
         let pid = child.id() as libc::pid_t;
         let done = Arc::new(AtomicBool::new(false));
 
+        // What can't be recorded isn't done: the shell is killed.
+        let record = {
+            let (recorder, done) = (recorder.clone(), done.clone());
+            move |event: &dyn Fn(&mut Recorder) -> std::io::Result<()>| {
+                let Some(recorder) = &recorder else { return };
+                let mut r = recorder.lock().unwrap_or_else(|e| e.into_inner());
+                if r.failed {
+                    return;
+                }
+                if let Err(e) = event(&mut r) {
+                    r.failed = true;
+                    eprintln!("relay: recording session {session} in {}: {e}; ending it", r.path);
+                    if !done.load(Ordering::SeqCst) {
+                        // SAFETY: the shell leads its own process group.
+                        unsafe { libc::kill(-pid, libc::SIGKILL) };
+                    }
+                }
+            }
+        };
+
         let (input, keys) = mpsc::channel::<Vec<u8>>();
         let writer = master.clone();
+        let record_input = record.clone();
         std::thread::spawn(move || {
             for bytes in keys {
+                record_input(&|r| r.input(&bytes));
                 if (&*writer).write_all(&bytes).is_err() {
                     break;
                 }
@@ -613,6 +686,7 @@ impl Session {
                 match (&*reader).read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
+                        record(&|r| r.output(&buf[..n]));
                         if up.send(Up::Output(session, buf[..n].to_vec())).is_err() {
                             break;
                         }
@@ -625,6 +699,7 @@ impl Session {
                 .and_then(|status| status.code())
                 .unwrap_or(-1);
             reaped.store(true, Ordering::SeqCst);
+            record(&|r| r.end(code));
             let _ = up.send(Up::Closed { session, code });
         });
 
@@ -633,6 +708,7 @@ impl Session {
             input,
             pid,
             done,
+            recorder,
         })
     }
 
@@ -647,17 +723,23 @@ impl Session {
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
-        // SAFETY: TIOCSWINSZ reads a winsize; the kernel tells kubectl with
-        // SIGWINCH, and kubectl tells the pod.
+        // SAFETY: TIOCSWINSZ reads a winsize; the kernel tells the command
+        // with SIGWINCH (kubectl tells the pod).
         unsafe { libc::ioctl(self.master.as_raw_fd(), libc::TIOCSWINSZ, &size) };
+        if let Some(recorder) = &self.recorder {
+            let mut r = recorder.lock().unwrap_or_else(|e| e.into_inner());
+            if !r.failed {
+                let _ = r.resize(size.ws_col, size.ws_row);
+            }
+        }
     }
 
-    /// Hang up on the shell, and kill kubectl if that doesn't end it.
+    /// Hang up on the shell, and kill it if that doesn't end it.
     fn end(&self) {
         let (pid, done) = (self.pid, self.done.clone());
         let signal = move |sig| {
             if !done.load(Ordering::SeqCst) {
-                // SAFETY: kubectl leads its own process group (setsid above).
+                // SAFETY: the shell leads its own process group (setsid above).
                 unsafe { libc::kill(-pid, sig) };
             }
         };
@@ -667,6 +749,195 @@ impl Session {
             signal(libc::SIGKILL);
         });
     }
+}
+
+/// The console account an admin shell is for, as the API said it: one
+/// line of plain text, cut short.
+fn who_of(said: &str) -> String {
+    let who: String = said
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(200)
+        .collect();
+    match who.trim() {
+        "" => "someone unnamed".to_string(),
+        who => who.to_string(),
+    }
+}
+
+/// The most output one session's recording keeps; past it the output is
+/// left out, with a note, and what is typed still goes in.
+const RECORD_OUTPUT_MAX: u64 = 64 << 20;
+
+/// One admin shell's recording: an asciicast (v2) file, readable by
+/// `asciinema play`, with what was typed (`"i"`), what the terminal showed
+/// (`"o"`), each resize (`"r"`) and how it ended (a marker, `"m"`).
+struct Recorder {
+    file: File,
+    path: String,
+    started: Instant,
+    /// The output recorded so far.
+    output: u64,
+    /// The start of a UTF-8 character the last output ended in the
+    /// middle of.
+    carry: Vec<u8>,
+    /// A write failed: the session is being ended.
+    failed: bool,
+}
+
+impl Recorder {
+    /// A new recording in `dir`, root's only, for `session` opened by
+    /// `who` at `cols` by `rows`.
+    fn create(dir: &str, session: u32, who: &str, (cols, rows): (u16, u16)) -> Result<Recorder> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or_default();
+        let stamp = utc_stamp(now);
+        let (mut file, mut path) = (None, String::new());
+        for n in 1..=100 {
+            path = match n {
+                1 => format!("{dir}/{stamp}-{session}.cast"),
+                n => format!("{dir}/{stamp}-{session}-{n}.cast"),
+            };
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+            {
+                Ok(f) => {
+                    file = Some(f);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => bail!("open {path}: {e}"),
+            }
+        }
+        let file = file.ok_or_else(|| err!("no free name for {path}"))?;
+        let host = std::fs::read_to_string("/proc/sys/kernel/hostname")
+            .map(|h| h.trim().to_string())
+            .unwrap_or_default();
+        let header = json!({
+            "version": 2,
+            "width": cols.max(1),
+            "height": rows.max(1),
+            "timestamp": now,
+            "title": format!("admin shell on {host} for {who}"),
+            "env": {"TERM": "xterm-256color"},
+            "uzcode": {"who": who, "host": host, "user": shell::USER, "session": session},
+        });
+        let mut recorder = Recorder {
+            file,
+            path,
+            started: Instant::now(),
+            output: 0,
+            carry: Vec::new(),
+            failed: false,
+        };
+        recorder
+            .line(&header)
+            .with_ctx(|| format!("write {}", recorder.path))?;
+        Ok(recorder)
+    }
+
+    fn line(&mut self, value: &Value) -> std::io::Result<()> {
+        let mut line = value.to_string();
+        line.push('\n');
+        self.file.write_all(line.as_bytes())
+    }
+
+    fn event(&mut self, kind: &str, data: &str) -> std::io::Result<()> {
+        let at = (self.started.elapsed().as_secs_f64() * 1e6).round() / 1e6;
+        self.line(&json!([at, kind, data]))
+    }
+
+    fn input(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.event("i", &String::from_utf8_lossy(bytes))
+    }
+
+    fn output(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        if self.output >= RECORD_OUTPUT_MAX {
+            return Ok(());
+        }
+        self.output += bytes.len() as u64;
+        let text = take_utf8(&mut self.carry, bytes);
+        if !text.is_empty() {
+            self.event("o", &text)?;
+        }
+        if self.output >= RECORD_OUTPUT_MAX {
+            let note = format!(
+                "output past {} MiB left out; input is still recorded",
+                RECORD_OUTPUT_MAX >> 20
+            );
+            self.event("m", &note)?;
+        }
+        Ok(())
+    }
+
+    fn resize(&mut self, cols: u16, rows: u16) -> std::io::Result<()> {
+        self.event("r", &format!("{cols}x{rows}"))
+    }
+
+    fn end(&mut self, code: i32) -> std::io::Result<()> {
+        self.event("m", &format!("exited with status {code}"))?;
+        self.file.sync_all()
+    }
+}
+
+/// The text in `carry` and then `bytes`, as far as it is whole UTF-8 (a
+/// byte that can't be is U+FFFD); a character cut off at the end stays in
+/// `carry` for the next.
+fn take_utf8(carry: &mut Vec<u8>, bytes: &[u8]) -> String {
+    carry.extend_from_slice(bytes);
+    let mut text = String::new();
+    let mut at = 0;
+    while at < carry.len() {
+        match std::str::from_utf8(&carry[at..]) {
+            Ok(s) => {
+                text.push_str(s);
+                at = carry.len();
+            }
+            Err(e) => {
+                let good = at + e.valid_up_to();
+                text.push_str(std::str::from_utf8(&carry[at..good]).unwrap_or_default());
+                match e.error_len() {
+                    Some(n) => {
+                        text.push('\u{FFFD}');
+                        at = good + n;
+                    }
+                    None => {
+                        at = good;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    carry.drain(..at);
+    text
+}
+
+/// `secs` since the epoch as `20261221T094500Z`.
+fn utc_stamp(secs: u64) -> String {
+    let (days, rest) = (secs / 86400, secs % 86400);
+    // Howard Hinnant's civil_from_days.
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}{month:02}{day:02}T{:02}{:02}{:02}Z",
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60
+    )
 }
 
 /// How a connection ended.
@@ -781,7 +1052,10 @@ pub fn serve(state: &State, stop: &AtomicBool, connected: impl FnOnce()) -> Resu
 
     let (up, ups) = mpsc::channel::<Up>();
     let lister_stop = Arc::new(AtomicBool::new(false));
-    spawn_lister(up.clone(), lister_stop.clone());
+    // A bastion has no workspaces to list.
+    if controller() {
+        spawn_lister(up.clone(), lister_stop.clone());
+    }
     let result = carry(&mut socket, stop, up, ups);
     lister_stop.store(true, Ordering::SeqCst);
     let _ = socket.close(None);
@@ -954,9 +1228,15 @@ fn from_api(sessions: &mut HashMap<u32, Session>, up: &Sender<Up>, text: &str) -
                     "This host carries {MAX_SESSIONS} shells already; close one first."
                 )));
             }
-            let name = message["workspace"].as_str().unwrap_or_default();
             let size = (dim("cols", 80), dim("rows", 24));
-            match Session::open(session, name, size, up.clone()) {
+            let opened = if message["host"] == true {
+                let who = who_of(message["who"].as_str().unwrap_or_default());
+                Session::open_admin(session, &who, size, up.clone())
+            } else {
+                let name = message["workspace"].as_str().unwrap_or_default();
+                Session::open(session, name, size, up.clone())
+            };
+            match opened {
                 Ok(shell) => {
                     sessions.insert(session, shell);
                     None
@@ -1152,6 +1432,94 @@ mod tests {
         );
         let input = json!({"type": "input", "session": 7, "data": "x"}).to_string();
         assert!(from_api(&mut sessions, &up, &input).is_none());
+        // An admin shell, on a host that isn't a bastion.
+        if !shell::offered() {
+            let open = json!({"type": "open", "session": 8, "host": true, "who": "ada"});
+            let answer = from_api(&mut sessions, &up, &open.to_string()).unwrap();
+            assert_eq!(answer["type"], "closed");
+            assert!(answer["reason"].as_str().unwrap().contains("a bastion does"));
+        }
+    }
+
+    #[test]
+    fn an_admin_shell_is_recorded_as_asciicast() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().to_str().unwrap();
+        let mut r = Recorder::create(dir, 7, "ada@example.com", (100, 30)).unwrap();
+        r.input(b"kubectl get nodes\r").unwrap();
+        // A character cut in two between reads comes out whole.
+        let snow = "☃".as_bytes();
+        r.output(&snow[..1]).unwrap();
+        r.output(&snow[1..]).unwrap();
+        r.resize(90, 20).unwrap();
+        r.end(0).unwrap();
+        let other = Recorder::create(dir, 7, "ada@example.com", (100, 30)).unwrap();
+        assert_ne!(other.path, r.path, "a second one never takes the first's file");
+
+        let body = std::fs::read_to_string(&r.path).unwrap();
+        let lines: Vec<Value> = body
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines[0]["version"], 2);
+        assert_eq!(lines[0]["width"], 100);
+        assert_eq!(lines[0]["uzcode"]["who"], "ada@example.com");
+        assert_eq!(lines[0]["uzcode"]["user"], shell::USER);
+        let events: Vec<(&str, &str)> = lines[1..]
+            .iter()
+            .map(|e| (e[1].as_str().unwrap(), e[2].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            events,
+            [
+                ("i", "kubectl get nodes\r"),
+                ("o", "☃"),
+                ("r", "90x20"),
+                ("m", "exited with status 0"),
+            ]
+        );
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&r.path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn output_past_the_cap_is_left_out_with_a_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = Recorder::create(dir.path().to_str().unwrap(), 1, "ada", (80, 24)).unwrap();
+        r.output = RECORD_OUTPUT_MAX - 2;
+        r.output(b"abcd").unwrap();
+        r.output(b"never").unwrap();
+        r.input(b"ls\r").unwrap();
+        let body = std::fs::read_to_string(&r.path).unwrap();
+        assert!(body.contains("\"abcd\""));
+        assert!(body.contains("left out"));
+        assert!(!body.contains("never"));
+        assert!(body.contains("ls\\r"));
+    }
+
+    #[test]
+    fn broken_utf8_is_replaced_and_a_cut_character_waits() {
+        let mut carry = Vec::new();
+        assert_eq!(take_utf8(&mut carry, b"a\xffb\xe2\x98"), "a\u{FFFD}b");
+        assert_eq!(carry, b"\xe2\x98");
+        assert_eq!(take_utf8(&mut carry, b"\x83!"), "☃!");
+        assert!(carry.is_empty());
+    }
+
+    #[test]
+    fn stamps_are_utc() {
+        assert_eq!(utc_stamp(0), "19700101T000000Z");
+        assert_eq!(utc_stamp(1_766_309_100), "20251221T092500Z");
+        assert_eq!(utc_stamp(951_782_400), "20000229T000000Z");
+    }
+
+    #[test]
+    fn who_is_one_line() {
+        assert_eq!(who_of("ada@example.com"), "ada@example.com");
+        assert_eq!(who_of("ada\n\u{1b}[2Jx"), "ada[2Jx");
+        assert_eq!(who_of("  "), "someone unnamed");
+        assert_eq!(who_of(&"a".repeat(500)).len(), 200);
     }
 
     #[test]

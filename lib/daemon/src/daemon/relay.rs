@@ -3,10 +3,11 @@
 
 //! The relay, as a daemon module: on a registered Kubernetes controller,
 //! the socket to the uzcode API that shells into the cluster's
-//! workspaces ride, from the console. See [`crate::relay`].
+//! workspaces ride, from the console; on a registered bastion, the one
+//! its admin shells ride ([`crate::daemon::shell`]). See [`crate::relay`].
 //!
-//! It waits for both: the host registered (calling home) and k3s serving
-//! here. The socket lives on a thread of its own, connecting again by
+//! It waits for both: the host registered (calling home), and k3s serving
+//! here or the host being a bastion. The socket lives on a thread of its own, connecting again by
 //! itself when it drops; a reconcile only checks it is there for the
 //! registration it has, and says how it last went.
 
@@ -16,7 +17,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::callhome::{self, State};
-use crate::daemon::Module;
+use crate::daemon::{Module, shell};
 use crate::error::Result;
 use crate::relay::{self, Ended};
 
@@ -70,7 +71,7 @@ impl Module for Relay {
 
     fn reconcile(&mut self, force: bool) -> Result<()> {
         let state = State::load(callhome::STATE_PATH)?;
-        let want = state.filter(|_| relay::controller());
+        let want = state.filter(|_| relay::controller() || shell::offered());
         match (want, self.running.take()) {
             (Some(state), Some(running))
                 if running.state == state && !running.thread.is_finished() =>
@@ -81,21 +82,25 @@ impl Module for Relay {
                 if let Some(old) = old {
                     old.stop();
                 }
-                eprintln!(
-                    "relay: carrying shells into this cluster's workspaces from {}",
-                    state.endpoint
-                );
+                let what = if relay::controller() {
+                    "shells into this cluster's workspaces"
+                } else {
+                    "admin shells"
+                };
+                eprintln!("relay: carrying {what} from {}", state.endpoint);
                 self.running = Some(Running::start(state));
             }
             (None, Some(old)) => {
                 old.stop();
-                eprintln!("relay: stopped; this host isn't a registered controller any more");
+                eprintln!(
+                    "relay: stopped; this host isn't a registered controller or bastion any more"
+                );
             }
             (None, None) => {
                 if force {
                     eprintln!(
-                        "relay: off; a Kubernetes controller registered with `uz daemon register` \
-                         carries shells into its workspaces from the console"
+                        "relay: off; a Kubernetes controller or a bastion registered with \
+                         `uz daemon register` carries shells from the console"
                     );
                 }
             }
@@ -108,6 +113,10 @@ impl Module for Relay {
             Some(trouble) => Err(crate::error::Error(trouble)),
             None => Ok(()),
         }
+    }
+
+    fn on(&self) -> bool {
+        self.running.is_some()
     }
 
     fn stop(&mut self) -> Result<()> {

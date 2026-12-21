@@ -1448,7 +1448,7 @@ impl Store {
     }
 
     /// The user's hosts that report workspaces, or are a cluster's
-    /// controller and could, by name.
+    /// controller and could, or take admin shells (a bastion), by name.
     pub async fn hosts_with_workspaces(
         &self,
         partition: &Partition,
@@ -1457,7 +1457,8 @@ impl Store {
         let pool = self.db.pool(partition).await?;
         Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {HOST_COLUMNS} FROM hosts
-             WHERE user_id = $1 AND (jsonb_array_length(workspaces) > 0 OR cluster_id <> '')
+             WHERE user_id = $1 AND (jsonb_array_length(workspaces) > 0 OR cluster_id <> ''
+                                     OR modules @> '[{{\"name\": \"shell\", \"status\": \"ok\"}}]')
              ORDER BY name, id"
         )))
         .bind(user_id)

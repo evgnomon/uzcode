@@ -19,6 +19,9 @@
 //!   restty's PTY protocol.
 //! - `DELETE /workspaces/{host}/{name}`: close it, as `uz ws down` does;
 //!   `?purge=true` deletes its home too.
+//! - `POST /hosts/{host}/shell`: a ticket for an admin shell on a bastion
+//!   (a host whose daemon's `shell` module is on), served by the same
+//!   `GET /workspaces/shell`. `GET /workspaces` lists the bastions too.
 //! - `POST /workspaces/act?do=...&ticket=...`: what the instance a host's
 //!   relay socket isn't on hands on to the one it is on.
 
@@ -47,10 +50,10 @@ use crate::App;
 use crate::error::{AppError, AppResult};
 use crate::extract::{Client, JsonBody};
 use crate::models::{
-    ShellTicketOut, WorkspaceClusterOut, WorkspaceIn, WorkspaceListOut, WorkspaceOut,
+    BastionOut, ShellTicketOut, WorkspaceClusterOut, WorkspaceIn, WorkspaceListOut, WorkspaceOut,
 };
-use crate::relay::{ACT_SECONDS, Act, Down, HostLink, Ticket};
-use crate::routes::hosts::{bearer, clip, online_window};
+use crate::relay::{ACT_SECONDS, ADMIN_SHELL, Act, Down, HostLink, Ticket};
+use crate::routes::hosts::{bearer, clip, online_window, takes_admin_shells};
 use crate::store::{HostRow, ts};
 
 /// The most workspaces one host may report.
@@ -80,6 +83,7 @@ pub fn router() -> Router<Arc<App>> {
         .route("/workspaces/{host_id}/{name}/start", post(start))
         .route("/workspaces/act", post(act_relayed))
         .route("/hosts/connect", get(connect))
+        .route("/hosts/{host_id}/shell", post(admin_ticket))
 }
 
 /// A workspace name `uz ws` takes: a DNS label once `ws-` is in front.
@@ -135,8 +139,26 @@ async fn list(
     let now = Utc::now();
     Ok(Json(WorkspaceListOut {
         clusters: clusters(&rows, now),
+        bastions: bastions(&rows, now),
         workspaces: listed(rows, now),
     }))
+}
+
+/// The hosts that take admin shells: your bastions.
+fn bastions(rows: &[HostRow], now: DateTime<Utc>) -> Vec<BastionOut> {
+    rows.iter()
+        .filter(|r| takes_admin_shells(&r.modules.0))
+        .map(|row| {
+            let online = online(row, now);
+            BastionOut {
+                host_id: row.id.to_string(),
+                host_name: row.name.clone(),
+                online,
+                connected: online && row.relay_url.is_some(),
+                last_seen_at: ts(row.last_seen_at),
+            }
+        })
+        .collect()
 }
 
 /// Each cluster once, with the controller best placed to make a workspace
@@ -260,6 +282,41 @@ async fn ticket(
     let ticket = Ticket::new(client.user_id, host.id, &name);
     Ok(Json(ShellTicketOut {
         ticket: ticket.encode(&app.settings.secret_key),
+        expires_at: ticket.expires_at as f64,
+    }))
+}
+
+/// A ticket for an admin shell on your bastion `host_id`.
+async fn admin_ticket(
+    State(app): State<Arc<App>>,
+    Client(client): Client,
+    Path(host_id): Path<String>,
+) -> AppResult<Json<ShellTicketOut>> {
+    let not_found = || AppError::not_found("No such host.");
+    let host_id = Uuid::parse_str(&host_id).map_err(|_| not_found())?;
+    let host = app
+        .store
+        .get_host(&client.user_id, &host_id)
+        .await?
+        .ok_or_else(not_found)?;
+    if !takes_admin_shells(&host.modules.0) {
+        return Err(AppError::new(
+            StatusCode::CONFLICT,
+            format!(
+                "{} takes no admin shells: a bastion does, once its uzcode daemon is new enough.",
+                host.name
+            ),
+        ));
+    }
+    connected(&host)?;
+    let who = client
+        .email
+        .clone()
+        .or(client.username.clone())
+        .unwrap_or_else(|| client.user_id.to_string());
+    let ticket = Ticket::admin(client.user_id, host.id, &who);
+    Ok(Json(ShellTicketOut {
+        ticket: ticket.encode_for(ADMIN_SHELL, &app.settings.secret_key),
         expires_at: ticket.expires_at as f64,
     }))
 }
@@ -521,11 +578,18 @@ async fn shell(
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
-    let Some(ticket) = Ticket::decode(&query.ticket, &app.settings.secret_key) else {
-        return AppError::unauthorized(
-            "That shell ticket is unknown or ran out; open the shell again.",
-        )
-        .into_response();
+    let key = &app.settings.secret_key;
+    let (ticket, admin) = match Ticket::decode(&query.ticket, key) {
+        Some(ticket) => (ticket, false),
+        None => match Ticket::decode_for(&query.ticket, ADMIN_SHELL, key) {
+            Some(ticket) => (ticket, true),
+            None => {
+                return AppError::unauthorized(
+                    "That shell ticket is unknown or ran out; open the shell again.",
+                )
+                .into_response();
+            }
+        },
     };
     if let Some(link) = app.relay.link(&ticket.host_id) {
         if link.user_id != ticket.user_id {
@@ -536,7 +600,10 @@ async fn shell(
                 .into_response();
         }
         let session = app.relay.next_session();
-        return upgrade.on_upgrade(move |ws| serve_shell(link, session, ticket, ws));
+        if admin {
+            tracing::info!(host = %ticket.host_id, who = %ticket.who(), session, "admin shell");
+        }
+        return upgrade.on_upgrade(move |ws| serve_shell(link, session, ticket, admin, ws));
     }
 
     let gone = || host_gone().into_response();
@@ -667,8 +734,15 @@ fn page_error(message: &str) -> Message {
     )
 }
 
-/// One shell, between the page and the host's relay socket here.
-async fn serve_shell(link: Arc<HostLink>, session: u32, ticket: Ticket, ws: WebSocket) {
+/// One shell, between the page and the host's relay socket here: in the
+/// ticket's workspace, or an admin shell on the host.
+async fn serve_shell(
+    link: Arc<HostLink>,
+    session: u32,
+    ticket: Ticket,
+    admin: bool,
+    ws: WebSocket,
+) {
     let (mut sink, mut stream) = ws.split();
 
     // restty says the page's size as soon as it is connected.
@@ -696,10 +770,17 @@ async fn serve_shell(link: Arc<HostLink>, session: u32, ticket: Ticket, ws: WebS
         let _ = sink.send(page_error(&why)).await;
         return;
     }
-    link.send(json!({
-        "type": "open", "session": session, "workspace": ticket.workspace,
-        "cols": cols, "rows": rows,
-    }));
+    link.send(if admin {
+        json!({
+            "type": "open", "session": session, "host": true, "who": ticket.who(),
+            "cols": cols, "rows": rows,
+        })
+    } else {
+        json!({
+            "type": "open", "session": session, "workspace": ticket.workspace,
+            "cols": cols, "rows": rows,
+        })
+    });
 
     let mut page_left = false;
     loop {
@@ -1209,6 +1290,157 @@ mod tests {
         }
         let listed = call("GET", "/workspaces".into()).await;
         assert_eq!(listed.body["workspaces"][0]["connected"], false);
+    }
+
+    /// A bastion's admin shell: listed, paid for with a ticket of its own,
+    /// handed from one instance to the other, and opened on the host with
+    /// who it is for.
+    #[tokio::test]
+    async fn an_admin_shell_rides_a_bastions_relay_socket() {
+        use axum::http::{Request, header};
+        use tokio_tungstenite::connect_async;
+        use tungstenite::Message as W;
+        use tungstenite::client::IntoClientRequest;
+
+        use crate::store::{Heartbeat, NewHost};
+        use crate::testing::{self, Answer};
+
+        let Some(t) = testing::app(|_| {}).await else {
+            return;
+        };
+        let listen = || tokio::net::TcpListener::bind("127.0.0.1:0");
+        let (la, lb) = (listen().await.unwrap(), listen().await.unwrap());
+        let (a_addr, b_addr) = (la.local_addr().unwrap(), lb.local_addr().unwrap());
+        let a = t.sibling(&format!("http://{a_addr}"));
+        let b = t.sibling(&format!("http://{b_addr}"));
+        for (listener, app) in [(la, a.clone()), (lb, b.clone())] {
+            let service = crate::routes::router(app);
+            tokio::spawn(async move { axum::serve(listener, service).await });
+        }
+
+        let (user, _) = b.store.get_or_create_user("+14155552674").await.unwrap();
+        let key = b.store.issue_api_key(&user, "test").await.unwrap();
+        let register = |name: &'static str, machine: &'static str, modules: Value| {
+            let b = b.clone();
+            async move {
+                let token = b
+                    .store
+                    .issue_host_enrollment(&user, Utc::now() + chrono::Duration::hours(1))
+                    .await
+                    .unwrap();
+                let new = NewHost {
+                    name,
+                    machine_id: machine,
+                    version: "0.1.0",
+                    arch: "x86_64",
+                    os: "Debian",
+                    ip: None,
+                };
+                let (host, secret) = b.store.register_host(&token, new).await.unwrap().unwrap();
+                let beat = Heartbeat {
+                    version: "0.1.0",
+                    modules: &modules,
+                    uptime_seconds: None,
+                    ip: None,
+                    workspaces: None,
+                };
+                b.store.host_heartbeat(&secret, beat).await.unwrap();
+                (host, secret)
+            }
+        };
+        let (bastion, secret) = register(
+            "bastion-1",
+            "m-bastion",
+            json!([{"name": "shell", "status": "ok"}, {"name": "relay", "status": "ok"}]),
+        )
+        .await;
+        let (plain, _) = register("web-1", "m-web", json!([{"name": "shell", "status": "off"}])).await;
+
+        let call = |path: String| {
+            let request = Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("x-api-key", &key)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let b = b.clone();
+            async move { testing::request_app(&b, request).await }
+        };
+        let get = |path: &str| {
+            let request = Request::builder()
+                .uri(path)
+                .header("x-api-key", &key)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let b = b.clone();
+            async move { testing::request_app(&b, request).await }
+        };
+
+        // A host that isn't a bastion takes none; the bastion not before it connects.
+        let none: Answer = call(format!("/hosts/{}/shell", plain.id)).await;
+        assert_eq!(none.status, StatusCode::CONFLICT, "{}", none.body);
+        assert!(none.body["detail"].as_str().unwrap().contains("a bastion does"));
+        let early: Answer = call(format!("/hosts/{}/shell", bastion.id)).await;
+        assert_eq!(early.status, StatusCode::CONFLICT, "{}", early.body);
+
+        let mut request = format!("ws://{a_addr}/hosts/connect")
+            .into_client_request()
+            .unwrap();
+        request.headers_mut().insert(
+            header::AUTHORIZATION,
+            format!("Bearer {secret}").parse().unwrap(),
+        );
+        let (mut daemon, _) = connect_async(request).await.unwrap();
+        for _ in 0..50 {
+            let row = b.store.get_host(&user, &bastion.id).await.unwrap().unwrap();
+            if row.relay_url.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let listed = get("/workspaces").await;
+        assert_eq!(listed.body["bastions"].as_array().unwrap().len(), 1, "{}", listed.body);
+        assert_eq!(listed.body["bastions"][0]["host_name"], "bastion-1");
+        assert_eq!(listed.body["bastions"][0]["connected"], true);
+        assert_eq!(listed.body["workspaces"], json!([]));
+        let hosts = get("/hosts").await;
+        let shells: Vec<(&str, bool)> = hosts.body["hosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| (h["name"].as_str().unwrap(), h["shell"].as_bool().unwrap()))
+            .collect();
+        assert_eq!(shells, [("bastion-1", true), ("web-1", false)]);
+
+        let issued = call(format!("/hosts/{}/shell", bastion.id)).await;
+        assert_eq!(issued.status, StatusCode::OK, "{}", issued.body);
+        let ticket = issued.body["ticket"].as_str().unwrap().to_string();
+        // Not good for a workspace's actions.
+        assert!(Ticket::decode(&ticket, &b.settings.secret_key).is_none());
+
+        let shell_url = format!("ws://{b_addr}/workspaces/shell?ticket={ticket}");
+        let (mut page, _) = connect_async(&shell_url).await.unwrap();
+        let resize = json!({"type": "resize", "cols": 120, "rows": 40}).to_string();
+        page.send(W::Text(resize.into())).await.unwrap();
+        let open = match daemon.next().await {
+            Some(Ok(W::Text(text))) => serde_json::from_str::<Value>(text.as_str()).unwrap(),
+            other => panic!("wanted the open, got {other:?}"),
+        };
+        assert_eq!(open["type"], "open");
+        assert_eq!(open["host"], true);
+        assert_eq!(open["who"], user.to_string(), "no email or username: the account's id");
+        assert!(open.get("workspace").is_none());
+        assert_eq!(open["cols"], 120);
+
+        let session = open["session"].as_u64().unwrap() as u32;
+        let mut frame = session.to_be_bytes().to_vec();
+        frame.extend_from_slice(b"admin@bastion:~$ ");
+        daemon.send(W::Binary(frame.into())).await.unwrap();
+        match page.next().await {
+            Some(Ok(W::Binary(bytes))) => assert_eq!(&bytes[..], b"admin@bastion:~$ "),
+            other => panic!("wanted the output, got {other:?}"),
+        }
     }
 
     #[test]
