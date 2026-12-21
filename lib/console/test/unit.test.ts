@@ -9,7 +9,9 @@ import { safeNext } from "../src/lib/safe-next.js";
 import { ago, duration, hostHealth, hostsPath, pageRange, type Host } from "../src/lib/hosts.js";
 import { filter, opensPalette, score } from "../src/lib/palette.js";
 import {
+  closePath,
   endedWith,
+  noClose,
   noShell,
   shellHref,
   shellName,
@@ -100,6 +102,12 @@ test("a shell is a page of its own, paid for with a ticket", () => {
   assert.match(noShell({ ...w, online: false, connected: false }) ?? "", /gone quiet/);
   assert.equal(endedWith(0), "The shell exited.");
   assert.equal(endedWith(130), "The shell exited with status 130.");
+  // A stopped one closes too, while its host is connected.
+  assert.equal(closePath("h-1", "dev"), "/workspaces/h-1/dev");
+  assert.equal(closePath("h-1", "dev", true), "/workspaces/h-1/dev?purge=true");
+  assert.equal(noClose({ ...w, state: "stopped" }), null);
+  assert.match(noClose({ ...w, connected: false }) ?? "", /isn't connected/);
+  assert.match(noClose({ ...w, online: false, connected: false }) ?? "", /gone quiet/);
 });
 
 test("the shells page's address names its shells, the old one-shell address too", () => {

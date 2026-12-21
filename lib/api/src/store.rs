@@ -1395,6 +1395,34 @@ impl Store {
         Ok(())
     }
 
+    /// Take workspace `name` off what `host_id` and the other controllers
+    /// of its cluster (`cluster_id`, when it has one) reported, once it is
+    /// gone, so the list doesn't show it until each reports again. Nobody
+    /// is heard from by it.
+    pub async fn drop_workspace(
+        &self,
+        user_id: &Uuid,
+        host_id: &Uuid,
+        cluster_id: &str,
+        name: &str,
+    ) -> Result<()> {
+        let pool = self.pool_for_user(user_id).await?;
+        sqlx::query(
+            "UPDATE hosts SET workspaces = COALESCE(
+                 (SELECT jsonb_agg(w) FROM jsonb_array_elements(workspaces) w
+                  WHERE w->>'name' <> $4),
+                 '[]'::jsonb)
+             WHERE user_id = $2 AND (id = $1 OR ($3 <> '' AND cluster_id = $3))",
+        )
+        .bind(host_id)
+        .bind(user_id)
+        .bind(cluster_id)
+        .bind(name)
+        .execute(&pool)
+        .await?;
+        Ok(())
+    }
+
     /// Say which API instance the host's relay socket is open to. Clearing
     /// it (`url` `None`) only clears `was`, so an instance the host left
     /// doesn't wipe out the one it went to.

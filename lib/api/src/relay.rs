@@ -12,12 +12,16 @@
 //! - `{"type": "input", "session": 7, "data": "ls\r"}`
 //! - `{"type": "resize", "session": 7, "cols": 100, "rows": 30}`
 //! - `{"type": "close", "session": 7}`
+//! - `{"type": "workspace", "request": 9, "workspace": "dev", "do": "close"}`:
+//!   do something to a workspace (an [`Act`]), as `uz ws` would
 //!
 //! and the daemon answers with binary frames, the session's number in four
 //! bytes (big endian) and then what the terminal printed, and text frames
 //!
 //! - `{"type": "closed", "session": 7, "reason": "..."}`: the shell ended;
-//! - `{"type": "workspaces", "cluster_id": "...", "workspaces": [...]}`.
+//! - `{"type": "workspaces", "cluster_id": "...", "workspaces": [...]}`;
+//! - `{"type": "done", "request": 9}`, or with `"error": "..."`: how an
+//!   [`Act`] went.
 //!
 //! The browser's side is restty's own PTY protocol, as `uz agent serve`
 //! speaks it: output in binary frames, keys and sizes as JSON text.
@@ -41,7 +45,7 @@ use hmac::{Hmac, Mac};
 use rand::RngCore;
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 use crate::config::Settings;
@@ -51,6 +55,39 @@ pub const TICKET_SECONDS: i64 = 60;
 
 /// The most shells one host carries at once.
 pub const MAX_SESSIONS: usize = 16;
+
+/// How long a host has to do an [`Act`] and say so.
+pub const ACT_SECONDS: u64 = 50;
+
+/// What the console may have a host do to one of its workspaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Act {
+    /// Remove it and keep its home, as `uz ws down` does.
+    Close,
+    /// Remove it with its home, as `uz ws down --purge` does.
+    Purge,
+}
+
+impl Act {
+    /// Its name on the relay socket and in the internal address.
+    pub fn name(self) -> &'static str {
+        match self {
+            Act::Close => "close",
+            Act::Purge => "purge",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Act> {
+        match name {
+            "close" => Some(Act::Close),
+            "purge" => Some(Act::Purge),
+            _ => None,
+        }
+    }
+}
+
+/// How a host did an [`Act`]: why it didn't, if it didn't.
+pub type Done = Result<(), String>;
 
 /// What a shell's browser side is told by its host.
 pub enum Down {
@@ -71,6 +108,9 @@ pub struct HostLink {
     pub tx: mpsc::UnboundedSender<String>,
     /// The shells riding it, by session number.
     pub sessions: Mutex<HashMap<u32, mpsc::Sender<Down>>>,
+    /// The [`Act`]s the host was asked to do and hasn't answered, by
+    /// request number.
+    pub asks: Mutex<HashMap<u32, oneshot::Sender<Done>>>,
 }
 
 impl HostLink {
@@ -97,6 +137,32 @@ impl HostLink {
     /// Let go of shell `session`; where its output went, if it was open.
     pub fn end_session(&self, session: u32) -> Option<mpsc::Sender<Down>> {
         lock(&self.sessions).remove(&session)
+    }
+
+    /// Ask the host to do `act` to `workspace`, as request `request`; how
+    /// it went comes on the receiver, which errs when the socket goes first.
+    pub fn ask(&self, request: u32, act: Act, workspace: &str) -> oneshot::Receiver<Done> {
+        let (tx, rx) = oneshot::channel();
+        lock(&self.asks).insert(request, tx);
+        let message = serde_json::json!({
+            "type": "workspace", "request": request, "workspace": workspace, "do": act.name(),
+        });
+        if !self.send(message) {
+            lock(&self.asks).remove(&request);
+        }
+        rx
+    }
+
+    /// The host's answer to request `request`.
+    pub fn answer(&self, request: u32, done: Done) {
+        if let Some(tx) = lock(&self.asks).remove(&request) {
+            let _ = tx.send(done);
+        }
+    }
+
+    /// Forget request `request`, unanswered.
+    pub fn forget(&self, request: u32) {
+        lock(&self.asks).remove(&request);
     }
 }
 
@@ -134,6 +200,7 @@ impl Hub {
             user_id,
             tx,
             sessions: Mutex::default(),
+            asks: Mutex::default(),
         });
         let old = lock(&self.hosts).insert(host_id, link.clone());
         if let Some(old) = old {
@@ -179,6 +246,8 @@ fn close_all(link: &HostLink, why: &str) {
     for (_, tx) in lock(&link.sessions).drain() {
         let _ = tx.try_send(Down::Closed(why.into()));
     }
+    // Unanswered, they err on their receivers.
+    lock(&link.asks).clear();
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -195,8 +264,10 @@ pub struct Ticket {
     pub nonce: String,
 }
 
-fn mac(secret_key: &str) -> Hmac<Sha256> {
-    Hmac::<Sha256>::new_from_slice(format!("uzcode shell ticket:{secret_key}").as_bytes())
+/// A ticket is signed for what it is good for: "shell", or an [`Act`]'s
+/// name, so one for a shell can't close a workspace.
+fn mac(purpose: &str, secret_key: &str) -> Hmac<Sha256> {
+    Hmac::<Sha256>::new_from_slice(format!("uzcode {purpose} ticket:{secret_key}").as_bytes())
         .expect("HMAC takes a key of any size")
 }
 
@@ -216,11 +287,16 @@ impl Ticket {
     /// `user.host.workspace.expires.nonce.signature`: no field has a dot
     /// in it (a workspace name is lowercase letters, digits and dashes).
     pub fn encode(&self, secret_key: &str) -> String {
+        self.encode_for("shell", secret_key)
+    }
+
+    /// The ticket, good for `purpose` only.
+    pub fn encode_for(&self, purpose: &str, secret_key: &str) -> String {
         let body = format!(
             "{}.{}.{}.{}.{}",
             self.user_id, self.host_id, self.workspace, self.expires_at, self.nonce
         );
-        let mut mac = mac(secret_key);
+        let mut mac = mac(purpose, secret_key);
         mac.update(body.as_bytes());
         let sig = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
         format!("{body}.{sig}")
@@ -228,9 +304,15 @@ impl Ticket {
 
     /// The ticket `raw` is, if it is signed with `secret_key` and still good.
     pub fn decode(raw: &str, secret_key: &str) -> Option<Ticket> {
+        Ticket::decode_for(raw, "shell", secret_key)
+    }
+
+    /// The ticket `raw` is, if it is signed for `purpose` with `secret_key`
+    /// and still good.
+    pub fn decode_for(raw: &str, purpose: &str, secret_key: &str) -> Option<Ticket> {
         let (body, sig) = raw.rsplit_once('.')?;
         let sig = URL_SAFE_NO_PAD.decode(sig).ok()?;
-        let mut mac = mac(secret_key);
+        let mut mac = mac(purpose, secret_key);
         mac.update(body.as_bytes());
         let want = mac.finalize().into_bytes();
         if !bool::from(want.as_slice().ct_eq(&sig)) {
@@ -295,6 +377,11 @@ mod tests {
         let forged = raw.replacen(".dev.", ".prod.", 1);
         assert_eq!(Ticket::decode(&forged, "key"), None);
         assert_eq!(Ticket::decode("nonsense", "key"), None);
+        // Good for a shell only.
+        assert_eq!(Ticket::decode_for(&raw, "close", "key"), None);
+        let close = t.encode_for("close", "key");
+        assert_eq!(Ticket::decode(&close, "key"), None);
+        assert_eq!(Ticket::decode_for(&close, "close", "key"), Some(t));
     }
 
     #[test]

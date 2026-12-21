@@ -13,6 +13,10 @@
 //! - `POST /workspaces/{host}/{name}/shell`: a ticket for one shell.
 //! - `GET /workspaces/shell?ticket=...`: the shell, a WebSocket speaking
 //!   restty's PTY protocol.
+//! - `DELETE /workspaces/{host}/{name}`: close it, as `uz ws down` does;
+//!   `?purge=true` deletes its home too.
+//! - `POST /workspaces/act?do=...&ticket=...`: what the instance a host's
+//!   relay socket isn't on hands on to the one it is on.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -25,7 +29,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use chrono::{DateTime, Utc};
 use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
@@ -39,7 +43,7 @@ use crate::App;
 use crate::error::{AppError, AppResult};
 use crate::extract::Client;
 use crate::models::{ShellTicketOut, WorkspaceIn, WorkspaceListOut, WorkspaceOut};
-use crate::relay::{Down, HostLink, Ticket};
+use crate::relay::{ACT_SECONDS, Act, Down, HostLink, Ticket};
 use crate::routes::hosts::{bearer, clip, online_window};
 use crate::store::{HostRow, ts};
 
@@ -65,6 +69,8 @@ pub fn router() -> Router<Arc<App>> {
         .route("/workspaces", get(list))
         .route("/workspaces/shell", get(shell))
         .route("/workspaces/{host_id}/{name}/shell", post(ticket))
+        .route("/workspaces/{host_id}/{name}", delete(close))
+        .route("/workspaces/act", post(act_relayed))
         .route("/hosts/connect", get(connect))
 }
 
@@ -164,44 +170,201 @@ fn listed(rows: Vec<HostRow>, now: DateTime<Utc>) -> Vec<WorkspaceOut> {
     all
 }
 
-async fn ticket(
-    State(app): State<Arc<App>>,
-    Client(client): Client,
-    Path((host_id, name)): Path<(String, String)>,
-) -> AppResult<Json<ShellTicketOut>> {
+/// Your host `host_id` and its workspace `name`, as it last reported it.
+async fn host_and_workspace(
+    app: &App,
+    user_id: &Uuid,
+    host_id: &str,
+    name: &str,
+) -> AppResult<(HostRow, WorkspaceIn)> {
     let not_found = || AppError::not_found("No such workspace on that host.");
-    let host_id = Uuid::parse_str(&host_id).map_err(|_| not_found())?;
+    let host_id = Uuid::parse_str(host_id).map_err(|_| not_found())?;
     let host = app
         .store
-        .get_host(&client.user_id, &host_id)
+        .get_host(user_id, &host_id)
         .await?
         .ok_or_else(not_found)?;
     let workspace = workspaces_of(&host)
         .into_iter()
         .find(|w| w.name == name)
         .ok_or_else(not_found)?;
+    Ok((host, workspace))
+}
+
+/// A 409 unless `host` is heard from and its relay socket is open.
+fn connected(host: &HostRow) -> AppResult<()> {
+    if online(host, Utc::now()) && host.relay_url.is_some() {
+        return Ok(());
+    }
+    Err(AppError::new(
+        StatusCode::CONFLICT,
+        format!(
+            "{} isn't connected just now. It connects by itself while \
+             its uzcode daemon runs and is new enough to; `uz daemon install {}` \
+             brings it up to date.",
+            host.name, host.name
+        ),
+    ))
+}
+
+async fn ticket(
+    State(app): State<Arc<App>>,
+    Client(client): Client,
+    Path((host_id, name)): Path<(String, String)>,
+) -> AppResult<Json<ShellTicketOut>> {
+    let (host, workspace) = host_and_workspace(&app, &client.user_id, &host_id, &name).await?;
     if workspace.state == "stopped" {
         return Err(AppError::new(
             StatusCode::CONFLICT,
             format!("{name} is stopped; `uz ws start {name}` starts it."),
         ));
     }
-    if !online(&host, Utc::now()) || host.relay_url.is_none() {
-        return Err(AppError::new(
-            StatusCode::CONFLICT,
-            format!(
-                "{} isn't connected for shells just now. It connects by itself while \
-                 its uzcode daemon runs and is new enough to; `uz daemon install {}` \
-                 brings it up to date.",
-                host.name, host.name
-            ),
-        ));
-    }
-    let ticket = Ticket::new(client.user_id, host_id, &name);
+    connected(&host)?;
+    let ticket = Ticket::new(client.user_id, host.id, &name);
     Ok(Json(ShellTicketOut {
         ticket: ticket.encode(&app.settings.secret_key),
         expires_at: ticket.expires_at as f64,
     }))
+}
+
+#[derive(Deserialize)]
+struct CloseQuery {
+    /// Delete its home, too.
+    #[serde(default)]
+    purge: bool,
+}
+
+/// Close a workspace: its host's daemon removes it, as `uz ws down` would,
+/// and says so before this answers.
+async fn close(
+    State(app): State<Arc<App>>,
+    Client(client): Client,
+    Path((host_id, name)): Path<(String, String)>,
+    Query(query): Query<CloseQuery>,
+) -> AppResult<StatusCode> {
+    let (host, _) = host_and_workspace(&app, &client.user_id, &host_id, &name).await?;
+    connected(&host)?;
+    let act = if query.purge { Act::Purge } else { Act::Close };
+    act_on(
+        &app,
+        &host,
+        Ticket::new(client.user_id, host.id, &name),
+        act,
+    )
+    .await?;
+    app.store
+        .drop_workspace(&client.user_id, &host.id, &host.cluster_id, &name)
+        .await?;
+    tracing::info!(host = %host.id, workspace = %name, act = act.name(), "workspace closed");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The host isn't connected to any instance just now.
+fn host_gone() -> AppError {
+    AppError::bad_gateway(
+        "The host isn't connected just now; it connects again by itself within a minute \
+         while its uzcode daemon runs.",
+    )
+}
+
+/// Have `host` do `act` to the workspace `ticket` names: here when its
+/// relay socket is here, else on the instance it is on.
+async fn act_on(app: &App, host: &HostRow, ticket: Ticket, act: Act) -> AppResult<()> {
+    if let Some(link) = app.relay.link(&host.id) {
+        return act_here(app, &host.name, &link, &ticket, act).await;
+    }
+    let Some(url) = host
+        .relay_url
+        .as_ref()
+        .filter(|url| **url != app.relay.internal_url)
+    else {
+        return Err(host_gone());
+    };
+    let raw = ticket.encode_for(act.name(), &app.settings.secret_key);
+    let answer = app
+        .http
+        .post(format!("{url}/workspaces/act"))
+        .query(&[("do", act.name()), ("ticket", raw.as_str())])
+        .header(RELAYED, "1")
+        .timeout(Duration::from_secs(ACT_SECONDS + 10))
+        .send()
+        .await
+        .map_err(|err| {
+            tracing::warn!(%url, "handing a workspace's {} on: {err}", act.name());
+            host_gone()
+        })?;
+    let status = answer.status().as_u16();
+    if (200..300).contains(&status) {
+        return Ok(());
+    }
+    let body: Value = answer.json().await.unwrap_or_default();
+    Err(AppError {
+        status: StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+        detail: match &body["detail"] {
+            Value::Null => Value::String(format!("{} didn't do it.", host.name)),
+            detail => detail.clone(),
+        },
+    })
+}
+
+/// Ask the host on `link`, here, to do `act`, and wait for how it went.
+async fn act_here(
+    app: &App,
+    host_name: &str,
+    link: &HostLink,
+    ticket: &Ticket,
+    act: Act,
+) -> AppResult<()> {
+    if link.user_id != ticket.user_id {
+        return Err(AppError::not_found("No such workspace on that host."));
+    }
+    if !app.relay.use_ticket(ticket) {
+        return Err(AppError::unauthorized("That ticket was used; try again."));
+    }
+    let request = app.relay.next_session();
+    let asked = link.ask(request, act, &ticket.workspace);
+    match tokio::time::timeout(Duration::from_secs(ACT_SECONDS), asked).await {
+        Ok(Ok(Ok(()))) => Ok(()),
+        Ok(Ok(Err(why))) => Err(AppError::bad_gateway(why)),
+        Ok(Err(_)) => Err(AppError::bad_gateway(format!(
+            "{host_name} went away before it said whether it was done; look again in a minute."
+        ))),
+        Err(_) => {
+            link.forget(request);
+            Err(AppError::new(
+                StatusCode::GATEWAY_TIMEOUT,
+                format!(
+                    "{host_name} didn't say it was done within {ACT_SECONDS} seconds. Its uzcode \
+                     daemon may be older than closing workspaces from here; look again in a minute."
+                ),
+            ))
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ActQuery {
+    #[serde(default, rename = "do")]
+    act: String,
+    #[serde(default)]
+    ticket: String,
+}
+
+/// An act another instance hands on, here where the host's relay socket is.
+async fn act_relayed(
+    State(app): State<Arc<App>>,
+    Query(query): Query<ActQuery>,
+) -> AppResult<StatusCode> {
+    let act = Act::parse(&query.act).ok_or_else(|| AppError::bad_request("No such act."))?;
+    let ticket = Ticket::decode_for(&query.ticket, act.name(), &app.settings.secret_key)
+        .ok_or_else(|| AppError::unauthorized("That ticket is unknown or ran out; try again."))?;
+    let link = app.relay.link(&ticket.host_id).ok_or_else(host_gone)?;
+    let name = match app.store.get_host(&ticket.user_id, &ticket.host_id).await? {
+        Some(host) => host.name,
+        None => return Err(AppError::not_found("No such workspace on that host.")),
+    };
+    act_here(&app, &name, &link, &ticket, act).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
@@ -236,13 +399,7 @@ async fn shell(
         return upgrade.on_upgrade(move |ws| serve_shell(link, session, ticket, ws));
     }
 
-    let gone = || {
-        AppError::bad_gateway(
-            "The host isn't connected just now; it connects again by itself within a minute \
-             while its uzcode daemon runs.",
-        )
-        .into_response()
-    };
+    let gone = || host_gone().into_response();
     if headers.contains_key(RELAYED) {
         return gone();
     }
@@ -564,6 +721,19 @@ async fn from_host(app: &App, host: &HostRow, link: &HostLink, text: &str) {
                 let _ = tx.try_send(down);
             }
         }
+        Some("done") => {
+            let Some(request) = value["request"]
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+            else {
+                return;
+            };
+            let done = match value["error"].as_str().filter(|e| !e.is_empty()) {
+                Some(why) => Err(clip(why, 512)),
+                None => Ok(()),
+            };
+            link.answer(request, done);
+        }
         Some("workspaces") => {
             let list: Vec<WorkspaceIn> =
                 serde_json::from_value(value["workspaces"].clone()).unwrap_or_default();
@@ -787,7 +957,41 @@ mod tests {
             other => panic!("a used ticket opened a shell: {:?}", other.map(|_| ())),
         }
 
+        // Closing it from b: a's socket carries the ask, the daemon's answer
+        // carries back. A failure comes back as the daemon says it...
+        let close_path = format!("/workspaces/{}/dev", host.id);
+        let purging = tokio::spawn(call("DELETE", format!("{close_path}?purge=true")));
+        let ask = next_text(daemon.next().await);
+        assert_eq!(ask["type"], "workspace");
+        assert_eq!(ask["workspace"], "dev");
+        assert_eq!(ask["do"], "purge");
+        let failed = json!({"type": "done", "request": ask["request"], "error": "no can do"});
+        daemon
+            .send(W::Text(failed.to_string().into()))
+            .await
+            .unwrap();
+        let purged = purging.await.unwrap();
+        assert_eq!(purged.status, StatusCode::BAD_GATEWAY, "{}", purged.body);
+        assert_eq!(purged.body["detail"], "no can do");
+
+        // ...and once it's done, it's off the list.
+        let closing = tokio::spawn(call("DELETE", close_path.clone()));
+        let ask = next_text(daemon.next().await);
+        assert_eq!(ask["do"], "close");
+        let done = json!({"type": "done", "request": ask["request"]});
+        daemon.send(W::Text(done.to_string().into())).await.unwrap();
+        let closed = closing.await.unwrap();
+        assert_eq!(closed.status, StatusCode::NO_CONTENT, "{}", closed.body);
+        let listed = call("GET", "/workspaces".into()).await;
+        assert_eq!(listed.body["workspaces"], json!([]));
+        let again = call("DELETE", close_path).await;
+        assert_eq!(again.status, StatusCode::NOT_FOUND, "{}", again.body);
+
         // The daemon goes; the host isn't connected any more.
+        b.store
+            .set_host_workspaces(&user, &host.id, &reported, "k1")
+            .await
+            .unwrap();
         daemon.close(None).await.unwrap();
         for _ in 0..50 {
             let row = b.store.get_host(&user, &host.id).await.unwrap().unwrap();

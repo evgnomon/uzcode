@@ -13,14 +13,16 @@
 // The address names the open shells, so a reload opens them again.
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Boxes, Maximize2, Minimize2, PanelLeft, Pencil, Plus, RotateCcw, SquareTerminal, X } from "lucide-react";
+import { Boxes, Maximize2, Minimize2, PanelLeft, Pencil, Plus, RotateCcw, SquareTerminal, Trash2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dot, type State } from "@/components/console";
 import { TopBar } from "@/components/layout";
-import { apiUrl, get, post, useMe } from "@/lib/api";
+import { apiUrl, del, get, post, useMe } from "@/lib/api";
 import { navigate, useLocation, useTitle } from "@/lib/router";
 import {
+  closePath,
   endedWith,
+  noClose,
   noShell,
   SHELL_NAME_MAX,
   shellName,
@@ -280,6 +282,12 @@ export function Workspaces() {
     if (tabs.length === 0 && active !== null) setActive(null);
   }, [at, tabs, active]);
 
+  // A workspace closed: its shells went with it, and the list is looked up again.
+  const closed = useCallback((w: Workspace) => {
+    setTabs((ts) => ts.filter((t) => t.host !== w.host_id || t.ws !== w.name));
+    setListTick((n) => n + 1);
+  }, []);
+
   const show = useCallback((id: number) => {
     setActive(id);
     setFocusTick((n) => n + 1);
@@ -481,6 +489,7 @@ export function Workspaces() {
                   error={error}
                   nameFor={(w) => nextDefault(w.host_id, w.name)}
                   onPick={(w) => add(w.host_id, w.name)}
+                  onClosed={closed}
                   onClose={() => pick(false)}
                 />
               </div>
@@ -510,6 +519,7 @@ export function Workspaces() {
                   error={error}
                   nameFor={(w) => nextDefault(w.host_id, w.name)}
                   onPick={(w) => add(w.host_id, w.name)}
+                  onClosed={closed}
                 />
               </div>
             </div>
@@ -539,12 +549,16 @@ export function Workspaces() {
   );
 }
 
-/** Your workspaces to open a shell in; the ones without a shell to be had say why. */
+/**
+ * Your workspaces to open a shell in; the ones without a shell to be had say
+ * why. Each can be closed from here, too, once you say so.
+ */
 function Picker({
   list,
   error,
   nameFor,
   onPick,
+  onClosed,
   onClose,
 }: {
   list: Workspace[] | null;
@@ -552,9 +566,13 @@ function Picker({
   /** What a shell in `w` is called unless you name it. */
   nameFor: (w: Workspace) => string;
   onPick: (w: Workspace) => void;
+  /** `w` was closed. */
+  onClosed: (w: Workspace) => void;
   onClose?: () => void;
 }) {
   const box = useRef<HTMLDivElement>(null);
+  // The workspace you're asked about closing, if one.
+  const [asking, setAsking] = useState<string | null>(null);
   useEffect(() => {
     if (!onClose) return;
     const away = (e: MouseEvent) => {
@@ -579,24 +597,95 @@ function Picker({
         </p>
       ) : null}
       {list?.map((w) => {
+        const key = `${w.cluster_id || w.host_id}/${w.name}`;
         const why = noShell(w);
+        const cantClose = noClose(w);
         return (
-          <button
-            key={`${w.cluster_id || w.host_id}/${w.name}`}
-            type="button"
-            disabled={Boolean(why)}
-            onClick={() => onPick(w)}
-            title={why ?? `A shell in ${w.name}, as ${w.user || "you"}, called ${nameFor(w)}; rename it in the bar`}
-            className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent"
-          >
-            <SquareTerminal className="size-3.5 shrink-0 text-[#a89984]" />
-            <span className="min-w-0">
-              <span className="block truncate font-mono text-[#ebdbb2]">{w.name}</span>
-              <span className="block truncate text-[11px] text-[#928374]">{why ?? `on ${w.host_name}`}</span>
-            </span>
-          </button>
+          <div key={key}>
+            <div className="group flex items-center rounded hover:bg-white/10">
+              <button
+                type="button"
+                disabled={Boolean(why)}
+                onClick={() => onPick(w)}
+                title={why ?? `A shell in ${w.name}, as ${w.user || "you"}, called ${nameFor(w)}; rename it in the bar`}
+                className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1.5 text-left disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <SquareTerminal className="size-3.5 shrink-0 text-[#a89984]" />
+                <span className="min-w-0">
+                  <span className="block truncate font-mono text-[#ebdbb2]">{w.name}</span>
+                  <span className="block truncate text-[11px] text-[#928374]">{why ?? `on ${w.host_name}`}</span>
+                </span>
+              </button>
+              <button
+                type="button"
+                disabled={Boolean(cantClose)}
+                onClick={() => setAsking(asking === key ? null : key)}
+                title={cantClose ?? `Close ${w.name}`}
+                aria-label={`Close the workspace ${w.name}`}
+                aria-expanded={asking === key}
+                className={`mr-1.5 shrink-0 rounded p-1 text-[#a89984] hover:text-[#fb4934] focus-visible:visible disabled:cursor-not-allowed disabled:opacity-50 ${
+                  asking === key ? "visible text-[#fb4934]" : "invisible group-hover:visible"
+                }`}
+              >
+                <Trash2 className="size-3.5" />
+              </button>
+            </div>
+            {asking === key ? (
+              <CloseWorkspace
+                w={w}
+                onCancel={() => setAsking(null)}
+                onClosed={() => {
+                  setAsking(null);
+                  onClosed(w);
+                }}
+              />
+            ) : null}
+          </div>
         );
       })}
+    </div>
+  );
+}
+
+/** Asks before closing `w`, and whether its home goes too; then closes it. */
+function CloseWorkspace({ w, onCancel, onClosed }: { w: Workspace; onCancel: () => void; onClosed: () => void }) {
+  const [purge, setPurge] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const close = async () => {
+    setBusy(true);
+    setError("");
+    try {
+      await del(closePath(w.host_id, w.name, purge));
+      onClosed();
+    } catch (err) {
+      setError((err as Error).message);
+      setBusy(false);
+    }
+  };
+  return (
+    <div role="group" aria-label={`Close ${w.name}`} className="mx-1.5 mb-1.5 rounded border border-[#fb4934]/30 bg-[#1d2021] p-2 text-[#d5c4a1]">
+      <p className="mb-2">
+        Close <span className="font-mono text-[#ebdbb2]">{w.name}</span>? It stops and goes away, with any shells in it.{" "}
+        {purge ? "Its home goes too." : `Its home stays, for the next workspace called ${w.name}.`}
+      </p>
+      <label className="mb-2 flex cursor-pointer items-start gap-2">
+        <input type="checkbox" checked={purge} disabled={busy} onChange={(e) => setPurge(e.target.checked)} className="mt-0.5 accent-[#fb4934]" />
+        <span>Delete its home too: everything in it, for good.</span>
+      </label>
+      <div className="flex flex-wrap gap-2">
+        <Button size="xs" variant="destructive" disabled={busy} onClick={() => void close()}>
+          {busy ? "Closing…" : purge ? `Close ${w.name} and delete its home` : `Close ${w.name}`}
+        </Button>
+        <Button size="xs" variant="ghost" disabled={busy} onClick={onCancel}>
+          Cancel
+        </Button>
+      </div>
+      {error ? (
+        <p role="alert" className="mt-2 text-[#fb4934]">
+          {error}
+        </p>
+      ) : null}
     </div>
   );
 }

@@ -12,6 +12,12 @@
 //! session's number in four bytes, big endian, then the bytes) and
 //! `closed` when the shell ends. The API's side is in lib/api's relay.rs.
 //!
+//! The console closes a workspace on it, too: the API sends
+//! `{"type": "workspace", "request": 9, "workspace": "dev", "do": "close"}`
+//! (or `"purge"`, its home with it), the daemon removes it as `uz ws down`
+//! would and answers `{"type": "done", "request": 9}`, with an `error` when
+//! it couldn't.
+//!
 //! A shell is `k3s kubectl exec -it` into the workspace's pod on a
 //! pseudo-terminal of the daemon's, logged in as the workspace's user, as
 //! `ssh` would. Nothing listens on the host and nothing is exposed: the
@@ -188,11 +194,94 @@ fn valid_user(name: &str) -> bool {
         && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
-/// What the shells and the lister tell the socket loop.
+/// How long a workspace's objects have to be gone, once deleted.
+const DELETE_TIMEOUT: &str = "--timeout=40s";
+
+/// What the shells, the lister and the acts tell the socket loop.
 enum Up {
     Output(u32, Vec<u8>),
-    Closed { session: u32, code: i32 },
+    Closed {
+        session: u32,
+        code: i32,
+    },
     Workspaces(Value),
+    /// An act on a workspace is over: why it failed, if it did.
+    Done {
+        request: u32,
+        error: Option<String>,
+    },
+}
+
+/// What the console may have done to a workspace.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Act {
+    /// Remove it, keeping its home: `uz ws down`.
+    Close,
+    /// Remove it with its home: `uz ws down --purge`.
+    Purge,
+}
+
+impl Act {
+    fn parse(name: &str) -> Option<Act> {
+        match name {
+            "close" => Some(Act::Close),
+            "purge" => Some(Act::Purge),
+            _ => None,
+        }
+    }
+
+    /// The kubectl arguments that do it to workspace `name`.
+    fn kubectl_args(self, name: &str) -> Vec<String> {
+        let kinds = match self {
+            Act::Close => "deployment,service,configmap",
+            Act::Purge => "deployment,service,configmap,persistentvolumeclaim",
+        };
+        [
+            "delete",
+            "-n",
+            NAMESPACE,
+            kinds,
+            &format!("ws-{name}"),
+            "--ignore-not-found",
+            "--wait",
+            DELETE_TIMEOUT,
+        ]
+        .map(String::from)
+        .to_vec()
+    }
+}
+
+/// The workspaces, as the API is told them.
+fn listing() -> Result<Value> {
+    let (cluster, list) = workspaces()?;
+    Ok(json!({"type": "workspaces", "cluster_id": cluster, "workspaces": list}))
+}
+
+/// Do `act` to workspace `name` on a thread of its own, so the shells
+/// carry on meanwhile; the list, once it's done, then [`Up::Done`].
+fn spawn_act(request: u32, act: Act, name: String, up: Sender<Up>) {
+    std::thread::spawn(move || {
+        let error = if valid_name(&name) {
+            let args = act.kubectl_args(&name);
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            match kubectl(&args) {
+                Ok(_) => {
+                    eprintln!("relay: {act:?} workspace {name}, as the console asked");
+                    if let Ok(list) = listing() {
+                        let _ = up.send(Up::Workspaces(list));
+                    }
+                    None
+                }
+                Err(e) => {
+                    eprintln!("relay: {act:?} workspace {name}: {e}");
+                    Some(format!("Couldn't close {name}: {e}"))
+                }
+            }
+        } else {
+            Some(format!("{name:?} isn't a workspace name"))
+        };
+        let _ = up.send(Up::Done { request, error });
+    });
 }
 
 /// One shell: kubectl exec on a terminal of its own.
@@ -495,12 +584,9 @@ fn spawn_lister(up: Sender<Up>, stop: Arc<AtomicBool>) {
     std::thread::spawn(move || {
         let mut failing = false;
         while !stop.load(Ordering::SeqCst) {
-            match workspaces() {
-                Ok((cluster, list)) => {
+            match listing() {
+                Ok(message) => {
                     failing = false;
-                    let message = json!({
-                        "type": "workspaces", "cluster_id": cluster, "workspaces": list,
-                    });
                     if up.send(Up::Workspaces(message)).is_err() {
                         return;
                     }
@@ -597,6 +683,13 @@ fn carry_shells(
                     listed = Some(list);
                     Message::Text(text.into())
                 }
+                Up::Done { request, error } => {
+                    let mut done = json!({"type": "done", "request": request});
+                    if let Some(error) = error {
+                        done["error"] = json!(error);
+                    }
+                    Message::Text(done.to_string().into())
+                }
             };
             socket.send(message).ctx("relay")?;
         }
@@ -614,6 +707,21 @@ fn carry_shells(
 /// Do what a text frame from the API asks; the answer to send back, if any.
 fn from_api(sessions: &mut HashMap<u32, Session>, up: &Sender<Up>, text: &str) -> Option<Value> {
     let message: Value = serde_json::from_str(text).ok()?;
+    if message["type"] == "workspace" {
+        let request = message["request"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())?;
+        let name = message["workspace"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let Some(act) = message["do"].as_str().and_then(Act::parse) else {
+            let error = "This uzcode daemon can't do that; it is older than the console.";
+            return Some(json!({"type": "done", "request": request, "error": error}));
+        };
+        spawn_act(request, act, name, up.clone());
+        return None;
+    }
     let session = message["session"]
         .as_u64()
         .and_then(|n| u32::try_from(n).ok())?;
@@ -833,5 +941,38 @@ mod tests {
         );
         let input = json!({"type": "input", "session": 7, "data": "x"}).to_string();
         assert!(from_api(&mut sessions, &up, &input).is_none());
+    }
+
+    #[test]
+    fn closing_a_workspace_is_uz_ws_down() {
+        let args = |act: Act| act.kubectl_args("dev").join(" ");
+        assert_eq!(
+            args(Act::Close),
+            "delete -n workspace deployment,service,configmap ws-dev --ignore-not-found --wait --timeout=40s"
+        );
+        assert!(args(Act::Purge).contains("configmap,persistentvolumeclaim ws-dev"));
+        assert_eq!(Act::parse("purge"), Some(Act::Purge));
+        assert_eq!(Act::parse("rm -rf"), None);
+    }
+
+    #[test]
+    fn a_bad_act_is_answered_and_a_bad_name_never_reaches_kubectl() {
+        let (up, ups) = mpsc::channel();
+        let mut sessions = HashMap::new();
+        let odd = json!({"type": "workspace", "request": 3, "workspace": "dev", "do": "explode"});
+        let answer = from_api(&mut sessions, &up, &odd.to_string()).unwrap();
+        assert_eq!(answer["type"], "done");
+        assert_eq!(answer["request"], 3);
+        assert!(answer["error"].is_string());
+
+        let bad = json!({"type": "workspace", "request": 4, "workspace": "../etc", "do": "close"});
+        assert!(from_api(&mut sessions, &up, &bad.to_string()).is_none());
+        match ups.recv_timeout(Duration::from_secs(5)).unwrap() {
+            Up::Done { request, error } => {
+                assert_eq!(request, 4);
+                assert!(error.unwrap().contains("workspace name"));
+            }
+            _ => panic!("wanted the act's answer"),
+        }
     }
 }

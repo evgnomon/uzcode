@@ -85,6 +85,22 @@ export function ticketPath(host: string, name: string): string {
   return `/workspaces/${encodeURIComponent(host)}/${encodeURIComponent(name)}/shell`;
 }
 
+/**
+ * The API path that closes `name` on `host`, as `uz ws down` does: its
+ * home stays for the next workspace of that name, unless `purge`.
+ */
+export function closePath(host: string, name: string, purge = false): string {
+  const path = `/workspaces/${encodeURIComponent(host)}/${encodeURIComponent(name)}`;
+  return purge ? `${path}?purge=true` : path;
+}
+
+/** Why `w` can't be closed just now; null when it can. */
+export function noClose(w: Workspace): string | null {
+  if (!w.online) return `${w.host_name} has gone quiet.`;
+  if (!w.connected) return `${w.host_name} isn't connected just now.`;
+  return null;
+}
+
 /** The shell's WebSocket on the API at `api`, paid for with `ticket`. */
 export function shellSocketUrl(api: string, ticket: string): string {
   const url = new URL("/workspaces/shell", api);
