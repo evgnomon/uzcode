@@ -11,6 +11,13 @@
 //! sends with a heartbeat every few minutes (`POST /hosts/heartbeat`). The
 //! user's key never goes on the host. Deleting a host here makes its secret
 //! stop working, and the daemon then stops calling.
+//!
+//! An enrollment can ask for the host to run a single-node Kubernetes
+//! cluster (`{"cluster": "single"}`), so it runs workspaces with nothing
+//! else set up (#145). The host keeps what was asked for here, and the
+//! register and heartbeat answers carry its kube settings
+//! ([`kube_settings`]), which the daemon puts in place when the host has
+//! none: the host never holds the only copy.
 
 use std::sync::Arc;
 
@@ -21,14 +28,14 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::{Duration, Utc};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::App;
 use crate::error::{AppError, AppResult};
 use crate::extract::{Client, JsonBody, MaybeClient};
 use crate::models::{
-    HeartbeatIn, HeartbeatOut, HostCountsOut, HostEnrollmentOut, HostListOut, HostOut,
-    HostRegisterIn, HostRegisterOut, ServerOut,
+    HeartbeatIn, HeartbeatOut, HostCountsOut, HostEnrollmentIn, HostEnrollmentOut, HostListOut,
+    HostOut, HostRegisterIn, HostRegisterOut, ServerOut,
 };
 #[cfg(test)]
 use crate::store::NewServer;
@@ -92,12 +99,15 @@ fn render_install_script(endpoint: &str, console: &str) -> String {
 /// console, `uz daemon register`), or with a registered host's secret, so
 /// a cluster whose controller calls home enrolls its new nodes by itself
 /// (the autoscaler, `uz kube group add`). The token is the owner's either
-/// way, and good for one host, for an hour.
+/// way, and good for one host, for an hour. It may ask for the host to run
+/// a cluster of its own ([`HostEnrollmentIn::cluster`]).
 async fn create_enrollment(
     State(app): State<Arc<App>>,
     MaybeClient(client): MaybeClient,
     headers: HeaderMap,
+    JsonBody(payload): JsonBody<HostEnrollmentIn>,
 ) -> AppResult<Json<HostEnrollmentOut>> {
+    let cluster = cluster_asked(payload.cluster.as_deref())?;
     let user_id = match (client, bearer(&headers)) {
         (Some(client), _) => client.user_id,
         (None, Some(secret)) => {
@@ -112,7 +122,7 @@ async fn create_enrollment(
     let expires_at = Utc::now() + ENROLLMENT_TTL;
     let token = app
         .store
-        .issue_host_enrollment(&user_id, expires_at)
+        .issue_host_enrollment(&user_id, expires_at, cluster)
         .await?;
     Ok(Json(HostEnrollmentOut {
         token,
@@ -120,12 +130,49 @@ async fn create_enrollment(
     }))
 }
 
-/// A one-time token for a cloud server the user is making to be a host.
-pub(crate) async fn enroll(app: &App, user_id: &uuid::Uuid) -> AppResult<String> {
+/// A one-time token for a cloud server the user is making to be a host,
+/// running the `cluster` asked for ([`cluster_asked`]).
+pub(crate) async fn enroll(
+    app: &App,
+    user_id: &uuid::Uuid,
+    cluster: Option<&str>,
+) -> AppResult<String> {
     Ok(app
         .store
-        .issue_host_enrollment(user_id, Utc::now() + ENROLLMENT_TTL)
+        .issue_host_enrollment(user_id, Utc::now() + ENROLLMENT_TTL, cluster)
         .await?)
+}
+
+/// The one kind of cluster a host is enrolled to run so far: a
+/// single-node one of its own.
+pub const SINGLE: &str = "single";
+
+/// The cluster an enrollment asks for, checked: `None` for none.
+pub(crate) fn cluster_asked(cluster: Option<&str>) -> AppResult<Option<&'static str>> {
+    match cluster.map(str::trim) {
+        None | Some("" | "none") => Ok(None),
+        Some(SINGLE) => Ok(Some(SINGLE)),
+        Some(_) => Err(AppError::invalid(
+            &["body", "cluster"],
+            "cluster is single (the host runs a single-node Kubernetes cluster) or none",
+        )),
+    }
+}
+
+/// The kube settings (uzcoded's `/etc/uz/kube.toml`, `uz_daemon::kube::
+/// Settings`) of a host enrolled to run `cluster`. For `single`, a lone
+/// k3s server as `uz kube enable` makes of one host: its built-in SQLite,
+/// k3s's local-path storage (the default class) for the workspaces, no
+/// Traefik (nothing comes in but the relay, which the daemon carries), and
+/// not hardened, since a hardened controller is tainted for the cluster's
+/// own pods and would take no workspace. Its API takes the nodes alone
+/// once a host firewall is on; with none (the default), only k3s's own
+/// credentials get in.
+pub(crate) fn kube_settings(cluster: Option<&str>) -> Option<Value> {
+    match cluster? {
+        SINGLE => Some(json!({"enabled": true, "no_traefik": true, "api_from": []})),
+        _ => None,
+    }
 }
 
 /// The cloud-init user data of a server made to be a host: on its first
@@ -199,6 +246,7 @@ async fn register(
         id: row.id.to_string(),
         secret,
         heartbeat_seconds: HEARTBEAT_SECONDS,
+        kube: kube_settings(row.cluster.as_deref()),
     }))
 }
 
@@ -237,6 +285,7 @@ async fn heartbeat(
     Ok(Json(HeartbeatOut {
         id: row.id.to_string(),
         heartbeat_seconds: HEARTBEAT_SECONDS,
+        kube: kube_settings(row.cluster.as_deref()),
     }))
 }
 
@@ -374,6 +423,7 @@ fn host_out(row: HostRow, server: Option<ServerOut>) -> HostOut {
         last_seen_at: ts(row.last_seen_at),
         created_at: ts(row.created_at),
         server,
+        cluster: row.cluster,
     }
 }
 
@@ -622,7 +672,7 @@ mod tests {
         for i in 0..120 {
             let token = app
                 .store
-                .issue_host_enrollment(&user, Utc::now() + ENROLLMENT_TTL)
+                .issue_host_enrollment(&user, Utc::now() + ENROLLMENT_TTL, None)
                 .await
                 .unwrap();
             let name = format!("web-{i:03}");
@@ -731,7 +781,7 @@ mod tests {
 
         // POST /servers with `host` makes the token; the create step binds
         // it to the server the provider made, confirming marks the server.
-        let token = enroll(app, &user).await.unwrap();
+        let token = enroll(app, &user, None).await.unwrap();
         app.store
             .bind_host_enrollment(&user, &token, "hetzner", "4711")
             .await
@@ -777,7 +827,7 @@ mod tests {
         assert_eq!(listed["hosts"][0]["server"]["type"], "x1-fsn");
 
         // A host added by its command has none.
-        let other = enroll(app, &user).await.unwrap();
+        let other = enroll(app, &user, None).await.unwrap();
         let mut body = register_body(&other, "m-own");
         body["name"] = json!("own");
         call(
@@ -801,6 +851,98 @@ mod tests {
         assert_eq!(gone, 1);
         let listed = call(app, "GET", "/hosts", as_user, None).await.body;
         assert_eq!(listed["total"], 1);
+    }
+
+    #[tokio::test]
+    async fn a_host_enrolled_for_a_single_node_cluster_gets_its_kube_settings() {
+        let Some(t) = testing::app(|_| {}).await else {
+            return;
+        };
+        let app = &t.app;
+        let (user, _) = app.store.get_or_create_user("+14155552674").await.unwrap();
+        let key = app.store.issue_api_key(&user, "test").await.unwrap();
+        let as_user = ("x-api-key", key.as_str());
+
+        let bad = call(
+            app,
+            "POST",
+            "/hosts/enrollments",
+            as_user,
+            Some(json!({"cluster": "huge"})),
+        )
+        .await;
+        assert_eq!(bad.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", bad.body);
+
+        let enrolled = call(
+            app,
+            "POST",
+            "/hosts/enrollments",
+            as_user,
+            Some(json!({"cluster": "single"})),
+        )
+        .await;
+        assert_eq!(enrolled.status, StatusCode::OK, "{}", enrolled.body);
+        let token = enrolled.body["token"].as_str().unwrap();
+        let registered = call(
+            app,
+            "POST",
+            "/hosts/register",
+            ("x-real-ip", "203.0.113.9"),
+            Some(register_body(token, "m-single")),
+        )
+        .await;
+        assert_eq!(registered.status, StatusCode::OK, "{}", registered.body);
+        let kube = json!({"enabled": true, "no_traefik": true, "api_from": []});
+        assert_eq!(registered.body["kube"], kube);
+
+        // Every heartbeat says it again, so a host that lost it gets it back.
+        let bearer = format!("Bearer {}", registered.body["secret"].as_str().unwrap());
+        let beat = call(
+            app,
+            "POST",
+            "/hosts/heartbeat",
+            ("authorization", &bearer),
+            None,
+        )
+        .await;
+        assert_eq!(beat.body["kube"], kube);
+        let listed = call(app, "GET", "/hosts", as_user, None).await.body;
+        assert_eq!(listed["hosts"][0]["cluster"], "single");
+
+        // Registering again with a plain token keeps what it runs.
+        let plain = call(app, "POST", "/hosts/enrollments", as_user, None).await;
+        let again = call(
+            app,
+            "POST",
+            "/hosts/register",
+            ("x-real-ip", "203.0.113.9"),
+            Some(register_body(plain.body["token"].as_str().unwrap(), "m-single")),
+        )
+        .await;
+        assert_eq!(again.body["kube"], kube);
+
+        // A host enrolled for nothing hears nothing of Kubernetes.
+        let plain = call(app, "POST", "/hosts/enrollments", as_user, None).await;
+        let other = call(
+            app,
+            "POST",
+            "/hosts/register",
+            ("x-real-ip", "203.0.113.10"),
+            Some(register_body(plain.body["token"].as_str().unwrap(), "m-plain")),
+        )
+        .await;
+        assert_eq!(other.status, StatusCode::OK, "{}", other.body);
+        assert_eq!(other.body.get("kube"), None);
+    }
+
+    #[test]
+    fn single_is_the_cluster_a_host_runs_or_none() {
+        assert_eq!(cluster_asked(None).unwrap(), None);
+        assert_eq!(cluster_asked(Some("none")).unwrap(), None);
+        assert_eq!(cluster_asked(Some(" single ")).unwrap(), Some(SINGLE));
+        assert!(cluster_asked(Some("ha")).is_err());
+        assert_eq!(kube_settings(None), None);
+        assert_eq!(kube_settings(Some(SINGLE)).unwrap()["enabled"], true);
     }
 
     #[test]

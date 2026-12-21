@@ -6,7 +6,9 @@
 //! a controller - and the settings file that says so.
 //!
 //! The settings are an ordinary file on the host, [`SETTINGS_PATH`],
-//! written by `uz kube` and read by the daemon's kube module, which turns
+//! written by `uz kube` (or, for a host enrolled from the console to run a
+//! single-node cluster, by the callhome module from what the uzcode API
+//! keeps for it, #145) and read by the daemon's kube module, which turns
 //! them into k3s's own config file ([`K3S_CONFIG_PATH`]), installs k3s if
 //! it isn't there and keeps it running. No file means Kubernetes is off.
 //!

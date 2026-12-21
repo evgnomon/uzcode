@@ -228,6 +228,9 @@ pub struct HostRow {
     /// The cloud server it is, when it was made as one from the console.
     pub provider: Option<String>,
     pub provider_server_id: Option<String>,
+    /// The cluster its enrollment asked it to run (`single`), which the
+    /// API hands it its kube settings for; `None` for none.
+    pub cluster: Option<String>,
 }
 
 /// What a host says about itself when it registers.
@@ -412,7 +415,7 @@ const SERVER_COLUMNS: &str = "id, user_id, provider, provider_server_id, type, n
                               public_ip4, public_ip6, created_at, updated_at, made_as_host";
 const HOST_COLUMNS: &str = "id, user_id, name, version, arch, os, modules, uptime_seconds, \
                             last_ip, last_seen_at, created_at, workspaces, cluster_id, relay_url, \
-                            provider, provider_server_id";
+                            provider, provider_server_id, cluster";
 const TASK_COLUMNS: &str =
     "id, user_id, kind, assignee, state, resources, payload, error, created_at, updated_at";
 
@@ -1289,12 +1292,14 @@ impl Store {
     // with nothing else, so both are minted with the owner's shard in
     // front (see `mint_session_token`) and the rows live with the owner.
 
-    /// A one-time token a host registers with, good until `expires_at`.
-    /// The user's tokens that ran out are cleared on the way.
+    /// A one-time token a host registers with, good until `expires_at`,
+    /// asking for the host to run the `cluster` it names (`single`), if
+    /// any. The user's tokens that ran out are cleared on the way.
     pub async fn issue_host_enrollment(
         &self,
         user_id: &Uuid,
         expires_at: DateTime<Utc>,
+        cluster: Option<&str>,
     ) -> Result<String> {
         let token = mint_session_token(user_id);
         let pool = self.pool_for_user(user_id).await?;
@@ -1305,13 +1310,14 @@ impl Store {
             .execute(&pool)
             .await?;
         sqlx::query(
-            "INSERT INTO host_enrollments (token_hash, user_id, expires_at, created_at)
-             VALUES ($1, $2, $3, $4)",
+            "INSERT INTO host_enrollments (token_hash, user_id, expires_at, created_at, cluster)
+             VALUES ($1, $2, $3, $4, $5)",
         )
         .bind(hash(&token))
         .bind(user_id)
         .bind(expires_at)
         .bind(now)
+        .bind(cluster)
         .execute(&pool)
         .await?;
         Ok(token)
@@ -1375,29 +1381,32 @@ impl Store {
         let pool = self.db.pool(&partition).await?;
         let now = Utc::now();
         let mut tx = pool.begin().await?;
-        let enrolled: Option<(Uuid, Option<String>, Option<String>)> = sqlx::query_as(
+        type Enrolled = (Uuid, Option<String>, Option<String>, Option<String>);
+        let enrolled: Option<Enrolled> = sqlx::query_as(
             "DELETE FROM host_enrollments WHERE token_hash = $1 AND expires_at > $2
-             RETURNING user_id, provider, provider_server_id",
+             RETURNING user_id, provider, provider_server_id, cluster",
         )
         .bind(hash(token))
         .bind(now)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((user_id, provider, provider_server_id)) = enrolled else {
+        let Some((user_id, provider, provider_server_id, cluster)) = enrolled else {
             return Ok(None);
         };
         let secret = mint_session_token(&user_id);
         let row: HostRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "INSERT INTO hosts (id, user_id, name, machine_id, secret_hash, version, arch, os,
-                                last_ip, last_seen_at, created_at, provider, provider_server_id)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10, $11, $12)
+                                last_ip, last_seen_at, created_at, provider, provider_server_id,
+                                cluster)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10, $11, $12, $13)
              ON CONFLICT (user_id, machine_id) DO UPDATE SET
                  name = EXCLUDED.name, secret_hash = EXCLUDED.secret_hash,
                  version = EXCLUDED.version, arch = EXCLUDED.arch, os = EXCLUDED.os,
                  last_ip = EXCLUDED.last_ip, last_seen_at = EXCLUDED.last_seen_at,
                  provider = COALESCE(EXCLUDED.provider, hosts.provider),
                  provider_server_id = COALESCE(EXCLUDED.provider_server_id,
-                                               hosts.provider_server_id)
+                                               hosts.provider_server_id),
+                 cluster = COALESCE(EXCLUDED.cluster, hosts.cluster)
              RETURNING {HOST_COLUMNS}"
         )))
         .bind(Uuid::new_v4())
@@ -1412,6 +1421,7 @@ impl Store {
         .bind(now)
         .bind(provider)
         .bind(provider_server_id)
+        .bind(cluster)
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;

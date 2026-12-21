@@ -1042,6 +1042,7 @@ mod tests {
             relay_url: relay.then(|| "http://10.0.0.1:8000".to_string()),
             provider: None,
             provider_server_id: None,
+            cluster: None,
         }
     }
 
@@ -1074,7 +1075,7 @@ mod tests {
         let key = b.store.issue_api_key(&user, "test").await.unwrap();
         let token = b
             .store
-            .issue_host_enrollment(&user, Utc::now() + chrono::Duration::hours(1))
+            .issue_host_enrollment(&user, Utc::now() + chrono::Duration::hours(1), None)
             .await
             .unwrap();
         let new = NewHost {
@@ -1337,7 +1338,7 @@ mod tests {
             async move {
                 let token = b
                     .store
-                    .issue_host_enrollment(&user, Utc::now() + chrono::Duration::hours(1))
+                    .issue_host_enrollment(&user, Utc::now() + chrono::Duration::hours(1), None)
                     .await
                     .unwrap();
                 let new = NewHost {

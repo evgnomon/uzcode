@@ -18,6 +18,12 @@
 //! the uptime and each module's `ok` or error; a Kubernetes controller adds
 //! its cluster's id and the workspaces on it (name, state, user, image).
 //! Nothing from the mesh, the firewall or Kubernetes' config.
+//!
+//! What a host may get back: a host enrolled for a cluster of its own
+//! (#145) gets its kube settings with the registration and every
+//! heartbeat ([`Registered::kube`]), which the callhome module puts in
+//! place when the host has none. The API keeps them, so the host never
+//! holds the only copy.
 
 use std::fs;
 use std::time::Duration;
@@ -251,8 +257,36 @@ pub fn enroll(endpoint: &str, api_key: &str) -> Result<String> {
     }
 }
 
+/// What the API answers a registration or a heartbeat with.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Registered<T> {
+    pub value: T,
+    /// The kube settings the API keeps for this host, when it was enrolled
+    /// to run a cluster of its own: [`crate::kube::SETTINGS_PATH`]'s, put
+    /// in place when the host has none.
+    pub kube: Option<crate::kube::Settings>,
+}
+
+/// The kube settings in an answer, if it carries any that make sense.
+fn kube_of(answer: &Value) -> Option<crate::kube::Settings> {
+    let kube = answer.get("kube").filter(|k| !k.is_null())?;
+    match serde_json::from_value::<crate::kube::Settings>(kube.clone()) {
+        Ok(settings) => match settings.validate() {
+            Ok(()) => Some(settings),
+            Err(e) => {
+                eprintln!("callhome: the API's kube settings don't do: {e}");
+                None
+            }
+        },
+        Err(e) => {
+            eprintln!("callhome: can't read the API's kube settings: {e}");
+            None
+        }
+    }
+}
+
 /// Host: register with the delivered token.
-pub fn register(settings: &Settings, facts: &Facts) -> Result<Answer<State>> {
+pub fn register(settings: &Settings, facts: &Facts) -> Result<Answer<Registered<State>>> {
     let client = client()?;
     let body = json!({
         "token": settings.token,
@@ -270,15 +304,18 @@ pub fn register(settings: &Settings, facts: &Facts) -> Result<Answer<State>> {
     )?;
     Ok(match answer {
         Answer::Refused(detail) => Answer::Refused(detail),
-        Answer::Ok(answer) => Answer::Ok(State {
-            endpoint: settings.endpoint.clone(),
-            id: answer["id"].as_str().unwrap_or_default().to_string(),
-            secret: answer["secret"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| err!("{} gave no host secret", settings.endpoint))?
-                .to_string(),
-            heartbeat_seconds: answer["heartbeat_seconds"].as_u64().unwrap_or(300),
+        Answer::Ok(answer) => Answer::Ok(Registered {
+            value: State {
+                endpoint: settings.endpoint.clone(),
+                id: answer["id"].as_str().unwrap_or_default().to_string(),
+                secret: answer["secret"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| err!("{} gave no host secret", settings.endpoint))?
+                    .to_string(),
+                heartbeat_seconds: answer["heartbeat_seconds"].as_u64().unwrap_or(300),
+            },
+            kube: kube_of(&answer),
         }),
     })
 }
@@ -293,12 +330,13 @@ pub struct ModuleStatus {
 }
 
 /// Host: say it's alive, with the cluster's id and its workspaces from a
-/// controller. The answer is how often the API wants to hear from it.
+/// controller. The answer is how often the API wants to hear from it, and
+/// the host's kube settings if the API keeps any.
 pub fn heartbeat(
     state: &State,
     modules: &[ModuleStatus],
     workspaces: Option<(String, Vec<crate::relay::Workspace>)>,
-) -> Result<Answer<u64>> {
+) -> Result<Answer<Registered<u64>>> {
     let client = client()?;
     let mut body = json!({
         "version": env!("UZCODE_VERSION"),
@@ -318,11 +356,12 @@ pub fn heartbeat(
             &body,
         )? {
             Answer::Refused(detail) => Answer::Refused(detail),
-            Answer::Ok(answer) => Answer::Ok(
-                answer["heartbeat_seconds"]
+            Answer::Ok(answer) => Answer::Ok(Registered {
+                value: answer["heartbeat_seconds"]
                     .as_u64()
                     .unwrap_or(state.heartbeat_seconds),
-            ),
+                kube: kube_of(&answer),
+            }),
         },
     )
 }
@@ -390,7 +429,8 @@ mod tests {
             arch: std::env::consts::ARCH.into(),
             os: "test".into(),
         };
-        let Answer::Ok(state) = register(&settings, &facts).unwrap() else {
+        let Answer::Ok(Registered { value: state, .. }) = register(&settings, &facts).unwrap()
+        else {
             panic!("a fresh token was turned down");
         };
         assert!(matches!(
@@ -402,7 +442,9 @@ mod tests {
             status: "ok".into(),
             detail: None,
         }];
-        let Answer::Ok(seconds) = heartbeat(&state, &modules, None).unwrap() else {
+        let Answer::Ok(Registered { value: seconds, .. }) =
+            heartbeat(&state, &modules, None).unwrap()
+        else {
             panic!("the new secret was turned down");
         };
         assert!(seconds > 0);
@@ -418,6 +460,20 @@ mod tests {
             heartbeat(&state, &modules, None).unwrap(),
             Answer::Refused(_)
         ));
+    }
+
+    #[test]
+    fn a_single_node_cluster_comes_as_kube_settings() {
+        let answer = json!({"kube": {"enabled": true, "no_traefik": true, "api_from": []}});
+        let kube = kube_of(&answer).unwrap();
+        assert!(kube.enabled && kube.no_traefik && !kube.agent && !kube.hardened);
+        assert!(!kube.cluster_init && kube.server.is_empty());
+        assert_eq!(kube.api_from, Some(vec![]));
+        assert_eq!(kube_of(&json!({})), None);
+        assert_eq!(kube_of(&json!({"kube": null})), None);
+        // Settings that don't hold together are not taken.
+        assert_eq!(kube_of(&json!({"kube": {"agent": true, "enabled": true}})), None);
+        assert_eq!(kube_of(&json!({"kube": "single"})), None);
     }
 
     #[test]

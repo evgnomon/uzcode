@@ -131,6 +131,17 @@ pub struct ApiKeyListOut {
     pub api_keys: Vec<ApiKeyOut>,
 }
 
+/// What a new host is to run, for `POST /hosts/enrollments`; an empty
+/// body asks for nothing but the host.
+#[derive(Deserialize, Default)]
+pub struct HostEnrollmentIn {
+    /// `single`: the host runs a single-node Kubernetes cluster of its
+    /// own, so workspaces can be made on it (#145). Left out (or `none`),
+    /// it only calls home.
+    #[serde(default)]
+    pub cluster: Option<String>,
+}
+
 #[derive(Serialize)]
 pub struct HostEnrollmentOut {
     pub token: String,
@@ -155,6 +166,11 @@ pub struct HostRegisterOut {
     pub id: String,
     pub secret: String,
     pub heartbeat_seconds: u64,
+    /// The kube settings (uzcoded's `/etc/uz/kube.toml`) of the cluster
+    /// the enrollment asked for, which the daemon puts in place when the
+    /// host has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kube: Option<Value>,
 }
 
 /// How one daemon module did, as the host reports it.
@@ -257,6 +273,10 @@ pub struct ShellTicketOut {
 pub struct HeartbeatOut {
     pub id: String,
     pub heartbeat_seconds: u64,
+    /// The host's kube settings again, as at registering, so a host that
+    /// lost them gets them back.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kube: Option<Value>,
 }
 
 #[derive(Serialize)]
@@ -279,6 +299,8 @@ pub struct HostOut {
     /// The cloud server it is, when it was made as one from the console:
     /// closing it deletes the server.
     pub server: Option<ServerOut>,
+    /// The cluster it was enrolled to run (`single`), if any.
+    pub cluster: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -346,6 +368,10 @@ pub struct ServerCreateIn {
     /// it with a one-time enrollment token (as GET /hosts/install does).
     #[serde(default)]
     pub host: bool,
+    /// For a host: the cluster it runs, as `POST /hosts/enrollments`
+    /// takes it (`single`).
+    #[serde(default)]
+    pub cluster: Option<String>,
 }
 
 fn default_image() -> String {

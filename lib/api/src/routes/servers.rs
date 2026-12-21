@@ -161,6 +161,7 @@ async fn create_server(
     JsonBody(payload): JsonBody<ServerCreateIn>,
 ) -> AppResult<(StatusCode, Json<TaskOut>)> {
     let (provider, provider_server_type, location) = resolve_type(&app, &payload.r#type).await?;
+    let cluster = super::hosts::cluster_asked(payload.cluster.as_deref())?;
     if payload.host && !super::hosts::is_host_name(&payload.name) {
         return Err(AppError::invalid(
             &["body", "name"],
@@ -182,7 +183,7 @@ async fn create_server(
     // A host's first boot installs uzcoded with a token of its own; the
     // create step tells the token which server it went on.
     let enrollment = match payload.host {
-        true => Some(super::hosts::enroll(&app, &client.user_id).await?),
+        true => Some(super::hosts::enroll(&app, &client.user_id, cluster).await?),
         false => None,
     };
     let user_data = enrollment

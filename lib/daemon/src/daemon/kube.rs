@@ -4,7 +4,9 @@
 //! Kubernetes, as a daemon module: the host as a k3s server (controller)
 //! or agent (worker).
 //!
-//! The module reads [`crate::kube::SETTINGS_PATH`] (written by `uz kube`)
+//! The module reads [`crate::kube::SETTINGS_PATH`] (written by `uz kube`,
+//! or by the callhome module for a host enrolled to run a single-node
+//! cluster)
 //! and, while it says the host is a node, renders k3s's config,
 //! downloads and installs k3s with its official installer when it isn't
 //! there (or isn't the version asked for), and keeps `k3s.service` (or

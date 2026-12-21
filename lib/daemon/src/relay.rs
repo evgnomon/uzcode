@@ -1432,7 +1432,9 @@ mod tests {
             arch: std::env::consts::ARCH.into(),
             os: "test".into(),
         };
-        let Answer::Ok(state) = callhome::register(&settings, &facts).unwrap() else {
+        let Answer::Ok(callhome::Registered { value: state, .. }) =
+            callhome::register(&settings, &facts).unwrap()
+        else {
             panic!("a fresh token was turned down");
         };
         let dev = Workspace {
