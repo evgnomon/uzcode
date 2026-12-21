@@ -7,6 +7,7 @@ import { useLocation, useTitle } from "@/lib/router";
 import { Account } from "@/pages/account";
 import { AuthForm } from "@/pages/auth";
 import { Docs } from "@/pages/docs";
+import { Groups } from "@/pages/groups";
 import { Home } from "@/pages/home";
 import { Hosts } from "@/pages/hosts";
 import { NotFound } from "@/pages/not-found";
@@ -37,6 +38,7 @@ export const PAGES: Record<string, Page> = {
   "/forgot": { title: "Forgot your password · uzcode.ai", render: () => <AuthForm key="reset" mode="reset" /> },
   "/account": { title: "Your account · uzcode.ai", render: () => <Account /> },
   "/hosts": { title: "Your hosts · uzcode.ai", render: () => <Hosts /> },
+  "/groups": { title: "Your node groups · uzcode.ai", render: () => <Groups /> },
   "/workspaces": { title: "Your workspaces · uzcode.ai", render: () => <Workspaces />, fill: true },
 };
 

@@ -49,6 +49,12 @@ pub const BASTION_KEYS: &str = "bastion-keys";
 /// with its one-hour join token, whose group is [`BASTION_CHECKIN_GROUP`].
 pub const BASTION_READY: &str = "bastion-ready";
 pub const BASTION_CHECKIN_GROUP: &str = "system:bootstrappers:uzcode:bastion";
+/// The ConfigMap in [`NAMESPACE`] where the autoscaler says how each group
+/// is doing (#97), key [`STATUS_KEY`], as JSON: each group's nodes, its
+/// cost and the autoscaler's recent decisions. A controller's uzcoded
+/// hands it to the console.
+pub const STATUS: &str = "node-groups-status";
+pub const STATUS_KEY: &str = "status.json";
 
 /// The data key of `group`'s bundle in [`BASTION_KEYS`].
 pub fn bastion_key(group: &str) -> String {

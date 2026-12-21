@@ -12,7 +12,10 @@ it, workspaces are made,
 stopped, started and closed (as `uz ws` would, but only in its own list),
 and each shell, a workspace's or an admin one, is a real `/bin/sh` on a
 pseudo-terminal in a scratch directory. `events` says what it was asked,
-`output` what each shell printed.
+`output` what each shell printed. As a controller it hands on its
+cluster's node groups as the autoscaler would say them (#97), and
+rotating a node marks it and brings its successor, as the autoscaler
+would start to.
 """
 import asyncio
 import fcntl
@@ -25,6 +28,7 @@ import struct
 import subprocess
 import tempfile
 import termios
+import time
 
 import aiohttp
 
@@ -42,6 +46,9 @@ class FakeHost:
         self.kube = None
         self.k3s = False
         self.home = tempfile.mkdtemp(prefix="uz-e2e-host-")
+        made = int(time.time()) - 3 * 86400
+        self.nodes = [self.node("e2e-w-1", made), self.node("e2e-w-2", made)]
+        self.decisions = [{"at": made, "type": "Normal", "reason": "NodeCreated", "group": "workers", "message": "made e2e-w-2 in fsn1"}]
         self.http = None
         self.ws = None
 
@@ -56,6 +63,20 @@ class FakeHost:
         await self.heartbeat(self.http)
         if self.ws is not None:
             await self.report()
+
+    @staticmethod
+    def node(name, made, state="ready"):
+        return {"name": name, "state": state, "provider": "hetzner", "location": "fsn1", "server_type": "cx23",
+                "created": made, "up_to_date": True, "hourly": 0.0072}
+
+    def status(self):
+        """The node groups, as the autoscaler's status ConfigMap has them."""
+        now = int(time.time())
+        hourly = sum(n.get("hourly", 0) for n in self.nodes)
+        workers = {"name": "workers", "role": "worker", "zone": "worker", "size": 2, "hourly": hourly, "month_cost": 1.25,
+                   "providers": [{"name": "hetzner", "server_type": "cx23", "locations": ["fsn1", "nbg1"]}], "nodes": self.nodes}
+        return {"at": now, "currency": "EUR", "month": time.strftime("%Y-%m", time.gmtime(now)),
+                "groups": [workers], "events": self.decisions}
 
     def listing(self):
         return [{"name": n, "state": s, "user": u, "image": "e2e"} for n, (s, u) in sorted(self.spaces.items())]
@@ -105,11 +126,14 @@ class FakeHost:
         if not self.controller:
             return
         await self.ws.send_str(json.dumps({"type": "workspaces", "cluster_id": CLUSTER, "workspaces": self.listing()}))
+        await self.ws.send_str(json.dumps({"type": "groups", "cluster_id": CLUSTER, "status": self.status()}))
 
     async def on(self, m):
         kind = m.get("type")
         if kind == "workspace":
             await self.act(m)
+        elif kind == "group":
+            await self.rotate(m)
         elif kind == "open":
             who = f"admin {m.get('who', '')}" if m.get("host") else f"ws {m.get('workspace')}"
             self.events.append(f"open {m['session']} {who}")
@@ -150,6 +174,21 @@ class FakeHost:
             if self.spaces.get(name, ("",))[0] == "starting":
                 self.spaces[name] = ("running", self.spaces[name][1])
                 await self.report()
+
+    async def rotate(self, m):
+        """Marks the node (or the group's) out of date; its successor comes up, as the autoscaler does."""
+        group, node = m.get("group", ""), m.get("node")
+        self.events.append(f"{m.get('do')} {group} {node or '*'}")
+        marked = [n for n in self.nodes if group == "workers" and (node is None or n["name"] == node)]
+        for n in marked:
+            n.update(state="replacing", up_to_date=False, out_of_date="marked to be rotated")
+        error = None if marked else f"{node or group} is no node of {group}"
+        if marked:
+            self.nodes.append(self.node("e2e-w-3", int(time.time()), "creating"))
+            self.decisions.insert(0, {"at": int(time.time()), "type": "Normal", "reason": "RotationStarted", "group": group,
+                                      "message": f"{marked[0]['name']} is out of date (marked to be rotated): e2e-w-3 comes up first"})
+        await self.ws.send_str(json.dumps({"type": "done", "request": m["request"], **({"error": error} if error else {})}))
+        await self.report()
 
     async def send(self, frame):
         """Sends `frame` (bytes or a dict), unless the socket is gone."""

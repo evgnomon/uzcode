@@ -26,6 +26,7 @@ mod scaledown;
 mod scaler;
 mod scaleup;
 mod snapshots;
+mod status;
 
 use anyhow::{Context, Result};
 use axum::Router;

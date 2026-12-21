@@ -120,6 +120,13 @@ that runs on the controllers and keeps every node group
 - **Says what it does.** Every decision is an Event on
   `uz-autoscaler/node-groups` (`kubectl -n uz-autoscaler get events`) and
   a Prometheus metric (`uz_autoscaler_*`).
+- **Shows on uzcode.ai.** It keeps how each group is doing in
+  `uz-autoscaler/node-groups-status`: every node (and server still coming
+  up) with its state, provider, location, type, age and whether it's up
+  to date, what the group costs per hour now and has cost this month
+  (from the providers' prices), and its last 200 decisions. A controller
+  that calls home hands it to uzcode.ai, whose Groups page shows it as it
+  changes, with a button to rotate a group or one node.
 
 Two copies run on controllers in two locations; the one holding the
 `uz-autoscaler` Lease acts. Its finalizer keeps a deleted Node until its

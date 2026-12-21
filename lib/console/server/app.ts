@@ -16,10 +16,10 @@ import { join } from "node:path";
 import type { Config } from "./config.js";
 
 /** The pages the app in src/ has; any other path gets it with a 404. */
-export const PAGES = ["/", "/pricing", "/why", "/docs", "/login", "/signup", "/forgot", "/account", "/hosts", "/workspaces"];
+export const PAGES = ["/", "/pricing", "/why", "/docs", "/login", "/signup", "/forgot", "/account", "/hosts", "/groups", "/workspaces"];
 
 /** Pages for the logged in, and the ones for the logged out. */
-const MEMBERS = ["/account", "/hosts", "/workspaces"];
+const MEMBERS = ["/account", "/hosts", "/groups", "/workspaces"];
 const VISITORS = ["/login", "/signup", "/forgot"];
 
 /** The page with the terminals on it: your workspaces and their shells. */

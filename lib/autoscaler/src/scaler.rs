@@ -15,6 +15,7 @@ use crate::moves::{self, MOVING_ANNOTATION, Moving};
 use crate::placement::{Need, Place};
 use crate::scaledown::{self, DRAIN_FAILED_ANNOTATION, REMOVING_ANNOTATION};
 use crate::scaleup::{self, Size};
+use crate::status;
 use anyhow::{Context, Result, bail};
 use k8s_openapi::api::core::v1::{
     ConfigMap, Event, Namespace, Node, PersistentVolume, PersistentVolumeClaim, Pod, Secret,
@@ -27,7 +28,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use uz::kube::groups::{
-    self, BASTION_KEYS, BASTION_READY, CONFIG, FINALIZER, GROUP_LABEL, NAMESPACE, TOKENS,
+    self, BASTION_KEYS, BASTION_READY, CONFIG, FINALIZER, GROUP_LABEL, NAMESPACE, STATUS, TOKENS,
     groups_from_config,
 };
 use uz::kube::heal;
@@ -86,6 +87,14 @@ pub struct Scaler {
     probe: Option<crate::api::Probe>,
     /// The API's holder, for [`crate::api::watch`] between rounds.
     pub watched: crate::api::Watched,
+    /// Each provider's prices, and when they were read, for the groups'
+    /// cost (#97).
+    prices: BTreeMap<String, (Instant, Vec<cloud::Price>)>,
+    /// The decisions said lately, newest first ([`crate::status`]).
+    recent: std::sync::Mutex<std::collections::VecDeque<status::Decision>>,
+    /// The last status made, and the last one written with when.
+    status: Option<status::Status>,
+    written: Option<(Instant, status::Status)>,
 }
 
 fn log(line: &str) {
@@ -132,6 +141,10 @@ impl Scaler {
             bastion_misses: BTreeMap::new(),
             probe: None,
             watched: crate::api::Watched::default(),
+            prices: BTreeMap::new(),
+            recent: Default::default(),
+            status: None,
+            written: None,
         }
     }
 
@@ -196,7 +209,79 @@ impl Scaler {
         }
         self.leading()?;
         self.egress(&world, &moved).await;
+        self.publish(&world).await;
         Ok(())
+    }
+
+    /// Says how each group is doing in the status ConfigMap, for the
+    /// console (#97): when something but the clock changed, else once a
+    /// [`status::WRITE_EVERY`].
+    async fn publish(&mut self, world: &World) {
+        let api: Api<ConfigMap> = Api::namespaced(self.client.clone(), NAMESPACE);
+        // Leading again, or for the first time: what the last leader
+        // said and spent runs on.
+        let fresh = self.written.as_ref().is_none_or(|(at, _)| {
+            at.elapsed() > Duration::from_secs(3 * status::WRITE_EVERY as u64)
+        });
+        if fresh {
+            match api.get_opt(STATUS).await {
+                Ok(Some(config)) => {
+                    if let Some(stored) = serde_json::to_value(&config)
+                        .ok()
+                        .and_then(|c| status::from_config(&c))
+                    {
+                        let mut recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
+                        let mine: Vec<_> = recent.iter().cloned().collect();
+                        *recent = status::merge(&stored, &mine).into();
+                        self.status = Some(stored);
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => log(&format!("reading {NAMESPACE}/{STATUS}: {e}")),
+            }
+        }
+        let prices: BTreeMap<String, Vec<cloud::Price>> = self
+            .prices
+            .iter()
+            .map(|(p, (_, list))| (p.clone(), list.clone()))
+            .collect();
+        let events: Vec<_> = {
+            let mut recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
+            recent.truncate(status::KEEP);
+            recent.iter().cloned().collect()
+        };
+        let next = status::build(world, &prices, self.status.as_ref(), events);
+        let due = match &self.written {
+            Some((at, last)) => {
+                !status::same(last, &next)
+                    || at.elapsed() >= Duration::from_secs(status::WRITE_EVERY as u64)
+            }
+            None => true,
+        };
+        if due {
+            let text = serde_json::to_string(&next).unwrap_or_default();
+            let patch = json!({"data": {groups::STATUS_KEY: text}});
+            match api
+                .patch(STATUS, &PatchParams::default(), &Patch::Merge(&patch))
+                .await
+            {
+                Ok(_) => self.written = Some((Instant::now(), next.clone())),
+                Err(e) => {
+                    let key = "status".to_string();
+                    let said = self
+                        .said
+                        .get(&key)
+                        .is_some_and(|(_, at)| at.elapsed() < REPEAT_AFTER);
+                    if !said {
+                        log(&format!(
+                            "writing {NAMESPACE}/{STATUS}: {e} (`uz kube sync -t autoscaler` makes it)"
+                        ));
+                        self.said.insert(key, (String::new(), Instant::now()));
+                    }
+                }
+            }
+        }
+        self.status = Some(next);
     }
 
     /// Puts each egress IP's traffic on the node holding it, and takes it
@@ -363,6 +448,18 @@ impl Scaler {
                         self.catalog.insert(p.clone(), (Instant::now(), types));
                     }
                     Err(e) => log(&format!("listing {p}'s server types: {e}")),
+                }
+            }
+            let stale = self
+                .prices
+                .get(&p)
+                .is_none_or(|(at, _)| at.elapsed() > CATALOG_TTL);
+            if stale && let (Ok(provider), Some(creds)) = (provider(&p), self.tokens.get(&p)) {
+                match provider.prices(creds).await {
+                    Ok(list) => {
+                        self.prices.insert(p.clone(), (Instant::now(), list));
+                    }
+                    Err(e) => log(&format!("reading {p}'s prices: {e}")),
                 }
             }
             servers.insert(p, listed);
@@ -1917,6 +2014,16 @@ impl Scaler {
     async fn event(&self, kind: &str, reason: &str, message: &str) {
         log(&format!("{reason}: {message}"));
         let now = chrono::Utc::now();
+        if let Ok(mut recent) = self.recent.lock() {
+            recent.push_front(status::Decision {
+                at: now.timestamp(),
+                kind: kind.into(),
+                reason: reason.into(),
+                group: String::new(),
+                message: message.chars().take(1000).collect(),
+            });
+            recent.truncate(status::KEEP);
+        }
         let stamp = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let event = json!({
             "apiVersion": "v1",

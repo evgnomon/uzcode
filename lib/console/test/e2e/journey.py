@@ -11,8 +11,9 @@ Kubernetes comes up, make a host at their cloud provider with their own
 token (fake_cloud.FakeCloud is Hetzner) and close it again, see the empty
 workspaces page wait for the cluster and offer a workspace once it's there,
 make a workspace, work in its shell with
-split panes, stop and start it, open the admin shell on the bastion, and
-close the workspace. No page may tell them to run `uz`.
+split panes, stop and start it, open the admin shell on the bastion,
+and close the workspace. Once the cluster is up, they see its node
+groups, their cost and what the autoscaler did, and rotate a node. No page may tell them to run `uz`.
 """
 import asyncio
 import os
@@ -165,6 +166,22 @@ async def main():
         await host.come_up()
         check("once k3s is up, a new workspace is offered by itself", await soon(lambda: cdp.js(
             "[...document.querySelectorAll('button')].some(b => b.innerText.trim() === 'New workspace')"), 20))
+
+        # The node groups: each node, what it costs, and a rotation.
+        await goto("/groups")
+        check("the groups page shows the cluster's groups", await soon(lambda: cdp.js("!!document.querySelector('[data-group=workers]')"), 20),
+              await cdp.js("document.body.innerText.slice(0, 600)"))
+        check("with each node", await soon(lambda: cdp.js("!!document.querySelector('[data-node=e2e-w-1]')")))
+        check("and what it costs now and this month", await soon(has("/h now")) and await soon(has("this month")))
+        check("and what the autoscaler did", await soon(has("NodeCreated")))
+        await no_uz("the groups page")
+        check("a node offers Rotate", await click('[aria-label="Rotate e2e-w-1"]'))
+        check("and asks first", await soon(lambda: click('[aria-label="Rotate e2e-w-1 now"]')))
+        check("rotating goes to the host", await soon(lambda: asyncio.sleep(0, "rotate workers e2e-w-1" in host.events)), str(host.events))
+        check("the page shows it being replaced and its successor coming", await soon(lambda: cdp.js(
+            "(document.querySelector('[data-node=e2e-w-1]')?.innerText || '').includes('Replacing') && !!document.querySelector('[data-node=e2e-w-3]')"), 20),
+            await cdp.js("document.querySelector('[data-group=workers]')?.innerText"))
+        await goto("/workspaces")
 
         # Make a workspace on it.
         check("the bastion is offered", await soon(has("on e2e-box, recorded")))

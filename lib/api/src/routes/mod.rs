@@ -6,6 +6,7 @@
 
 pub(crate) mod account;
 mod auth;
+pub(crate) mod groups;
 mod hosts;
 mod models;
 mod oidc;
@@ -48,6 +49,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/static/{*path}", get(static_file))
         .merge(account::router())
         .merge(auth::router())
+        .merge(groups::router())
         .merge(hosts::router())
         .merge(models::router())
         .merge(oidc::router())

@@ -20,6 +20,10 @@
 //! `{"type": "done", "request": 9}`, with an `error` when it couldn't. A
 //! workspace made or started is listed again as it comes up.
 //!
+//! It hands the API the cluster's node groups too, as the autoscaler says
+//! how they're doing, and rotates a group or a node of it when the console
+//! asks ([`crate::node_groups`]).
+//!
 //! A shell is `k3s kubectl exec -it` into the workspace's pod on a
 //! pseudo-terminal of the daemon's, logged in as the workspace's user, as
 //! `ssh` would. Nothing listens on the host and nothing is exposed: the
@@ -56,6 +60,7 @@ use tungstenite::{HandshakeError, Message, WebSocket};
 use crate::callhome::State;
 use crate::daemon::shell;
 use crate::error::{Context, Result};
+use crate::node_groups;
 
 /// k3s, which has kubectl in it.
 const K3S: &str = "/usr/local/bin/k3s";
@@ -73,6 +78,9 @@ pub const MAX_SESSIONS: usize = 16;
 const PING: Duration = Duration::from_secs(30);
 /// How often the workspaces are looked at again.
 const LIST_EVERY: Duration = Duration::from_secs(30);
+/// How often the groups' status is: the autoscaler writes it when
+/// something changes, so the console sees a node come and go as it does.
+const GROUPS_EVERY: Duration = Duration::from_secs(5);
 /// How long a read waits: short while a shell is open, so its output goes
 /// out without a wait, longer while none is.
 const BUSY: Duration = Duration::from_millis(15);
@@ -96,7 +104,7 @@ pub fn controller() -> bool {
     Path::new(crate::kube::KUBECONFIG_PATH).exists() && Path::new(K3S).exists()
 }
 
-fn kubectl(args: &[&str]) -> Result<String> {
+pub(crate) fn kubectl(args: &[&str]) -> Result<String> {
     let out = Command::new(K3S)
         .arg("kubectl")
         .args(args)
@@ -133,9 +141,8 @@ fn kubectl_said(args: &[&str], out: std::process::Output) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// The cluster's id (kube-system's uid, the same from every controller)
-/// and its workspaces.
-pub fn workspaces() -> Result<(String, Vec<Workspace>)> {
+/// The cluster's id: kube-system's uid, the same from every controller.
+fn cluster_id() -> Result<String> {
     let cluster = kubectl(&[
         "get",
         "namespace",
@@ -143,6 +150,12 @@ pub fn workspaces() -> Result<(String, Vec<Workspace>)> {
         "-o",
         "jsonpath={.metadata.uid}",
     ])?;
+    Ok(cluster.trim().to_string())
+}
+
+/// The cluster's id and its workspaces.
+pub fn workspaces() -> Result<(String, Vec<Workspace>)> {
+    let cluster = cluster_id()?;
     let list = kubectl(&[
         "get",
         "deployments",
@@ -154,7 +167,7 @@ pub fn workspaces() -> Result<(String, Vec<Workspace>)> {
         "json",
     ])?;
     let list: Value = serde_json::from_str(&list).ctx("read the workspaces")?;
-    Ok((cluster.trim().to_string(), parse_workspaces(&list)))
+    Ok((cluster, parse_workspaces(&list)))
 }
 
 /// For the heartbeat: the workspaces, when this host is a controller and
@@ -241,6 +254,8 @@ enum Up {
         code: i32,
     },
     Workspaces(Value),
+    /// The groups' status, as [`crate::node_groups::listing`] has it.
+    Groups(Value),
     /// An act on a workspace is over: why it failed, if it did.
     Done {
         request: u32,
@@ -1130,6 +1145,7 @@ pub fn serve(state: &State, stop: &AtomicBool, connected: impl FnOnce()) -> Resu
     // A bastion has no workspaces to list.
     if controller() {
         spawn_lister(up.clone(), lister_stop.clone());
+        spawn_group_lister(up.clone(), lister_stop.clone());
     }
     let result = carry(&mut socket, stop, up, ups);
     lister_stop.store(true, Ordering::SeqCst);
@@ -1164,6 +1180,55 @@ fn spawn_lister(up: Sender<Up>, stop: Arc<AtomicBool>) {
     });
 }
 
+/// Look at the groups' status every [`GROUPS_EVERY`] until told to stop.
+fn spawn_group_lister(up: Sender<Up>, stop: Arc<AtomicBool>) {
+    std::thread::spawn(move || {
+        let mut cluster: Option<String> = None;
+        let mut failing = false;
+        while !stop.load(Ordering::SeqCst) {
+            let listed = match &cluster {
+                Some(c) => Ok(c.clone()),
+                None => cluster_id(),
+            }
+            .and_then(|c| {
+                cluster = Some(c.clone());
+                node_groups::listing(&c)
+            });
+            match listed {
+                Ok(message) => {
+                    failing = false;
+                    if up.send(Up::Groups(message)).is_err() {
+                        return;
+                    }
+                }
+                Err(e) if !failing => {
+                    failing = true;
+                    eprintln!("relay: reading the node groups' status: {e}");
+                }
+                Err(_) => {}
+            }
+            let until = Instant::now() + GROUPS_EVERY;
+            while Instant::now() < until && !stop.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+    });
+}
+
+/// Rotate `group` (or only `node` of it) on a thread of its own, then say
+/// how it went as [`Up::Done`].
+fn spawn_rotate(request: u32, group: String, node: Option<String>, up: Sender<Up>) {
+    std::thread::spawn(move || {
+        let error = node_groups::rotate(&group, node.as_deref())
+            .map_err(|e| format!("Couldn't rotate {}: {e}", node.as_deref().unwrap_or(&group)))
+            .err();
+        if let Some(e) = &error {
+            eprintln!("relay: {e}");
+        }
+        let _ = up.send(Up::Done { request, error });
+    });
+}
+
 fn carry(
     socket: &mut Socket,
     stop: &AtomicBool,
@@ -1188,6 +1253,7 @@ fn carry_shells(
     let mut heard = Instant::now();
     let mut pinged = Instant::now();
     let mut listed: Option<Value> = None;
+    let mut grouped: Option<Value> = None;
     let mut busy: Option<bool> = None;
     loop {
         if stop.load(Ordering::SeqCst) {
@@ -1242,6 +1308,14 @@ fn carry_shells(
                     listed = Some(list);
                     Message::Text(text.into())
                 }
+                Up::Groups(status) => {
+                    if grouped.as_ref() == Some(&status) {
+                        continue;
+                    }
+                    let text = status.to_string();
+                    grouped = Some(status);
+                    Message::Text(text.into())
+                }
                 Up::Done { request, error } => {
                     let mut done = json!({"type": "done", "request": request});
                     if let Some(error) = error {
@@ -1266,6 +1340,22 @@ fn carry_shells(
 /// Do what a text frame from the API asks; the answer to send back, if any.
 fn from_api(sessions: &mut HashMap<u32, Session>, up: &Sender<Up>, text: &str) -> Option<Value> {
     let message: Value = serde_json::from_str(text).ok()?;
+    if message["type"] == "group" {
+        let request = message["request"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())?;
+        if message["do"] != "rotate" {
+            let error = "This uzcode daemon can't do that; it is older than the console.";
+            return Some(json!({"type": "done", "request": request, "error": error}));
+        }
+        let group = message["group"].as_str().unwrap_or_default().to_string();
+        let node = message["node"]
+            .as_str()
+            .filter(|n| !n.is_empty())
+            .map(str::to_string);
+        spawn_rotate(request, group, node, up.clone());
+        return None;
+    }
     if message["type"] == "workspace" {
         let request = message["request"]
             .as_u64()

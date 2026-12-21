@@ -233,6 +233,17 @@ pub struct HostRow {
     pub cluster: Option<String>,
 }
 
+/// A controller, with what it last said about its cluster's node groups.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct GroupsRow {
+    pub id: Uuid,
+    pub name: String,
+    pub cluster_id: String,
+    pub last_seen_at: DateTime<Utc>,
+    pub relay_url: Option<String>,
+    pub groups: Json<Value>,
+}
+
 /// What a host says about itself when it registers.
 pub struct NewHost<'a> {
     pub name: &'a str,
@@ -1503,6 +1514,59 @@ impl Store {
         .execute(&pool)
         .await?;
         Ok(())
+    }
+
+    /// What `host_id`'s cluster's autoscaler says about its node groups
+    /// (#97), as the host handed it on; `None` when it has none.
+    pub async fn set_host_groups(
+        &self,
+        user_id: &Uuid,
+        host_id: &Uuid,
+        groups: Option<&Value>,
+        cluster_id: &str,
+    ) -> Result<()> {
+        let pool = self.pool_for_user(user_id).await?;
+        sqlx::query(
+            "UPDATE hosts SET groups = $3, cluster_id = $4, last_seen_at = $5
+             WHERE id = $1 AND user_id = $2",
+        )
+        .bind(host_id)
+        .bind(user_id)
+        .bind(groups.map(Json))
+        .bind(cluster_id)
+        .bind(Utc::now())
+        .execute(&pool)
+        .await?;
+        Ok(())
+    }
+
+    /// The user's hosts that said what their cluster's node groups are.
+    pub async fn hosts_with_groups(
+        &self,
+        partition: &Partition,
+        user_id: &Uuid,
+    ) -> Result<Vec<GroupsRow>> {
+        let pool = self.db.pool(partition).await?;
+        Ok(sqlx::query_as(
+            "SELECT id, name, cluster_id, last_seen_at, relay_url, groups FROM hosts
+             WHERE user_id = $1 AND groups IS NOT NULL AND cluster_id <> ''
+             ORDER BY name, id",
+        )
+        .bind(user_id)
+        .fetch_all(&pool)
+        .await?)
+    }
+
+    /// The node groups `host_id` last said its cluster has.
+    pub async fn host_groups(&self, user_id: &Uuid, host_id: &Uuid) -> Result<Option<Value>> {
+        let pool = self.pool_for_user(user_id).await?;
+        let row: Option<(Option<Json<Value>>,)> =
+            sqlx::query_as("SELECT groups FROM hosts WHERE id = $1 AND user_id = $2")
+                .bind(host_id)
+                .bind(user_id)
+                .fetch_optional(&pool)
+                .await?;
+        Ok(row.and_then(|(g,)| g).map(|g| g.0))
     }
 
     /// Take workspace `name` off what `host_id` and the other controllers

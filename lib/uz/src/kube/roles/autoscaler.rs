@@ -41,7 +41,7 @@ use crate::configure::vars::Vars;
 use crate::kube::cluster::Cluster;
 use crate::kube::groups::{
     BASTION_CHECKIN_GROUP, BASTION_KEYS, BASTION_READY, CALLHOME, CONFIG, CONTROL_PLANE_LABEL,
-    CONTROLLER_JOIN, LEASE, NAMESPACE, TOKENS,
+    CONTROLLER_JOIN, LEASE, NAMESPACE, STATUS, TOKENS,
 };
 use crate::kube::join::PUBLISHED;
 use crate::kube::roles::console::registry_login;
@@ -166,6 +166,8 @@ pub fn rbac() -> Value {
                 // What new bastions say once they're up, and taking out the
                 // ones that are gone (#111).
                 named(&[""], &["configmaps"], &[BASTION_READY], &["get", "patch"]),
+                // How each group is doing, for the console (#97).
+                named(&[""], &["configmaps"], &[STATUS], &["get", "patch"]),
                 // The providers' tokens, what a new controller joins with
                 // (#101), which the controllers keep, and the bastion's keys
                 // (#111), and what a new node is enrolled with uzcode.ai
@@ -191,6 +193,12 @@ pub fn rbac() -> Value {
             "rules": [rule(&[""], &["secrets"], &["create"])],
         }),
         binding("Role", NAME, Some("kube-system")),
+        // Where the autoscaler says how the groups are doing (#97).
+        json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": STATUS, "namespace": NAMESPACE, "labels": labels()},
+        }),
         // Where a new bastion checks in, and all its token may do there.
         json!({
             "apiVersion": "v1",

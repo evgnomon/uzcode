@@ -246,7 +246,7 @@ async fn host_and_workspace(
 }
 
 /// A 409 unless `host` is heard from and its relay socket is open.
-fn connected(host: &HostRow) -> AppResult<()> {
+pub(crate) fn connected(host: &HostRow) -> AppResult<()> {
     if online(host, Utc::now()) && host.relay_url.is_some() {
         return Ok(());
     }
@@ -454,7 +454,7 @@ fn host_gone() -> AppError {
 
 /// Have `host` do `act` to the workspace `ticket` names: here when its
 /// relay socket is here, else on the instance it is on.
-async fn act_on(app: &App, host: &HostRow, ticket: Ticket, act: &Act) -> AppResult<()> {
+pub(crate) async fn act_on(app: &App, host: &HostRow, ticket: Ticket, act: &Act) -> AppResult<()> {
     if let Some(link) = app.relay.link(&host.id) {
         return act_here(app, &host.name, &link, &ticket, act).await;
     }
@@ -964,6 +964,17 @@ async fn from_host(app: &App, host: &HostRow, link: &HostLink, text: &str) {
                 None => Ok(()),
             };
             link.answer(request, done);
+        }
+        Some("groups") => {
+            let cluster_id = clip(value["cluster_id"].as_str().unwrap_or_default(), 64);
+            let status = crate::routes::groups::reported(&value["status"]);
+            if let Err(err) = app
+                .store
+                .set_host_groups(&host.user_id, &host.id, status.as_ref(), &cluster_id)
+                .await
+            {
+                tracing::error!(host = %host.id, "keeping the node groups: {err:#}");
+            }
         }
         Some("workspaces") => {
             let list: Vec<WorkspaceIn> =

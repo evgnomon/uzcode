@@ -24,6 +24,7 @@ import {
   type ServerType,
 } from "../src/lib/hosts.js";
 import { filter, opensPalette, score } from "../src/lib/palette.js";
+import { clusterCost, decisionsOf, liveNodes, money, monthName, nodeLook, rotatePath, sizeText } from "../src/lib/groups.js";
 import {
   ADMIN,
   adminShellHref,
@@ -309,4 +310,32 @@ test("the palette finds a page by the letters you type", () => {
   assert.ok(opensPalette({ ...key, key: "P" }));
   assert.ok(opensPalette({ ...key, ctrlKey: false, metaKey: true, key: "p" }), "Cmd on a Mac");
   assert.ok(!opensPalette({ ...key, shiftKey: false, key: "p" }), "Ctrl+P is the browser's print");
+});
+
+test("a group says its size, its nodes' states and its cost", () => {
+  assert.equal(sizeText({ size: 3 }), "3");
+  assert.equal(sizeText({ min: 1, max: 3 }), "1–3");
+  assert.equal(sizeText({}), "—");
+  const node = (name: string, state: string) => ({ name, state, provider: "hetzner", location: "fsn1", server_type: "cx23", up_to_date: true });
+  const nodes = [node("a", "ready"), node("b", "creating"), node("c", "draining"), node("d", "cordoned")];
+  assert.equal(liveNodes({ nodes }), 2, "one coming and one going don't count");
+  assert.deepEqual(nodeLook({ state: "creating" }), { state: "reconciling", label: "Creating" });
+  assert.equal(nodeLook({ state: "not ready" }).state, "failed");
+  assert.equal(nodeLook({ state: "cordoned" }).state, "drift");
+  assert.equal(nodeLook({ state: "running" }).state, "settled", "a bastion's server");
+  assert.equal(money(0.0123), "€0.012");
+  assert.equal(money(12.5), "€12.50");
+  assert.equal(monthName("2026-12"), "December 2026");
+  const groups = [
+    { name: "ci", hourly: 0.02, month_cost: 3 },
+    { name: "w", hourly: 0.01, month_cost: 1.5 },
+  ];
+  assert.deepEqual(clusterCost({ groups: groups as never }), { hourly: 0.03, month: 4.5 });
+  const events = [
+    { at: 2, type: "Normal", reason: "NodeCreated", group: "ci", message: "made ci-x" },
+    { at: 1, type: "Warning", reason: "ApiNotReady", message: "x" },
+  ];
+  assert.deepEqual(decisionsOf({ events }, "ci").map((d) => d.at), [2]);
+  assert.deepEqual(decisionsOf({ events }, "").map((d) => d.reason), ["ApiNotReady"]);
+  assert.equal(rotatePath("h 1", "ci"), "/groups/h%201/ci/rotate");
 });

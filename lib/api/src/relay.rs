@@ -15,12 +15,17 @@
 //! - `{"type": "workspace", "request": 9, "workspace": "dev", "do": "close"}`:
 //!   do something to a workspace (an [`Act`]), as `uz ws` would: `close`,
 //!   `purge`, `stop`, `start`, or `make` with a `"user": "ada"`
+//! - `{"type": "group", "request": 9, "group": "ci", "node": "ci-x", "do":
+//!   "rotate"}`: rotate a node group, or one node of it (no `node` for
+//!   all), as `uz kube group rotate` would (#97)
 //!
 //! and the daemon answers with binary frames, the session's number in four
 //! bytes (big endian) and then what the terminal printed, and text frames
 //!
 //! - `{"type": "closed", "session": 7, "reason": "..."}`: the shell ended;
 //! - `{"type": "workspaces", "cluster_id": "...", "workspaces": [...]}`;
+//! - `{"type": "groups", "cluster_id": "...", "status": {...}}`: what the
+//!   cluster's autoscaler says about its node groups (`null` for none);
 //! - `{"type": "done", "request": 9}`, or with `"error": "..."`: how an
 //!   [`Act`] went.
 //!
@@ -83,6 +88,9 @@ pub enum Act {
     Start,
     /// Make it with `user` in it, as `uz ws up` does.
     Make { user: String },
+    /// Not a workspace: rotate the node group the ticket names, or only
+    /// its `node`, as `uz kube group rotate` does (#97).
+    Rotate { node: String },
 }
 
 impl Act {
@@ -94,13 +102,16 @@ impl Act {
             Act::Stop => "stop",
             Act::Start => "start",
             Act::Make { .. } => "make",
+            Act::Rotate { .. } => "rotate",
         }
     }
 
-    /// The user it makes the workspace for, if it makes one.
+    /// The user it makes the workspace for, if it makes one; the node it
+    /// rotates, if it rotates one.
     pub fn user(&self) -> &str {
         match self {
             Act::Make { user } => user,
+            Act::Rotate { node } => node,
             _ => "",
         }
     }
@@ -110,6 +121,7 @@ impl Act {
     pub fn purpose(&self) -> String {
         match self {
             Act::Make { user } => format!("make {user}"),
+            Act::Rotate { node } => format!("rotate {node}"),
             act => act.name().to_string(),
         }
     }
@@ -121,6 +133,9 @@ impl Act {
             "purge" => Some(Act::Purge),
             "stop" => Some(Act::Stop),
             "start" => Some(Act::Start),
+            "rotate" => Some(Act::Rotate {
+                node: user.to_string(),
+            }),
             "make" => Some(Act::Make {
                 user: user.to_string(),
             }),
@@ -190,8 +205,17 @@ impl HostLink {
         let mut message = serde_json::json!({
             "type": "workspace", "request": request, "workspace": workspace, "do": act.name(),
         });
-        if let Act::Make { user } = act {
-            message["user"] = serde_json::json!(user);
+        match act {
+            Act::Make { user } => message["user"] = serde_json::json!(user),
+            Act::Rotate { node } => {
+                message = serde_json::json!({
+                    "type": "group", "request": request, "group": workspace, "do": act.name(),
+                });
+                if !node.is_empty() {
+                    message["node"] = serde_json::json!(node);
+                }
+            }
+            _ => {}
         }
         if !self.send(message) {
             lock(&self.asks).remove(&request);

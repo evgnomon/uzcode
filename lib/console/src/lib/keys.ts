@@ -32,6 +32,7 @@ export const HOTKEYS: Hotkey[] = [
   { key: "d", label: "Docs", href: "/docs", keywords: "how it works under the hood uz uzcoded commands" },
   { key: "y", label: "Why", href: "/why", keywords: "agi hgl hglz btc principles" },
   { key: "o", label: "Hosts", href: "/hosts", for: "members", keywords: "machines servers nodes" },
+  { key: "g", label: "Groups", href: "/groups", for: "members", keywords: "node groups autoscaler nodes cost rotate cluster" },
   { key: "w", label: "Workspaces", href: "/workspaces", for: "members", keywords: "shells terminal ws" },
   { key: "a", label: "Account", href: "/account", for: "members", keywords: "profile settings billing" },
   { key: "l", label: "Log in", href: "/login", for: "visitors", keywords: "sign in" },
