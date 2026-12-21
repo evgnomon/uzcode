@@ -1,0 +1,517 @@
+// License-Identifier: HGL
+// Copyright (C) The uzcode Authors (see AUTHORS)
+
+//! What a workspace (`uz ws`) is on the cluster, for `uz ws up` and for
+//! `uzcoded`, which makes one when the console asks: the same objects and
+//! the same NetworkPolicy either way.
+//!
+//! Each workspace is a Deployment `ws-<name>` in the `workspace` namespace
+//! with one pod, its home on a volume of its own ([`claim`]), so stopping,
+//! starting or a new image keeps what is in `/home`. The public keys sshd
+//! takes go in a ConfigMap; a change to them restarts the pod.
+//!
+//! A workspace runs code nobody vouched for, as root if it likes. Its pod
+//! runs in a user namespace of its own, mounts no service account token,
+//! and the namespace ([`namespace`]) enforces Pod Security `baseline`. Once
+//! the cluster has a `workspace` zone the pods run on its nodes and nowhere
+//! else. Going out, [`network_policy`] lets a workspace reach DNS, the
+//! internet and the edge's public ports, and nothing of the cluster.
+
+use std::collections::BTreeSet;
+use std::net::IpAddr;
+
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+pub const NAMESPACE: &str = "workspace";
+/// The login to `registry_host` the pods pull the image with.
+pub const PULL_SECRET: &str = "registry";
+/// The label every workspace object carries, with the workspace's name.
+pub const LABEL: &str = "uzcode.ai/workspace";
+/// The annotation on the pods with the fingerprint of the keys.
+const KEYS_FINGERPRINT: &str = "uzcode.ai/keys-fingerprint";
+pub const SSH_PORT: u16 = 22;
+/// The zone (ADR-0001) the workspaces run in once the cluster has one:
+/// its nodes are labelled [`ZONE_LABEL`]`=workspace` and tainted
+/// [`ZONE_TAINT_KEY`]`=workspace:NoExecute`.
+pub const ZONE: &str = "workspace";
+/// The node label that says a node's zone.
+pub const ZONE_LABEL: &str = "node-restriction.kubernetes.io/zone";
+/// The taint of a zone's nodes, and the namespace label that lets its pods
+/// tolerate it.
+pub const ZONE_TAINT_KEY: &str = "uzcode.ai/zone";
+/// The ingress zone, where the edge publishes its ports.
+const ZONE_INGRESS: &str = "ingress";
+/// The label a control-plane node carries.
+const CONTROL_PLANE: &str = "node-role.kubernetes.io/control-plane";
+/// Where Envoy Gateway's proxies run, the GatewayClass `uz kube sync`
+/// makes, and the label the proxies carry with it.
+pub const EDGE_NAMESPACE: &str = "envoy-gateway-system";
+pub const EDGE_CLASS: &str = "uzcode";
+pub const OWNING_CLASS: &str = "gateway.envoyproxy.io/owning-gatewayclass";
+/// The name of [`network_policy`].
+pub const POLICY: &str = "workspaces";
+
+/// The image when nothing says another: lib/base, as released.
+pub const DEFAULT_IMAGE: &str = "ghcr.io/evgnomon/uzcode-base:latest";
+/// The home volume's size when nothing says another.
+pub const DEFAULT_SIZE: &str = "20Gi";
+/// The uid of a workspace's user when there's no laptop's to copy.
+pub const DEFAULT_UID: u32 = 1000;
+
+/// Who you are in a workspace: the image's entrypoint makes this user.
+#[derive(Debug, Clone, PartialEq)]
+pub struct User {
+    pub name: String,
+    pub uid: u32,
+}
+
+/// What a workspace is made of.
+#[derive(Debug, Clone)]
+pub struct Spec {
+    pub name: String,
+    pub image: String,
+    pub user: User,
+    /// Whether the pods pull with [`PULL_SECRET`].
+    pub pull_secret: bool,
+    /// The home volume's size, e.g. `20Gi`.
+    pub size: String,
+    /// The storage class of the volume [default: the cluster's default].
+    pub class: Option<String>,
+    pub cpu: Option<String>,
+    pub memory: Option<String>,
+    /// Whether the cluster has a workspace [`ZONE`]: then the pod runs
+    /// there and nowhere else.
+    pub zoned: bool,
+}
+
+/// A workspace name: a DNS label once `ws-` is in front.
+pub fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 50
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+}
+
+/// A login name useradd takes, and not root.
+pub fn valid_user(name: &str) -> bool {
+    name.len() <= 32
+        && name
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+        && name != "root"
+}
+
+/// The name of a workspace's Deployment, Service, ConfigMap and volume.
+pub fn object(name: &str) -> String {
+    format!("ws-{name}")
+}
+
+/// The namespace the workspaces live in, labelled with their zone so its
+/// pods may tolerate the zone's taint (the cluster's admission policy
+/// refuses that to any other namespace), and with Pod Security `baseline`
+/// enforced: no host namespaces, no hostPath, no privileged mode.
+pub fn namespace() -> Value {
+    json!({
+        "apiVersion": "v1",
+        "kind": "Namespace",
+        "metadata": {"name": NAMESPACE, "labels": {
+            ZONE_TAINT_KEY: ZONE,
+            "pod-security.kubernetes.io/enforce": "baseline",
+            "pod-security.kubernetes.io/enforce-version": "latest",
+        }},
+    })
+}
+
+/// The ports of the edge a workspace reaches: HTTP, HTTPS, and git over
+/// SSH when Forgejo serves it (`forgejo_ssh_port`).
+pub fn edge_ports(forgejo_ssh: Option<u16>) -> Vec<u16> {
+    let mut ports = vec![80, 443];
+    ports.extend(forgejo_ssh.filter(|p| *p != 0));
+    ports
+}
+
+/// What the policy needs to know of a node.
+#[derive(Debug, Clone, Default)]
+pub struct Node {
+    /// Its internal and external IPs, as the kubelet reports them.
+    pub addresses: Vec<String>,
+    /// The addresses its pods get (`spec.podCIDRs`).
+    pub pod_cidrs: Vec<String>,
+    pub control_plane: bool,
+    /// Its zone ([`ZONE_LABEL`]), empty for none.
+    pub zone: String,
+    /// Whether it carries a zone's taint ([`ZONE_TAINT_KEY`]).
+    pub zone_tainted: bool,
+}
+
+/// The nodes in a `kubectl get nodes -o json` list.
+pub fn nodes(list: &Value) -> Vec<Node> {
+    let strings = |v: &Value| -> Vec<String> {
+        v.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| s.as_str().map(String::from))
+            .collect()
+    };
+    list["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|n| Node {
+            addresses: n["status"]["addresses"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|a| a["address"].as_str().map(String::from))
+                .collect(),
+            pod_cidrs: strings(&n["spec"]["podCIDRs"]),
+            control_plane: n["metadata"]["labels"].get(CONTROL_PLANE).is_some(),
+            zone: n["metadata"]["labels"][ZONE_LABEL]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+            zone_tainted: n["spec"]["taints"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|t| t["key"] == ZONE_TAINT_KEY),
+        })
+        .collect()
+}
+
+/// Whether the cluster has a workspace [`ZONE`].
+pub fn zoned(nodes: &[Node]) -> bool {
+    nodes.iter().any(|n| n.zone == ZONE)
+}
+
+/// The nodes the edge publishes its ports on: the ingress zone when there
+/// is one, else the workers, as `envoy_gateway` places the Envoys: not on
+/// a controller or a zone's tainted nodes.
+pub fn edge_nodes(nodes: &[Node]) -> Vec<&Node> {
+    let ingress: Vec<&Node> = nodes.iter().filter(|n| n.zone == ZONE_INGRESS).collect();
+    if !ingress.is_empty() {
+        return ingress;
+    }
+    nodes
+        .iter()
+        .filter(|n| !n.control_plane && !n.zone_tainted)
+        .collect()
+}
+
+/// The port an Envoy listens on for a Gateway listener on `port`: Envoy
+/// Gateway moves the privileged ones up by 10000, so the proxies run
+/// without NET_BIND_SERVICE.
+fn envoy_port(port: u16) -> u16 {
+    if port < 1024 { port + 10000 } else { port }
+}
+
+/// The addresses that aren't the internet: private, shared, link-local
+/// (the metadata address) and loopback, IPv4 and IPv6.
+const NOT_INTERNET_V4: [&str; 6] = [
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+];
+const NOT_INTERNET_V6: [&str; 3] = ["::1/128", "fc00::/7", "fe80::/10"];
+
+/// `addr` as a one-address CIDR, if it is an address and not a name.
+fn host_cidr(addr: &str) -> Option<(bool, String)> {
+    match addr.parse::<IpAddr>().ok()? {
+        IpAddr::V4(a) => Some((false, format!("{a}/32"))),
+        IpAddr::V6(a) => Some((true, format!("{a}/128"))),
+    }
+}
+
+/// The workspaces' NetworkPolicy, default-deny both ways. Nothing comes in
+/// over the pod network (`uz ws ssh` comes through `kubectl port-forward`
+/// and the console's shells through `kubectl exec`, which don't). Going
+/// out: DNS to CoreDNS, the internet but not any of `nodes`' addresses,
+/// and the edge's `edge_ports`, at the Envoys and at the addresses of the
+/// nodes they publish them on. So a workspace can apt, git push and pull
+/// images like anything on the internet, and reaches no node, no other
+/// namespace and not the metadata address.
+pub fn network_policy(nodes: &[Node], edge_ports: &[u16]) -> Value {
+    untrusted_policy(NAMESPACE, POLICY, nodes, edge_ports)
+}
+
+/// [`network_policy`] for the pods of any untrusted zone's `namespace`
+/// (the CI jobs too), named `name`.
+pub fn untrusted_policy(namespace: &str, name: &str, nodes: &[Node], edge_ports: &[u16]) -> Value {
+    let mut v4 = BTreeSet::new();
+    let mut v6 = BTreeSet::new();
+    for (is6, cidr) in nodes
+        .iter()
+        .flat_map(|n| &n.addresses)
+        .filter_map(|a| host_cidr(a))
+    {
+        if is6 { &mut v6 } else { &mut v4 }.insert(cidr);
+    }
+    let dual = nodes
+        .iter()
+        .flat_map(|n| &n.pod_cidrs)
+        .any(|c| c.contains(':'));
+    let block = |cidr: &str, fixed: &[&str], nodes: &BTreeSet<String>| {
+        let except: Vec<String> = fixed
+            .iter()
+            .map(|c| c.to_string())
+            .chain(nodes.iter().cloned())
+            .collect();
+        json!({"ipBlock": {"cidr": cidr, "except": except}})
+    };
+    let mut internet = vec![block("0.0.0.0/0", &NOT_INTERNET_V4, &v4)];
+    if dual {
+        internet.push(block("::/0", &NOT_INTERNET_V6, &v6));
+    }
+
+    let edge_hosts: BTreeSet<String> = edge_nodes(nodes)
+        .iter()
+        .flat_map(|n| &n.addresses)
+        .filter_map(|a| host_cidr(a))
+        .filter(|(is6, _)| dual || !is6)
+        .map(|(_, c)| c)
+        .collect();
+    let tcp = |ports: &mut dyn Iterator<Item = u16>| -> Vec<Value> {
+        ports
+            .map(|p| json!({"protocol": "TCP", "port": p}))
+            .collect()
+    };
+
+    let mut egress = vec![
+        json!({
+            "to": [{
+                "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
+                "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}},
+            }],
+            "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}],
+        }),
+        json!({"to": internet}),
+        // A pod reaching a node's published port is sent straight on to an
+        // Envoy by kube-proxy, so the policy sees the Envoy and its port.
+        json!({
+            "to": [{
+                "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": EDGE_NAMESPACE}},
+                "podSelector": {"matchLabels": {OWNING_CLASS: EDGE_CLASS}},
+            }],
+            "ports": tcp(&mut edge_ports.iter().map(|p| envoy_port(*p))),
+        }),
+    ];
+    if !edge_hosts.is_empty() {
+        let to: Vec<Value> = edge_hosts
+            .iter()
+            .map(|c| json!({"ipBlock": {"cidr": c}}))
+            .collect();
+        egress.push(json!({"to": to, "ports": tcp(&mut edge_ports.iter().copied())}));
+    }
+    json!({
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "NetworkPolicy",
+        "metadata": {"name": name, "namespace": namespace},
+        "spec": {
+            "podSelector": {},
+            "policyTypes": ["Ingress", "Egress"],
+            "egress": egress,
+        },
+    })
+}
+
+fn fingerprint(keys: &str) -> String {
+    let hash = Sha256::digest(keys.as_bytes());
+    hash[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn labels(name: &str) -> Value {
+    json!({"app.kubernetes.io/name": "workspace", LABEL: name})
+}
+
+/// Everything `kubectl apply` keeps for a workspace, the volume aside,
+/// which [`claim`] makes once. `keys` are the public keys sshd lets in, one
+/// per line; none is fine for a workspace only the console's shells reach.
+pub fn manifests(spec: &Spec, keys: &str) -> Vec<Value> {
+    let obj = object(&spec.name);
+    let labels = labels(&spec.name);
+    let keys_map = json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {"name": obj, "namespace": NAMESPACE, "labels": labels},
+        "data": {"authorized_keys": keys},
+    });
+    let mut requests = serde_json::Map::new();
+    if let Some(cpu) = &spec.cpu {
+        requests.insert("cpu".into(), json!(cpu));
+    }
+    if let Some(memory) = &spec.memory {
+        requests.insert("memory".into(), json!(memory));
+    }
+    let mut pod = json!({
+        // The prompt shows the workspace name, not the pod's generated one.
+        "hostname": spec.name,
+        "terminationGracePeriodSeconds": 10,
+        // Root and sudo in here are an unprivileged uid on the node.
+        "hostUsers": false,
+        // Nothing in a workspace talks to the API as the workspace.
+        "automountServiceAccountToken": false,
+        // Nor needs to know the cluster's Services.
+        "enableServiceLinks": false,
+        "containers": [{
+            "name": "workspace",
+            "image": spec.image,
+            "imagePullPolicy": if spec.image.ends_with(":latest") { "Always" } else { "IfNotPresent" },
+            "env": [
+                {"name": "UZCODE_USER", "value": spec.user.name},
+                {"name": "UZCODE_UID", "value": spec.user.uid.to_string()},
+            ],
+            "ports": [{"name": "ssh", "containerPort": SSH_PORT}],
+            "resources": {"requests": requests},
+            "readinessProbe": {"tcpSocket": {"port": SSH_PORT}, "periodSeconds": 5},
+            "volumeMounts": [
+                {"name": "home", "mountPath": "/home"},
+                {"name": "keys", "mountPath": "/etc/uzcode", "readOnly": true},
+            ],
+        }],
+        "volumes": [
+            {"name": "home", "persistentVolumeClaim": {"claimName": obj}},
+            {"name": "keys", "configMap": {"name": obj}},
+        ],
+    });
+    if spec.pull_secret {
+        pod["imagePullSecrets"] = json!([{"name": PULL_SECRET}]);
+    }
+    if spec.zoned {
+        pod["nodeSelector"] = json!({ZONE_LABEL: ZONE});
+        pod["tolerations"] = json!([{
+            "key": ZONE_TAINT_KEY, "operator": "Equal", "value": ZONE, "effect": "NoExecute",
+        }]);
+    }
+    let deployment = json!({
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {"name": obj, "namespace": NAMESPACE, "labels": labels},
+        "spec": {
+            "replicas": 1,
+            // One volume, one pod: the old one goes before the new one starts.
+            "strategy": {"type": "Recreate"},
+            "selector": {"matchLabels": {LABEL: spec.name}},
+            "template": {
+                "metadata": {
+                    "labels": labels,
+                    "annotations": {KEYS_FINGERPRINT: fingerprint(keys)},
+                },
+                "spec": pod,
+            },
+        },
+    });
+    let service = json!({
+        "apiVersion": "v1",
+        "kind": "Service",
+        "metadata": {"name": obj, "namespace": NAMESPACE, "labels": labels},
+        "spec": {
+            "selector": {LABEL: spec.name},
+            "ports": [{"name": "ssh", "port": SSH_PORT, "targetPort": "ssh"}],
+        },
+    });
+    vec![keys_map, deployment, service]
+}
+
+/// The home volume of a workspace.
+pub fn claim(spec: &Spec) -> Value {
+    let mut claim = json!({
+        "apiVersion": "v1",
+        "kind": "PersistentVolumeClaim",
+        "metadata": {"name": object(&spec.name), "namespace": NAMESPACE, "labels": labels(&spec.name)},
+        "spec": {
+            "accessModes": ["ReadWriteOnce"],
+            "resources": {"requests": {"storage": spec.size}},
+        },
+    });
+    if let Some(class) = &spec.class {
+        claim["spec"]["storageClassName"] = json!(class);
+    }
+    claim
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_and_users() {
+        assert!(valid_name("ada-2"));
+        for bad in ["", "Ada", "-a", "a-", "a_b", &"a".repeat(51)] {
+            assert!(!valid_name(bad), "{bad}");
+        }
+        assert!(valid_user("_ci"));
+        for bad in ["", "root", "Hamed", "1a", "a.b", &"a".repeat(33)] {
+            assert!(!valid_user(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn reads_the_nodes_kubectl_lists() {
+        let list = json!({"items": [
+            {"metadata": {"labels": {CONTROL_PLANE: "true"}},
+             "spec": {"podCIDRs": ["10.42.0.0/24", "fd42::/64"]},
+             "status": {"addresses": [{"type": "InternalIP", "address": "10.0.0.2"},
+                                      {"type": "Hostname", "address": "cp-1"}]}},
+            {"metadata": {"labels": {ZONE_LABEL: "workspace"}},
+             "spec": {"taints": [{"key": ZONE_TAINT_KEY, "value": "workspace", "effect": "NoExecute"}]},
+             "status": {"addresses": [{"address": "46.224.235.184"}]}},
+            {"metadata": {}, "spec": {}, "status": {"addresses": [{"address": "116.203.18.39"}]}},
+        ]});
+        let n = nodes(&list);
+        assert_eq!(n.len(), 3);
+        assert!(n[0].control_plane && !n[0].zone_tainted);
+        assert_eq!(n[0].addresses, ["10.0.0.2", "cp-1"]);
+        assert_eq!(n[0].pod_cidrs.len(), 2);
+        assert!(n[1].zone_tainted && n[1].zone == ZONE);
+        assert!(zoned(&n));
+        // The edge is on the plain worker: not the controller, not the zone.
+        let edge = edge_nodes(&n);
+        assert_eq!(edge.len(), 1);
+        assert_eq!(edge[0].addresses, ["116.203.18.39"]);
+        let p = network_policy(&n, &edge_ports(None));
+        assert_eq!(
+            p["spec"]["egress"][3]["to"],
+            json!([{"ipBlock": {"cidr": "116.203.18.39/32"}}])
+        );
+    }
+
+    #[test]
+    fn with_no_keys_the_workspace_is_still_made() {
+        let spec = Spec {
+            name: "dev".into(),
+            image: DEFAULT_IMAGE.into(),
+            user: User {
+                name: "ada".into(),
+                uid: DEFAULT_UID,
+            },
+            pull_secret: false,
+            size: DEFAULT_SIZE.into(),
+            class: None,
+            cpu: None,
+            memory: None,
+            zoned: false,
+        };
+        let m = manifests(&spec, "");
+        assert_eq!(m[0]["data"]["authorized_keys"], "");
+        assert!(
+            m[1]["spec"]["template"]["spec"]
+                .get("imagePullSecrets")
+                .is_none()
+        );
+        assert_eq!(
+            claim(&spec)["spec"]["resources"]["requests"]["storage"],
+            "20Gi"
+        );
+    }
+}

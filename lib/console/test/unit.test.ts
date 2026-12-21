@@ -10,9 +10,16 @@ import { ago, duration, hostHealth, hostsPath, installCommand, pageRange, type H
 import { filter, opensPalette, score } from "../src/lib/palette.js";
 import {
   closePath,
+  defaultUser,
   endedWith,
+  freeName,
+  makePath,
   noClose,
+  noMake,
   noShell,
+  powerPath,
+  validName,
+  validUser,
   shellHref,
   shellName,
   shellsHref,
@@ -144,7 +151,9 @@ test("a shell is a page of its own, paid for with a ticket", () => {
   assert.equal(shellSocketUrl("https://api.uzcode.ai", "a.b-c_d"), "wss://api.uzcode.ai/workspaces/shell?ticket=a.b-c_d");
   assert.equal(shellSocketUrl("http://localhost:8000", "t"), "ws://localhost:8000/workspaces/shell?ticket=t");
   assert.equal(noShell(w), null);
-  assert.match(noShell({ ...w, state: "stopped" }) ?? "", /uz ws start dev/);
+  // Stopped, it says to start it, which the page's Start button does: no `uz` in it.
+  assert.equal(noShell({ ...w, state: "stopped" }), "Stopped. Start it for a shell.");
+  assert.match(noShell({ ...w, state: "starting" }) ?? "", /Starting on ctl-1/);
   assert.match(noShell({ ...w, connected: false }) ?? "", /uz daemon install ctl-1/);
   assert.match(noShell({ ...w, online: false, connected: false }) ?? "", /gone quiet/);
   assert.equal(endedWith(0), "The shell exited.");
@@ -155,6 +164,32 @@ test("a shell is a page of its own, paid for with a ticket", () => {
   assert.equal(noClose({ ...w, state: "stopped" }), null);
   assert.match(noClose({ ...w, connected: false }) ?? "", /isn't connected/);
   assert.match(noClose({ ...w, online: false, connected: false }) ?? "", /gone quiet/);
+});
+
+test("a workspace is made, stopped and started from the page", () => {
+  assert.equal(makePath("h-1", "dev"), "/workspaces/h-1/dev");
+  assert.equal(powerPath("h-1", "dev", "stop"), "/workspaces/h-1/dev/stop");
+  assert.equal(powerPath("h-1", "dev", "start"), "/workspaces/h-1/dev/start");
+  assert.ok(validName("dev-2"));
+  for (const bad of ["", "Dev", "-a", "a-", "a_b", "a".repeat(51)]) assert.ok(!validName(bad), bad);
+  assert.ok(validUser("_ci"));
+  for (const bad of ["", "root", "Ada", "1a", "a.b", "a".repeat(33)]) assert.ok(!validUser(bad), bad);
+  assert.equal(defaultUser({ username: "Ada", email: "x@y.z" }), "ada");
+  assert.equal(defaultUser({ username: null, email: "hamed.g+1@example.com" }), "hamedg1");
+  assert.equal(defaultUser({ username: null, email: "42@example.com" }), "dev");
+  assert.equal(defaultUser({ username: "root", email: "root@example.com" }), "dev");
+  assert.equal(defaultUser(null), "dev");
+  const list = [
+    { name: "dev", cluster_id: "k1" },
+    { name: "dev-2", cluster_id: "k1" },
+    { name: "dev", cluster_id: "k2" },
+  ];
+  assert.equal(freeName(list, "k1"), "dev-3");
+  assert.equal(freeName(list, "k3"), "dev");
+  const c = { cluster_id: "k1", host_id: "h-1", host_name: "ctl-1", online: true, connected: true, last_seen_at: 0 };
+  assert.equal(noMake(c), null);
+  assert.match(noMake({ ...c, connected: false }) ?? "", /isn't connected/);
+  assert.match(noMake({ ...c, online: false, connected: false }) ?? "", /gone quiet/);
 });
 
 test("the shells page's address names its shells, the old one-shell address too", () => {

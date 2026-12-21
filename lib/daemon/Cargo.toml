@@ -39,6 +39,7 @@ path = "src/bin/uz-daemon-ctl.rs"
 
 [dependencies]
 ansible_vault = { path = "../ansible_vault" }
+workspace_spec = { path = "../workspace_spec" }
 base64 = "0.23"
 libc.workspace = true
 reqwest = { workspace = true, features = ["blocking", "json", "rustls-no-provider"] }

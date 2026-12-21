@@ -5945,6 +5945,7 @@ dependencies = [
  "tokio-rustls",
  "toml",
  "unicode-width",
+ "workspace_spec",
  "zeroize",
 ]
 
@@ -5966,6 +5967,7 @@ dependencies = [
  "tempfile",
  "toml",
  "tungstenite",
+ "workspace_spec",
  "x25519-dalek",
 ]
 
@@ -6005,6 +6007,7 @@ dependencies = [
  "unicode-normalization",
  "url",
  "uuid",
+ "workspace_spec",
 ]
 
 [[package]]
@@ -6480,6 +6483,14 @@ name = "wit-bindgen"
 version = "0.57.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
+
+[[package]]
+name = "workspace_spec"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "sha2 0.11.0",
+]
 
 [[package]]
 name = "writeable"

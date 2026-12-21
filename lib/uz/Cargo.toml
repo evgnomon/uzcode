@@ -169,6 +169,7 @@ path = "src/bin/uz-try.rs"
 aes = "0.9"
 ansible_vault = { path = "../ansible_vault" }
 repofqn = { path = "../repofqn" }
+workspace_spec = { path = "../workspace_spec" }
 cloud = { path = "../cloud" }
 anyhow.workspace = true
 base64 = "0.23"

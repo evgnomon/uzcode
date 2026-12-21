@@ -9,7 +9,11 @@
 //! the shells ride; see [`crate::relay`] for what goes over it.
 //!
 //! - `GET /workspaces`: every workspace, once per cluster, with the host
-//!   that carries its shells.
+//!   that carries its shells; and each cluster's controller that makes one.
+//! - `POST /workspaces/{host}/{name}` with `{"user": "ada"}`: make it on
+//!   the controller's cluster, as `uz ws up` does.
+//! - `POST /workspaces/{host}/{name}/stop` and `.../start`: as `uz ws stop`
+//!   and `uz ws start` do; its home stays.
 //! - `POST /workspaces/{host}/{name}/shell`: a ticket for one shell.
 //! - `GET /workspaces/shell?ticket=...`: the shell, a WebSocket speaking
 //!   restty's PTY protocol.
@@ -29,7 +33,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{get, post};
 use chrono::{DateTime, Utc};
 use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
@@ -41,8 +45,10 @@ use uuid::Uuid;
 
 use crate::App;
 use crate::error::{AppError, AppResult};
-use crate::extract::Client;
-use crate::models::{ShellTicketOut, WorkspaceIn, WorkspaceListOut, WorkspaceOut};
+use crate::extract::{Client, JsonBody};
+use crate::models::{
+    ShellTicketOut, WorkspaceClusterOut, WorkspaceIn, WorkspaceListOut, WorkspaceOut,
+};
 use crate::relay::{ACT_SECONDS, Act, Down, HostLink, Ticket};
 use crate::routes::hosts::{bearer, clip, online_window};
 use crate::store::{HostRow, ts};
@@ -69,7 +75,9 @@ pub fn router() -> Router<Arc<App>> {
         .route("/workspaces", get(list))
         .route("/workspaces/shell", get(shell))
         .route("/workspaces/{host_id}/{name}/shell", post(ticket))
-        .route("/workspaces/{host_id}/{name}", delete(close))
+        .route("/workspaces/{host_id}/{name}", post(make).delete(close))
+        .route("/workspaces/{host_id}/{name}/stop", post(stop))
+        .route("/workspaces/{host_id}/{name}/start", post(start))
         .route("/workspaces/act", post(act_relayed))
         .route("/hosts/connect", get(connect))
 }
@@ -124,9 +132,38 @@ async fn list(
         .store
         .hosts_with_workspaces(&client.partition, &client.user_id)
         .await?;
+    let now = Utc::now();
     Ok(Json(WorkspaceListOut {
-        workspaces: listed(rows, Utc::now()),
+        clusters: clusters(&rows, now),
+        workspaces: listed(rows, now),
     }))
+}
+
+/// Each cluster once, with the controller best placed to make a workspace
+/// on it: connected, then online, then the one heard from last.
+fn clusters(rows: &[HostRow], now: DateTime<Utc>) -> Vec<WorkspaceClusterOut> {
+    let mut best: BTreeMap<&str, WorkspaceClusterOut> = BTreeMap::new();
+    for row in rows.iter().filter(|r| !r.cluster_id.is_empty()) {
+        let online = online(row, now);
+        let out = WorkspaceClusterOut {
+            cluster_id: row.cluster_id.clone(),
+            host_id: row.id.to_string(),
+            host_name: row.name.clone(),
+            online,
+            connected: online && row.relay_url.is_some(),
+            last_seen_at: ts(row.last_seen_at),
+        };
+        let rank = |c: &WorkspaceClusterOut| (c.connected, c.online, c.last_seen_at);
+        if best
+            .get(row.cluster_id.as_str())
+            .is_none_or(|have| rank(&out) > rank(have))
+        {
+            best.insert(&row.cluster_id, out);
+        }
+    }
+    let mut all: Vec<WorkspaceClusterOut> = best.into_values().collect();
+    all.sort_by(|a, b| a.host_name.cmp(&b.host_name));
+    all
 }
 
 /// Each workspace once per cluster, every controller of which reports it:
@@ -216,7 +253,7 @@ async fn ticket(
     if workspace.state == "stopped" {
         return Err(AppError::new(
             StatusCode::CONFLICT,
-            format!("{name} is stopped; `uz ws start {name}` starts it."),
+            format!("{name} is stopped; start it first."),
         ));
     }
     connected(&host)?;
@@ -249,7 +286,7 @@ async fn close(
         &app,
         &host,
         Ticket::new(client.user_id, host.id, &name),
-        act,
+        &act,
     )
     .await?;
     app.store
@@ -257,6 +294,102 @@ async fn close(
         .await?;
     tracing::info!(host = %host.id, workspace = %name, act = act.name(), "workspace closed");
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Stop a workspace, as `uz ws stop` would: its home stays.
+async fn stop(
+    State(app): State<Arc<App>>,
+    Client(client): Client,
+    Path((host_id, name)): Path<(String, String)>,
+) -> AppResult<StatusCode> {
+    power(&app, &client.user_id, &host_id, &name, Act::Stop).await
+}
+
+/// Start a stopped workspace, as `uz ws start` would. It answers once the
+/// host scaled it up; the list says `starting` until it takes shells.
+async fn start(
+    State(app): State<Arc<App>>,
+    Client(client): Client,
+    Path((host_id, name)): Path<(String, String)>,
+) -> AppResult<StatusCode> {
+    power(&app, &client.user_id, &host_id, &name, Act::Start).await
+}
+
+async fn power(
+    app: &App,
+    user_id: &Uuid,
+    host_id: &str,
+    name: &str,
+    act: Act,
+) -> AppResult<StatusCode> {
+    let (host, _) = host_and_workspace(app, user_id, host_id, name).await?;
+    connected(&host)?;
+    act_on(app, &host, Ticket::new(*user_id, host.id, name), &act).await?;
+    tracing::info!(host = %host.id, workspace = %name, act = act.name(), "workspace");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct MakeIn {
+    /// Who you are in it: a login name, not root.
+    #[serde(default)]
+    user: String,
+}
+
+/// Make workspace `name` on controller `host_id`'s cluster, as `uz ws up`
+/// would, with `user` in it. It answers once the host made it; the list
+/// says `starting` until it takes shells.
+async fn make(
+    State(app): State<Arc<App>>,
+    Client(client): Client,
+    Path((host_id, name)): Path<(String, String)>,
+    JsonBody(body): JsonBody<MakeIn>,
+) -> AppResult<StatusCode> {
+    if !workspace_spec::valid_name(&name) {
+        return Err(AppError::bad_request(
+            "A workspace's name is up to 50 lowercase letters, digits and dashes, \
+             not starting or ending with a dash.",
+        ));
+    }
+    if !workspace_spec::valid_user(&body.user) {
+        return Err(AppError::bad_request(
+            "Who you are in it is a login name: up to 32 lowercase letters, digits, _ and -, \
+             starting with a letter, and not root.",
+        ));
+    }
+    let not_found = || AppError::not_found("No such host.");
+    let host_id = Uuid::parse_str(&host_id).map_err(|_| not_found())?;
+    let host = app
+        .store
+        .get_host(&client.user_id, &host_id)
+        .await?
+        .ok_or_else(not_found)?;
+    if host.cluster_id.is_empty() {
+        return Err(AppError::new(
+            StatusCode::CONFLICT,
+            format!(
+                "{} isn't a Kubernetes controller, and workspaces are made on one.",
+                host.name
+            ),
+        ));
+    }
+    if workspaces_of(&host).iter().any(|w| w.name == name) {
+        return Err(AppError::new(
+            StatusCode::CONFLICT,
+            format!("There's a workspace {name} on that cluster already."),
+        ));
+    }
+    connected(&host)?;
+    let act = Act::Make { user: body.user };
+    act_on(
+        &app,
+        &host,
+        Ticket::new(client.user_id, host.id, &name),
+        &act,
+    )
+    .await?;
+    tracing::info!(host = %host.id, workspace = %name, "workspace made");
+    Ok(StatusCode::CREATED)
 }
 
 /// The host isn't connected to any instance just now.
@@ -269,7 +402,7 @@ fn host_gone() -> AppError {
 
 /// Have `host` do `act` to the workspace `ticket` names: here when its
 /// relay socket is here, else on the instance it is on.
-async fn act_on(app: &App, host: &HostRow, ticket: Ticket, act: Act) -> AppResult<()> {
+async fn act_on(app: &App, host: &HostRow, ticket: Ticket, act: &Act) -> AppResult<()> {
     if let Some(link) = app.relay.link(&host.id) {
         return act_here(app, &host.name, &link, &ticket, act).await;
     }
@@ -280,11 +413,15 @@ async fn act_on(app: &App, host: &HostRow, ticket: Ticket, act: Act) -> AppResul
     else {
         return Err(host_gone());
     };
-    let raw = ticket.encode_for(act.name(), &app.settings.secret_key);
+    let raw = ticket.encode_for(&act.purpose(), &app.settings.secret_key);
     let answer = app
         .http
         .post(format!("{url}/workspaces/act"))
-        .query(&[("do", act.name()), ("ticket", raw.as_str())])
+        .query(&[
+            ("do", act.name()),
+            ("user", act.user()),
+            ("ticket", raw.as_str()),
+        ])
         .header(RELAYED, "1")
         .timeout(Duration::from_secs(ACT_SECONDS + 10))
         .send()
@@ -313,7 +450,7 @@ async fn act_here(
     host_name: &str,
     link: &HostLink,
     ticket: &Ticket,
-    act: Act,
+    act: &Act,
 ) -> AppResult<()> {
     if link.user_id != ticket.user_id {
         return Err(AppError::not_found("No such workspace on that host."));
@@ -335,7 +472,7 @@ async fn act_here(
                 StatusCode::GATEWAY_TIMEOUT,
                 format!(
                     "{host_name} didn't say it was done within {ACT_SECONDS} seconds. Its uzcode \
-                     daemon may be older than closing workspaces from here; look again in a minute."
+                     daemon may be older than doing that from here; look again in a minute."
                 ),
             ))
         }
@@ -347,6 +484,8 @@ struct ActQuery {
     #[serde(default, rename = "do")]
     act: String,
     #[serde(default)]
+    user: String,
+    #[serde(default)]
     ticket: String,
 }
 
@@ -355,15 +494,16 @@ async fn act_relayed(
     State(app): State<Arc<App>>,
     Query(query): Query<ActQuery>,
 ) -> AppResult<StatusCode> {
-    let act = Act::parse(&query.act).ok_or_else(|| AppError::bad_request("No such act."))?;
-    let ticket = Ticket::decode_for(&query.ticket, act.name(), &app.settings.secret_key)
+    let act =
+        Act::parse(&query.act, &query.user).ok_or_else(|| AppError::bad_request("No such act."))?;
+    let ticket = Ticket::decode_for(&query.ticket, &act.purpose(), &app.settings.secret_key)
         .ok_or_else(|| AppError::unauthorized("That ticket is unknown or ran out; try again."))?;
     let link = app.relay.link(&ticket.host_id).ok_or_else(host_gone)?;
     let name = match app.store.get_host(&ticket.user_id, &ticket.host_id).await? {
         Some(host) => host.name,
         None => return Err(AppError::not_found("No such workspace on that host.")),
     };
-    act_here(&app, &name, &link, &ticket, act).await?;
+    act_here(&app, &name, &link, &ticket, &act).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -956,6 +1096,73 @@ mod tests {
             }
             other => panic!("a used ticket opened a shell: {:?}", other.map(|_| ())),
         }
+
+        // Its cluster's controller is listed, to make workspaces on.
+        let listed = call("GET", "/workspaces".into()).await;
+        assert_eq!(listed.body["clusters"][0]["host_id"], host.id.to_string());
+        assert_eq!(listed.body["clusters"][0]["connected"], true);
+
+        // Stopping it from b: the daemon stops it, says so in its list, then
+        // answers; the list says so before the API does.
+        let stopping = tokio::spawn(call("POST", format!("/workspaces/{}/dev/stop", host.id)));
+        let ask = next_text(daemon.next().await);
+        assert_eq!(
+            (&ask["do"], &ask["workspace"]),
+            (&json!("stop"), &json!("dev"))
+        );
+        let stopped = json!({"type": "workspaces", "cluster_id": "k1", "workspaces":
+            [{"name": "dev", "state": "stopped", "user": "ada", "image": "base"}]});
+        daemon
+            .send(W::Text(stopped.to_string().into()))
+            .await
+            .unwrap();
+        let done = json!({"type": "done", "request": ask["request"]});
+        daemon.send(W::Text(done.to_string().into())).await.unwrap();
+        let answer = stopping.await.unwrap();
+        assert_eq!(answer.status, StatusCode::NO_CONTENT, "{}", answer.body);
+        let listed = call("GET", "/workspaces".into()).await;
+        assert_eq!(listed.body["workspaces"][0]["state"], "stopped");
+        let no_shell = call("POST", ticket_path.clone()).await;
+        assert_eq!(no_shell.status, StatusCode::CONFLICT, "{}", no_shell.body);
+
+        // Starting it again.
+        let starting = tokio::spawn(call("POST", format!("/workspaces/{}/dev/start", host.id)));
+        let ask = next_text(daemon.next().await);
+        assert_eq!(ask["do"], "start");
+        let done = json!({"type": "done", "request": ask["request"]});
+        daemon.send(W::Text(done.to_string().into())).await.unwrap();
+        let answer = starting.await.unwrap();
+        assert_eq!(answer.status, StatusCode::NO_CONTENT, "{}", answer.body);
+
+        // Making one: the name and the user are checked here first, and one
+        // that's there already isn't made again.
+        let make = |name: &str, body: Value| {
+            let request = Request::builder()
+                .method("POST")
+                .uri(format!("/workspaces/{}/{name}", host.id))
+                .header("x-api-key", &key)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap();
+            let b = b.clone();
+            async move { testing::request_app(&b, request).await }
+        };
+        let root = make("web", json!({"user": "root"})).await;
+        assert_eq!(root.status, StatusCode::BAD_REQUEST, "{}", root.body);
+        let odd = make("Web_1", json!({"user": "ada"})).await;
+        assert_eq!(odd.status, StatusCode::BAD_REQUEST, "{}", odd.body);
+        let twice = make("dev", json!({"user": "ada"})).await;
+        assert_eq!(twice.status, StatusCode::CONFLICT, "{}", twice.body);
+        let making = tokio::spawn(make("web", json!({"user": "ada"})));
+        let ask = next_text(daemon.next().await);
+        assert_eq!(
+            (&ask["do"], &ask["workspace"], &ask["user"]),
+            (&json!("make"), &json!("web"), &json!("ada"))
+        );
+        let done = json!({"type": "done", "request": ask["request"]});
+        daemon.send(W::Text(done.to_string().into())).await.unwrap();
+        let made = making.await.unwrap();
+        assert_eq!(made.status, StatusCode::CREATED, "{}", made.body);
 
         // Closing it from b: a's socket carries the ask, the daemon's answer
         // carries back. A failure comes back as the daemon says it...

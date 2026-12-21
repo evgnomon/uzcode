@@ -1,0 +1,134 @@
+# License-Identifier: HGL
+# Copyright (C) The uzcode Authors (see AUTHORS)
+"""
+What the browser tests share: headless Chromium driven over CDP, logged in
+to the console on :8080 against mock_api.py on :8000. Needs aiohttp and
+Playwright's headless Chromium, or CHROME.
+"""
+import asyncio
+import base64
+import contextlib
+import glob
+import json
+import os
+import subprocess
+import tempfile
+
+import aiohttp
+
+CHROME = os.environ.get("CHROME") or sorted(
+    glob.glob(os.path.expanduser("~/.cache/ms-playwright/chromium_headless_shell-*/*/chrome-headless-shell"))
+)[-1]
+failures = []
+
+
+def check(what, ok, detail=""):
+    print(("ok   " if ok else "FAIL ") + what + (f" ({detail})" if detail else ""))
+    if not ok:
+        failures.append(what)
+
+
+class Cdp:
+    def __init__(self, ws):
+        self.ws, self.n, self.waiting, self.console = ws, 0, {}, []
+
+    async def pump(self):
+        async for msg in self.ws:
+            m = json.loads(msg.data)
+            if "id" in m and m["id"] in self.waiting:
+                self.waiting.pop(m["id"]).set_result(m)
+            elif m.get("method") == "Runtime.consoleAPICalled":
+                self.console.append(" ".join(str(a.get("value", a.get("description", ""))) for a in m["params"]["args"]))
+            elif m.get("method") == "Runtime.exceptionThrown":
+                self.console.append("EXC " + json.dumps(m["params"]["exceptionDetails"])[:400])
+
+    async def __call__(self, method, **params):
+        self.n += 1
+        fut = asyncio.get_running_loop().create_future()
+        self.waiting[self.n] = fut
+        await self.ws.send_str(json.dumps({"id": self.n, "method": method, "params": params}))
+        m = await asyncio.wait_for(fut, 20)
+        if "error" in m:
+            raise RuntimeError(f"{method}: {m['error']}")
+        return m["result"]
+
+    async def js(self, expr):
+        r = await self("Runtime.evaluate", expression=expr, returnByValue=True, awaitPromise=True)
+        return r["result"].get("value")
+
+    async def key(self, code, key, mods=0, text=None):
+        vk = {"KeyO": 79, "KeyE": 69, "BracketLeft": 219, "BracketRight": 221, "Enter": 13}.get(code, 0)
+        base = dict(code=code, key=key, modifiers=mods, windowsVirtualKeyCode=vk)
+        await self("Input.dispatchKeyEvent", type="keyDown" if text is None else "keyDown", **base, **({"text": text} if text else {}))
+        await self("Input.dispatchKeyEvent", type="keyUp", **base)
+
+    async def type(self, s):
+        await self("Input.insertText", text=s)
+
+    async def shot(self):
+        """A screenshot to $SHOT, when it is set."""
+        if os.environ.get("SHOT"):
+            shot = await self("Page.captureScreenshot", format="png")
+            with open(os.environ["SHOT"], "wb") as f:
+                f.write(base64.b64decode(shot["data"]))
+
+
+async def log(http):
+    async with http.get("http://localhost:8000/_log") as r:
+        return await r.json()
+
+
+async def logged(http, line, timeout=5):
+    """Whether the mock API logs `line` within `timeout` seconds."""
+    for _ in range(int(timeout * 10)):
+        if line in await log(http):
+            return True
+        await asyncio.sleep(0.1)
+    return False
+
+
+async def until(fn, want, timeout=10):
+    for _ in range(int(timeout * 10)):
+        got = await fn()
+        if got == want:
+            return got
+        await asyncio.sleep(0.1)
+    return got
+
+
+@contextlib.asynccontextmanager
+async def browser(url, port):
+    """A logged-in page on `url`, Chromium's debugging on `port`: (cdp, http)."""
+    prof = tempfile.mkdtemp()
+    chrome = subprocess.Popen(
+        [CHROME, f"--remote-debugging-port={port}", f"--user-data-dir={prof}", "--enable-unsafe-swiftshader", "--use-angle=swiftshader", "--window-size=1400,900", "about:blank"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        async with aiohttp.ClientSession() as http:
+            for _ in range(50):
+                try:
+                    async with http.get(f"http://127.0.0.1:{port}/json/list") as r:
+                        pages = [p for p in await r.json() if p["type"] == "page"]
+                        if pages:
+                            break
+                except aiohttp.ClientError:
+                    pass
+                await asyncio.sleep(0.2)
+            async with http.ws_connect(pages[0]["webSocketDebuggerUrl"], max_msg_size=0) as ws:
+                cdp = Cdp(ws)
+                pump = asyncio.create_task(cdp.pump())
+                await cdp("Runtime.enable")
+                await cdp("Network.enable")
+                await cdp("Network.setCookie", name="uz_session", value="x", domain="localhost", path="/")
+                await cdp("Page.enable")
+                await cdp("Page.navigate", url=url)
+                try:
+                    yield cdp, http
+                finally:
+                    print("\n".join("console: " + c for c in cdp.console[-15:]))
+                    await cdp.shot()
+                    pump.cancel()
+    finally:
+        chrome.kill()

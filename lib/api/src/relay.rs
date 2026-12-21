@@ -13,7 +13,8 @@
 //! - `{"type": "resize", "session": 7, "cols": 100, "rows": 30}`
 //! - `{"type": "close", "session": 7}`
 //! - `{"type": "workspace", "request": 9, "workspace": "dev", "do": "close"}`:
-//!   do something to a workspace (an [`Act`]), as `uz ws` would
+//!   do something to a workspace (an [`Act`]), as `uz ws` would: `close`,
+//!   `purge`, `stop`, `start`, or `make` with a `"user": "ada"`
 //!
 //! and the daemon answers with binary frames, the session's number in four
 //! bytes (big endian) and then what the terminal printed, and text frames
@@ -60,27 +61,59 @@ pub const MAX_SESSIONS: usize = 16;
 pub const ACT_SECONDS: u64 = 50;
 
 /// What the console may have a host do to one of its workspaces.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Act {
     /// Remove it and keep its home, as `uz ws down` does.
     Close,
     /// Remove it with its home, as `uz ws down --purge` does.
     Purge,
+    /// Stop it and keep its home, as `uz ws stop` does.
+    Stop,
+    /// Start it again, as `uz ws start` does.
+    Start,
+    /// Make it with `user` in it, as `uz ws up` does.
+    Make { user: String },
 }
 
 impl Act {
     /// Its name on the relay socket and in the internal address.
-    pub fn name(self) -> &'static str {
+    pub fn name(&self) -> &'static str {
         match self {
             Act::Close => "close",
             Act::Purge => "purge",
+            Act::Stop => "stop",
+            Act::Start => "start",
+            Act::Make { .. } => "make",
         }
     }
 
-    pub fn parse(name: &str) -> Option<Act> {
+    /// The user it makes the workspace for, if it makes one.
+    pub fn user(&self) -> &str {
+        match self {
+            Act::Make { user } => user,
+            _ => "",
+        }
+    }
+
+    /// What a ticket for it is signed for: its name, and the user it makes
+    /// the workspace for, so a ticket is good for that and nothing else.
+    pub fn purpose(&self) -> String {
+        match self {
+            Act::Make { user } => format!("make {user}"),
+            act => act.name().to_string(),
+        }
+    }
+
+    /// The act named `name`; `user` is the one a made workspace is for.
+    pub fn parse(name: &str, user: &str) -> Option<Act> {
         match name {
             "close" => Some(Act::Close),
             "purge" => Some(Act::Purge),
+            "stop" => Some(Act::Stop),
+            "start" => Some(Act::Start),
+            "make" => Some(Act::Make {
+                user: user.to_string(),
+            }),
             _ => None,
         }
     }
@@ -141,12 +174,15 @@ impl HostLink {
 
     /// Ask the host to do `act` to `workspace`, as request `request`; how
     /// it went comes on the receiver, which errs when the socket goes first.
-    pub fn ask(&self, request: u32, act: Act, workspace: &str) -> oneshot::Receiver<Done> {
+    pub fn ask(&self, request: u32, act: &Act, workspace: &str) -> oneshot::Receiver<Done> {
         let (tx, rx) = oneshot::channel();
         lock(&self.asks).insert(request, tx);
-        let message = serde_json::json!({
+        let mut message = serde_json::json!({
             "type": "workspace", "request": request, "workspace": workspace, "do": act.name(),
         });
+        if let Act::Make { user } = act {
+            message["user"] = serde_json::json!(user);
+        }
         if !self.send(message) {
             lock(&self.asks).remove(&request);
         }
@@ -381,7 +417,15 @@ mod tests {
         assert_eq!(Ticket::decode_for(&raw, "close", "key"), None);
         let close = t.encode_for("close", "key");
         assert_eq!(Ticket::decode(&close, "key"), None);
-        assert_eq!(Ticket::decode_for(&close, "close", "key"), Some(t));
+        assert_eq!(Ticket::decode_for(&close, "close", "key"), Some(t.clone()));
+        // One to make a workspace is good for that user only.
+        let ada = Act::parse("make", "ada").unwrap();
+        let make = t.encode_for(&ada.purpose(), "key");
+        let bob = Act::parse("make", "bob").unwrap().purpose();
+        assert_eq!(Ticket::decode_for(&make, &bob, "key"), None);
+        assert_eq!(Ticket::decode_for(&make, &ada.purpose(), "key"), Some(t));
+        assert_eq!(Act::parse("start", "ada"), Some(Act::Start));
+        assert_eq!(Act::parse("explode", ""), None);
     }
 
     #[test]

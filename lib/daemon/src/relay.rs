@@ -12,11 +12,13 @@
 //! session's number in four bytes, big endian, then the bytes) and
 //! `closed` when the shell ends. The API's side is in lib/api's relay.rs.
 //!
-//! The console closes a workspace on it, too: the API sends
-//! `{"type": "workspace", "request": 9, "workspace": "dev", "do": "close"}`
-//! (or `"purge"`, its home with it), the daemon removes it as `uz ws down`
-//! would and answers `{"type": "done", "request": 9}`, with an `error` when
-//! it couldn't.
+//! The console makes, stops, starts and closes workspaces on it, too: the
+//! API sends `{"type": "workspace", "request": 9, "workspace": "dev",
+//! "do": "close"}` (`"purge"` closes it with its home, `"stop"` and
+//! `"start"` are `uz ws stop` and `start`, `"make"` with a `"user"` is
+//! `uz ws up`), the daemon does it as `uz ws` would and answers
+//! `{"type": "done", "request": 9}`, with an `error` when it couldn't. A
+//! workspace made or started is listed again as it comes up.
 //!
 //! A shell is `k3s kubectl exec -it` into the workspace's pod on a
 //! pseudo-terminal of the daemon's, logged in as the workspace's user, as
@@ -90,6 +92,28 @@ fn kubectl(args: &[&str]) -> Result<String> {
         .stdin(Stdio::null())
         .output()
         .with_ctx(|| format!("run {K3S} kubectl"))?;
+    kubectl_said(args, out)
+}
+
+/// kubectl with `input` on its stdin, for `apply -f -`.
+fn kubectl_stdin(args: &[&str], input: &str) -> Result<String> {
+    let mut child = Command::new(K3S)
+        .arg("kubectl")
+        .args(args)
+        .arg("--request-timeout=10s")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_ctx(|| format!("run {K3S} kubectl"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(input.as_bytes()).ctx("write to kubectl")?;
+    }
+    let out = child.wait_with_output().ctx("run kubectl")?;
+    kubectl_said(args, out)
+}
+
+fn kubectl_said(args: &[&str], out: std::process::Output) -> Result<String> {
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         bail!("kubectl {}: {}", args.join(" "), err.trim());
@@ -213,74 +237,260 @@ enum Up {
 }
 
 /// What the console may have done to a workspace.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 enum Act {
     /// Remove it, keeping its home: `uz ws down`.
     Close,
     /// Remove it with its home: `uz ws down --purge`.
     Purge,
+    /// Stop it, keeping its home: `uz ws stop`.
+    Stop,
+    /// Start it again: `uz ws start`.
+    Start,
+    /// Make it, with `user` the one in it: `uz ws up`.
+    Make { user: String },
 }
 
 impl Act {
-    fn parse(name: &str) -> Option<Act> {
+    /// The act a `do` (and, to make one, a `user`) names.
+    fn parse(name: &str, user: &str) -> Option<Act> {
         match name {
             "close" => Some(Act::Close),
             "purge" => Some(Act::Purge),
+            "stop" => Some(Act::Stop),
+            "start" => Some(Act::Start),
+            "make" => Some(Act::Make {
+                user: user.to_string(),
+            }),
             _ => None,
         }
     }
 
-    /// The kubectl arguments that do it to workspace `name`.
-    fn kubectl_args(self, name: &str) -> Vec<String> {
-        let kinds = match self {
-            Act::Close => "deployment,service,configmap",
-            Act::Purge => "deployment,service,configmap,persistentvolumeclaim",
-        };
-        [
-            "delete",
-            "-n",
-            NAMESPACE,
-            kinds,
-            &format!("ws-{name}"),
-            "--ignore-not-found",
-            "--wait",
-            DELETE_TIMEOUT,
-        ]
-        .map(String::from)
-        .to_vec()
+    /// What it does, for "Couldn't ... dev".
+    fn verb(&self) -> &'static str {
+        match self {
+            Act::Close | Act::Purge => "close",
+            Act::Stop => "stop",
+            Act::Start => "start",
+            Act::Make { .. } => "make",
+        }
     }
+
+    /// Whether the workspace is coming up once it's done, and is listed
+    /// again until it's up.
+    fn starts(&self) -> bool {
+        matches!(self, Act::Start | Act::Make { .. })
+    }
+
+    /// Do it to workspace `name`.
+    fn run(&self, name: &str) -> Result<()> {
+        match self {
+            Act::Close | Act::Purge => {
+                let args = delete_args(name, *self == Act::Purge);
+                kubectl(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
+            }
+            Act::Stop => scale(name, 0)?,
+            Act::Start => scale(name, 1)?,
+            Act::Make { user } => make(name, user)?,
+        }
+        Ok(())
+    }
+}
+
+/// The kubectl arguments that remove workspace `name`, its home too when
+/// `purge`.
+fn delete_args(name: &str, purge: bool) -> Vec<String> {
+    let kinds = if purge {
+        "deployment,service,configmap,persistentvolumeclaim"
+    } else {
+        "deployment,service,configmap"
+    };
+    [
+        "delete",
+        "-n",
+        NAMESPACE,
+        kinds,
+        &workspace_spec::object(name),
+        "--ignore-not-found",
+        "--wait",
+        DELETE_TIMEOUT,
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+/// Stop (0) or start (1) workspace `name`; its home stays either way.
+fn scale(name: &str, replicas: u32) -> Result<()> {
+    let deployment = format!("deployment/{}", workspace_spec::object(name));
+    kubectl(&[
+        "scale",
+        "-n",
+        NAMESPACE,
+        &deployment,
+        &format!("--replicas={replicas}"),
+    ])
+    .map_err(|_| err!("there's no workspace {name} on this cluster"))?;
+    Ok(())
+}
+
+/// Whether `kind/name` is there in the workspaces' namespace.
+fn exists(kind: &str, name: &str) -> Result<bool> {
+    let found = kubectl(&[
+        "get",
+        kind,
+        name,
+        "-n",
+        NAMESPACE,
+        "--ignore-not-found",
+        "-o",
+        "name",
+    ])?;
+    Ok(!found.trim().is_empty())
+}
+
+/// The image the cluster's workspaces run, and whether they pull it with
+/// the registry's login: the first one's, else the released one. So a
+/// cluster `uz ws up` gave its own registry (`registry_host`) makes the
+/// next one from there too.
+fn image_of(deployments: &Value) -> (String, bool) {
+    let pod = deployments["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|d| &d["spec"]["template"]["spec"])
+        .find(|pod| pod["containers"][0]["image"].is_string());
+    match pod {
+        Some(pod) => (
+            pod["containers"][0]["image"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+            pod["imagePullSecrets"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|s| s["name"] == workspace_spec::PULL_SECRET),
+        ),
+        None => (workspace_spec::DEFAULT_IMAGE.to_string(), false),
+    }
+}
+
+/// Make workspace `name` with `user` in it, as `uz ws up` would: the
+/// namespace and the NetworkPolicy first if the cluster has no workspaces
+/// yet, the home (or the one a closed workspace of that name left), then
+/// the workspace. No keys: the console's shells come through `kubectl
+/// exec`; `uz ws up` adds yours for ssh.
+fn make(name: &str, user: &str) -> Result<()> {
+    if !workspace_spec::valid_user(user) {
+        bail!(
+            "{user:?} can't be the user in it: up to 32 lowercase letters, digits, _ and -, \
+             starting with a letter, and not root"
+        );
+    }
+    let obj = workspace_spec::object(name);
+    if exists("deployment", &obj)? {
+        bail!("there's a workspace {name} already");
+    }
+    let nodes: Value =
+        serde_json::from_str(&kubectl(&["get", "nodes", "-o", "json"])?).ctx("read the nodes")?;
+    let nodes = workspace_spec::nodes(&nodes);
+    // The namespace and its policy before any pod starts in it. One `uz ws
+    // up` or `uz kube sync` wrote stays: it knows the edge's git port.
+    if !exists("networkpolicy", workspace_spec::POLICY)? {
+        let policy = workspace_spec::network_policy(&nodes, &workspace_spec::edge_ports(None));
+        let list = json!({"apiVersion": "v1", "kind": "List",
+                          "items": [workspace_spec::namespace(), policy]});
+        kubectl_stdin(&["apply", "-f", "-"], &list.to_string())?;
+    }
+    let others = kubectl(&[
+        "get",
+        "deployments",
+        "-n",
+        NAMESPACE,
+        "-l",
+        LABEL,
+        "-o",
+        "json",
+    ])?;
+    let (image, pull_secret) = image_of(&serde_json::from_str(&others).unwrap_or(Value::Null));
+    let spec = workspace_spec::Spec {
+        name: name.to_string(),
+        image,
+        user: workspace_spec::User {
+            name: user.to_string(),
+            uid: workspace_spec::DEFAULT_UID,
+        },
+        pull_secret,
+        size: workspace_spec::DEFAULT_SIZE.to_string(),
+        class: None,
+        cpu: None,
+        memory: None,
+        zoned: workspace_spec::zoned(&nodes),
+    };
+    if !exists("persistentvolumeclaim", &obj)? {
+        let claim = workspace_spec::claim(&spec).to_string();
+        kubectl_stdin(&["create", "-f", "-"], &claim)?;
+    }
+    let list = json!({"apiVersion": "v1", "kind": "List",
+                      "items": workspace_spec::manifests(&spec, "")});
+    kubectl_stdin(&["apply", "-f", "-"], &list.to_string())?;
+    Ok(())
 }
 
 /// The workspaces, as the API is told them.
 fn listing() -> Result<Value> {
     let (cluster, list) = workspaces()?;
-    Ok(json!({"type": "workspaces", "cluster_id": cluster, "workspaces": list}))
+    Ok(message_of(&cluster, &list))
 }
 
+fn message_of(cluster: &str, list: &[Workspace]) -> Value {
+    json!({"type": "workspaces", "cluster_id": cluster, "workspaces": list})
+}
+
+/// How long a workspace made or started is watched coming up, and how often.
+const COMING_UP: Duration = Duration::from_secs(300);
+const COMING_UP_EVERY: Duration = Duration::from_secs(5);
+
 /// Do `act` to workspace `name` on a thread of its own, so the shells
-/// carry on meanwhile; the list, once it's done, then [`Up::Done`].
+/// carry on meanwhile; the list, once it's done, then [`Up::Done`]. One
+/// coming up is listed again until it's up, so the console sees it run.
 fn spawn_act(request: u32, act: Act, name: String, up: Sender<Up>) {
     std::thread::spawn(move || {
-        let error = if valid_name(&name) {
-            let args = act.kubectl_args(&name);
-            let args: Vec<&str> = args.iter().map(String::as_str).collect();
-            match kubectl(&args) {
-                Ok(_) => {
-                    eprintln!("relay: {act:?} workspace {name}, as the console asked");
-                    if let Ok(list) = listing() {
-                        let _ = up.send(Up::Workspaces(list));
-                    }
-                    None
-                }
-                Err(e) => {
-                    eprintln!("relay: {act:?} workspace {name}: {e}");
-                    Some(format!("Couldn't close {name}: {e}"))
+        let result = if valid_name(&name) {
+            act.run(&name)
+                .map_err(|e| format!("Couldn't {} {name}: {e}", act.verb()))
+        } else {
+            Err(format!("{name:?} isn't a workspace name"))
+        };
+        match &result {
+            Ok(()) => {
+                eprintln!("relay: {act:?} workspace {name}, as the console asked");
+                if let Ok(list) = listing() {
+                    let _ = up.send(Up::Workspaces(list));
                 }
             }
-        } else {
-            Some(format!("{name:?} isn't a workspace name"))
-        };
-        let _ = up.send(Up::Done { request, error });
+            Err(e) => eprintln!("relay: {e}"),
+        }
+        let error = result.err();
+        let watch = error.is_none() && act.starts();
+        if up.send(Up::Done { request, error }).is_err() || !watch {
+            return;
+        }
+        let until = Instant::now() + COMING_UP;
+        while Instant::now() < until {
+            std::thread::sleep(COMING_UP_EVERY);
+            let Ok((cluster, list)) = workspaces() else {
+                continue;
+            };
+            let starting = list.iter().any(|w| w.name == name && w.state == "starting");
+            if up
+                .send(Up::Workspaces(message_of(&cluster, &list)))
+                .is_err()
+                || !starting
+            {
+                return;
+            }
+        }
     });
 }
 
@@ -305,7 +515,7 @@ impl Session {
         let workspace = workspace_of(&deployment)
             .ok_or_else(|| err!("there's no workspace {name} on this cluster"))?;
         if workspace.state == "stopped" {
-            bail!("{name} is stopped; `uz ws start {name}` starts it");
+            bail!("{name} is stopped; start it first");
         }
 
         let size = libc::winsize {
@@ -715,7 +925,8 @@ fn from_api(sessions: &mut HashMap<u32, Session>, up: &Sender<Up>, text: &str) -
             .as_str()
             .unwrap_or_default()
             .to_string();
-        let Some(act) = message["do"].as_str().and_then(Act::parse) else {
+        let user = message["user"].as_str().unwrap_or_default();
+        let Some(act) = message["do"].as_str().and_then(|d| Act::parse(d, user)) else {
             let error = "This uzcode daemon can't do that; it is older than the console.";
             return Some(json!({"type": "done", "request": request, "error": error}));
         };
@@ -945,14 +1156,45 @@ mod tests {
 
     #[test]
     fn closing_a_workspace_is_uz_ws_down() {
-        let args = |act: Act| act.kubectl_args("dev").join(" ");
         assert_eq!(
-            args(Act::Close),
+            delete_args("dev", false).join(" "),
             "delete -n workspace deployment,service,configmap ws-dev --ignore-not-found --wait --timeout=40s"
         );
-        assert!(args(Act::Purge).contains("configmap,persistentvolumeclaim ws-dev"));
-        assert_eq!(Act::parse("purge"), Some(Act::Purge));
-        assert_eq!(Act::parse("rm -rf"), None);
+        assert!(
+            delete_args("dev", true)
+                .join(" ")
+                .contains("configmap,persistentvolumeclaim ws-dev")
+        );
+        assert_eq!(Act::parse("purge", ""), Some(Act::Purge));
+        assert_eq!(Act::parse("rm -rf", ""), None);
+        assert_eq!(
+            Act::parse("make", "ada"),
+            Some(Act::Make { user: "ada".into() })
+        );
+        assert!(Act::parse("start", "").unwrap().starts());
+        assert!(!Act::parse("stop", "").unwrap().starts());
+    }
+
+    #[test]
+    fn a_new_workspace_takes_the_image_the_others_run() {
+        let others = json!({"items": [{"spec": {"template": {"spec": {
+            "containers": [{"image": "registry.example.com/uzcode-base:latest"}],
+            "imagePullSecrets": [{"name": "registry"}],
+        }}}}]});
+        assert_eq!(
+            image_of(&others),
+            ("registry.example.com/uzcode-base:latest".into(), true)
+        );
+        assert_eq!(
+            image_of(&json!({"items": []})),
+            (workspace_spec::DEFAULT_IMAGE.into(), false)
+        );
+    }
+
+    #[test]
+    fn a_workspace_isnt_made_for_root() {
+        let error = make("dev", "root").unwrap_err().to_string();
+        assert!(error.contains("not root"), "{error}");
     }
 
     #[test]

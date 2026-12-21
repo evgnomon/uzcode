@@ -34,6 +34,7 @@ members = [
     "lib/uz",
     "lib/vi",
     "lib/vm",
+    "lib/workspace_spec",
     "lib/ysys",
     "lib/zcdump",
 ]

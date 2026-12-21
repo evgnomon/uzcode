@@ -16,7 +16,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { Boxes, Maximize2, Minimize2, PanelLeft, Pencil, Plus, RotateCcw, SquareTerminal, Trash2, X } from "lucide-react";
+import { Boxes, Maximize2, Minimize2, PanelLeft, Pencil, Play, Plus, RotateCcw, Square, SquareTerminal, Trash2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dot, type State } from "@/components/console";
 import { TopBar } from "@/components/layout";
@@ -24,9 +24,16 @@ import { apiUrl, del, get, post, useMe } from "@/lib/api";
 import { navigate, useLocation, useTitle } from "@/lib/router";
 import {
   closePath,
+  defaultUser,
   endedWith,
+  freeName,
+  makePath,
   noClose,
+  noMake,
   noShell,
+  powerPath,
+  validName,
+  validUser,
   SHELL_NAME_MAX,
   shellName,
   shellsHref,
@@ -41,6 +48,7 @@ import {
   type ShellLife,
   type ShellRef,
   type Workspace,
+  type WorkspaceCluster,
   type WorkspaceList,
 } from "@/lib/workspaces";
 import regular from "@/fonts/CaskaydiaMonoNF-Regular.woff2?url";
@@ -185,9 +193,10 @@ function useFullscreen(onChange: () => void) {
   return { full, locked, toggle };
 }
 
-/** Your workspaces, looked up again each time `tick` changes. */
+/** Your workspaces and clusters, looked up again each time `tick` changes. */
 function useWorkspaces(enabled: boolean, tick: number) {
   const [list, setList] = useState<Workspace[] | null>(null);
+  const [clusters, setClusters] = useState<WorkspaceCluster[]>([]);
   const [error, setError] = useState("");
   useEffect(() => {
     if (!enabled) return;
@@ -195,6 +204,7 @@ function useWorkspaces(enabled: boolean, tick: number) {
     get<WorkspaceList>("/workspaces", ctl.signal)
       .then((l) => {
         setList(l.workspaces);
+        setClusters(l.clusters ?? []);
         setError("");
       })
       .catch((err: Error) => {
@@ -202,8 +212,11 @@ function useWorkspaces(enabled: boolean, tick: number) {
       });
     return () => ctl.abort();
   }, [enabled, tick]);
-  return { list, error };
+  return { list, clusters, error };
 }
+
+/** How often the list is looked at again while a workspace is starting. */
+const STARTING_EVERY_MS = 4000;
 
 /** One open shell; `id` tells two in the same workspace apart. */
 type Tab = ShellRef & { id: number };
@@ -240,8 +253,16 @@ export function Workspaces() {
     if (me && !me.user) navigate(`/login?next=${encodeURIComponent(here)}`, { replace: true });
   }, [me, query]);
 
-  const { list, error } = useWorkspaces(Boolean(me?.user), listTick);
+  const { list, clusters, error } = useWorkspaces(Boolean(me?.user), listTick);
   const hostName = useCallback((host: string) => list?.find((w) => w.host_id === host)?.host_name ?? "", [list]);
+  const relist = useCallback(() => setListTick((n) => n + 1), []);
+  // One starting is looked at again until it runs, so a shell is a click away once it does.
+  const starting = list?.some((w) => w.state === "starting") ?? false;
+  useEffect(() => {
+    if (!starting) return;
+    const t = setTimeout(relist, STARTING_EVERY_MS);
+    return () => clearTimeout(t);
+  }, [starting, list, relist]);
 
   // The address names the open shells and the one in front.
   useEffect(() => {
@@ -495,10 +516,13 @@ export function Workspaces() {
               <div className="absolute top-8 right-1.5 left-1.5 z-20 max-h-[70%] overflow-y-auto rounded-md border border-white/10 bg-[#282828] p-1 shadow-lg">
                 <Picker
                   list={list}
+                  clusters={clusters}
+                  user={defaultUser(me.user)}
                   error={error}
                   nameFor={(w) => nextDefault(w.host_id, w.name)}
                   onPick={(w) => add(w.host_id, w.name)}
                   onClosed={closed}
+                  onChanged={relist}
                   onClose={() => pick(false)}
                 />
               </div>
@@ -517,7 +541,7 @@ export function Workspaces() {
               onLife={setLife}
             />
           ))}
-          {tabs.length === 0 && list?.length === 0 ? <Empty /> : null}
+          {tabs.length === 0 && list?.length === 0 ? <Empty clusters={clusters} user={defaultUser(me.user)} onMade={relist} /> : null}
           {tabs.length === 0 && list?.length !== 0 ? (
             <div className="mx-auto max-w-md p-6 text-sm">
               <h1 className="mb-1 text-base text-[#ebdbb2]">Your workspaces</h1>
@@ -525,10 +549,13 @@ export function Workspaces() {
               <div className="rounded-md border border-white/10 p-1">
                 <Picker
                   list={list}
+                  clusters={clusters}
+                  user={defaultUser(me.user)}
                   error={error}
                   nameFor={(w) => nextDefault(w.host_id, w.name)}
                   onPick={(w) => add(w.host_id, w.name)}
                   onClosed={closed}
+                  onChanged={relist}
                 />
               </div>
             </div>
@@ -560,28 +587,53 @@ export function Workspaces() {
 
 /**
  * Your workspaces to open a shell in; the ones without a shell to be had say
- * why. Each can be closed from here, too, once you say so.
+ * why. Each can be stopped, started and closed (once you say so) from here,
+ * and a new one made.
  */
 function Picker({
   list,
+  clusters,
+  user,
   error,
   nameFor,
   onPick,
   onClosed,
+  onChanged,
   onClose,
 }: {
   list: Workspace[] | null;
+  clusters: WorkspaceCluster[];
+  /** Who you'd be in a new one. */
+  user: string;
   error: string;
   /** What a shell in `w` is called unless you name it. */
   nameFor: (w: Workspace) => string;
   onPick: (w: Workspace) => void;
   /** `w` was closed. */
   onClosed: (w: Workspace) => void;
+  /** One was made, stopped or started: the list is looked up again. */
+  onChanged: () => void;
   onClose?: () => void;
 }) {
   const box = useRef<HTMLDivElement>(null);
   // The workspace you're asked about closing, if one.
   const [asking, setAsking] = useState<string | null>(null);
+  // The workspace being stopped or started, and what went wrong last.
+  const [powering, setPowering] = useState<string | null>(null);
+  const [powerError, setPowerError] = useState<{ key: string; message: string } | null>(null);
+  const [making, setMaking] = useState(false);
+  const power = async (w: Workspace, key: string, act: "stop" | "start") => {
+    setPowering(key);
+    setPowerError(null);
+    try {
+      await post(powerPath(w.host_id, w.name, act));
+      onChanged();
+    } catch (err) {
+      setPowerError({ key, message: (err as Error).message });
+    } finally {
+      setPowering(null);
+    }
+  };
   useEffect(() => {
     if (!onClose) return;
     const away = (e: MouseEvent) => {
@@ -600,15 +652,21 @@ function Picker({
     <div ref={box} className="text-xs">
       {error ? <p className="px-2 py-1.5 text-[#fb4934]">{error}</p> : null}
       {list === null && !error ? <p className="px-2 py-1.5 text-[#a89984]">Loading your workspaces…</p> : null}
-      {list !== null && list.length === 0 ? (
+      {list !== null && list.length === 0 && clusters.length === 0 ? (
         <p className="px-2 py-1.5 text-[#a89984]">
-          No workspaces yet: <code className="font-mono text-[#ebdbb2]">uz ws up</code> makes one.
+          No workspaces yet. Add a host with Kubernetes on the{" "}
+          <a href="/hosts" className="text-[#83a598] hover:underline">
+            hosts page
+          </a>{" "}
+          to make one on.
         </p>
       ) : null}
       {list?.map((w) => {
         const key = `${w.cluster_id || w.host_id}/${w.name}`;
         const why = noShell(w);
         const cantClose = noClose(w);
+        const stopped = w.state === "stopped";
+        const busy = powering === key;
         return (
           <div key={key}>
             <div className="group flex items-center rounded hover:bg-white/10">
@@ -622,9 +680,38 @@ function Picker({
                 <SquareTerminal className="size-3.5 shrink-0 text-[#a89984]" />
                 <span className="min-w-0">
                   <span className="block truncate font-mono text-[#ebdbb2]">{w.name}</span>
-                  <span className="block truncate text-[11px] text-[#928374]">{why ?? `on ${w.host_name}`}</span>
+                  <span className="block truncate text-[11px] text-[#928374]">
+                    {busy ? (stopped ? "Starting…" : "Stopping…") : (why ?? `on ${w.host_name}`)}
+                  </span>
                 </span>
               </button>
+              {stopped ? (
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  disabled={Boolean(cantClose) || busy}
+                  onClick={() => void power(w, key, "start")}
+                  title={cantClose ?? `Start ${w.name}, with its home as you left it`}
+                  aria-label={`Start the workspace ${w.name}`}
+                  className="mr-1 shrink-0 text-[#b8bb26] hover:text-[#b8bb26]"
+                >
+                  <Play className="size-3" />
+                  Start
+                </Button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={Boolean(cantClose) || busy}
+                  onClick={() => void power(w, key, "stop")}
+                  title={cantClose ?? `Stop ${w.name} and its shells; its home stays for when you start it again`}
+                  aria-label={`Stop the workspace ${w.name}`}
+                  className={`mr-0.5 shrink-0 rounded p-1 text-[#a89984] hover:text-[#ebdbb2] focus-visible:visible disabled:cursor-not-allowed disabled:opacity-50 ${
+                    busy ? "visible" : "invisible group-hover:visible"
+                  }`}
+                >
+                  <Square className="size-3.5" />
+                </button>
+              )}
               <button
                 type="button"
                 disabled={Boolean(cantClose)}
@@ -639,6 +726,11 @@ function Picker({
                 <Trash2 className="size-3.5" />
               </button>
             </div>
+            {powerError?.key === key ? (
+              <p role="alert" className="mx-2 mb-1.5 text-[#fb4934]">
+                {powerError.message}
+              </p>
+            ) : null}
             {asking === key ? (
               <CloseWorkspace
                 w={w}
@@ -652,7 +744,154 @@ function Picker({
           </div>
         );
       })}
+      {list !== null && clusters.length > 0 ? (
+        making ? (
+          <MakeWorkspace
+            clusters={clusters}
+            list={list}
+            user={user}
+            onCancel={() => setMaking(false)}
+            onMade={() => {
+              setMaking(false);
+              onChanged();
+            }}
+          />
+        ) : (
+          <button
+            type="button"
+            onClick={() => setMaking(true)}
+            className="mt-0.5 flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-[#a89984] hover:bg-white/10 hover:text-[#ebdbb2]"
+          >
+            <Plus className="size-3.5 shrink-0" />
+            New workspace
+          </button>
+        )
+      ) : null}
     </div>
+  );
+}
+
+/**
+ * A new workspace: its name, who you are in it, and which cluster when you
+ * have more than one. Its host makes it as `uz ws up` would, with a home
+ * of its own that stays when it's stopped.
+ */
+function MakeWorkspace({
+  clusters,
+  list,
+  user: suggested,
+  onCancel,
+  onMade,
+}: {
+  clusters: WorkspaceCluster[];
+  list: Workspace[];
+  user: string;
+  onCancel?: () => void;
+  onMade: () => void;
+}) {
+  const [clusterId, setClusterId] = useState(() => (clusters.find((c) => !noMake(c)) ?? clusters[0])?.cluster_id ?? "");
+  const cluster = clusters.find((c) => c.cluster_id === clusterId) ?? clusters[0];
+  const [name, setName] = useState(() => freeName(list, clusterId));
+  const [user, setUser] = useState(suggested);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  if (!cluster) return null;
+  const taken = list.some((w) => w.cluster_id === cluster.cluster_id && w.name === name);
+  const why =
+    noMake(cluster) ??
+    (!validName(name)
+      ? "A name is up to 50 lowercase letters, digits and dashes, with no dash at either end."
+      : taken
+        ? `There's a workspace ${name} there already.`
+        : !validUser(user)
+          ? "Who you are in it is a login name: up to 32 lowercase letters, digits, _ and -, starting with a letter, and not root."
+          : null);
+  const make = async () => {
+    if (why) return;
+    setBusy(true);
+    setError("");
+    try {
+      await post(makePath(cluster.host_id, name), { user });
+      onMade();
+    } catch (err) {
+      setError((err as Error).message);
+      setBusy(false);
+    }
+  };
+  const field =
+    "w-full min-w-0 rounded border border-white/15 bg-[#1d2021] px-1.5 py-1 font-mono text-xs text-[#ebdbb2] outline-none focus:border-[#dc9723]/60";
+  return (
+    <form
+      aria-label="New workspace"
+      className="mx-1.5 my-1.5 space-y-2 rounded border border-white/10 bg-[#1d2021] p-2 text-[#d5c4a1]"
+      onSubmit={(e) => {
+        e.preventDefault();
+        void make();
+      }}
+    >
+      <label className="block">
+        <span className="mb-0.5 block text-[11px] text-[#a89984]">Name</span>
+        <input
+          autoFocus
+          value={name}
+          disabled={busy}
+          maxLength={50}
+          onChange={(e) => setName(e.target.value.trim().toLowerCase())}
+          onKeyDown={(e) => e.stopPropagation()}
+          className={field}
+        />
+      </label>
+      <label className="block">
+        <span className="mb-0.5 block text-[11px] text-[#a89984]">You in it, with sudo</span>
+        <input
+          value={user}
+          disabled={busy}
+          maxLength={32}
+          onChange={(e) => setUser(e.target.value.trim().toLowerCase())}
+          onKeyDown={(e) => e.stopPropagation()}
+          className={field}
+        />
+      </label>
+      {clusters.length > 1 ? (
+        <label className="block">
+          <span className="mb-0.5 block text-[11px] text-[#a89984]">On the cluster of</span>
+          <select
+            value={cluster.cluster_id}
+            disabled={busy}
+            onChange={(e) => {
+              setClusterId(e.target.value);
+              setName(freeName(list, e.target.value));
+            }}
+            className={field}
+          >
+            {clusters.map((c) => (
+              <option key={c.cluster_id} value={c.cluster_id}>
+                {c.host_name}
+                {noMake(c) ? " (not connected)" : ""}
+              </option>
+            ))}
+          </select>
+        </label>
+      ) : (
+        <p className="text-[11px] text-[#928374]">On {cluster.host_name}&apos;s cluster, with a 20 GiB home that stays when you stop it.</p>
+      )}
+      <div className="flex flex-wrap gap-2">
+        <Button type="submit" size="xs" disabled={busy || Boolean(why)} title={why ?? undefined}>
+          {busy ? `Making ${name}…` : `Make ${name || "it"}`}
+        </Button>
+        {onCancel ? (
+          <Button type="button" size="xs" variant="ghost" disabled={busy} onClick={onCancel}>
+            Cancel
+          </Button>
+        ) : null}
+      </div>
+      {why && name && user ? <p className="text-[11px] text-[#928374]">{why}</p> : null}
+      {error ? (
+        <p role="alert" className="text-[#fb4934]">
+          {error}
+        </p>
+      ) : null}
+    </form>
   );
 }
 
@@ -699,8 +938,8 @@ function CloseWorkspace({ w, onCancel, onClosed }: { w: Workspace; onCancel: () 
   );
 }
 
-/** No workspaces yet: how to get the first one here. */
-function Empty() {
+/** No workspaces yet: make the first one here, or get a cluster to make it on. */
+function Empty({ clusters, user, onMade }: { clusters: WorkspaceCluster[]; user: string; onMade: () => void }) {
   return (
     <div className="mx-auto max-w-xl p-6 text-sm">
       <Boxes className="mb-3 size-6 text-[#a89984]" strokeWidth={1.5} />
@@ -709,19 +948,22 @@ function Empty() {
         Your dev containers on your own cluster show up here, with a terminal a click away. Nothing is opened to the internet:
         the uzcode daemon on the cluster's controller calls out to us, and your shell rides that.
       </p>
-      <ol className="list-decimal space-y-2 pl-5 text-[#a89984]">
-        <li>
-          Make a workspace, if you haven't yet: <code className="font-mono text-[#ebdbb2]">uz ws up</code>
-        </li>
-        <li>
-          Have the controllers call home, as on the{" "}
-          <a href="/hosts" className="text-[#83a598] hover:underline">
-            hosts page
-          </a>
-          : <code className="font-mono text-[#ebdbb2]">uz daemon register --all</code>
-        </li>
-        <li>They report their workspaces within a minute.</li>
-      </ol>
+      {clusters.length > 0 ? (
+        <div className="max-w-sm rounded-md border border-white/10 p-1 text-xs">
+          <MakeWorkspace clusters={clusters} list={[]} user={user} onMade={onMade} />
+        </div>
+      ) : (
+        <ol className="list-decimal space-y-2 pl-5 text-[#a89984]">
+          <li>
+            Add a host on the{" "}
+            <a href="/hosts" className="text-[#83a598] hover:underline">
+              hosts page
+            </a>
+            ; its uzcode daemon calls home by itself.
+          </li>
+          <li>Once it runs Kubernetes, it shows up here within a minute, ready to make your first workspace on.</li>
+        </ol>
+      )}
     </div>
   );
 }

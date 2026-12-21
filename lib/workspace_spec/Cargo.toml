@@ -1,0 +1,18 @@
+# License-Identifier: HGL
+# Copyright (C) The uzcode Authors (see AUTHORS)
+
+[package]
+name = "workspace_spec"
+version = "0.1.0"
+edition.workspace = true
+description = "What a workspace (`uz ws`) is on the cluster: its objects and its NetworkPolicy, for uz and uzcoded alike"
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+serde_json.workspace = true
+sha2 = "0.11"

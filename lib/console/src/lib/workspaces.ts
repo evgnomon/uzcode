@@ -24,7 +24,71 @@ export type Workspace = {
   last_seen_at: number;
 };
 
-export type WorkspaceList = { workspaces: Workspace[] };
+/** One of your clusters, with the controller a new workspace is made on. */
+export type WorkspaceCluster = {
+  cluster_id: string;
+  host_id: string;
+  host_name: string;
+  online: boolean;
+  /** Its relay is open: a workspace can be made. */
+  connected: boolean;
+  last_seen_at: number;
+};
+
+export type WorkspaceList = { workspaces: Workspace[]; clusters?: WorkspaceCluster[] };
+
+/** The API path that makes `name` on `host`'s cluster, as `uz ws up` does. */
+export function makePath(host: string, name: string): string {
+  return `/workspaces/${encodeURIComponent(host)}/${encodeURIComponent(name)}`;
+}
+
+/** The API path that stops or starts `name` on `host`; its home stays. */
+export function powerPath(host: string, name: string, act: "stop" | "start"): string {
+  return `/workspaces/${encodeURIComponent(host)}/${encodeURIComponent(name)}/${act}`;
+}
+
+/** A workspace name: up to 50 lowercase letters, digits and dashes, no dash at either end. */
+export function validName(name: string): boolean {
+  return /^[a-z0-9]([a-z0-9-]{0,48}[a-z0-9])?$/.test(name);
+}
+
+/** A login name for the user in a workspace: up to 32, starting with a letter or _, and not root. */
+export function validUser(user: string): boolean {
+  return /^[a-z_][a-z0-9_-]{0,31}$/.test(user) && user !== "root";
+}
+
+/**
+ * Who you'd be in a new workspace: your username, else your email's name,
+ * made a login name (lowercase, letters, digits, _ and -); "dev" when
+ * nothing of it is left, as the image does without one.
+ */
+export function defaultUser(me: { username?: string | null; email?: string | null } | null | undefined): string {
+  for (const from of [me?.username, me?.email?.split("@")[0]]) {
+    const user = (from ?? "")
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, "")
+      .replace(/^[^a-z_]+/, "")
+      .slice(0, 32);
+    if (validUser(user)) return user;
+  }
+  return "dev";
+}
+
+/** A name for a new workspace on `cluster` that none there has: dev, dev-2, dev-3... */
+export function freeName(list: Pick<Workspace, "name" | "cluster_id">[], cluster: string): string {
+  const taken = new Set(list.filter((w) => w.cluster_id === cluster).map((w) => w.name));
+  for (let n = 1; ; n++) {
+    const name = n === 1 ? "dev" : `dev-${n}`;
+    if (!taken.has(name)) return name;
+  }
+}
+
+/** Why a workspace can't be made on `c` just now; null when it can. */
+export function noMake(c: WorkspaceCluster): string | null {
+  if (!c.online) return `${c.host_name} has gone quiet.`;
+  if (!c.connected) return `${c.host_name} isn't connected just now.`;
+  return null;
+}
 
 /** The console's page with a shell in `w`. */
 export function shellHref(w: Pick<Workspace, "host_id" | "name">): string {
@@ -94,7 +158,7 @@ export function closePath(host: string, name: string, purge = false): string {
   return purge ? `${path}?purge=true` : path;
 }
 
-/** Why `w` can't be closed just now; null when it can. */
+/** Why `w` can't be closed, stopped or started just now; null when it can. */
 export function noClose(w: Workspace): string | null {
   if (!w.online) return `${w.host_name} has gone quiet.`;
   if (!w.connected) return `${w.host_name} isn't connected just now.`;
@@ -111,8 +175,9 @@ export function shellSocketUrl(api: string, ticket: string): string {
 
 /** Why there's no shell to be had in `w` just now; null when there is. */
 export function noShell(w: Workspace): string | null {
-  if (w.state === "stopped") return `Stopped. \`uz ws start ${w.name}\` starts it.`;
+  if (w.state === "stopped") return "Stopped. Start it for a shell.";
   if (!w.online) return `${w.host_name} has gone quiet.`;
+  if (w.state === "starting") return `Starting on ${w.host_name}…`;
   if (!w.connected) return `${w.host_name} isn't connected for shells; \`uz daemon install ${w.host_name}\` brings its daemon up to date.`;
   return null;
 }

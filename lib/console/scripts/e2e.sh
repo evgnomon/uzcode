@@ -20,3 +20,4 @@ for _ in $(seq 50); do
 done
 
 python3 test/e2e/split_panes.py
+python3 test/e2e/workspace_power.py

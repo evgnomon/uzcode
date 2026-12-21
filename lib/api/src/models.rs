@@ -217,6 +217,20 @@ pub struct WorkspaceOut {
 #[derive(Serialize)]
 pub struct WorkspaceListOut {
     pub workspaces: Vec<WorkspaceOut>,
+    /// Your clusters, each with the controller a new workspace is made on.
+    pub clusters: Vec<WorkspaceClusterOut>,
+}
+
+#[derive(Serialize)]
+pub struct WorkspaceClusterOut {
+    pub cluster_id: String,
+    /// The controller that makes a workspace on it.
+    pub host_id: String,
+    pub host_name: String,
+    pub online: bool,
+    /// Its relay socket is open: a workspace can be made.
+    pub connected: bool,
+    pub last_seen_at: f64,
 }
 
 #[derive(Serialize)]
