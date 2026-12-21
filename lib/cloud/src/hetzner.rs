@@ -298,6 +298,27 @@ pub async fn create_server(credentials: &Value, spec: &ServerSpec) -> ProviderRe
     to_server(field(PROVIDER, &response, "server")?)
 }
 
+/// The cities a server type can be made in now. Hetzner keeps a type's
+/// price in a location after it stops making it there (cpx11 in fsn1 since
+/// 2026), so it's its `locations` with `available`, and its prices only
+/// when it says nothing of its locations.
+fn type_cities(server_type: &Value) -> BTreeSet<String> {
+    if let Some(locations) = server_type.get("locations").and_then(Value::as_array) {
+        return locations
+            .iter()
+            .filter(|l| l.get("available").and_then(Value::as_bool) != Some(false))
+            .filter_map(|l| l.get("name").map(|n| city(&text(n))))
+            .collect();
+    }
+    server_type
+        .get("prices")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|price| price.get("location").map(|l| city(&text(l))))
+        .collect()
+}
+
 pub async fn list_server_types(credentials: &Value) -> ProviderResult<Vec<Value>> {
     let auth = auth(PROVIDER, credentials)?;
     let mut types = Vec::new();
@@ -305,13 +326,7 @@ pub async fn list_server_types(credentials: &Value) -> ProviderResult<Vec<Value>
         if truthy(server_type.get("deprecated")) {
             continue;
         }
-        let cities: BTreeSet<String> = server_type
-            .get("prices")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|price| price.get("location").map(|l| city(&text(l))))
-            .collect();
+        let cities = type_cities(&server_type);
         types.push(json!({
             "provider_server_type": field(PROVIDER, &server_type, "name")?,
             "cpu": field(PROVIDER, &server_type, "cores")?,
@@ -601,6 +616,22 @@ mod tests {
         assert_eq!(prices.len(), 2);
         assert_eq!(prices[0].location, "fsn1");
         assert!((prices[0].hourly - 0.006).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_type_is_offered_only_where_it_is_made_now() {
+        let prices = json!([{"location": "fsn1"}, {"location": "ash"}]);
+        let cpx11 = json!({
+            "name": "cpx11",
+            "prices": prices,
+            "locations": [
+                {"name": "fsn1", "available": false},
+                {"name": "ash", "available": true},
+            ],
+        });
+        assert_eq!(type_cities(&cpx11), [city("ash")].into());
+        let old = json!({"name": "cx23", "prices": prices});
+        assert_eq!(type_cities(&old), [city("fsn1"), city("ash")].into());
     }
 
     #[test]

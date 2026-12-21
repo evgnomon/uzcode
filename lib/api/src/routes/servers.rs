@@ -310,7 +310,20 @@ async fn list_server_types(
                     &cities(&raw),
                 )
                 .await?;
-            let cities = app.store.get_server_type_cities(&series).await?;
+            // The mapping keeps every city the type was ever made in; offer
+            // the ones the provider makes it in now, so a city it gave up
+            // doesn't fail when the server is made.
+            let now = cities(&raw);
+            let cities: Vec<String> = app
+                .store
+                .get_server_type_cities(&series)
+                .await?
+                .into_iter()
+                .filter(|city| now.contains(city))
+                .collect();
+            if cities.is_empty() {
+                continue;
+            }
             types.push(ServerTypeOut {
                 r#type: series,
                 provider: provider.name().to_string(),
