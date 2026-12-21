@@ -92,6 +92,9 @@ async fn account(
             let sub = app.store.subscription(&client.user_id).await?;
             json!({
                 "user": {
+                    // What a cluster names you by (a token's `sub`), e.g.
+                    // in its controllers' oidc admins (#140).
+                    "id": client.user_id,
                     "email": client.email,
                     "phone": client.phone,
                     "username": client.username,
@@ -518,6 +521,7 @@ mod tests {
         assert!(answer.cookie(SESSION_COOKIE).is_some());
         let me = ada.get("/account").await.body;
         assert_eq!(me["user"]["email"], ADA);
+        assert!(me["user"]["id"].as_str().is_some_and(|id| id.len() == 36), "{me}");
         assert_eq!(me["subscribed"], false);
         // The code is used up.
         assert_eq!(
