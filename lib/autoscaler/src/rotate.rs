@@ -192,10 +192,48 @@ fn turn_of(
             "RotationBlocked",
             format!(
                 "{node_name} is out of date ({why}), and its successor has nowhere to go: {e}; \
-                 moving its data is `uz kube volume move` (#106), never rotation"
+                 its data moves by {}, never by rotation",
+                move_hint(world, group, &needs)
             ),
         )
     })
+}
+
+/// The `uz kube volume move` that takes the data behind `needs` to the
+/// group's first place, for the report of a node rotation can't move.
+fn move_hint(world: &World, group: &Group, needs: &[Need]) -> String {
+    let mut claims: Vec<String> = needs
+        .iter()
+        .filter_map(|n| {
+            world
+                .pvcs
+                .iter()
+                .find(|c| c["spec"]["volumeName"] == n.volume.as_str())
+        })
+        .filter_map(|c| {
+            let m = &c["metadata"];
+            Some(format!(
+                "{}/{}",
+                m["namespace"].as_str()?,
+                m["name"].as_str()?
+            ))
+        })
+        .collect();
+    claims.sort();
+    claims.dedup();
+    let to = placement::places(group)
+        .into_iter()
+        .next()
+        .map(|(_, location)| location)
+        .unwrap_or_else(|| "LOCATION".into());
+    if claims.is_empty() {
+        return format!("`uz kube volume move NAMESPACE/CLAIM --to {to}`");
+    }
+    claims
+        .iter()
+        .map(|c| format!("`uz kube volume move {c} --to {to}`"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Why a marked or out-of-date node is rotated, for people.

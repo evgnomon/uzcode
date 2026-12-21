@@ -895,7 +895,8 @@ async fn report(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
         ));
     }
 
-    let (usable, place) = volume_workers(ctx, cluster, &s.class, class_known).await?;
+    let (usable, place) =
+        volume_workers(ctx, cluster, &s.class, class_known, (NAMESPACE, CLAIM)).await?;
     match usable.len() {
         0 => problems.push(format!(
             "the console's database runs on Hetzner Cloud workers only, and there is none{place}: \

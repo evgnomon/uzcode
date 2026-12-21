@@ -404,6 +404,35 @@ the snapshot runs twice), shows your namespaces, nodes and Secrets, and is
 deleted. With obs on, the `EtcdSnapshotStale` alert fires when the newest
 snapshot is over two hours old.
 
+## Moving data to another location
+
+A Hetzner Volume only attaches in its own location (an UpCloud storage in
+its zone), so an app on one can't simply follow its group somewhere else.
+`uz kube volume move` takes its data there for it, with the app down well
+under two minutes:
+
+```bash
+uz kube volume                                       # every claim, where it is, what uses it
+uz kube volume move forgejo/forgejo-data --to fsn1   # the provider follows from the location
+uz kube volume move forgejo/forgejo-data --purge     # later: delete the old volume it kept
+```
+
+It makes a new volume in the new place and copies the data there while the
+app keeps running, as many passes as it takes for one to be quick. Then it
+stops the app, copies what changed (and compares by content whatever
+changed while it copied), gives the claim's name to the new volume and starts
+the app again. Your Deployment and your chart never notice: the claim has the
+same name, class, size and labels as before. At the end it tells you how
+long the app was down, and what that went on. Moving Forgejo's 9 GB took
+23 seconds of 503s from the outside.
+
+It won't stop an app that can't be stopped for a moment: more than one
+writer on the claim, or a pod no Deployment or StatefulSet starts again.
+The old volume stays, released, until `--purge`, so going back is one more
+move. If a move is cut short anywhere, run the same command again and it
+carries on. The autoscaler never moves data by itself: when rotation can't
+replace a node because of its volumes, its events name the command to run.
+
 ## Your workspaces
 
 A dev box of your own on the cluster: Debian trixie (`lib/base`), your

@@ -1018,7 +1018,8 @@ async fn report(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
         ));
     }
 
-    let (usable, place) = volume_workers(ctx, cluster, &s.class, class_known).await?;
+    let (usable, place) =
+        volume_workers(ctx, cluster, &s.class, class_known, (NAMESPACE, CLAIM)).await?;
     match usable.len() {
         0 => problems.push(format!(
             "Forgejo runs on Hetzner Cloud workers only, and there is none{place}: \
@@ -1067,11 +1068,33 @@ pub(super) async fn volume_workers(
     cluster: &Cluster,
     class: &str,
     class_known: bool,
+    (namespace, claim): (&str, &str),
 ) -> Result<(Vec<String>, String)> {
-    // The location the class keeps its volumes in; on the first run
+    // Where the claim's volume is, once it has one: a volume moved to
+    // another location (`uz kube volume move`) keeps its claim's class.
+    let bound = get_json(
+        ctx,
+        cluster,
+        &["-n", namespace, "get", "pvc", claim, "--ignore-not-found"],
+    )
+    .await
+    .ok()
+    .and_then(|c| c["spec"]["volumeName"].as_str().map(str::to_string));
+    let volume_location = match bound {
+        Some(pv) => get_json(ctx, cluster, &["get", "pv", &pv, "--ignore-not-found"])
+            .await
+            .ok()
+            .and_then(|pv| crate::kube::volume::place_of(&pv))
+            .filter(|(key, _)| key == TOPOLOGY_KEY)
+            .map(|(_, location)| location),
+        None => None,
+    };
+    // Else the location the class keeps its volumes in; on the first run
     // hcloud-volumes doesn't exist yet, and the scheduler picks a worker in
     // the primary location.
-    let class_location = if class_known {
+    let class_location = if volume_location.is_some() {
+        volume_location
+    } else if class_known {
         let class = get_json(ctx, cluster, &["get", "storageclass", class]).await?;
         class["allowedTopologies"][0]["matchLabelExpressions"]
             .as_array()

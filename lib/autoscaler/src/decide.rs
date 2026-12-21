@@ -3740,7 +3740,16 @@ mod tests {
             {"name": "upcloud", "server_type": "2xCPU-4GB", "locations": ["de-fra1"]}
         ]))
         .unwrap();
-        assert_eq!(kinds(&decide(&w)), ["mark w-2", "report RotationBlocked"]);
+        let actions = decide(&w);
+        assert_eq!(kinds(&actions), ["mark w-2", "report RotationBlocked"]);
+        let Action::Report { message, .. } = &actions[1] else {
+            panic!()
+        };
+        // It names the move that would let it go.
+        assert!(
+            message.contains("`uz kube volume move forgejo/data --to de-fra1`"),
+            "{message}"
+        );
         // w-2 is on its way: w-1 waits, said each round.
         mark(&mut w.nodes[1], REPLACE_ANNOTATION, &(NOW - 50).to_string());
         assert_eq!(

@@ -787,7 +787,8 @@ async fn report(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
         ));
     }
 
-    let (usable, place) = volume_workers(ctx, cluster, &s.class, class_known).await?;
+    let (usable, place) =
+        volume_workers(ctx, cluster, &s.class, class_known, (NAMESPACE, CLAIM)).await?;
     let egress = mail_egress(cluster);
     if let Some(node) = &s.node {
         if usable.contains(node) {

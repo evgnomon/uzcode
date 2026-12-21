@@ -186,6 +186,11 @@ starts it, and keeps it running.
   egress                      the egress Floating IPs (#113): who holds
                               each, and what leaves the cluster from it.
                               `uz kube egress -h`
+  volume [ls|move]            the claims and where their volumes are;
+                              move takes a claim's data to another
+                              location or provider (#106), the app down
+                              only for the last copy, the old volume kept
+                              until --purge. `uz kube volume -h`
 
 HOST is an inventory name or any ssh destination ([USER@]HOST or an alias
 from ~/.ssh/config). The daemon has to be on it: `uz daemon install HOST`.
@@ -223,7 +228,8 @@ fn run(args: &[String]) -> Result<()> {
             println!("{USAGE}");
             Ok(())
         }
-        // sync, logs, usage, group, snapshot and egress answer -h themselves.
+        // sync, logs, usage, group, snapshot, egress and volume answer -h
+        // themselves.
         "enable" | "connect" | "config" | "status" | "disable" | "lock" | "unlock" | "remove"
         | "replace" | "traefik"
             if wants_help(rest) =>
@@ -249,6 +255,7 @@ fn run(args: &[String]) -> Result<()> {
         "group" => hand_over("uz-kube-group", rest),
         "snapshot" => hand_over("uz-kube-snapshot", rest),
         "egress" => hand_over("uz-kube-egress", rest),
+        "volume" => hand_over("uz-kube-volume", rest),
         other => bail!("{USAGE}\n\nunknown command {other:?}"),
     }
 }

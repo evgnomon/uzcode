@@ -106,7 +106,8 @@ that runs on the controllers and keeps every node group
   replaced as below, keeping etcd's quorum. A node holding a local
   volume isn't rotated, and neither is one whose volumes the group can't
   reach any more (another provider): each is said on the events until
-  its data moves. Nodes made by hand carry no template and rotate only
+  its data moves, naming the `uz kube volume move NAMESPACE/CLAIM --to
+  LOCATION` that moves it (#106); the autoscaler never does that itself. Nodes made by hand carry no template and rotate only
   when marked.
 - **Moves single-pod services on purpose.** Forgejo, Stalwart, RustFS:
   one pod on a volume one node attaches at a time, so they can't run
