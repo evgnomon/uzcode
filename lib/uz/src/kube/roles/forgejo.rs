@@ -46,8 +46,7 @@
 //!   host without its first label).
 //! * `forgejo_version`: the chart version.
 //! * `forgejo_oidc`: an OpenID Connect issuer to log in and sign up with,
-//!   e.g. `https://api.uzcode.ai` (the console's API, see
-//!   [`console`](super::console)). Forgejo then has no logins or accounts
+//!   e.g. `https://iam.clusterlean.com` (see [`iam`](super::iam)). Forgejo then has no logins or accounts
 //!   of its own: no password form, no password over HTTP, and a new account
 //!   comes only from a first login there, named by the username there, by
 //!   someone the issuer gives `login.forgejo` (group `staff` has it). Git
@@ -56,7 +55,9 @@
 //!   line (`kubectl -n forgejo exec deploy/forgejo -- forgejo admin`) needs
 //!   none. Without it, nobody signs up, and the admin makes the accounts.
 //! * `forgejo_oidc_namespace`: where the issuer reads its clients from, the
-//!   `oidc-clients` secret (default: `console`, on the same cluster).
+//!   `oidc-clients` secret (default: `iam`, on the same cluster). An
+//!   account keeps its link when the issuer moves, as long as the new one
+//!   gives it the same `sub`: IAM keeps the API's user ids (#171).
 //! * `forgejo_name`: the site's name in titles and mails (default: `uzcode`).
 //! * `forgejo_brand`: a directory with the site's own logo and favicons,
 //!   relative to `~/.config/uzcode`, e.g. `kube/core/forgejo-brand`. Any of
@@ -138,7 +139,8 @@ use crate::configure::modules::copy;
 use crate::configure::vars::Vars;
 use crate::kube::cloudflare::{self, Cloudflare};
 use crate::kube::cluster::{CONTROL_PLANE, Cluster, Node};
-use crate::kube::roles::console::{NAMESPACE as CONSOLE_NAMESPACE, OIDC_CLIENTS, secret_field};
+use crate::kube::roles::console::{OIDC_CLIENTS, secret_field};
+use crate::kube::roles::iam::NAMESPACE as IAM_NAMESPACE;
 use crate::kube::roles::envoy_gateway::{
     self, ISSUER, Leftovers, Passthrough, Port, Site, TRAEFIK_REDIRECT, forget_traefik, release_lb,
     traefik_redirect,
@@ -462,7 +464,7 @@ impl Settings {
             dns_target,
             oidc,
             oidc_namespace: var(vars, "forgejo_oidc_namespace")?
-                .unwrap_or_else(|| CONSOLE_NAMESPACE.into()),
+                .unwrap_or_else(|| IAM_NAMESPACE.into()),
             name: var(vars, "forgejo_name")?.unwrap_or_else(|| "uzcode".into()),
             mail_from: match var::<String>(vars, "forgejo_mail_from")? {
                 Some(from) => Some(from.trim().to_lowercase()).filter(|f| !f.is_empty()),
@@ -1342,7 +1344,7 @@ async fn oidc_client(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outco
     if !issuer_ns.success() {
         bail!(
             "there is no {ns} namespace for the issuer to read its clients from: \
-             set up the console first (uz kube sync -t console), or set forgejo_oidc_namespace"
+             set up IAM first (uz kube sync -t iam), or set forgejo_oidc_namespace"
         );
     }
 
@@ -2265,7 +2267,7 @@ mod tests {
             dns_target: None,
             dns_zone: "example.com".into(),
             oidc: None,
-            oidc_namespace: "console".into(),
+            oidc_namespace: "iam".into(),
             name: "uzcode".into(),
             mail_from: Some("git@example.com".into()),
             smtp_host: "mail.example.com".into(),
@@ -2333,7 +2335,7 @@ mod tests {
 
     #[test]
     fn caps_what_an_account_can_do() {
-        for oidc in [None, Some("https://api.example.com".to_string())] {
+        for oidc in [None, Some("https://iam.example.com".to_string())] {
             let v = Settings {
                 oidc,
                 ..settings(None)
@@ -2409,7 +2411,7 @@ mod tests {
         assert_eq!(env["valueFrom"]["secretKeyRef"]["name"], SMTP_SECRET);
 
         let s = Settings {
-            oidc: Some("https://api.example.com".into()),
+            oidc: Some("https://iam.example.com".into()),
             smtp_port: 587,
             ..settings(None)
         };
@@ -2488,7 +2490,7 @@ mod tests {
         );
 
         let s = Settings {
-            oidc: Some("https://api.example.com".into()),
+            oidc: Some("https://iam.example.com".into()),
             ..settings(None)
         };
         let v = s.values();
@@ -2498,7 +2500,7 @@ mod tests {
         assert_eq!(source["existingSecret"], OAUTH_SECRET);
         assert_eq!(
             source["autoDiscoverUrl"],
-            "https://api.example.com/.well-known/openid-configuration"
+            "https://iam.example.com/.well-known/openid-configuration"
         );
         let service = &v["gitea"]["config"]["service"];
         assert_eq!(service["DISABLE_REGISTRATION"], false);
