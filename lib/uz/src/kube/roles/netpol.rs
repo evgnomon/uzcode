@@ -257,9 +257,9 @@ pub fn control_plane(nodes: &[Node]) -> Vec<Value> {
     pod_network_addresses(nodes.iter().filter(|n| n.control_plane))
 }
 
-/// The ingress nodes' own addresses on the pod network, which their
-/// hosts' connections to a Service are masqueraded as by kube-proxy: the
-/// daemon there ships the edge's logs (#25). An ingress node added since
+/// The ingress nodes' own addresses on the pod network, where their
+/// hosts' connections to a pod come from: the daemon there ships the
+/// edge's logs (#25). An ingress node added since
 /// is in from the next sync on; until then its daemon holds its place.
 pub fn edge_hosts(nodes: &[Node]) -> Vec<Value> {
     pod_network_addresses(nodes.iter().filter(|n| n.ingress()))

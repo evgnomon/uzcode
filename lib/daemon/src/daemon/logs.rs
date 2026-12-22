@@ -7,10 +7,11 @@
 //!
 //! The `obs` role of `uz kube sync` puts [`ANNOTATION`] on VictoriaLogs'
 //! Service, naming the zones whose nodes ship their logs this way
-//! (`ingress`). Every node reads its own Node and the Services with
-//! kube-proxy's credentials, which may read nothing else, and on a node of
-//! such a zone sends to that Service's address (through kube-proxy, like
-//! any client in the cluster):
+//! (`ingress`). Every node reads its own Node, the Services and their
+//! EndpointSlices with kube-proxy's credentials, which may read nothing
+//! else, and on a node of such a zone sends to that Service: its cluster
+//! IP, or straight to its ready pod when it's headless (VictoriaLogs'
+//! chart makes it so), found again every minute:
 //!
 //! * every container's log, tailed from [`PODS_DIR`]
 //!   (`<namespace>_<pod>_<uid>/<container>/<n>.log`, in the CRI format),
@@ -34,9 +35,9 @@
 //! then) and the journal's last [`FIRST_JOURNAL`] entries.
 //!
 //! The way in is VictoriaLogs' NetworkPolicy, which lets the ingress
-//! nodes' own address on the pod network (what kube-proxy masquerades a
-//! host's connection to a Service as) at its port, and nothing else in
-//! `obs`. The host firewall has nothing to open: it holds what comes in,
+//! nodes' own address on the pod network (where a host's connections into
+//! it come from, as the API server's proxy's do) at its port, and nothing
+//! else in `obs`. The host firewall has nothing to open: it holds what comes in,
 //! not what a node sends to the pod network.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -190,34 +191,104 @@ fn find_target(me: &str) -> Result<Option<Target>> {
         &["get", "services", "-A", "-o", "json"],
     )?)
     .ctx("read the Services")?;
-    Ok(pick(&services, zone).map(|url| Target {
+    let Some(service) = pick(&services, zone) else {
+        return Ok(None);
+    };
+    let (ip, port) = match &service.cluster_ip {
+        Some(ip) => (ip.clone(), service.port),
+        None => {
+            let selector = format!("kubernetes.io/service-name={}", service.name);
+            let slices: Value = serde_json::from_str(&kubectl(
+                KUBEPROXY_KUBECONFIG,
+                &[
+                    "get",
+                    "endpointslices",
+                    "-n",
+                    &service.namespace,
+                    "-l",
+                    &selector,
+                    "-o",
+                    "json",
+                ],
+            )?)
+            .ctx("read the EndpointSlices")?;
+            endpoint(&slices, &service).ok_or_else(|| {
+                err!(
+                    "{}/{} has no pod ready to take the logs yet",
+                    service.namespace,
+                    service.name
+                )
+            })?
+        }
+    };
+    let url = if ip.contains(':') {
+        format!("http://[{ip}]:{port}")
+    } else {
+        format!("http://{ip}:{port}")
+    };
+    Ok(Some(Target {
         url,
         node: me.to_string(),
     }))
 }
 
-/// The URL of the first Service in `services` (a List) whose
-/// [`ANNOTATION`] names `zone`: its cluster IP, at its `http` port or its
-/// first.
-fn pick(services: &Value, zone: &str) -> Option<String> {
+/// A Service that takes a zone's logs.
+#[derive(Debug, PartialEq, Eq)]
+struct Service {
+    namespace: String,
+    name: String,
+    /// `None` for a headless one.
+    cluster_ip: Option<String>,
+    /// Its `http` port, or its first.
+    port: u64,
+    port_name: Option<String>,
+}
+
+/// The first Service in `services` (a List) whose [`ANNOTATION`] names
+/// `zone`.
+fn pick(services: &Value, zone: &str) -> Option<Service> {
     services["items"].as_array()?.iter().find_map(|s| {
         let zones = s["metadata"]["annotations"][ANNOTATION].as_str()?;
         if !zones.split(',').any(|z| z.trim() == zone) {
             return None;
         }
-        let ip = s["spec"]["clusterIP"]
-            .as_str()
-            .filter(|ip| !ip.is_empty() && *ip != "None")?;
         let ports = s["spec"]["ports"].as_array()?;
         let port = ports
             .iter()
             .find(|p| p["name"] == "http")
-            .or_else(|| ports.first())?["port"]
-            .as_u64()?;
-        Some(if ip.contains(':') {
-            format!("http://[{ip}]:{port}")
-        } else {
-            format!("http://{ip}:{port}")
+            .or_else(|| ports.first())?;
+        Some(Service {
+            namespace: s["metadata"]["namespace"].as_str()?.to_string(),
+            name: s["metadata"]["name"].as_str()?.to_string(),
+            cluster_ip: s["spec"]["clusterIP"]
+                .as_str()
+                .filter(|ip| !ip.is_empty() && *ip != "None")
+                .map(str::to_string),
+            port: port["port"].as_u64()?,
+            port_name: port["name"].as_str().map(str::to_string),
+        })
+    })
+}
+
+/// A ready pod of a headless `service`, from its EndpointSlices (a
+/// List): its address and the port its Service port goes to.
+fn endpoint(slices: &Value, service: &Service) -> Option<(String, u64)> {
+    slices["items"].as_array()?.iter().find_map(|slice| {
+        let ports = slice["ports"].as_array();
+        let port = ports
+            .and_then(|ports| {
+                ports
+                    .iter()
+                    .find(|p| p["name"].as_str() == service.port_name.as_deref())
+                    .or_else(|| ports.first())
+            })
+            .and_then(|p| p["port"].as_u64())
+            .unwrap_or(service.port);
+        slice["endpoints"].as_array()?.iter().find_map(|e| {
+            if e["conditions"]["ready"] == false {
+                return None;
+            }
+            Some((e["addresses"][0].as_str()?.to_string(), port))
         })
     })
 }
@@ -921,20 +992,40 @@ mod tests {
     #[test]
     fn the_service_naming_the_zone_is_where_logs_go() {
         let services = json!({"items": [
-            {"metadata": {"name": "other"}, "spec": {"clusterIP": "10.43.0.9", "ports": [{"port": 80}]}},
+            {"metadata": {"name": "other", "namespace": "a"}, "spec": {"clusterIP": "10.43.0.9", "ports": [{"port": 80}]}},
             {
-                "metadata": {"name": "vlsingle", "annotations": {ANNOTATION: "ci, ingress"}},
-                "spec": {"clusterIP": "10.43.7.7", "ports": [
+                "metadata": {"name": "vlsingle", "namespace": "obs", "annotations": {ANNOTATION: "ci, ingress"}},
+                "spec": {"clusterIP": "None", "ports": [
                     {"name": "metrics", "port": 9000}, {"name": "http", "port": 9428},
                 ]},
             },
         ]});
+        let service = pick(&services, "ingress").unwrap();
         assert_eq!(
-            pick(&services, "ingress").as_deref(),
-            Some("http://10.43.7.7:9428")
+            service,
+            Service {
+                namespace: "obs".into(),
+                name: "vlsingle".into(),
+                cluster_ip: None,
+                port: 9428,
+                port_name: Some("http".into()),
+            }
         );
         assert_eq!(pick(&services, "workspace"), None);
         assert_eq!(pick(&services, "ingres"), None);
+        // Headless: its ready pod.
+        let slices = json!({"items": [{
+            "ports": [{"name": "http", "port": 9428}],
+            "endpoints": [
+                {"addresses": ["10.42.3.9"], "conditions": {"ready": false}},
+                {"addresses": ["10.42.3.10"], "conditions": {"ready": true}},
+            ],
+        }]});
+        assert_eq!(
+            endpoint(&slices, &service),
+            Some(("10.42.3.10".to_string(), 9428))
+        );
+        assert_eq!(endpoint(&json!({"items": []}), &service), None);
     }
 
     #[test]

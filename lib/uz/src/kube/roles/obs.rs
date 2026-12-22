@@ -633,7 +633,9 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars, layout: &Layo
     let settings = Arc::new(Settings::load(vars, layout, &dir)?);
     let start = plan.tasks().len();
     let mut files: Vec<(PathBuf, String)> = Vec::new();
-    for r in RELEASES {
+    // vl-collector's is written when it's installed: whether it stays on
+    // the edge is only known then.
+    for r in RELEASES.iter().filter(|r| r.name != COLLECTOR) {
         files.push((values_file(&dir, r), values_text(cluster, &settings, r)?));
     }
 
@@ -1264,9 +1266,9 @@ async fn install(
                 waiting.join(", ")
             ));
             s.collector_on_edge = true;
-            let text = values_text(cluster, &s, release)?;
-            outcome = copy::content(ctx, &text, values_file, Some(0o644), false).await?;
         }
+        let text = values_text(cluster, &s, release)?;
+        outcome = copy::content(ctx, &text, values_file, Some(0o644), false).await?;
     }
     let values = s.values(release);
     let namespace = release.namespace();
