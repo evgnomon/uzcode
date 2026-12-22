@@ -64,6 +64,18 @@
   override:
     exceptions: append
 
+# k3s's containerd, its shims and runc use ptrace on the host, setting up
+# a container in a user namespace of its own (CI jobs, workspaces).
+- rule: PTRACE anti-debug attempt
+  exceptions:
+    - name: k3s_runtime
+      fields: [proc.name, proc.exepath]
+      comps: [in, startswith]
+      values:
+        - [[runc, containerd-shim, containerd], /var/lib/rancher/k3s/data/]
+  override:
+    exceptions: append
+
 # CI jobs (`ci`) and workspaces (`workspace`) build code and run what they
 # built: a binary that wasn't in the image is what they are for. The
 # escapes out of them (release_agent, kernel modules, ...) still alert.
