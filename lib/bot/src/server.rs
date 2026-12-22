@@ -58,36 +58,6 @@ pub struct RevokeApiKeyArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-pub struct ModelStartArgs {
-    /// Container image to run llama-server from.
-    #[serde(default)]
-    pub image: Option<String>,
-    /// Hugging Face repo of the model, e.g. "ggml-org/Qwen3-0.6B-GGUF:Q4_0".
-    #[serde(default)]
-    pub hf_repo: Option<String>,
-    /// Device to run on, e.g. "Vulkan0".
-    #[serde(default)]
-    pub device: Option<String>,
-    /// Number of layers to offload to the GPU.
-    #[serde(default)]
-    pub ngl: Option<i64>,
-    /// Model alias the server answers to, e.g. "local-model".
-    #[serde(default)]
-    pub alias: Option<String>,
-    /// Context size in tokens.
-    #[serde(default)]
-    pub ctx_size: Option<i64>,
-    /// Address to bind on.
-    #[serde(default)]
-    pub host: Option<String>,
-    /// Port to listen on.
-    #[serde(default)]
-    pub port: Option<i64>,
-    #[serde(default)]
-    pub api_key: Option<String>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
 pub struct SetProviderCredentialsArgs {
     /// Cloud provider: "hetzner" or "upcloud".
     pub provider: String,
@@ -287,58 +257,6 @@ impl UzcodeServer {
             "reachable": reachable,
             "endpoints": endpoints,
         }))
-    }
-
-    /// List the configurable fields for kick-starting the AI model container
-    /// (llama-server), each with its default value and, where applicable, its
-    /// allowed options. Falls back to the configured UZCODE_MCP_API_KEY.
-    #[tool]
-    async fn model_options(&self, args: Parameters<ApiKeyArgs>) -> Json<Value> {
-        answer(self.client.model_options(args.0.api_key).await)
-    }
-
-    /// Check whether the AI model container (llama-server) is currently running
-    /// on the uz-agent-api host. Falls back to the configured UZCODE_MCP_API_KEY.
-    #[tool]
-    async fn model_status(&self, args: Parameters<ApiKeyArgs>) -> Json<Value> {
-        answer(self.client.model_status(args.0.api_key).await)
-    }
-
-    /// Kick-start the AI model container (llama-server) on the uz-agent-api host.
-    /// Defaults to `ggml-org/Qwen3-0.6B-GGUF:Q4_0` on device `Vulkan0` with a
-    /// 32768-token context, alias `local-model`, on `127.0.0.1:8080` — call
-    /// model_options for the full default/options list. Omit any field to
-    /// keep its default; pass a value to override just that field. Falls back to
-    /// the configured UZCODE_MCP_API_KEY.
-    #[tool]
-    async fn model_start(&self, args: Parameters<ModelStartArgs>) -> Json<Value> {
-        let args = args.0;
-        let mut overrides = Map::new();
-        let mut set = |name: &str, value: Option<Value>| {
-            if let Some(value) = value {
-                overrides.insert(name.to_string(), value);
-            }
-        };
-        set("image", args.image.map(Value::from));
-        set("hf_repo", args.hf_repo.map(Value::from));
-        set("device", args.device.map(Value::from));
-        set("ngl", args.ngl.map(Value::from));
-        set("alias", args.alias.map(Value::from));
-        set("ctx_size", args.ctx_size.map(Value::from));
-        set("host", args.host.map(Value::from));
-        set("port", args.port.map(Value::from));
-        answer(
-            self.client
-                .model_start(Value::Object(overrides), args.api_key)
-                .await,
-        )
-    }
-
-    /// Stop the running AI model container (llama-server) on the uz-agent-api host.
-    /// Falls back to the configured UZCODE_MCP_API_KEY.
-    #[tool]
-    async fn model_stop(&self, args: Parameters<ApiKeyArgs>) -> Json<Value> {
-        acknowledge(self.client.model_stop(args.0.api_key).await, "stopped")
     }
 
     /// Store the caller's credentials for a cloud provider, encrypted at
@@ -689,10 +607,6 @@ mod tests {
             "list_api_keys",
             "revoke_api_key",
             "health",
-            "model_options",
-            "model_status",
-            "model_start",
-            "model_stop",
             "set_provider_credentials",
             "provider_credentials_status",
             "delete_provider_credentials",
@@ -714,7 +628,7 @@ mod tests {
         ] {
             assert!(names.contains(&expected.to_string()), "missing {expected}");
         }
-        assert_eq!(names.len(), 30);
+        assert_eq!(names.len(), 26);
     }
 
     #[test]

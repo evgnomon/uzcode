@@ -56,10 +56,6 @@ x-api: &api
   env_file:
     - path: ../lib/api/.env
       required: false
-  volumes:
-    # Host's rootless podman API socket, so the api container can build
-    # and run the uzcode-agent-model container via podman-remote.
-    - ${XDG_RUNTIME_DIR:-/run/user/1000}/podman/podman.sock:/run/podman/podman.sock
   healthcheck:
     test:
       [
@@ -76,7 +72,6 @@ x-api: &api
   restart: unless-stopped
 
 x-api-env: &api-env
-  CONTAINER_HOST: unix:///run/podman/podman.sock
   # The main/first database — what a null partition key resolves to, and
   # where `shard_ranges` and the phone -> user id directory live.
   UZCODE_AGENT_DATABASE_URL: postgresql://${UZCODE_AGENT_POSTGRES_USER:-uzcode_agent}:${UZCODE_AGENT_POSTGRES_PASSWORD:-uzcode_agent}@postgres-1:5432/${UZCODE_AGENT_POSTGRES_DB:-uzcode_agent}

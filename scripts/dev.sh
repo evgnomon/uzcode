@@ -21,8 +21,6 @@ die() { echo "error: $*" >&2; exit 1; }
 preflight() {
     command -v podman >/dev/null || die "podman is not installed"
     command -v podman-compose >/dev/null || die "podman-compose is not installed (pipx install podman-compose)"
-    local sock="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/podman/podman.sock"
-    [[ -S "$sock" ]] || die "no podman socket at $sock; run: systemctl --user enable --now podman.socket"
 }
 
 # lib/api/.env is optional, but a fresh one gets its own secret key so

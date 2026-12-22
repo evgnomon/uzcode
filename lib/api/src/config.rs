@@ -88,10 +88,6 @@ pub struct Settings {
     // table, not this setting.
     pub shards: BTreeMap<String, String>,
 
-    // Container tooling used to run the AI model (llama-server) container:
-    // "podman" (default) or "docker".
-    pub model_container_cli: String,
-
     // Used to encrypt per-user secrets (e.g. Hetzner API tokens) at rest.
     // Change this in production and keep it stable, rotating it invalidates
     // every stored secret.
@@ -255,8 +251,6 @@ impl Settings {
                 "postgresql://uzcode_agent:uzcode_agent@localhost:5432/uzcode_agent".to_string()
             }),
             shards: parse_json("SHARDS", BTreeMap::new())?,
-            model_container_cli: non_empty("MODEL_CONTAINER_CLI")
-                .unwrap_or_else(|| "podman".to_string()),
             secret_key: var("SECRET_KEY")
                 .unwrap_or_else(|| "dev-insecure-secret-key-change-me".to_string()),
         })

@@ -87,15 +87,6 @@ directory, and anything already set in the environment wins over it.
 - `logs_commands()` — print the `podman-compose`/`docker compose` commands (with an
   absolute `-f` path, so they work from any directory) to follow logs for each service (and all
   of them combined).
-- `model_options()` — list the configurable fields for kick-starting the AI model
-  container (llama-server), with defaults and allowed options.
-- `model_status()` — check whether the AI model container is running on the uz-agent-api
-  host.
-- `model_start(image=None, hf_repo=None, device=None, ngl=None, alias=None, ctx_size=None, host=None, port=None)`
-  — kick-start the AI model container on the uz-agent-api host. Defaults to
-  `ggml-org/Qwen3-0.6B-GGUF:Q4_0` on device `Vulkan0`, alias `local-model`, 32768-token context,
-  `127.0.0.1:8080`; pass only the fields you want to override.
-- `model_stop()` — stop the running AI model container.
 - `set_provider_credentials(provider, credentials)` / `provider_credentials_status(provider)` /
   `delete_provider_credentials(provider)` / `list_provider_credentials()` — manage cloud
   provider credentials.

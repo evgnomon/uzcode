@@ -324,18 +324,6 @@ pub struct HostListOut {
     pub coming: Vec<ServerOut>,
 }
 
-#[derive(Serialize)]
-pub struct ModelOptionsOut {
-    pub fields: Vec<Value>,
-}
-
-#[derive(Serialize)]
-pub struct ModelStatusOut {
-    pub running: bool,
-    pub config: Option<Map<String, Value>>,
-    pub state: Option<Value>,
-}
-
 /// Raw shape returned by a provider client (internal use only — never
 /// exposed directly over the public API, which speaks our own server
 /// IDs/types instead).

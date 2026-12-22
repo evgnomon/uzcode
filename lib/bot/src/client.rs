@@ -306,30 +306,6 @@ impl Client {
         results
     }
 
-    pub async fn model_options(&self, api_key: Option<String>) -> ApiResult<Value> {
-        self.json(Call::new(Method::GET, "/models/options").api_key(api_key))
-            .await
-    }
-
-    pub async fn model_status(&self, api_key: Option<String>) -> ApiResult<Value> {
-        self.json(Call::new(Method::GET, "/models/status").api_key(api_key))
-            .await
-    }
-
-    pub async fn model_start(&self, overrides: Value, api_key: Option<String>) -> ApiResult<Value> {
-        self.json(
-            Call::new(Method::POST, "/models/start")
-                .json(overrides)
-                .api_key(api_key),
-        )
-        .await
-    }
-
-    pub async fn model_stop(&self, api_key: Option<String>) -> ApiResult<()> {
-        self.empty(Call::new(Method::POST, "/models/stop").api_key(api_key))
-            .await
-    }
-
     pub async fn set_provider_credentials(
         &self,
         provider: &str,

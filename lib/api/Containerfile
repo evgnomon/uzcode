@@ -19,14 +19,10 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 
 FROM docker.io/library/debian:trixie-slim
 
-# podman-remote talks to the host's podman over the socket mounted at
-# /run/podman/podman.sock (see deploy/compose.yml + CONTAINER_HOST env var).
-# It's what model_process.rs shells out to as "podman" to build/run/stop the
-# uzcode-agent-model container on the host. curl is for the healthcheck.
+# curl is for the healthcheck.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        podman-remote ca-certificates curl \
-    && rm -rf /var/lib/apt/lists/* \
-    && ln -s /usr/bin/podman-remote /usr/local/bin/podman
+        ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
 
 COPY --from=build /usr/local/bin/uz-agent-api /usr/local/bin/uz-agent-api
 

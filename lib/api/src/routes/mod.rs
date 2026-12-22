@@ -8,7 +8,6 @@ pub(crate) mod account;
 mod auth;
 pub(crate) mod groups;
 mod hosts;
-mod models;
 mod oidc;
 mod providers;
 mod servers;
@@ -51,7 +50,6 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(auth::router())
         .merge(groups::router())
         .merge(hosts::router())
-        .merge(models::router())
         .merge(oidc::router())
         .merge(providers::router())
         .merge(servers::router())

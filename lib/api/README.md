@@ -6,8 +6,8 @@ Copyright (C) The uzcode Authors (see AUTHORS)
 # uz-agent-api
 
 Rust (axum + sqlx) backend for uzcode agent: OTP login, API keys, cloud
-provider credentials, servers and their background tasks, the AI model
-container, and a server-rendered chat UI.
+provider credentials, servers and their background tasks, and a
+server-rendered chat UI.
 
 ## Server-rendered app (HTMX + Jinja2 templates)
 
@@ -71,21 +71,6 @@ minutes; `uz daemon register` sets that up (see `lib/daemon/README.md`).
 Enrollment tokens and secrets are minted with the owner's shard in front, like web
 sessions, so `host_enrollments` and `hosts` live with the user. Only their hashes are kept.
 
-## AI model API
-
-Kick-starts `llama-server` as a container on the uz-agent-api host (via `podman`/`docker`).
-All `/models/*` endpoints require an API key.
-
-- `GET /models/options` — configurable fields, each with its default and (where applicable) its
-  allowed options.
-- `GET /models/status` — whether the model container is running.
-- `POST /models/start` — body is a JSON object of optional field overrides (see
-  `/models/options`), e.g. `{"hf_repo": "ggml-org/Qwen3-4B-GGUF:Q4_0"}`.
-  Omitted fields fall back to their default, reproducing:
-  `llama-server -hf ggml-org/Qwen3-0.6B-GGUF:Q4_0 --device Vulkan0 -ngl 99 --alias local-model
-  -c 32768 --host 127.0.0.1 --port 8080`.
-- `POST /models/stop` — stops and removes the container.
-
 ## Run
 
 Every API instance must be given a name — the process refuses to start
@@ -121,8 +106,6 @@ without a real SMS provider. Set `UZCODE_AGENT_DEBUG_EXPOSE_OTP=false` and
 provider that accepts `{to, sender, message}`) before deploying.
 
 - `UZCODE_AGENT_BIND` — listen address, default `0.0.0.0:8000`.
-- `UZCODE_AGENT_MODEL_CONTAINER_CLI` — container tooling used for `/models/*`: `podman`
-  (default) or `docker`.
 - `UZCODE_AGENT_HETZNER_API_BASE` / `UZCODE_AGENT_UPCLOUD_API_BASE` — override a
   provider's API base URL, e.g. to point at a fake in tests.
 - `RUST_LOG` — log filter, default `info`.
@@ -228,6 +211,4 @@ The tests that need Postgres run against `make test-db` (podman, port
 Mock chat messages are stored in memory, per process — with more than one API instance behind
 the load balancer, a conversation is only visible to whichever instance happens to serve the
 request. Everything else (OTP codes, users, API keys, web sessions, servers, tasks) is in
-PostgreSQL. The model container's running state lives in the container runtime itself (not
-in-process), so it survives API restarts; it is also per-host, so `/models/*` acts on whichever
-instance serves the call.
+PostgreSQL.

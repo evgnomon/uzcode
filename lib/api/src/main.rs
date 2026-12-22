@@ -14,8 +14,6 @@ mod extract;
 mod import;
 mod mail;
 mod migrate;
-mod model_config;
-mod model_process;
 mod models;
 mod oidc;
 mod otp;
