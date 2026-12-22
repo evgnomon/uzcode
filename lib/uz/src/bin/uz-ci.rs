@@ -12,7 +12,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 use uz::ci::forgejo::Forgejo;
 use uz::ci::{
-    self, BOT, CACHE_BUCKET, CONTROLLER, IMAGE_NAME, MANAGED_BY, NAMESPACE, POLICY, POOL_LABEL,
+    self, BOT, CACHE_BUCKET, CACHE_DAYS, CONTROLLER, IMAGE_NAME, MANAGED_BY, NAMESPACE, POLICY, POOL_LABEL,
     POOLS_CONFIG, PULL_SECRET, Pool, Pools, SYSTEM_NAMESPACE, Setup, TOKEN_SECRET, ZONE,
 };
 use uz::configure::vars::{LoadOptions, Vars};
@@ -401,6 +401,16 @@ async fn caches(context: &str, pools: &Pools) -> Result<()> {
     let (forward, root) = rustfs_root(context).await?;
     if !root.buckets().await?.iter().any(|(b, _)| b == CACHE_BUCKET) {
         root.make_bucket(CACHE_BUCKET).await?;
+    }
+    // sccache never deletes from S3: without an expiry the bucket grows
+    // until RustFS's volume is full (#159).
+    if root.expiry(CACHE_BUCKET).await? != Some(CACHE_DAYS) {
+        root.expire_after(CACHE_BUCKET, CACHE_DAYS).await?;
+        let now = root.expiry(CACHE_BUCKET).await?;
+        if now != Some(CACHE_DAYS) {
+            bail!("RustFS didn't keep {CACHE_BUCKET}'s expiry: it says {now:?} days");
+        }
+        println!("{CACHE_BUCKET}'s entries now expire {CACHE_DAYS} days after they're written");
     }
     let users = root.users().await?;
     for name in cached {

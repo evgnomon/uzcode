@@ -93,6 +93,10 @@ pub const RUNNER_PREFIX: &str = "uz-ci-";
 /// The RustFS bucket the pools' compile caches are in, each under a prefix
 /// of the pool's name.
 pub const CACHE_BUCKET: &str = "ci-cache";
+/// How long a compile cache entry stays in the bucket after it's written.
+/// sccache never deletes, and a hit doesn't renew an entry, so a rebuild
+/// writes the entries still in use again after this.
+pub const CACHE_DAYS: u32 = 14;
 
 /// A pool of runners: who it serves, with what, and how many at once.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

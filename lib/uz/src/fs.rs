@@ -139,8 +139,20 @@ impl Store {
         query: &[(&str, &str)],
         body: Vec<u8>,
     ) -> Result<reqwest::Response> {
+        self.call_with(method, path, query, body, &[]).await
+    }
+
+    /// [`call`](Self::call) with more headers, which aren't signed.
+    async fn call_with(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, &str)],
+        body: Vec<u8>,
+        headers: &[(&str, String)],
+    ) -> Result<reqwest::Response> {
         let what = format!("{method} {path}");
-        let reply = self.send(method, path, query, body).await?;
+        let reply = self.send(method, path, query, body, headers).await?;
         if reply.status().is_success() {
             return Ok(reply);
         }
@@ -163,6 +175,7 @@ impl Store {
         path: &str,
         query: &[(&str, &str)],
         body: Vec<u8>,
+        headers: &[(&str, String)],
     ) -> Result<reqwest::Response> {
         let what = format!("{method} {path}");
         let uri = encode_path(path);
@@ -178,11 +191,15 @@ impl Store {
         if !query.is_empty() {
             url = format!("{url}?{query}");
         }
-        client()
+        let mut request = client()
             .request(method, &url)
             .header("x-amz-date", amz_date)
             .header("x-amz-content-sha256", payload)
-            .header("authorization", signature_headers)
+            .header("authorization", signature_headers);
+        for (name, value) in headers {
+            request = request.header(*name, value);
+        }
+        request
             .body(body)
             .send()
             .await
@@ -245,6 +262,47 @@ impl Store {
         Ok(())
     }
 
+    /// Has the store delete every object in `bucket` `days` after it was
+    /// written (the bucket's whole lifecycle configuration).
+    pub async fn expire_after(&self, bucket: &str, days: u32) -> Result<()> {
+        let body = format!(
+            "<LifecycleConfiguration><Rule><ID>expire-after-{days}-days</ID>\
+             <Status>Enabled</Status><Filter><Prefix></Prefix></Filter>\
+             <Expiration><Days>{days}</Days></Expiration></Rule></LifecycleConfiguration>"
+        )
+        .into_bytes();
+        let md5 = base64::engine::general_purpose::STANDARD.encode(md5::Md5::digest(&body));
+        self.call_with(
+            Method::PUT,
+            &format!("/{bucket}"),
+            &[("lifecycle", "")],
+            body,
+            &[("content-md5", md5)],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// The days after which `bucket`'s objects expire, if a rule says so.
+    pub async fn expiry(&self, bucket: &str) -> Result<Option<u32>> {
+        let path = format!("/{bucket}");
+        let reply = self
+            .send(Method::GET, &path, &[("lifecycle", "")], Vec::new(), &[])
+            .await?;
+        if reply.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !reply.status().is_success() {
+            bail!("GET {path}?lifecycle: HTTP {}", reply.status());
+        }
+        let text = reply.text().await?;
+        let doc = roxmltree::Document::parse(&text).context("reading the lifecycle")?;
+        Ok(doc
+            .descendants()
+            .filter(|n| n.has_tag_name("Expiration"))
+            .find_map(|n| child(n, "Days").parse().ok()))
+    }
+
     pub async fn remove_bucket(&self, bucket: &str) -> Result<()> {
         self.call(Method::DELETE, &format!("/{bucket}"), &[], Vec::new())
             .await?;
@@ -300,7 +358,7 @@ impl Store {
     /// object. For an object put in one piece, it is the MD5 of its content.
     pub async fn etag(&self, bucket: &str, key: &str) -> Result<Option<String>> {
         let path = format!("/{bucket}/{key}");
-        let reply = self.send(Method::HEAD, &path, &[], Vec::new()).await?;
+        let reply = self.send(Method::HEAD, &path, &[], Vec::new(), &[]).await?;
         if reply.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
