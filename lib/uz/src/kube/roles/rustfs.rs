@@ -15,8 +15,11 @@
 //! ([`envoy_gateway`](super::envoy_gateway)), with a Let's Encrypt
 //! certificate from its `letsencrypt` ClusterIssuer. With `rustfs_dns_target` the role keeps
 //! the name a CNAME to it on Cloudflare's API; otherwise point it at the
-//! workers yourself (`lib/infra/dns.sh <rustfs_host>`). The web console is
-//! not exposed: `uz forward rustfs` brings it to localhost.
+//! workers yourself (`lib/infra/dns.sh <rustfs_host>`). The edge reaches
+//! the S3 API through RustFS's gate ([`mesh`], #195): the Envoys present
+//! their certificate, and the namespace lets them in on the gate's port
+//! alone. The web console is not exposed, not even to the Envoys:
+//! `uz forward rustfs` brings it to localhost.
 //!
 //! Variables (`-e` or the user config):
 //!
@@ -30,8 +33,8 @@
 //! * `rustfs_clients`: more namespaces whose pods may reach RustFS inside
 //!   the cluster, e.g. `[evgnomon]` for a proxy in front of a public
 //!   bucket, by their address. Besides those, only the edge and `obs` do,
-//!   and `obs` by its certificate: VictoriaMetrics' dashboards sidecar
-//!   comes through RustFS's gate ([`mesh`], #191), on the gate's port only.
+//!   both by their certificate, through RustFS's gate, on its port only:
+//!   VictoriaMetrics' dashboards sidecar (#191) and the Envoys (#195).
 //!
 //! The root access and secret keys are made once, at random, and kept in
 //! rustfs/rustfs-root: the secret is the source of truth, so changing them
@@ -115,20 +118,22 @@ impl Settings {
             host: self.host.as_deref().unwrap_or_default(),
             tls_secret: TLS_SECRET,
             service: NAME,
-            port: PORT,
+            port: mesh::PORT,
             also: &[],
             moved: &[],
             staff: envoy_gateway::Staff::default(),
         }
     }
 
-    /// RustFS's gate: obs, by its certificate, onto the S3 API (#191).
+    /// RustFS's gate: obs and the Envoys, each by its certificate, onto
+    /// the S3 API (#191, #195). One door for both, as both go to the same
+    /// port; the console has none, as nothing calls it but `uz forward`.
     pub fn gate(&self) -> mesh::Gate<'static> {
         mesh::Gate::new(
             NAMESPACE,
             NAME,
             PORT,
-            vec![obs::dashboards_caller().identity()],
+            vec![obs::dashboards_caller().identity(), mesh::edge_identity()],
         )
     }
 
@@ -433,13 +438,13 @@ async fn auth(ctx: &Ctx, cluster: &Cluster) -> Result<Outcome> {
 }
 
 /// What `install` applies on `cluster`: RustFS, and the namespace kept to
-/// the edge, `rustfs_clients` and, on the gate's port only, obs's
-/// VictoriaMetrics (it keeps its dashboards here) once the edge is
-/// Envoy's.
+/// `rustfs_clients` (by address, on every port) and, on the gate's port
+/// only, the Envoys and obs's VictoriaMetrics (it keeps its dashboards
+/// here) once the edge is Envoy's.
 fn applied(s: &Settings, cluster: &Cluster, size: &str) -> Value {
     let manifest = envoy_gateway::with_traefik(s.manifest(size), cluster, &[s.site()]);
     let also: Vec<&str> = s.clients.iter().map(String::as_str).collect();
-    let mut manifest = envoy_gateway::guarded(manifest, cluster, NAMESPACE, &also);
+    let mut manifest = envoy_gateway::guarded_gated(manifest, cluster, NAMESPACE, &also);
     if !cluster.traefik()
         && let Some(items) = manifest["items"].as_array_mut()
     {
@@ -684,7 +689,12 @@ mod tests {
             TLS_SECRET
         );
         let route = item(&m, "HTTPRoute");
-        assert_eq!(route["spec"]["rules"][0]["backendRefs"][0]["port"], PORT);
+        // Through the gate, where the Envoys present their certificate
+        // (#195).
+        assert_eq!(
+            route["spec"]["rules"][0]["backendRefs"][0]["port"],
+            mesh::PORT
+        );
         assert!(
             m["items"]
                 .as_array()
@@ -714,15 +724,28 @@ mod tests {
         let m = applied(&s, &Cluster::default(), "10Gi");
         assert_eq!(netpol::problems(&m, &[NAMESPACE]), Vec::<String>::new());
         let edge = netpol::find(&m, NAMESPACE, envoy_gateway::EDGE_ONLY).unwrap();
-        let from: Vec<&Value> = edge["spec"]["ingress"][0]["from"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|f| {
-                f["namespaceSelector"]["matchLabels"].get("kubernetes.io/metadata.name")
-            })
-            .collect();
-        assert_eq!(from, [envoy_gateway::NAMESPACE, "evgnomon"]);
+        let namespaces = |rule: &Value| -> Vec<String> {
+            rule["from"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|f| {
+                    f["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"]
+                        .as_str()
+                        .map(String::from)
+                })
+                .collect()
+        };
+        // The Envoys on the gate's port only (#195); the clients, by
+        // address, on every port, as they run pods uz doesn't make.
+        let rules = edge["spec"]["ingress"].as_array().unwrap();
+        assert_eq!(namespaces(&rules[0]), [envoy_gateway::NAMESPACE]);
+        assert_eq!(
+            rules[0]["ports"],
+            json!([{"port": mesh::PORT, "protocol": "TCP"}])
+        );
+        assert_eq!(namespaces(&rules[1]), ["evgnomon"]);
+        assert!(rules[1].get("ports").is_none());
         // VictoriaMetrics on the gate's port only, and the gate lets it in
         // by its certificate (#191).
         let callers = netpol::find(&m, NAMESPACE, "from-the-callers").unwrap();
@@ -734,11 +757,22 @@ mod tests {
             callers["spec"]["ingress"][0]["from"][0]["podSelector"]["matchLabels"],
             obs::metrics_labels()
         );
+        let gate = s.gate();
+        assert_eq!(gate.doors.len(), 1);
         assert_eq!(
-            s.gate().callers(),
-            ["spiffe://cluster.local/ns/obs/svc/vmsingle"]
+            gate.callers(),
+            [
+                "spiffe://cluster.local/ns/obs/svc/vmsingle".to_string(),
+                mesh::edge_identity()
+            ]
         );
-        let items = m["items"].as_array().unwrap();
-        assert!(items.iter().all(|i| i["kind"] != "BackendTLSPolicy"));
+        // The Envoys check the gate back, on its port, and the console
+        // has no door.
+        let policy = item(&m, "BackendTLSPolicy");
+        assert_eq!(
+            policy["spec"]["targetRefs"],
+            json!([{"group": "", "kind": "Service", "name": NAME, "sectionName": mesh::PORT_NAME}])
+        );
+        assert!(gate.doors.iter().all(|d| d.app_port != CONSOLE_PORT));
     }
 }

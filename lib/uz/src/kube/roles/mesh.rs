@@ -31,8 +31,10 @@
 //!   handshake and never reaches the app. It reloads its certificate when
 //!   cert-manager renews it. A gate can have several [`Door`]s, each a port
 //!   of its own with its callers and its app port: Stalwart's takes the
-//!   contact form onto 465 and the Envoys onto each mail port, Forgejo's
-//!   the Envoys onto the web and git over SSH. A door can take the Envoys'
+//!   contact form onto 465 and the Envoys onto each mail port and the web
+//!   admin, Forgejo's the Envoys onto the web and git over SSH. Callers
+//!   going to the same app port share a door: RustFS's takes obs and the
+//!   Envoys onto its S3 API. A door can take the Envoys'
 //!   PROXY protocol header and pass it on ([`Proxy`]), for the edge's
 //!   `TCPRoute`s to mail (#193). The namespace's `from-the-edge`
 //!   NetworkPolicy then lets the Envoys in on the doors only.
@@ -52,8 +54,9 @@
 //!   the Envoys the certificate once its Secret is there.
 //! * `mesh/check`: the CA is ready, the Envoys have their certificate, and
 //!   every gated Service's `BackendTLSPolicy` is accepted; the backends'
-//!   HTTP, TCP and TLS routes that still go to a plain port are named in a
-//!   note, but the ones by address by design ([`BY_ADDRESS`]: DNS).
+//!   HTTP, TCP and TLS routes that still go to a port no policy names are
+//!   named in a note, but the ones by address by design ([`BY_ADDRESS`]:
+//!   DNS).
 
 use crate::configure::ctx::Ctx;
 use crate::configure::engine::{Outcome, Plan, Task};
@@ -913,11 +916,25 @@ pub const BY_ADDRESS: [(&str, &str); 1] = [(
     "DNS: its answers are public, and UDP can't carry TLS (NetworkPolicy only)",
 )];
 
-/// What [`check`] finds in the routes and the policies: the gated
-/// Services whose policy isn't accepted (problems), and the backends'
-/// Services the Envoys reach without TLS (notes), but [`BY_ADDRESS`].
-pub fn findings(routes: &Value, policies: &Value) -> (Vec<String>, Vec<String>) {
+/// What [`check`] finds in the routes, the policies and the Services:
+/// the gated Services whose policy isn't accepted (problems), and the
+/// backends' ports the Envoys reach without TLS (notes), but
+/// [`BY_ADDRESS`]. A policy names a Service's ports by their name
+/// (`sectionName`, a door), a route by their number, so the Services say
+/// which is which; a policy without a `sectionName` covers every port.
+pub fn findings(routes: &Value, policies: &Value, services: &Value) -> (Vec<String>, Vec<String>) {
+    let port_of = |ns: &str, service: &str, name: &str| {
+        services["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|s| s["metadata"]["namespace"] == ns && s["metadata"]["name"] == service)
+            .flat_map(|s| s["spec"]["ports"].as_array().into_iter().flatten())
+            .find(|p| p["name"] == name)
+            .and_then(|p| p["port"].as_u64())
+    };
     let mut problems = Vec::new();
+    // (namespace/service, its port, or None for all of them)
     let mut gated = BTreeSet::new();
     for p in policies["items"].as_array().into_iter().flatten() {
         let ns = p["metadata"]["namespace"].as_str().unwrap_or_default();
@@ -926,15 +943,24 @@ pub fn findings(routes: &Value, policies: &Value) -> (Vec<String>, Vec<String>) 
                 && a.iter()
                     .all(|a| holds(a, "Accepted") && holds(a, "ResolvedRefs"))
         });
+        let mut refused = BTreeSet::new();
         for t in p["spec"]["targetRefs"].as_array().into_iter().flatten() {
             let service = t["name"].as_str().unwrap_or_default();
-            if !accepted {
+            if !accepted && refused.insert(service) {
                 problems.push(format!(
                     "{ns}/{service}: its BackendTLSPolicy isn't accepted (kubectl -n {ns} describe backendtlspolicy {})",
                     p["metadata"]["name"].as_str().unwrap_or_default()
                 ));
             }
-            gated.insert(format!("{ns}/{service}"));
+            let port = match t["sectionName"].as_str() {
+                None => None,
+                Some(name) => match port_of(ns, service, name) {
+                    Some(port) => Some(port),
+                    // A door the Service doesn't have covers nothing.
+                    None => continue,
+                },
+            };
+            gated.insert((format!("{ns}/{service}"), port));
         }
     }
     let mut plain = BTreeSet::new();
@@ -957,9 +983,14 @@ pub fn findings(routes: &Value, policies: &Value) -> (Vec<String>, Vec<String>) 
                 b["namespace"].as_str().unwrap_or(ns),
                 b["name"].as_str().unwrap_or_default()
             );
-            if !gated.contains(&id) {
-                plain.insert(id);
+            let port = b["port"].as_u64();
+            if gated.contains(&(id.clone(), None)) || gated.contains(&(id.clone(), port)) {
+                continue;
             }
+            plain.insert(match port {
+                Some(port) => format!("{id}:{port}"),
+                None => id,
+            });
         }
     }
     let notes = plain
@@ -1007,7 +1038,8 @@ async fn check(ctx: &Ctx, cluster: &Cluster) -> Result<Outcome> {
     }
     let routes = json!({"items": routes});
     let policies = get_json(ctx, cluster, &["get", "backendtlspolicy", "-A"]).await?;
-    let (found, notes) = findings(&routes, &policies);
+    let services = get_json(ctx, cluster, &["get", "service", "-A"]).await?;
+    let (found, notes) = findings(&routes, &policies, &services);
     problems.extend(found);
     for note in &notes {
         ctx.note(note);
@@ -1307,6 +1339,8 @@ mod tests {
         let routes = json!({"items": [
             {"kind": "TCPRoute", "metadata": {"namespace": "mail"}, "spec": {"rules": [
                 {"backendRefs": [{"name": "stalwart", "port": 15025}]}]}},
+            {"kind": "HTTPRoute", "metadata": {"namespace": "mail"}, "spec": {"rules": [
+                {"backendRefs": [{"name": "stalwart", "port": 8080}]}]}},
             {"kind": "TCPRoute", "metadata": {"namespace": "dns"}, "spec": {"rules": [
                 {"backendRefs": [{"name": "pdns", "port": 53}]}]}},
             {"kind": "TLSRoute", "metadata": {"namespace": "registry"}, "spec": {"rules": [
@@ -1319,10 +1353,20 @@ mod tests {
             "spec": {"targetRefs": [{"name": "stalwart", "sectionName": "mesh-25"}]},
             "status": {"ancestors": [{"conditions": [ok, refs]}]},
         }]});
-        let (problems, notes) = findings(&routes, &policies);
+        let services = json!({"items": [{
+            "metadata": {"namespace": "mail", "name": "stalwart"},
+            "spec": {"ports": [
+                {"name": "http", "port": 8080},
+                {"name": "mesh-25", "port": 15025},
+            ]},
+        }]});
+        let (problems, notes) = findings(&routes, &policies, &services);
         assert!(problems.is_empty(), "{problems:?}");
-        assert_eq!(notes.len(), 1, "{notes:?}");
-        assert!(notes[0].starts_with("registry/registry"));
+        // The policy names the Service's door, not its plain port: a route
+        // there is by address, though the Service has a policy.
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(notes[0].starts_with("mail/stalwart:8080"), "{notes:?}");
+        assert!(notes[1].starts_with("registry/registry:5000"), "{notes:?}");
     }
 
     #[test]
@@ -1342,7 +1386,8 @@ mod tests {
             "spec": {"targetRefs": [{"name": "web"}]},
             "status": {"ancestors": [{"conditions": [ok, refs]}]},
         }]});
-        let (problems, notes) = findings(&routes, &policies);
+        let none = json!({"items": []});
+        let (problems, notes) = findings(&routes, &policies, &none);
         assert!(problems.is_empty(), "{problems:?}");
         assert_eq!(notes.len(), 1);
         assert!(notes[0].starts_with("registry/registry"));
@@ -1352,7 +1397,7 @@ mod tests {
             "spec": {"targetRefs": [{"name": "web"}]},
             "status": {"ancestors": [{"conditions": [ok]}]},
         }]});
-        let (problems, _) = findings(&routes, &broken);
+        let (problems, _) = findings(&routes, &broken, &none);
         assert_eq!(problems.len(), 1);
     }
 }

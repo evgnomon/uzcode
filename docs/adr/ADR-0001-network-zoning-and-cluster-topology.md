@@ -509,7 +509,7 @@ and a gate in each backend's pods.**
   reaches Stalwart's submission (465) this way, its own TLS to Stalwart
   inside, and VictoriaMetrics' dashboards sidecar reaches RustFS's S3 API.
   The namespaces in `rustfs_clients` run pods uz doesn't make, so they
-  still reach RustFS by address.
+  still reach RustFS by address, on its plain ports.
 - **The edge's TCP routes** (#193) take the same certificate: Envoy
   Gateway applies a `BackendTLSPolicy` and the EnvoyProxy's client
   certificate to a `TCPRoute`'s backend as to an `HTTPRoute`'s (1.10, the
@@ -521,7 +521,11 @@ and a gate in each backend's pods.**
   before any SNI. The Envoys write that header before their TLS; a mail
   door takes it once the handshake has let them in and opens Stalwart's
   connection with one naming the same client, and the contact form's door
-  writes one naming the form. Stalwart takes the header from the pod's
+  writes one naming the form. Stalwart's web admin (8080) has a door of
+  its own too, beside the mail ports' (#195). Callers going to the same
+  app port share a door rather than each having one: RustFS's one door
+  takes obs and the Envoys onto its S3 API (9000), and its console (9001)
+  has none, as only `uz forward` calls it. Stalwart takes the header from the pod's
   loopback alone, where only its gate connects from, so no pod can name a
   client's address any more (before, any pod that reached Stalwart's mail
   ports could). A gate opens the app's connection only once the handshake
@@ -533,9 +537,9 @@ and a gate in each backend's pods.**
   its TLS through to the registry, so the Envoys have no connection of
   their own to add a certificate to; the registry checks every push and
   pull itself. Ending TLS at the Envoys and re-encrypting to a gate is
-  #196. Stalwart's web admin is still by address until its gate gets a
-  door for it (#195). `mesh/check` names every backend the Envoys reach by
-  address but DNS.
+  #196. `mesh/check` names every backend port the Envoys reach by address
+  but DNS's: a policy names a Service's doors, so a route to another port
+  of the same Service is named too.
 - **The databases** keep CloudNativePG's own TLS, inside each namespace.
 
 The mesh control plane in `system` and the sidecars' xDS port are gone
@@ -763,13 +767,15 @@ What that sets up:
   keeps the CA (`mesh/ca`: cert-manager's ClusterIssuer `uzcode-mesh`)
   and the Envoys' certificate, which the EnvoyProxy presents to the
   backends. clusterlean.com's `web`, the console, its API and IAM (#190),
-  Forgejo's web (#192), and the mail ports and git over SSH (#193) take
+  Forgejo's web (#192), the mail ports and git over SSH (#193), and
+  Stalwart's web admin and RustFS's S3 API (#195) take
   them through their gates only: each Service's port for the edge is a
   door of the gate (15443; Stalwart's 15025, 15465, 15587, 15993 and
-  15995, one for each mail port; Forgejo SSH's 15022, on `forgejo-http`),
-  a `BackendTLSPolicy` has the Envoys check the gate's certificate on
-  those ports, and the namespace's `from-the-edge` lets the Envoys in on
-  them alone (and on Stalwart's web admin, 8080, until #195 gates it).
+  15995, one for each mail port, and 15080 for its web admin; Forgejo
+  SSH's 15022, on `forgejo-http`), a `BackendTLSPolicy` has the Envoys
+  check the gate's certificate on those ports, and the namespace's
+  `from-the-edge` lets the Envoys in on them alone. RustFS's console
+  (9001) no longer takes the Envoys at all.
   The mail doors take the Envoys' PROXY protocol header and pass it on to
   Stalwart, whose mail listeners trust 127.0.0.0/8 and nothing else; the
   contact form's door writes the form's. `mail/install` sets the
@@ -963,11 +969,8 @@ Not done by uzcode (yet), and left to the managed services or to you:
   bastions, ahead of Envoy's own check (#187, Amendment 3). Staff tokens
   are behind a passkey touch at IAM (#186).
 - gVisor.
-- The gates for the other backends: RustFS and Stalwart's admin, once a
-  gate has several doors (#195); the edge's TCP routes, Forgejo SSH and
-  the registry's passthrough (#193).
-  A probe that proves a gate refuses the wrong caller, like
-  `netpol/probe` (#194).
+- The registry's passthrough behind a gate (#196). A probe that proves a
+  gate refuses the wrong caller, like `netpol/probe` (#194).
 - Image builds and registry pushes from CI jobs (#63), and the internal
   edge that takes the registry off the internet (#64).
 - Default-deny network policies for your own namespaces, and default-deny

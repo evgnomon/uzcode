@@ -31,7 +31,7 @@
 //! nodes), while
 //! Stalwart sends from the worker it runs on, which keeps the reverse DNS
 //! and SPF. NetworkPolicies keep the namespace to the Envoys, on the gate's
-//! doors and the web admin's port (#195 gates that), and to clusterlean's
+//! doors (the web admin's too, [`WEB_DOOR`], #195), and to clusterlean's
 //! contact form (#24), which comes through the gate too (#191): by its
 //! certificate, onto submissions (465) and nothing else, from its own pods'
 //! loopback. The gate opens that connection with a PROXY header naming the
@@ -114,8 +114,12 @@ const IMAGE: &str = "stalwartlabs/stalwart";
 const CLAIM: &str = "mail-data";
 pub const ADMIN_SECRET: &str = "mail-admin";
 pub const TLS_SECRET: &str = "mail-tls";
-/// Stalwart's plain HTTP listener, which the edge talks to.
+/// Stalwart's plain HTTP listener: the web admin, JMAP, CalDAV and
+/// CardDAV. The edge reaches it through [`WEB_DOOR`].
 pub const HTTP_PORT: u16 = 8080;
+/// The door of Stalwart's gate the Envoys reach [`HTTP_PORT`] through
+/// (#195): its port's name and its port.
+pub const WEB_DOOR: (&str, u16) = ("mesh-http", 15080);
 /// What the edge's WAF (Coraza, see [`envoy_gateway`]) skips on the mail
 /// name, before the Core Rule Set. JMAP calls carry mail people write
 /// (code, shell lines, HTML), uploads carry attachments of any content
@@ -161,7 +165,8 @@ pub const MAIL_DOORS: [(&str, u16, u16); 5] = [
 
 /// Stalwart's gate: the senders, by their certificate, onto submissions
 /// and nothing else (#191); on the edge (`edge`), the Envoys too, by
-/// theirs, onto each mail port through a door of its own (#193). There the
+/// theirs, onto each mail port through a door of its own (#193), and onto
+/// the web admin's port through [`WEB_DOOR`] (#195). There the
 /// gate takes the Envoys' PROXY protocol header and opens Stalwart's
 /// connection with one naming the same client, and opens the senders'
 /// with one naming the sender: Stalwart takes the header from the pod's
@@ -186,18 +191,22 @@ pub fn gate(edge: bool) -> mesh::Gate<'static> {
             mesh::Proxy::Pass,
         ));
     }
-    gate
+    // Web requests carry the client in X-Forwarded-For, which the edge
+    // writes: no PROXY header.
+    gate.with(mesh::Door::for_the_edge(
+        WEB_DOOR.0,
+        WEB_DOOR.1,
+        HTTP_PORT,
+        mesh::Proxy::None,
+    ))
 }
 
 /// The namespace's policies on the edge (#24): nothing comes in but the
-/// Envoys, on the gate's doors and the web admin's port (by address until
-/// #195 gates it), and the namespace's own pods.
+/// Envoys, on the gate's doors, and the namespace's own pods.
 fn edge_policies() -> Vec<Value> {
-    let mut ports = gate(true).edge_ports();
-    ports.push(HTTP_PORT);
     vec![
         netpol::deny(NAMESPACE),
-        envoy_gateway::edge_only_through(NAMESPACE, &[], &ports),
+        envoy_gateway::edge_only_through(NAMESPACE, &[], &gate(true).edge_ports()),
     ]
 }
 
@@ -357,9 +366,8 @@ impl Settings {
         }
     }
 
-    /// Everything Stalwart is, as one kubectl `List`, with the claim at
-    /// `size` and `tls` the current certificate's expiry, if there is one.
-    /// Where the web admin answers on the edge.
+    /// Where the web admin answers on the edge: through the gate's
+    /// [`WEB_DOOR`], or while Traefik serves it, on its own port.
     pub fn site(&self) -> Site<'_> {
         Site {
             namespace: NAMESPACE,
@@ -367,13 +375,15 @@ impl Settings {
             host: self.host.as_deref().unwrap_or_default(),
             tls_secret: TLS_SECRET,
             service: NAME,
-            port: HTTP_PORT,
+            port: if self.edge { WEB_DOOR.1 } else { HTTP_PORT },
             also: &[],
             moved: &[],
             staff: envoy_gateway::Staff::default(),
         }
     }
 
+    /// Everything Stalwart is, as one kubectl `List`, with the claim at
+    /// `size` and `tls` the current certificate's expiry, if there is one.
     pub fn manifest(&self, size: &str, tls: Option<&str>) -> Value {
         let host = self.host.as_deref().unwrap_or_default();
         let meta = |name: &str| json!({"name": name, "namespace": NAMESPACE});
@@ -1310,11 +1320,15 @@ async fn trust_proxies(ctx: &Ctx, cluster: &Cluster, moved: bool) -> Result<Outc
             envoy_gateway::client_address_name(NAME)
         ));
     }
-    // The web side still sees the Envoys' own addresses, in the pod network.
+    // Without X-Forwarded-For the web side sees the connection's own
+    // address: the gate's on the pod's loopback (#195), or an Envoy's in the
+    // pod network before the gate had the web's door.
+    let mut envoys = cluster_networks(cluster);
+    envoys.extend(proxy_networks());
     let changed = forward_clients(
         ctx,
         &stalwart,
-        &cluster_networks(cluster),
+        &envoys,
         &pod_networks(cluster),
         refused.is_none(),
     )
@@ -1836,9 +1850,9 @@ mod tests {
         let policy = item(&m, "BackendTrafficPolicy");
         assert_eq!(policy["spec"]["proxyProtocol"]["version"], "V2");
         assert_eq!(policy["spec"]["targetRefs"].as_array().unwrap().len(), 5);
-        // Nothing comes in but the edge, on the gate's doors and the web
-        // admin's port, and clusterlean's contact form on the gate's port
-        // (#24, #191, #193).
+        // Nothing comes in but the edge, on the gate's doors (the web
+        // admin's too), and clusterlean's contact form on the gate's port
+        // (#24, #191, #193, #195).
         assert_eq!(netpol::problems(&m, &[NAMESPACE]), Vec::<String>::new());
         let edge = netpol::find(&m, NAMESPACE, envoy_gateway::EDGE_ONLY).unwrap();
         let ports: Vec<u64> = edge["spec"]["ingress"][0]["ports"]
@@ -1847,7 +1861,7 @@ mod tests {
             .iter()
             .map(|p| p["port"].as_u64().unwrap())
             .collect();
-        assert_eq!(ports, [15025, 15465, 15587, 15993, 15995, HTTP_PORT as u64]);
+        assert_eq!(ports, [15025, 15465, 15587, 15993, 15995, 15080]);
         let senders = netpol::find(&m, NAMESPACE, "from-the-senders").unwrap();
         assert_eq!(
             senders["spec"]["podSelector"]["matchLabels"],
@@ -1871,11 +1885,20 @@ mod tests {
             ["spiffe://cluster.local/ns/clusterlean/svc/web"]
         );
         assert_eq!(g.doors[0].proxy, mesh::Proxy::Send);
-        assert!(g.doors[1..].iter().all(|d| d.proxy == mesh::Proxy::Pass));
-        let doors: Vec<u16> = g.doors[1..].iter().map(|d| d.app_port).collect();
+        let mail_doors = &g.doors[1..=MAIL_DOORS.len()];
+        assert!(mail_doors.iter().all(|d| d.proxy == mesh::Proxy::Pass));
+        let doors: Vec<u16> = mail_doors.iter().map(|d| d.app_port).collect();
         assert_eq!(doors, MAIL_PORTS.map(|(_, p)| p));
-        // The Envoys check the gate on the mail doors, not on the web
-        // admin's port.
+        // The web admin's door: the Envoys onto 8080, bytes in, bytes out.
+        let web_door = g.doors.last().unwrap();
+        assert_eq!(
+            (web_door.name, web_door.port, web_door.app_port),
+            (WEB_DOOR.0, WEB_DOOR.1, HTTP_PORT)
+        );
+        assert_eq!(web_door.proxy, mesh::Proxy::None);
+        assert_eq!(web_door.callers, [mesh::edge_identity()]);
+        // The Envoys check the gate on every door of theirs, not on the
+        // web admin's own port.
         let policy = item(&m, "BackendTLSPolicy");
         let sections: Vec<&str> = policy["spec"]["targetRefs"]
             .as_array()
@@ -1883,13 +1906,21 @@ mod tests {
             .iter()
             .map(|t| t["sectionName"].as_str().unwrap())
             .collect();
-        assert_eq!(sections, MAIL_DOORS.map(|(n, _, _)| n));
+        let mut doors = MAIL_DOORS.map(|(n, _, _)| n).to_vec();
+        doors.push(WEB_DOOR.0);
+        assert_eq!(sections, doors);
         let web = items(&m, "Service")
             .into_iter()
             .find(|svc| svc["metadata"]["name"] == NAME)
             .unwrap();
         assert_eq!(web["spec"]["ports"][1]["port"], mesh::PORT);
-        assert_eq!(web["spec"]["ports"].as_array().unwrap().len(), 7);
+        assert_eq!(web["spec"]["ports"].as_array().unwrap().len(), 8);
+        // The web admin's route goes to its door.
+        let route = item(&m, "HTTPRoute");
+        assert_eq!(
+            route["spec"]["rules"][0]["backendRefs"][0]["port"],
+            WEB_DOOR.1
+        );
         let spec = &item(&m, "Deployment")["spec"]["template"]["spec"];
         assert_eq!(spec["initContainers"][1]["name"], "mesh-gate");
         assert!(gated(item(&m, "Deployment")));
