@@ -112,6 +112,19 @@
 //! makes public, too. `forgejo/private` makes the accounts from before that
 //! private, once.
 //!
+//! What anyone signed in can still put up in the public repositories, for
+//! everyone to see (#75): files attached to issues, pull requests and
+//! comments are screenshots and text only (`[attachment] ALLOWED_TYPES`),
+//! 4MiB a file at most, which Envoy holds them to (Forgejo checks the size
+//! only in the browser), and 10 uploads a minute from one address (#76).
+//! Issues, comments and pull requests, whose branch Forgejo keeps in the
+//! base repository as `refs/pull/<n>/head`: nobody gets an account by
+//! signing up (with `forgejo_oidc`, only those the issuer gives
+//! `login.forgejo`, which uzcode.ai gives by hand, with staff access),
+//! anyone can report spam to the admins (`[moderation]`), and deleting a
+//! pull request, which a repository's admins can, removes its ref too
+//! (#77).
+//!
 //! Issues have no time tracker (`ENABLE_TIMETRACKING`): nobody logs hours.
 //! Nor dependencies: the agent writes them in the issue's text. A new
 //! repository has them off (`DEFAULT_ENABLE_DEPENDENCIES`), the theme hides
@@ -272,9 +285,10 @@ const LONG_ROUTE: &str = "forgejo-git";
 const LONG_REGEX: [&str; 4] = [
     // git over HTTPS and LFS.
     r"/[^/]+/[^/]+/(info/refs|git-upload-pack|git-receive-pack|info/lfs/.*)",
-    // Uploads in the web UI and to the API.
-    r"/[^/]+/[^/]+/((issues|releases)/attachments|upload-file)",
-    r"/api/v1/repos/[^/]+/[^/]+/(releases|issues|issues/comments)/[0-9]+/assets",
+    // Uploads in the web UI and to the API, but the ones to issues and
+    // comments, which are on [`ATTACHMENT_ROUTE`].
+    r"/[^/]+/[^/]+/(releases/attachments|upload-file)",
+    r"/api/v1/repos/[^/]+/[^/]+/releases/[0-9]+/assets",
     // Release files, raw files and LFS objects.
     r"/[^/]+/[^/]+/(releases/download|raw|media)/.*",
 ];
@@ -286,6 +300,34 @@ const LONG_PREFIXES: [&str; 6] = [
     "/api/actions_pipeline",
     "/twirp",
 ];
+/// The route for files attached to issues, pull requests and comments,
+/// which anyone signed in can put up in the public repositories (#76): in
+/// the web UI and to the API. Envoy takes each whole, up to
+/// [`ATTACHMENT_BODY`], and turns a bigger one down with 413: Forgejo
+/// checks `MAX_SIZE` only in the browser, and the quota counts them
+/// against the repository's owner, which has none. An address may send
+/// [`UPLOAD_RATE_LIMIT`] of them a minute, so it can't make Envoy hold
+/// much at once either.
+const ATTACHMENT_ROUTE: &str = "forgejo-attachments";
+const ATTACHMENT_REGEX: [&str; 2] = [
+    r"/[^/]+/[^/]+/issues/attachments",
+    r"/api/v1/repos/[^/]+/[^/]+/(issues|issues/comments)/[0-9]+/assets",
+];
+/// What may be attached there: screenshots, text, logs, patches. No
+/// archives, binaries, videos or HTML. Forgejo takes a file when what it
+/// sniffs from the content is one of the types, or its name has one of the
+/// extensions; the browser goes by the type it guesses, else by the name,
+/// so text files with types it doesn't know need their extensions.
+const ATTACHMENT_TYPES: &str =
+    "image/png,image/jpeg,image/gif,image/webp,text/plain,.txt,.log,.md,.patch,.diff,.json";
+/// The most a file may be (`MAX_SIZE`, in MiB), and files at once.
+const ATTACHMENT_MAX_MB: u32 = 4;
+const ATTACHMENT_MAX_FILES: u32 = 5;
+/// The most Envoy takes of one upload: a file of `ATTACHMENT_MAX_MB`, and
+/// the form around it.
+const ATTACHMENT_BODY: &str = "5Mi";
+/// Uploads a minute each address may send there, below `forgejo_rate_limit`.
+const UPLOAD_RATE_LIMIT: u32 = 10;
 /// How long a request on Forgejo's route may take, and on [`LONG_ROUTE`]:
 /// a big clone or push over a slow line.
 const REQUEST_TIMEOUT: &str = "60s";
@@ -603,10 +645,11 @@ impl Settings {
     }
 
     /// The site on the edge, held to what one client may take (#70): its
-    /// route split in two, [`LONG_ROUTE`] with a long timeout and Forgejo's
-    /// own with [`REQUEST_TIMEOUT`]; a rate limit for each address on both;
-    /// and on the Gateway, header and idle timeouts, the connection limit
-    /// and a cap on requests at once on one connection.
+    /// route split in three, [`LONG_ROUTE`] with a long timeout,
+    /// [`ATTACHMENT_ROUTE`] with a cap on a body (#76) and Forgejo's own,
+    /// both with [`REQUEST_TIMEOUT`]; a rate limit for each address on all
+    /// of them; and on the Gateway, header and idle timeouts, the
+    /// connection limit and a cap on requests at once on one connection.
     pub fn edge(&self) -> Vec<Value> {
         let connections = envoy_gateway::connection_limit_name(RELEASE);
         let mut objects: Vec<Value> = self
@@ -620,10 +663,12 @@ impl Settings {
             .find(|o| o["kind"] == "HTTPRoute" && o["metadata"]["name"] == RELEASE)
             .expect("a site has its route");
         let mut long = route.clone();
+        let mut attachments = route.clone();
         route["spec"]["rules"][0]["timeouts"] = json!({"request": REQUEST_TIMEOUT});
+        let regex = |r: &&str| json!({"path": {"type": "RegularExpression", "value": r}});
         let matches: Vec<Value> = LONG_REGEX
             .iter()
-            .map(|r| json!({"path": {"type": "RegularExpression", "value": r}}))
+            .map(regex)
             .chain(
                 LONG_PREFIXES
                     .iter()
@@ -633,26 +678,48 @@ impl Settings {
         long["metadata"]["name"] = json!(LONG_ROUTE);
         long["spec"]["rules"][0]["matches"] = json!(matches);
         long["spec"]["rules"][0]["timeouts"] = json!({"request": LONG_TIMEOUT});
+        let matches: Vec<Value> = ATTACHMENT_REGEX.iter().map(regex).collect();
+        attachments["metadata"]["name"] = json!(ATTACHMENT_ROUTE);
+        attachments["spec"]["rules"][0]["matches"] = json!(matches);
+        attachments["spec"]["rules"][0]["timeouts"] = json!({"request": REQUEST_TIMEOUT});
         objects.push(long);
-        objects.push(self.route_policy(RELEASE, true));
-        objects.push(self.route_policy(LONG_ROUTE, false));
+        objects.push(attachments);
+        // The WAF's buffer: Envoy holds that much of a body for Coraza and
+        // streams the rest.
+        let streamed = json!({"limit": envoy_gateway::WAF_BUFFER, "mode": "LimitOnly"});
+        objects.push(self.route_policy(
+            RELEASE,
+            &[
+                (self.rate_limit, None),
+                (self.rate_limit_expensive, Some(EXPENSIVE)),
+            ],
+            streamed.clone(),
+        ));
+        objects.push(self.route_policy(LONG_ROUTE, &[(self.rate_limit, None)], streamed));
+        // 0 is no limit here too.
+        objects.push(self.route_policy(
+            ATTACHMENT_ROUTE,
+            &[(self.rate_limit.min(UPLOAD_RATE_LIMIT), None)],
+            json!({"limit": ATTACHMENT_BODY, "mode": "BufferAndLimit"}),
+        ));
         objects.push(client_policy());
         objects
     }
 
     /// The `BackendTrafficPolicy` of the route `route`: each address gets
-    /// `rate_limit` requests a minute on it, and with `expensive`, only
-    /// `rate_limit_expensive` of them to the [`EXPENSIVE`] pages. Envoy
+    /// as many requests a minute on it as each of `tiers` says, on the
+    /// paths that match its regex, or all of them; 0 is no limit. Envoy
     /// sees the client's own address: its Service keeps it
     /// (`externalTrafficPolicy: Local`). Each Envoy counts on its own, and
     /// each route has its own counters.
     ///
-    /// It takes the place of the Gateway's policy for the route, so it
-    /// carries the WAF's request buffer: Envoy holds at most that much of
-    /// a body for Coraza and streams the rest (`LimitOnly`). That is no cap
-    /// on a body's size: one would have Envoy hold every body whole, in the
-    /// memory every site shares. Forgejo caps uploads itself.
-    fn route_policy(&self, route: &str, expensive: bool) -> Value {
+    /// It takes the place of the Gateway's policy for the route, so its
+    /// `buffer` is at least the WAF's request buffer. On most routes Envoy
+    /// holds that much of a body for Coraza and streams the rest
+    /// (`LimitOnly`): no cap on a body's size, which would have Envoy hold
+    /// every body whole, in the memory every site shares. Only
+    /// [`ATTACHMENT_ROUTE`] has one, a small one.
+    fn route_policy(&self, route: &str, tiers: &[(u32, Option<&str>)], buffer: Value) -> Value {
         let rule = |limit: u32, cidr: &str, path: Option<&str>| {
             let mut select = json!({"sourceCIDR": {"type": "Distinct", "value": cidr}});
             if let Some(path) = path {
@@ -663,12 +730,9 @@ impl Settings {
                 "limit": {"requests": limit, "unit": "Minute"},
             })
         };
-        let mut tiers = vec![(self.rate_limit, None)];
-        if expensive {
-            tiers.push((self.rate_limit_expensive, Some(EXPENSIVE)));
-        }
         let rules: Vec<Value> = tiers
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|(limit, _)| *limit > 0)
             .flat_map(|(limit, path)| ["0.0.0.0/0", "::/0"].map(|cidr| rule(limit, cidr, path)))
             .collect();
@@ -678,7 +742,7 @@ impl Settings {
                 "kind": "HTTPRoute",
                 "name": route,
             }],
-            "requestBuffer": {"limit": envoy_gateway::WAF_BUFFER, "mode": "LimitOnly"},
+            "requestBuffer": buffer,
         });
         if !rules.is_empty() {
             spec["rateLimit"] = json!({"local": {"rules": rules}});
@@ -883,6 +947,19 @@ impl Settings {
         // And not much room for them: nobody fills the volume.
         config["quota"] = json!({"ENABLED": true});
         config["quota.default"] = json!({"TOTAL": self.quota});
+        // Anyone signed in can attach files on issues, pull requests and
+        // comments in the public repositories: screenshots and text only,
+        // and small (#76). Envoy holds the size to it, too
+        // (`ATTACHMENT_ROUTE`). Releases are made by those who can write
+        // to the repository, and carry its builds: any type there.
+        config["attachment"] = json!({
+            "ALLOWED_TYPES": ATTACHMENT_TYPES,
+            "MAX_SIZE": ATTACHMENT_MAX_MB,
+            "MAX_FILES": ATTACHMENT_MAX_FILES,
+        });
+        // Anyone can report spam or abuse, and admins see the reports in
+        // the site administration (#77).
+        config["moderation"] = json!({"ENABLED": true});
         values
     }
 
@@ -1162,6 +1239,10 @@ async fn report(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
         "every account is private, forks and all; a new repository is private, \
          and only an admin makes one public",
     );
+    ctx.note(&format!(
+        "attachments on issues and comments: screenshots and text, {ATTACHMENT_MAX_MB}MiB \
+         a file at most; anyone can report spam to the admins"
+    ));
     ctx.note(&match s.ssh_port {
         Some(port) => format!("git over SSH: ssh://git@{host}:{port}/<owner>/<repo>.git"),
         None => "git over SSH is off; set forgejo_ssh_port to turn it on".into(),
@@ -1770,6 +1851,7 @@ async fn verify(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
     for (kind, name) in [
         ("backendtrafficpolicy", RELEASE),
         ("backendtrafficpolicy", LONG_ROUTE),
+        ("backendtrafficpolicy", ATTACHMENT_ROUTE),
         ("clienttrafficpolicy", CLIENT_POLICY),
     ] {
         let why = match get_json(ctx, cluster, &["-n", NAMESPACE, "get", kind, name]).await {
@@ -2473,6 +2555,27 @@ mod tests {
             );
             assert_eq!(config["quota"]["ENABLED"], true);
             assert_eq!(config["quota.default"]["TOTAL"], "1GiB");
+            // Screenshots and text, small, on issues and comments.
+            let types: Vec<&str> = config["attachment"]["ALLOWED_TYPES"]
+                .as_str()
+                .unwrap()
+                .split(',')
+                .collect();
+            for ok in ["image/png", "image/jpeg", "text/plain", ".log", ".patch"] {
+                assert!(types.contains(&ok), "{ok}");
+            }
+            for no in [".zip", ".gz", ".tgz", ".mp4", ".exe", ".html", ".svg"] {
+                assert!(!types.contains(&no), "{no}");
+            }
+            assert!(
+                types
+                    .iter()
+                    .all(|t| !t.ends_with("/*") && !t.starts_with("application/"))
+            );
+            assert_eq!(config["attachment"]["MAX_SIZE"], 4);
+            assert_eq!(config["attachment"]["MAX_FILES"], 5);
+            assert!(config.get("repository.release").is_none());
+            assert_eq!(config["moderation"]["ENABLED"], true);
         }
         let s = Settings {
             admin: Some("Evgnomon".into()),
@@ -2769,7 +2872,39 @@ mod tests {
         assert!(regex("/uzcode/uzcode/git-receive-pack"));
         assert!(regex("/uzcode/uzcode.git/info/lfs/objects/batch"));
         assert!(regex("/uzcode/uzcode/releases/download/v1/uz.deb"));
+        assert!(regex("/uzcode/uzcode/releases/attachments"));
+        assert!(regex("/api/v1/repos/uzcode/uzcode/releases/7/assets"));
         assert!(!regex("/uzcode/uzcode/issues/70"));
+        assert!(!regex("/uzcode/uzcode/issues/attachments"));
+        assert!(!regex("/api/v1/repos/uzcode/uzcode/issues/70/assets"));
+        // Attachments to issues and comments have a minute and a small
+        // body, held whole, and few uploads a minute.
+        let files = named("HTTPRoute", ATTACHMENT_ROUTE).unwrap();
+        let rule = &files["spec"]["rules"][0];
+        assert_eq!(rule["timeouts"]["request"], "60s");
+        assert_eq!(rule["backendRefs"], web["spec"]["rules"][0]["backendRefs"]);
+        let upload = |path: &str| {
+            rule["matches"].as_array().unwrap().iter().any(|m| {
+                regex::Regex::new(&format!("^{}$", m["path"]["value"].as_str().unwrap()))
+                    .unwrap()
+                    .is_match(path)
+            })
+        };
+        assert!(upload("/uzcode/uzcode/issues/attachments"));
+        assert!(upload("/api/v1/repos/uzcode/uzcode/issues/70/assets"));
+        assert!(upload("/api/v1/repos/uzcode/uzcode/issues/comments/9/assets"));
+        assert!(!upload("/uzcode/uzcode/issues/attachments/remove"));
+        assert!(!upload("/uzcode/uzcode/releases/attachments"));
+        let policy = named("BackendTrafficPolicy", ATTACHMENT_ROUTE).unwrap();
+        assert_eq!(
+            policy["spec"]["requestBuffer"],
+            json!({"limit": "5Mi", "mode": "BufferAndLimit"})
+        );
+        let rules = policy["spec"]["rateLimit"]["local"]["rules"]
+            .as_array()
+            .unwrap();
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0]["limit"], json!({"requests": 10, "unit": "Minute"}));
         // Each address has its limits, the expensive pages a tighter one.
         let web = named("BackendTrafficPolicy", RELEASE).unwrap();
         assert_eq!(web["spec"]["targetRefs"][0]["kind"], "HTTPRoute");
@@ -2853,6 +2988,16 @@ mod tests {
             .unwrap()
             .clone();
         assert!(web["spec"].get("rateLimit").is_none());
+        let files = off["extraDeploy"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| {
+                o["kind"] == "BackendTrafficPolicy" && o["metadata"]["name"] == ATTACHMENT_ROUTE
+            })
+            .unwrap()
+            .clone();
+        assert!(files["spec"].get("rateLimit").is_none());
     }
 
     #[test]
