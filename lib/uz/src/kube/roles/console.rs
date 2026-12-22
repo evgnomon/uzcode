@@ -1348,6 +1348,13 @@ async fn keep_secret(
     Ok(Outcome::Changed)
 }
 
+/// What `install` applies on `cluster` of the console's `manifest`: its
+/// sites, and the namespace kept to the edge once the edge is Envoy's.
+fn applied(cluster: &Cluster, manifest: Value, sites: &[Site]) -> Value {
+    let manifest = envoy_gateway::with_traefik(manifest, cluster, sites);
+    envoy_gateway::guarded(manifest, cluster, NAMESPACE, &[])
+}
+
 async fn install(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
     let mut existing = db_spec(ctx, cluster).await?;
     let deployment = has_deployment(ctx, cluster).await?;
@@ -1359,12 +1366,11 @@ async fn install(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> 
     };
     let api_host = s.api_host();
     let manifest = |bootstrap: &Bootstrap| {
-        let manifest = envoy_gateway::with_traefik(
-            s.manifest(&size, smtp.as_deref(), bootstrap),
+        applied(
             cluster,
+            s.manifest(&size, smtp.as_deref(), bootstrap),
             &s.sites(&api_host),
-        );
-        envoy_gateway::guarded(manifest, cluster, NAMESPACE, &[])
+        )
     };
 
     let mut outcome = Outcome::Ok;
@@ -2390,5 +2396,20 @@ mod tests {
         };
         assert_eq!(settings().smtp_fingerprint(), None);
         assert_ne!(smtp("a").smtp_fingerprint(), smtp("b").smtp_fingerprint());
+    }
+
+    #[test]
+    fn nothing_but_the_edge_and_the_operator_comes_in() {
+        use crate::kube::roles::netpol;
+        let s = settings();
+        let api = s.api_host();
+        let m = applied(
+            &Cluster::default(),
+            s.manifest(&s.size, None, &Bootstrap::Fresh),
+            &s.sites(&api),
+        );
+        assert_eq!(netpol::problems(&m, &[NAMESPACE]), Vec::<String>::new());
+        assert!(netpol::find(&m, NAMESPACE, envoy_gateway::EDGE_ONLY).is_some());
+        assert!(netpol::find(&m, NAMESPACE, "from-the-cnpg-operator").is_some());
     }
 }

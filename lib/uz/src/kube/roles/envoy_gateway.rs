@@ -41,7 +41,10 @@
 //! a role's own Gateway with TCP and UDP listeners, and routes that pass
 //! the bytes through, with the PROXY protocol where the backend wants the
 //! client's address. Once the edge is Envoy's alone, every backend's
-//! namespace takes connections only from the Envoys ([`edge_only`]).
+//! namespace takes connections only from the Envoys ([`edge_policies`]).
+//! The Envoys' own namespace takes anyone at the Envoys, and at the
+//! controller only the Envoys, the API server and VictoriaMetrics
+//! ([`own_policies`], [`netpol`]).
 //!
 //! While Traefik still runs, its ServiceLB pods hold ports 80 and 443, so
 //! Envoy stays inert: the roles keep their Ingresses for Traefik next to
@@ -98,7 +101,7 @@ use crate::kube::cluster::{
 };
 use crate::kube::groups;
 use crate::kube::oci::Repo;
-use crate::kube::roles::{controllers, ha};
+use crate::kube::roles::{controllers, ha, netpol};
 use crate::kube::{apply, files_dir, get_json, helm, kubectl, var};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -738,7 +741,11 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()>
     );
 
     let c = cluster.clone();
-    let ns = super::tokens::namespace_without_token(namespace()).to_string();
+    let mut ns = super::tokens::namespace_without_token(namespace());
+    if let Some(items) = ns["items"].as_array_mut() {
+        items.extend(own_policies());
+    }
+    let ns = ns.to_string();
     plan.add(
         Task::new(
             "envoy_gateway/namespace",
@@ -2132,18 +2139,46 @@ pub fn edge_only(namespace: &str, also: &[&str]) -> Value {
 /// [`edge_only`]'s name.
 pub const EDGE_ONLY: &str = "from-the-edge";
 
-/// Adds [`edge_only`] to the kubectl `List` `manifest` once the edge is
-/// Envoy's alone: while Traefik runs, its pods and ServiceLB's reach the
-/// backends from kube-system.
+/// A backend's namespace's policies: nothing comes in by default
+/// ([`netpol::deny`], #24), but what [`edge_only`] lets in.
+pub fn edge_policies(namespace: &str, also: &[&str]) -> Vec<Value> {
+    vec![netpol::deny(namespace), edge_only(namespace, also)]
+}
+
+/// Adds [`edge_policies`] to the kubectl `List` `manifest` once the edge
+/// is Envoy's alone: while Traefik runs, its pods and ServiceLB's reach
+/// the backends from kube-system.
 pub fn guarded(mut manifest: Value, cluster: &Cluster, namespace: &str, also: &[&str]) -> Value {
     if cluster.traefik() {
         return manifest;
     }
     if let Some(items) = manifest["items"].as_array_mut() {
-        items.push(edge_only(namespace, also));
+        items.extend(edge_policies(namespace, also));
     }
     manifest
 }
+
+/// The policies of the Envoys' namespace (#24): the Envoys take anyone,
+/// as the edge does; the controller takes the Envoys (xDS), the API
+/// server (its webhook) and VictoriaMetrics; nothing else comes in.
+pub fn own_policies() -> Vec<Value> {
+    let mut items = vec![
+        netpol::deny(NAMESPACE),
+        netpol::allow(
+            NAMESPACE,
+            "within",
+            json!({}),
+            netpol::Peers::Only(vec![netpol::own_namespace()]),
+            &[],
+        ),
+    ];
+    items.extend(netpol::open(NAMESPACE));
+    items.push(netpol::scraped(NAMESPACE, &[ADMIN_METRICS_PORT]));
+    items
+}
+
+/// Where the controller and the Envoys serve their metrics.
+const ADMIN_METRICS_PORT: u16 = 19001;
 
 /// Takes `namespace/service` off ServiceLB when it is still a
 /// `LoadBalancer`, so its ports are free for the Envoys' own: ServiceLB's
@@ -3120,5 +3155,38 @@ spec: {group: gateway.networking.k8s.io}
         use crate::kube::roles::tokens::may_mount;
         assert!(may_mount(NAMESPACE, "Deployment/envoy-gateway"));
         assert!(!may_mount(NAMESPACE, "DaemonSet/envoy-uzcode-926937ce"));
+    }
+
+    #[test]
+    fn the_envoys_take_anyone_and_the_controller_only_its_peers() {
+        let list = json!({"items": own_policies()});
+        assert_eq!(netpol::problems(&list, &[NAMESPACE]), Vec::<String>::new());
+        let envoys = netpol::find(&list, NAMESPACE, "to-the-envoys").unwrap();
+        assert_eq!(
+            envoys["spec"]["podSelector"]["matchLabels"][OWNING_CLASS],
+            CLASS
+        );
+        assert_eq!(envoys["spec"]["ingress"], json!([{}]));
+        let hook = netpol::find(&list, NAMESPACE, "to-the-webhook").unwrap();
+        assert_eq!(hook["spec"]["ingress"][0]["ports"][0]["port"], 9443);
+        let scrape = netpol::find(&list, NAMESPACE, "from-the-scraper").unwrap();
+        assert_eq!(scrape["spec"]["ingress"][0]["ports"][0]["port"], 19001);
+    }
+
+    #[test]
+    fn a_backend_denies_by_default_once_the_edge_is_envoys() {
+        let manifest = json!({"apiVersion": "v1", "kind": "List", "items": []});
+        let envoy = Cluster::default();
+        let m = guarded(manifest.clone(), &envoy, "registry", &[]);
+        assert_eq!(netpol::problems(&m, &["registry"]), Vec::<String>::new());
+        assert!(netpol::find(&m, "registry", EDGE_ONLY).is_some());
+        let traefik = Cluster {
+            ingress_classes: vec![TRAEFIK_CLASS.into()],
+            ..Cluster::default()
+        };
+        assert_eq!(
+            guarded(manifest, &traefik, "registry", &[])["items"],
+            json!([])
+        );
     }
 }

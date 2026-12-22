@@ -605,10 +605,26 @@ What that sets up:
   own, `obs-agents`, labelled `privileged` and `uzcode.ai/zone=ingress`
   (agents on every VM, the ingress nodes too). The roles that keep data
   on a volume (and Stalwart's sending address) stay off the ingress nodes.
-- Each backend's namespace (console, forgejo, registry, rustfs, mail, dns)
-  gets a NetworkPolicy, `from-the-edge`, that only lets in the Envoys and
-  the namespace's own pods (and `obs` for rustfs, where it keeps its
-  dashboards), once Traefik is off.
+- Every role's namespace denies by default (`deny-by-default`, #24) and
+  lets in only what its pods use. Each backend's (console, iam,
+  clusterlean, forgejo, registry, rustfs, mail, dns) takes the Envoys and
+  its own pods (`from-the-edge`; and `obs` for rustfs, where it keeps its
+  dashboards; clusterlean's contact form on mail's submission ports; the
+  CloudNativePG operator at the databases), once Traefik is off. `obs`
+  takes its own pods, vl-collector's writes and the API server's proxy
+  from the controllers' pod-network addresses; `obs-agents` nothing. The
+  Envoys take anyone, their controller the Envoys and VictoriaMetrics;
+  cert-manager, cnpg-system and uz-autoscaler their metrics, scraped by
+  VictoriaMetrics. The webhooks (cert-manager, CloudNativePG, Envoy
+  Gateway) take anyone on their port only: the API server calls them from
+  whichever controller it runs on, and one the autoscaler just replaced
+  isn't in a policy until the next sync. `netpol/check` fails on a role's
+  namespace that doesn't deny by default, and `netpol/probe` tries every
+  port of every role's pod from `default` and finds only the Envoys and
+  the webhooks open. Egress stays open but in the untrusted zones:
+  kube-router has no FQDN rules, so what goes out (ACME, mail, webhooks)
+  could only be "anywhere but the cluster", which the ingress side
+  already closes.
 - The `staff` zone (Amendment 3, #185): what only staff do, IAM's
   management API (`/iam/*`, `iam.manage`) and the API's
   `POST /servers/sync` (`catalog.sync`), isn't on the internet. On the
@@ -729,7 +745,8 @@ Not done by uzcode (yet), and left to the managed services or to you:
 - gVisor, Falco/Tetragon and the mesh.
 - Image builds and registry pushes from CI jobs (#63), and the internal
   edge that takes the registry off the internet (#64).
-- Default-deny network policies for your own namespaces, and for `obs`.
+- Default-deny network policies for your own namespaces, and default-deny
+  egress for the roles' (#24 left it open; see above).
 - The kubelet from the controllers (and the node obs scrapes from) only:
   today every node reaches every other node's 10250 and 9100 (#39).
 - sshd itself bound to the bastion's mesh address (the firewall alone

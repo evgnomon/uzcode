@@ -306,7 +306,7 @@ pub fn findings(pods: &Value) -> Findings {
 }
 
 /// The tasks that start the roles' pods.
-const AFTER: [&str; 20] = [
+pub const AFTER: [&str; 20] = [
     "envoy_gateway/install*",
     "hcloud_csi/install*",
     "forgejo/install*",

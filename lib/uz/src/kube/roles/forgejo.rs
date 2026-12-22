@@ -777,7 +777,7 @@ impl Settings {
             if let Some(port) = self.ssh_port {
                 extra.extend(ssh_objects(port));
             }
-            extra.push(envoy_gateway::edge_only(NAMESPACE, &[]));
+            extra.extend(envoy_gateway::edge_policies(NAMESPACE, &[]));
         }
         let mut values = json!({
             "persistence": {
@@ -2896,7 +2896,9 @@ mod tests {
         };
         assert!(upload("/uzcode/uzcode/issues/attachments"));
         assert!(upload("/api/v1/repos/uzcode/uzcode/issues/70/assets"));
-        assert!(upload("/api/v1/repos/uzcode/uzcode/issues/comments/9/assets"));
+        assert!(upload(
+            "/api/v1/repos/uzcode/uzcode/issues/comments/9/assets"
+        ));
         assert!(!upload("/uzcode/uzcode/issues/attachments/remove"));
         assert!(!upload("/uzcode/uzcode/releases/attachments"));
         let policy = named("BackendTrafficPolicy", ATTACHMENT_ROUTE).unwrap();
@@ -3034,6 +3036,16 @@ mod tests {
                 .iter()
                 .all(|o| o["kind"] != "TCPRoute" && o["kind"] != "NetworkPolicy")
         );
+    }
+
+    #[test]
+    fn nothing_but_the_edge_comes_in() {
+        use crate::kube::roles::netpol;
+        for ssh in [None, Some(2222)] {
+            let extra = json!({"items": settings(ssh).values()["extraDeploy"]});
+            assert_eq!(netpol::problems(&extra, &[NAMESPACE]), Vec::<String>::new());
+            assert!(netpol::find(&extra, NAMESPACE, envoy_gateway::EDGE_ONLY).is_some());
+        }
     }
 
     #[test]

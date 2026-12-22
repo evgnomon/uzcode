@@ -406,13 +406,18 @@ async fn running_image(ctx: &Ctx, cluster: &Cluster) -> Option<String> {
         .map(str::to_string)
 }
 
+/// What `install` applies on `cluster`: the site, and the namespace kept
+/// to the edge once the edge is Envoy's.
+fn applied(s: &Settings, cluster: &Cluster, image: &str) -> Value {
+    let manifest = envoy_gateway::with_traefik(s.manifest(image), cluster, &[s.site()]);
+    envoy_gateway::guarded(manifest, cluster, NAMESPACE, &[])
+}
+
 async fn install(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
     let image = running_image(ctx, cluster)
         .await
         .unwrap_or_else(|| s.image.clone());
-    let manifest = envoy_gateway::with_traefik(s.manifest(&image), cluster, &[s.site()]);
-    let manifest = envoy_gateway::guarded(manifest, cluster, NAMESPACE, &[]);
-    let outcome = apply(ctx, cluster, &manifest.to_string()).await?;
+    let outcome = apply(ctx, cluster, &applied(s, cluster, &image).to_string()).await?;
     if ctx.check() || outcome == Outcome::Ok {
         return Ok(outcome);
     }
@@ -710,5 +715,13 @@ mod tests {
             crate::kube::roles::tokens::problems(&m),
             Vec::<String>::new()
         );
+    }
+
+    #[test]
+    fn nothing_but_the_edge_comes_in() {
+        use crate::kube::roles::netpol;
+        let m = applied(&settings(), &Cluster::default(), "web:abc");
+        assert_eq!(netpol::problems(&m, &[NAMESPACE]), Vec::<String>::new());
+        assert!(netpol::find(&m, NAMESPACE, envoy_gateway::EDGE_ONLY).is_some());
     }
 }

@@ -32,6 +32,10 @@
 //! ingress nodes too (ADR-0001: agents on every trusted VM). A cluster from before
 //! has them in `obs`; the role moves them.
 //!
+//! Neither namespace takes a connection but what its pods need (#24,
+//! [`netpol`]): VictoriaLogs takes vl-collector's writes, the stores and
+//! vmalert take the API server's proxy, and `obs-agents` takes nothing.
+//!
 //! VictoriaMetrics scrapes the apiserver, the kubelets (cAdvisor too), and
 //! every Service or Pod with the `prometheus.io/scrape: "true"` and
 //! `prometheus.io/port` annotations, so your own apps only need those two.
@@ -73,13 +77,14 @@ use crate::configure::engine::{Outcome, Plan, Task};
 use crate::configure::modules::copy;
 use crate::configure::vars::Vars;
 use crate::fs::{self, Store};
-use crate::kube::cluster::{CONTROL_PLANE, Cluster, ZONE_INGRESS, ZONE_TAINT_KEY};
+use crate::kube::cluster::{CONTROL_PLANE, Cluster, Node, ZONE_INGRESS, ZONE_TAINT_KEY};
 use crate::kube::remote::{kubectl_json, port_forward};
 use crate::kube::roles::controllers;
 use crate::kube::roles::forgejo::bytes;
 use crate::kube::roles::hcloud_csi::{
     self, DRIVER, GENERIC_CLASS, Layout, PROVIDER, PROVIDER_KEY, TOPOLOGY_KEY,
 };
+use crate::kube::roles::netpol::{self, Peers};
 use crate::kube::roles::rustfs;
 use crate::kube::{
     apply, files_dir, get_json, helm, helm_repo, kubectl, restricted_container, restricted_pod,
@@ -619,12 +624,15 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars, layout: &Layo
     );
 
     let c = cluster.clone();
-    let namespace = namespaces().to_string();
+    let namespace = namespaces(&cluster.nodes).to_string();
     plan.add(
-        Task::new("obs/namespace", "Create the obs and obs-agents namespaces")
-            .tags(&["obs"])
-            .after(["obs/report"])
-            .run(move |ctx| async move { apply(&ctx, &c, &namespace).await }),
+        Task::new(
+            "obs/namespace",
+            "Create the obs and obs-agents namespaces, taking only what their pods need",
+        )
+        .tags(&["obs"])
+        .after(["obs/report"])
+        .run(move |ctx| async move { apply(&ctx, &c, &namespace).await }),
     );
 
     plan.add(
@@ -734,6 +742,55 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars, layout: &Layo
     Ok(())
 }
 
+/// The labels of a release's pods: the charts put the release's name on
+/// them.
+fn release_labels(name: &str) -> Value {
+    json!({"app.kubernetes.io/instance": name})
+}
+
+/// The labels of VictoriaMetrics' pods, which scrape.
+pub fn metrics_labels() -> Value {
+    release_labels(METRICS)
+}
+
+/// The NetworkPolicies of both namespaces (#24): nothing comes in but
+/// what each pod takes. The `obs` pods reach each other (vmalert queries
+/// and writes to VictoriaMetrics, which scrapes them all); vl-collector
+/// writes to VictoriaLogs; and the API server's proxy, which is how
+/// everything here is read with kubectl, reaches the stores and vmalert
+/// from the controllers (`nodes`). `obs-agents` takes nothing:
+/// node-exporter is on the host's network, where no policy applies.
+fn policies(nodes: &[Node]) -> Vec<Value> {
+    vec![
+        netpol::deny(NAMESPACE),
+        netpol::allow(
+            NAMESPACE,
+            "within",
+            json!({}),
+            Peers::Only(vec![netpol::own_namespace()]),
+            &[],
+        ),
+        netpol::allow(
+            NAMESPACE,
+            "from-the-collector",
+            release_labels(LOGS),
+            Peers::Only(vec![netpol::pods_in(
+                AGENTS_NAMESPACE,
+                release_labels("vl-collector"),
+            )]),
+            &[LOGS_PORT],
+        ),
+        netpol::allow(
+            NAMESPACE,
+            "from-the-control-plane",
+            json!({}),
+            Peers::Only(netpol::control_plane(nodes)),
+            &[METRICS_PORT, LOGS_PORT, ALERTS_PORT],
+        ),
+        netpol::deny(AGENTS_NAMESPACE),
+    ]
+}
+
 /// Where the collectors (node-exporter, vl-collector) run: the
 /// controllers, the ingress zone and every node without a zone's taint,
 /// but not the workspace and ci zones, which run code nobody vouched for
@@ -755,9 +812,10 @@ fn collector_tolerations() -> Value {
 /// `obs`, restricted like every namespace of a hardened cluster, and
 /// `obs-agents`, where the collectors may use the host and run on the
 /// ingress nodes. Both are let onto the controllers (#151): the
-/// collectors, kube-state-metrics and vmalert run there too.
-fn namespaces() -> Value {
-    json!({
+/// collectors, kube-state-metrics and vmalert run there too. With their
+/// [`policies`].
+fn namespaces(nodes: &[Node]) -> Value {
+    let mut list = json!({
         "apiVersion": "v1",
         "kind": "List",
         "items": [
@@ -781,7 +839,11 @@ fn namespaces() -> Value {
             super::tokens::no_token_account(NAMESPACE),
             super::tokens::no_token_account(AGENTS_NAMESPACE),
         ],
-    })
+    });
+    if let Some(items) = list["items"].as_array_mut() {
+        items.extend(policies(nodes));
+    }
+    list
 }
 
 fn values_file(dir: &Path, release: &Release) -> PathBuf {
@@ -1582,7 +1644,7 @@ mod tests {
         for r in RELEASES {
             assert_eq!(r.namespace() == AGENTS_NAMESPACE, r.daemon, "{}", r.name);
         }
-        let agents = &namespaces()["items"][1]["metadata"];
+        let agents = &namespaces(&[])["items"][1]["metadata"];
         assert_eq!(agents["name"], AGENTS_NAMESPACE);
         assert_eq!(
             agents["labels"]["pod-security.kubernetes.io/enforce"],
@@ -1620,7 +1682,7 @@ mod tests {
             alerts["server"]["tolerations"],
             json!([controllers::toleration()])
         );
-        let items = namespaces()["items"].as_array().unwrap().clone();
+        let items = namespaces(&[])["items"].as_array().unwrap().clone();
         for ns in items.iter().filter(|o| o["kind"] == "Namespace") {
             assert_eq!(
                 ns["metadata"]["labels"][controllers::NAMESPACE_LABEL],
@@ -1742,5 +1804,44 @@ mod tests {
         }
         // VictoriaLogs runs on the default account, which mounts none.
         assert_eq!(s.values(release(LOGS))["serviceAccount"]["name"], "default");
+    }
+
+    #[test]
+    fn both_namespaces_take_only_what_their_pods_need() {
+        let cp = Node {
+            name: "cp-1".into(),
+            control_plane: true,
+            pod_cidrs: vec!["10.42.4.0/24".into()],
+            ..Node::default()
+        };
+        let m = namespaces(&[cp]);
+        assert_eq!(
+            netpol::problems(&m, &[NAMESPACE, AGENTS_NAMESPACE]),
+            Vec::<String>::new()
+        );
+        let from =
+            |name: &str| netpol::find(&m, NAMESPACE, name).unwrap()["spec"]["ingress"][0].clone();
+        assert_eq!(
+            from("from-the-collector")["from"][0]["podSelector"]["matchLabels"],
+            json!({"app.kubernetes.io/instance": "vl-collector"})
+        );
+        let api = from("from-the-control-plane");
+        assert_eq!(api["from"], json!([{"ipBlock": {"cidr": "10.42.4.0/32"}}]));
+        assert_eq!(api["ports"].as_array().unwrap().len(), 3);
+        // The collectors take nothing.
+        let agents: Vec<_> = m["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| {
+                i["kind"] == "NetworkPolicy" && i["metadata"]["namespace"] == AGENTS_NAMESPACE
+            })
+            .collect();
+        assert_eq!(agents.len(), 1);
+        // The scraper is VictoriaMetrics' pods.
+        assert_eq!(
+            netpol::scraper()["podSelector"]["matchLabels"],
+            json!({"app.kubernetes.io/instance": METRICS})
+        );
     }
 }

@@ -365,7 +365,12 @@ fn pod_name(place: &str) -> String {
 
 /// Starts the probe pod, waits for it to finish and returns what it said;
 /// the pod goes either way.
-async fn run_pod(context: &str, namespace: &str, name: &str, manifest: &Value) -> Result<String> {
+pub async fn run_pod(
+    context: &str,
+    namespace: &str,
+    name: &str,
+    manifest: &Value,
+) -> Result<String> {
     let delete = |wait: &'static str| async move {
         kubectl(
             context,

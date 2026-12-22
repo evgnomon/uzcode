@@ -45,7 +45,7 @@ use crate::kube::groups::{
 };
 use crate::kube::join::PUBLISHED;
 use crate::kube::roles::console::registry_login;
-use crate::kube::roles::controllers;
+use crate::kube::roles::{controllers, netpol};
 use crate::kube::{apply, kubectl, restricted_container, restricted_pod, var};
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -230,7 +230,8 @@ pub fn rbac() -> Value {
     json!({"apiVersion": "v1", "kind": "List", "items": items})
 }
 
-/// The DaemonSet on the controllers and the Service Prometheus scrapes.
+/// The DaemonSet on the controllers, the Service Prometheus scrapes, and
+/// the namespace's policies.
 pub fn manifest(s: &Settings, image: &str) -> Value {
     let mut security = restricted_container();
     security["readOnlyRootFilesystem"] = json!(true);
@@ -309,7 +310,14 @@ pub fn manifest(s: &Settings, image: &str) -> Value {
             "ports": [{"name": "metrics", "port": METRICS_PORT, "targetPort": "metrics"}],
         },
     });
-    json!({"apiVersion": "v1", "kind": "List", "items": [daemonset, service]})
+    // Nothing comes in but VictoriaMetrics' scrapes (#24).
+    let items = [
+        daemonset,
+        service,
+        netpol::deny(NAMESPACE),
+        netpol::scraped(NAMESPACE, &[METRICS_PORT]),
+    ];
+    json!({"apiVersion": "v1", "kind": "List", "items": items})
 }
 
 pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()> {
@@ -605,5 +613,17 @@ mod tests {
             .find(|o| o["kind"] == "ServiceAccount" && o["metadata"]["name"] == "default")
             .unwrap();
         assert_eq!(default["automountServiceAccountToken"], false);
+    }
+
+    #[test]
+    fn nothing_but_the_scrapes_come_in() {
+        let s = settings();
+        let m = manifest(&s, s.image.as_deref().unwrap());
+        assert_eq!(netpol::problems(&m, &[NAMESPACE]), Vec::<String>::new());
+        let scrape = netpol::find(&m, NAMESPACE, "from-the-scraper").unwrap();
+        assert_eq!(
+            scrape["spec"]["ingress"][0]["ports"][0]["port"],
+            METRICS_PORT
+        );
     }
 }

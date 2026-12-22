@@ -877,17 +877,19 @@ async fn stripe_fingerprint(cluster: &Cluster) -> Option<String> {
     Some(fingerprint(&all))
 }
 
+/// What `install` applies on `cluster`: IAM, its database, and the
+/// namespace kept to the edge once the edge is Envoy's.
+fn applied(s: &Settings, cluster: &Cluster, smtp: Option<&str>, stripe: Option<&str>) -> Value {
+    let manifest = envoy_gateway::with_traefik(s.manifest(smtp, stripe), cluster, &[s.site()]);
+    envoy_gateway::guarded(manifest, cluster, NAMESPACE, &[])
+}
+
 async fn install(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
     let smtp = secret_field(cluster, NAMESPACE, SMTP_SECRET, SMTP_PASSWORD)
         .await
         .map(|p| fingerprint(&p));
     let stripe = stripe_fingerprint(cluster).await;
-    let manifest = envoy_gateway::with_traefik(
-        s.manifest(smtp.as_deref(), stripe.as_deref()),
-        cluster,
-        &[s.site()],
-    );
-    let manifest = envoy_gateway::guarded(manifest, cluster, NAMESPACE, &[]);
+    let manifest = applied(s, cluster, smtp.as_deref(), stripe.as_deref());
     let outcome = apply(ctx, cluster, &manifest.to_string()).await?;
     if ctx.check() || outcome == Outcome::Ok {
         return Ok(outcome);
@@ -1073,12 +1075,7 @@ fn uz_client() -> Value {
 
 /// Keeps `client_id`'s key in iam/oidc-clients as `want`; the other
 /// sites' stay as they are.
-async fn put_client(
-    ctx: &Ctx,
-    cluster: &Cluster,
-    client_id: &str,
-    want: Value,
-) -> Result<Outcome> {
+async fn put_client(ctx: &Ctx, cluster: &Cluster, client_id: &str, want: Value) -> Result<Outcome> {
     let have = secret_field(cluster, NAMESPACE, OIDC_CLIENTS, client_id)
         .await
         .and_then(|v| serde_json::from_str::<Value>(&v).ok());
@@ -1250,5 +1247,14 @@ mod tests {
             NAMESPACE,
             &format!("Cluster/{DB}")
         ));
+    }
+
+    #[test]
+    fn nothing_but_the_edge_and_the_operator_comes_in() {
+        use crate::kube::roles::netpol;
+        let m = applied(&settings(), &Cluster::default(), None, None);
+        assert_eq!(netpol::problems(&m, &[NAMESPACE]), Vec::<String>::new());
+        assert!(netpol::find(&m, NAMESPACE, envoy_gateway::EDGE_ONLY).is_some());
+        assert!(netpol::find(&m, NAMESPACE, "from-the-cnpg-operator").is_some());
     }
 }

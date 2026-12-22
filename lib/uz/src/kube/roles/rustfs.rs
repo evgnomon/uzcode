@@ -410,6 +410,16 @@ async fn auth(ctx: &Ctx, cluster: &Cluster) -> Result<Outcome> {
     Ok(Outcome::Changed)
 }
 
+/// What `install` applies on `cluster`: RustFS, and the namespace kept to
+/// the edge, obs (it keeps its dashboards here) and `rustfs_clients` once
+/// the edge is Envoy's.
+fn applied(s: &Settings, cluster: &Cluster, size: &str) -> Value {
+    let manifest = envoy_gateway::with_traefik(s.manifest(size), cluster, &[s.site()]);
+    let mut also = vec![obs::NAMESPACE];
+    also.extend(s.clients.iter().map(String::as_str));
+    envoy_gateway::guarded(manifest, cluster, NAMESPACE, &also)
+}
+
 async fn install(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
     // A claim can't shrink: one bigger than rustfs_size keeps its size.
     let claim = kubectl(ctx, cluster)
@@ -430,12 +440,7 @@ async fn install(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> 
     } else {
         &s.size
     };
-    let manifest = envoy_gateway::with_traefik(s.manifest(size), cluster, &[s.site()]);
-    // obs keeps its dashboards here.
-    let mut also = vec![obs::NAMESPACE];
-    also.extend(s.clients.iter().map(String::as_str));
-    let manifest = envoy_gateway::guarded(manifest, cluster, NAMESPACE, &also);
-    let outcome = apply(ctx, cluster, &manifest.to_string()).await?;
+    let outcome = apply(ctx, cluster, &applied(s, cluster, size).to_string()).await?;
     if ctx.check() || outcome == Outcome::Ok {
         return Ok(outcome);
     }
@@ -663,5 +668,26 @@ mod tests {
             crate::kube::roles::tokens::problems(&m),
             Vec::<String>::new()
         );
+    }
+
+    #[test]
+    fn nothing_but_the_edge_obs_and_the_clients_come_in() {
+        use crate::kube::roles::netpol;
+        let s = Settings {
+            clients: vec!["evgnomon".into()],
+            ..settings()
+        };
+        let m = applied(&s, &Cluster::default(), "10Gi");
+        assert_eq!(netpol::problems(&m, &[NAMESPACE]), Vec::<String>::new());
+        let edge = netpol::find(&m, NAMESPACE, envoy_gateway::EDGE_ONLY).unwrap();
+        let from: Vec<&Value> = edge["spec"]["ingress"][0]["from"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|f| {
+                f["namespaceSelector"]["matchLabels"].get("kubernetes.io/metadata.name")
+            })
+            .collect();
+        assert_eq!(from, [envoy_gateway::NAMESPACE, obs::NAMESPACE, "evgnomon"]);
     }
 }

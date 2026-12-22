@@ -25,7 +25,8 @@
 //! edge (its ingress Floating IPs when it has them, which outlive the
 //! nodes), while
 //! Stalwart sends from the worker it runs on, which keeps the reverse DNS
-//! and SPF. A NetworkPolicy keeps the namespace to the Envoys. Web
+//! and SPF. NetworkPolicies keep the namespace to the Envoys, and to
+//! clusterlean's contact form on the submission ports (#24). Web
 //! requests reach Stalwart from the Envoys themselves, so it takes the
 //! client's address from `X-Forwarded-For` (`useXForwarded`), which the
 //! edge writes itself and never takes from the client
@@ -88,6 +89,7 @@ use crate::kube::roles::envoy_gateway::{
 };
 use crate::kube::roles::forgejo::{bytes, volume_workers};
 use crate::kube::roles::hcloud_csi::{DRIVER, GENERIC_CLASS, PROVIDER, PROVIDER_KEY};
+use crate::kube::roles::netpol;
 use crate::kube::{apply, get_json, kubectl, restricted_pod, unset, var};
 use crate::mail::stalwart::Stalwart;
 use crate::password::{self, Charset};
@@ -129,6 +131,23 @@ pub const MAIL_PORTS: [(&str, u16); 5] = [
     ("imaps", 993),
     ("pop3s", 995),
 ];
+/// The namespaces that send through Stalwart inside the cluster, not
+/// through the edge: clusterlean's contact form
+/// (`mail.mail.svc.cluster.local`, see `clusterlean_smtp_host`).
+const SENDERS: [&str; 1] = ["clusterlean"];
+
+/// The policy that lets [`SENDERS`] submit mail to Stalwart, on the
+/// submission ports only (#24).
+fn senders() -> Value {
+    netpol::allow(
+        NAMESPACE,
+        "from-the-senders",
+        json!({"app": NAME}),
+        netpol::Peers::Only(SENDERS.iter().map(|ns| netpol::namespace(ns)).collect()),
+        &[465, 587],
+    )
+}
+
 /// The label every node has with its name.
 const HOSTNAME: &str = "kubernetes.io/hostname";
 /// The pod annotation that restarts Stalwart when its certificate is renewed.
@@ -435,7 +454,8 @@ impl Settings {
         if self.edge {
             items.push(mail);
             items.extend(self.passthrough().objects());
-            items.push(envoy_gateway::edge_only(NAMESPACE, &[]));
+            items.extend(envoy_gateway::edge_policies(NAMESPACE, &[]));
+            items.push(senders());
             // Stalwart goes by X-Forwarded-For, so only the edge writes it.
             items.push(envoy_gateway::client_address(NAMESPACE, NAME));
         } else {
@@ -1676,8 +1696,23 @@ mod tests {
         let policy = item(&m, "BackendTrafficPolicy");
         assert_eq!(policy["spec"]["proxyProtocol"]["version"], "V2");
         assert_eq!(policy["spec"]["targetRefs"].as_array().unwrap().len(), 5);
-        let netpol = item(&m, "NetworkPolicy");
-        assert_eq!(netpol["metadata"]["namespace"], NAMESPACE);
+        // Nothing comes in but the edge, and clusterlean's contact form
+        // on the submission ports (#24).
+        assert_eq!(netpol::problems(&m, &[NAMESPACE]), Vec::<String>::new());
+        assert!(netpol::find(&m, NAMESPACE, envoy_gateway::EDGE_ONLY).is_some());
+        let senders = netpol::find(&m, NAMESPACE, "from-the-senders").unwrap();
+        assert_eq!(
+            senders["spec"]["podSelector"]["matchLabels"],
+            json!({"app": NAME})
+        );
+        assert_eq!(
+            senders["spec"]["ingress"][0]["from"][0]["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"],
+            "clusterlean"
+        );
+        assert_eq!(
+            senders["spec"]["ingress"][0]["ports"],
+            json!([{"port": 465, "protocol": "TCP"}, {"port": 587, "protocol": "TCP"}])
+        );
         let named = |m: &Value, name: &str| {
             items(m, "ClientTrafficPolicy")
                 .into_iter()

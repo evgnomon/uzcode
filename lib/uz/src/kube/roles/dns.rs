@@ -381,7 +381,7 @@ pub fn front(edge: bool) -> Value {
     let mut items = vec![service(edge)];
     if edge {
         items.extend(passthrough().objects());
-        items.push(envoy_gateway::edge_only(NAMESPACE, &[]));
+        items.extend(envoy_gateway::edge_policies(NAMESPACE, &[]));
     }
     json!({"apiVersion": "v1", "kind": "List", "items": items})
 }
@@ -894,8 +894,11 @@ mod tests {
                 .iter()
                 .all(|i| i["kind"] != "BackendTrafficPolicy")
         );
-        let netpol = item(&after, "NetworkPolicy");
-        let from = &netpol["spec"]["ingress"][0]["from"][0];
+        // Nothing but the edge comes in (#24).
+        use crate::kube::roles::netpol;
+        assert_eq!(netpol::problems(&after, &[NAMESPACE]), Vec::<String>::new());
+        let edge = netpol::find(&after, NAMESPACE, envoy_gateway::EDGE_ONLY).unwrap();
+        let from = &edge["spec"]["ingress"][0]["from"][0];
         assert_eq!(
             from["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"],
             envoy_gateway::NAMESPACE

@@ -493,6 +493,18 @@ async fn auth(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
     Ok(Outcome::Changed)
 }
 
+/// What `install` applies on `cluster`: the registry, its route for
+/// Traefik while Traefik runs, else the namespace kept to the edge.
+fn applied(s: &Settings, cluster: &Cluster, size: &str) -> Value {
+    let mut manifest = s.manifest(size);
+    if cluster.traefik()
+        && let Some(items) = manifest["items"].as_array_mut()
+    {
+        items.push(s.traefik_route());
+    }
+    envoy_gateway::guarded(manifest, cluster, NAMESPACE, &[])
+}
+
 async fn install(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
     // A claim can't shrink: one bigger than registry_size keeps its size.
     let claim = kubectl(ctx, cluster)
@@ -514,13 +526,7 @@ async fn install(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> 
         &s.size
     };
     let mut outcome = forget_ingress(ctx, cluster).await?;
-    let mut manifest = s.manifest(size);
-    if cluster.traefik()
-        && let Some(items) = manifest["items"].as_array_mut()
-    {
-        items.push(s.traefik_route());
-    }
-    let manifest = envoy_gateway::guarded(manifest, cluster, NAMESPACE, &[]);
+    let manifest = applied(s, cluster, size);
     if apply(ctx, cluster, &manifest.to_string()).await? == Outcome::Changed {
         outcome = Outcome::Changed;
     }
@@ -782,5 +788,13 @@ mod tests {
             crate::kube::roles::tokens::problems(&m),
             Vec::<String>::new()
         );
+    }
+
+    #[test]
+    fn nothing_but_the_edge_comes_in() {
+        use crate::kube::roles::netpol;
+        let m = applied(&settings(), &Cluster::default(), "10Gi");
+        assert_eq!(netpol::problems(&m, &[NAMESPACE]), Vec::<String>::new());
+        assert!(netpol::find(&m, NAMESPACE, envoy_gateway::EDGE_ONLY).is_some());
     }
 }

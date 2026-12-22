@@ -25,7 +25,7 @@ use crate::configure::ctx::Ctx;
 use crate::configure::engine::{Outcome, Plan, Task};
 use crate::configure::vars::Vars;
 use crate::kube::cluster::{CONTROL_PLANE, Cluster};
-use crate::kube::roles::{controllers, ha};
+use crate::kube::roles::{controllers, ha, netpol};
 use crate::kube::{apply, helm, kubectl, unset, var};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
@@ -74,6 +74,22 @@ pub fn values() -> Value {
     })
 }
 
+/// The namespace, let onto the controllers, where the operator runs
+/// (#151); its default account mounts no token, and nothing comes in but
+/// the API server's calls to the operator's webhook (#24).
+pub fn namespace() -> Value {
+    let mut list = super::tokens::namespace_without_token(json!({
+        "apiVersion": "v1",
+        "kind": "Namespace",
+        "metadata": {"name": NAMESPACE, "labels": {controllers::NAMESPACE_LABEL: "true"}},
+    }));
+    if let Some(items) = list["items"].as_array_mut() {
+        items.push(netpol::deny(NAMESPACE));
+        items.extend(netpol::open(NAMESPACE));
+    }
+    list
+}
+
 pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()> {
     let start = plan.tasks().len();
     // The roles that run a database on it.
@@ -81,13 +97,7 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()>
     let version: String = var(vars, "cnpg_version")?.unwrap_or_else(|| CHART_VERSION.into());
 
     let c = cluster.clone();
-    // The operator runs on the controllers (#151).
-    let namespace = super::tokens::namespace_without_token(json!({
-        "apiVersion": "v1",
-        "kind": "Namespace",
-        "metadata": {"name": NAMESPACE, "labels": {controllers::NAMESPACE_LABEL: "true"}},
-    }))
-    .to_string();
+    let namespace = namespace().to_string();
     plan.add(
         Task::new("cnpg/namespace", "Create the cnpg-system namespace")
             .tags(&["cnpg", "console"])
@@ -216,5 +226,21 @@ mod tests {
             NAMESPACE,
             &format!("Deployment/{DEPLOYMENT}")
         ));
+    }
+
+    #[test]
+    fn nothing_but_the_webhook_comes_in() {
+        let m = namespace();
+        assert_eq!(netpol::problems(&m, &[NAMESPACE]), Vec::<String>::new());
+        let hook = netpol::find(&m, NAMESPACE, "to-the-webhook").unwrap();
+        // The webhook is on the operator's pods.
+        let (key, value) = hook["spec"]["podSelector"]["matchLabels"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .next()
+            .unwrap();
+        assert_eq!(&labels()[key], value);
+        assert_eq!(hook["spec"]["ingress"][0]["ports"][0]["port"], 9443);
     }
 }
