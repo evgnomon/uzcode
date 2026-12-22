@@ -140,7 +140,8 @@ class FakeHost:
             if not m.get("host") and self.spaces.get(m.get("workspace"), ("",))[0] != "running":
                 await self.ws.send_str(json.dumps({"type": "closed", "session": m["session"], "reason": "it isn't running"}))
                 return
-            self.shells[m["session"]] = Shell(self, m["session"], m.get("cols", 80), m.get("rows", 24))
+            home = os.path.join(self.home, "admin") if m.get("host") else self.home
+            self.shells[m["session"]] = Shell(self, m["session"], m.get("cols", 80), m.get("rows", 24), home)
         elif kind == "input" and m.get("session") in self.shells:
             self.shells[m["session"]].write(m.get("data", ""))
         elif kind == "resize" and m.get("session") in self.shells:
@@ -203,17 +204,62 @@ class FakeHost:
     def said(self, session):
         return self.output.get(session, b"").decode(errors="replace")
 
+    # What journey.py asks of a host, real_host.RealHost's too.
+    patience = 20  # how long its slow parts may take, in seconds
+    slow = 1  # how much longer than this host its quick parts may take
+    groups = True  # it hands on node groups to rotate
+    records = False  # it keeps session logs
+    held = True  # its k3s comes up when come_up() says so
+
+    def log(self):
+        """What it was asked, to say why a check failed."""
+        return str(self.events)
+
+    async def saw(self, what, *args):
+        """Whether it was asked `what` (with `args`)."""
+        if what == "admin":
+            return any(e.startswith("open ") and e.endswith(f" admin {args[0]}") for e in self.events)
+        return " ".join((what, *args)) in self.events
+
+    async def shells_in(self, where):
+        """How many shells opened in workspace `where`, or admin ones."""
+        kind = ["admin"] if where == "admin" else ["ws", where]
+        return sum(1 for e in self.events if e.startswith("open ") and e.split()[2:2 + len(kind)] == kind)
+
+    async def typed(self, where):
+        """What each shell in workspace `where` (or the admin ones) left in
+        its ~/.e2e-PID, by PID."""
+        home = os.path.join(self.home, "admin") if where == "admin" else self.home
+        found = {}
+        for f in os.listdir(home) if os.path.isdir(home) else []:
+            if f.startswith(".e2e-"):
+                with open(os.path.join(home, f), errors="replace") as text:
+                    found[f[5:]] = text.read().replace("\n", " ")
+        return found
+
+    async def recorded(self, who, text):
+        return False
+
+    async def calls_home(self):
+        """Whether it's still at it: a heartbeat goes through and the relay socket is up."""
+        try:
+            await self.heartbeat(self.http)
+        except Exception as err:  # noqa: BLE001 - say what it was
+            return repr(err)
+        return "ok" if self.ws is not None and not self.ws.closed else "its relay socket is down"
+
 
 class Shell:
     """`/bin/sh -i` on a pseudo-terminal, its output going back on the socket."""
 
-    def __init__(self, host, session, cols, rows):
+    def __init__(self, host, session, cols, rows, home):
         self.host, self.session = host, session
+        os.makedirs(home, exist_ok=True)
         self.master, slave = pty.openpty()
         self.resize(cols, rows)
-        env = {"PATH": "/usr/bin:/bin", "HOME": host.home, "PS1": "$ ", "TERM": "xterm-256color"}
+        env = {"PATH": "/usr/bin:/bin", "HOME": home, "PS1": "$ ", "TERM": "xterm-256color"}
         self.proc = subprocess.Popen(
-            ["/bin/sh", "-i"], stdin=slave, stdout=slave, stderr=slave, cwd=host.home, env=env, start_new_session=True,
+            ["/bin/sh", "-i"], stdin=slave, stdout=slave, stderr=slave, cwd=home, env=env, start_new_session=True,
             preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0),
         )
         os.close(slave)

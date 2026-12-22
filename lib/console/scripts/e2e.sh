@@ -14,6 +14,11 @@
 #          own in podman, with IAM's mail going to its log; the console on
 #          :8081, the API on :8001, IAM on :8101, test/e2e/fake_host.py as
 #          the host, and test/e2e/fake_cloud.py on :8002 as Hetzner.
+#          E2E_HOST=real has a real host instead: uzcoded built from this
+#          checkout on a Debian with systemd in a rootful podman container
+#          (test/e2e/real_host/), which brings up k3s and runs the
+#          workspaces itself; it takes minutes. E2E_KEEP_HOST=1 leaves the
+#          container for a look.
 #
 # Everything it starts is stopped again, pass or fail.
 set -euo pipefail
@@ -21,10 +26,13 @@ cd "$(dirname "$0")/.."
 
 pids=()
 db=""
+host=""
 tmp=$(mktemp -d)
+read -ra host_podman <<<"${E2E_PODMAN:-sudo -n podman}"
 cleanup() {
     kill "${pids[@]}" 2>/dev/null || true
     [ -z "$db" ] || podman rm -f "$db" >/dev/null 2>&1 || true
+    [ -z "$host" ] || [ -n "${E2E_KEEP_HOST:-}" ] || "${host_podman[@]}" rm -f -t 0 -v "$host" >/dev/null 2>&1 || true
     rm -rf "$tmp"
 }
 trap cleanup EXIT
@@ -60,6 +68,7 @@ journey() {
     local api_bin iam_bin
     api_bin="$(git rev-parse --show-toplevel)/target/$profile/uz-agent-api"
     iam_bin="$(git rev-parse --show-toplevel)/target/$profile/uz-iam"
+    [ "${E2E_HOST:-fake}" != real ] || real_host "$profile"
 
     db="uz-console-e2e-$$"
     podman run -d --rm --name "$db" -e POSTGRES_PASSWORD=test -e POSTGRES_DB=api \
@@ -119,6 +128,17 @@ journey() {
 
     CONSOLE=http://localhost:8081 API=http://localhost:8001 IAM_URL=http://localhost:8101 IAM_LOG="$tmp/iam.log" IAM="$tmp/iam" python3 test/e2e/journey.py ||
         { echo "e2e: the API's log ends:" >&2; tail -n 30 "$tmp/api.log" >&2; echo "e2e: IAM's log ends:" >&2; tail -n 30 "$tmp/iam.log" >&2; return 1; }
+}
+
+# real_host PROFILE: uzcoded built from this checkout and the image of the
+# host it goes on, for test/e2e/real_host.py.
+real_host() {
+    echo "e2e: building uzcoded and the host's image"
+    make -s -C ../daemon uzcoded
+    "${host_podman[@]}" build -q -t localhost/uz-e2e-host test/e2e/real_host >/dev/null
+    host="uz-e2e-host-$$"
+    export E2E_HOST E2E_HOST_CONTAINER="$host" E2E_HOST_IMAGE=localhost/uz-e2e-host \
+        E2E_UZCODED="$(git rev-parse --show-toplevel)/target/$1/uzcoded" E2E_PODMAN="${host_podman[*]}"
 }
 
 case "${1:-all}" in

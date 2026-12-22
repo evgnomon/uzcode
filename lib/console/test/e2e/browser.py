@@ -23,6 +23,10 @@ failures = []
 
 
 def check(what, ok, detail=""):
+    """Says whether `what` holds, with `detail`; a function there is only
+    called when it doesn't, for a long story like a host's log."""
+    if callable(detail):
+        detail = "" if ok else detail()
     print(("ok   " if ok else "FAIL ") + what + (f" ({detail})" if detail else ""))
     if not ok:
         failures.append(what)

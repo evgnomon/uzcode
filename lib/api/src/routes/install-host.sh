@@ -17,6 +17,8 @@
 # host's place on the page.
 #
 # UZ_HOST_NAME names the host on the page (default: its hostname).
+# UZ_UZCODED installs the uzcoded at that path instead of the release's: a
+# build of your own, as the console's journey test puts one on its host.
 
 set -eu
 
@@ -24,6 +26,7 @@ TOKEN="${1:-}"
 ENDPOINT="${UZ_UZCODE_API:-@ENDPOINT@}"
 CONSOLE="@CONSOLE@"
 NAME="${UZ_HOST_NAME:-}"
+OWN="${UZ_UZCODED:-}"
 RELEASES="https://git.clusterlean.com/uzcode/uzcode/releases"
 LATEST="https://git.clusterlean.com/api/v1/repos/uzcode/uzcode/releases/latest"
 
@@ -75,16 +78,22 @@ command -v sha256sum >/dev/null 2>&1 || die "this needs sha256sum (coreutils) to
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT INT TERM
 
-fetch "$LATEST" "$tmp/latest.json" || die "can't reach $LATEST"
-tag="$(tr ',' '\n' <"$tmp/latest.json" | sed -n 's/^.*"tag_name": *"\([^"]*\)".*$/\1/p' | head -n 1)"
-[ -n "$tag" ] || die "$LATEST names no release"
+if [ -n "$OWN" ]; then
+  [ -f "$OWN" ] || die "UZ_UZCODED $OWN is no file"
+  say "installing $OWN, not a release's uzcoded"
+  cp "$OWN" "$tmp/uzcoded-$arch"
+else
+  fetch "$LATEST" "$tmp/latest.json" || die "can't reach $LATEST"
+  tag="$(tr ',' '\n' <"$tmp/latest.json" | sed -n 's/^.*"tag_name": *"\([^"]*\)".*$/\1/p' | head -n 1)"
+  [ -n "$tag" ] || die "$LATEST names no release"
 
-say "downloading uzcoded-$arch of $tag"
-fetch "$RELEASES/download/$tag/SHA256SUMS" "$tmp/SHA256SUMS" || die "can't download the SHA256SUMS of $tag"
-grep -q " uzcoded-$arch\$" "$tmp/SHA256SUMS" || die "$tag has no uzcoded for $arch yet"
-fetch "$RELEASES/download/$tag/uzcoded-$arch" "$tmp/uzcoded-$arch" || die "can't download uzcoded-$arch of $tag"
-(cd "$tmp" && grep " uzcoded-$arch\$" SHA256SUMS | sha256sum -c --status) ||
-  die "uzcoded-$arch doesn't match the SHA256SUMS of $tag; nothing was installed"
+  say "downloading uzcoded-$arch of $tag"
+  fetch "$RELEASES/download/$tag/SHA256SUMS" "$tmp/SHA256SUMS" || die "can't download the SHA256SUMS of $tag"
+  grep -q " uzcoded-$arch\$" "$tmp/SHA256SUMS" || die "$tag has no uzcoded for $arch yet"
+  fetch "$RELEASES/download/$tag/uzcoded-$arch" "$tmp/uzcoded-$arch" || die "can't download uzcoded-$arch of $tag"
+  (cd "$tmp" && grep " uzcoded-$arch\$" SHA256SUMS | sha256sum -c --status) ||
+    die "uzcoded-$arch doesn't match the SHA256SUMS of $tag; nothing was installed"
+fi
 chmod 755 "$tmp/uzcoded-$arch"
 
 # What the host is registered as now, if anything, to tell a new

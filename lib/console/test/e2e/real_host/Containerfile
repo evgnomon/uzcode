@@ -1,0 +1,29 @@
+# License-Identifier: HGL
+# Copyright (C) The uzcode Authors (see AUTHORS)
+#
+# A host for the journey test (E2E_HOST=real): a Debian with systemd as
+# PID 1, as a cloud server or a box at home is, and nothing of uzcode on
+# it. real_host.py runs the hosts page's command in it with the uzcoded
+# built from the checkout, and the daemon does the rest: it registers,
+# installs k3s with its official installer and runs the workspaces.
+#
+# The API the journey runs answers on the test machine's loopback only,
+# which no container reaches; real_host.py hands it in on a Unix socket
+# at /mnt/e2e/api.sock, and uz-e2e-api.service has it on this host's
+# localhost:8001, where the hosts page's command calls it.
+FROM docker.io/library/debian:trixie
+
+ENV container=podman
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+       systemd systemd-sysv dbus ca-certificates curl iproute2 iptables kmod procps socat \
+    && rm -rf /var/lib/apt/lists/* \
+    && systemctl mask getty.target console-getty.service systemd-firstboot.service \
+       systemd-logind.service systemd-resolved.service \
+    && printf '%s\n' '[Unit]' 'Description=The journey test API, from the test machine' \
+       '[Service]' 'ExecStart=/usr/bin/socat TCP-LISTEN:8001,bind=127.0.0.1,fork,reuseaddr UNIX-CONNECT:/mnt/e2e/api.sock' \
+       'Restart=always' '[Install]' 'WantedBy=multi-user.target' >/etc/systemd/system/uz-e2e-api.service \
+    && systemctl enable uz-e2e-api.service
+
+STOPSIGNAL SIGRTMIN+3
+CMD ["/sbin/init"]

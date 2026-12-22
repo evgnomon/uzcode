@@ -391,8 +391,11 @@ export function Workspaces() {
     const plain = inName({ ws });
     return n > 1 ? `${plain} ${n}` : plain;
   };
-  // Nothing to open a shell in, nor to make a workspace on.
-  const nothing = list?.length === 0 && bastions.length === 0;
+  // No workspace, and nothing to open a shell in or nowhere to make one:
+  // the page says how to get a cluster, or which host is on its way to
+  // being one, and looks again until it's there. A bastion that's up
+  // before its cluster is (its admin shell in the bar) doesn't hide that.
+  const nothing = list?.length === 0 && (bastions.length === 0 || clusters.length === 0);
 
   return (
     <div className="flex h-full flex-col bg-[#282828] text-[#d5c4a1]">

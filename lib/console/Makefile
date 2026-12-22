@@ -30,7 +30,9 @@ test: node_modules
 
 # The browser tests, in headless Chromium on a fresh profile: the pages
 # against a mock API, then a new user's whole journey against the real API
-# built from this checkout, with a Postgres in podman and a stand-in host.
+# built from this checkout, with a Postgres in podman and a stand-in host;
+# `make e2e E2E_HOST=real` has uzcoded from this checkout as the host, in a
+# rootful podman container with k3s, which takes minutes.
 e2e: build
 	./scripts/e2e.sh
 

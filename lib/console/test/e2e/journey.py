@@ -6,14 +6,16 @@ against the real API and IAM built from this checkout (scripts/e2e.sh
 starts them with their databases, and the console, and says where with
 CONSOLE, API, IAM_URL, IAM_LOG and IAM): sign up and log in at IAM through
 the console with the mailed codes (read from IAM's log), find the hosts page open in their 7-day trial, get a host by
-its one command (fake_host.FakeHost runs it), which
+its one command (fake_host.FakeHost runs it, or with E2E_HOST=real the
+uzcoded of this checkout in a container, real_host.RealHost), which
 runs workspaces as the page asks by default and says so while its
 Kubernetes comes up, make a host at their cloud provider with their own
 token (fake_cloud.FakeCloud is Hetzner) and close it again, see the empty
 workspaces page wait for the cluster and offer a workspace once it's there,
 make a workspace, work in its shell with
-split panes, stop and start it, open the admin shell on the bastion,
-and close the workspace. Once the cluster is up, they see its node
+split panes, stop and start it, open the admin shell on the bastion
+(which the real host records in its session logs), and close the
+workspace. Once the fake host's cluster is up, they see its node
 groups, their cost and what the autoscaler did, and rotate a node. In
 the trial every page has a bar with the days left; once it's over, an
 open hosts page says it needs hosts.list, the locked pages send them to
@@ -33,25 +35,29 @@ import urllib.request
 from browser import browser, check, failures
 from fake_cloud import TOKEN as CLOUD_TOKEN, FakeCloud
 from fake_host import FakeHost
+from real_host import RealHost
 
 CONSOLE = os.environ.get("CONSOLE", "http://localhost:8081")
 API = os.environ.get("API", "http://localhost:8001")
 IAM_URL = os.environ.get("IAM_URL", "http://localhost:8101")
 IAM_LOG = os.environ["IAM_LOG"]
 IAM = os.environ["IAM"]
+# The host: fake_host.py's stand-in, or with "real" uzcoded from this
+# checkout in a container (real_host.py), which takes minutes.
+HOST = os.environ.get("E2E_HOST", "fake")
 CTRL, SHIFT = 2, 8
 TAG = os.urandom(3).hex()
 USER, EMAIL, PASSWORD = f"e2e-{TAG}", f"e2e-{TAG}@example.com", f"a long password {TAG}"
 
 
 async def soon(fn, timeout=15):
-    """`fn()` once it is truthy, else its last value."""
-    for _ in range(int(timeout * 10)):
+    """`fn()` once it is truthy, else its last value after `timeout` seconds."""
+    end = asyncio.get_running_loop().time() + timeout
+    while True:
         got = await fn()
-        if got:
+        if got or asyncio.get_running_loop().time() > end:
             return got
         await asyncio.sleep(0.1)
-    return got
 
 
 def iam(*args):
@@ -110,6 +116,21 @@ async def main():
         async def focus_terminal():
             await cdp("Input.dispatchMouseEvent", type="mousePressed", x=700, y=450, button="left", clickCount=1)
             await cdp("Input.dispatchMouseEvent", type="mouseReleased", x=700, y=450, button="left", clickCount=1)
+
+        async def groups(host):
+            await goto("/groups")
+            check("the groups page shows the cluster's groups", await soon(lambda: cdp.js("!!document.querySelector('[data-group=workers]')"), 20),
+                  await cdp.js("document.body.innerText.slice(0, 600)"))
+            check("with each node", await soon(lambda: cdp.js("!!document.querySelector('[data-node=e2e-w-1]')")))
+            check("and what it costs now and this month", await soon(has("/h now")) and await soon(has("this month")))
+            check("and what the autoscaler did", await soon(has("NodeCreated")))
+            await no_uz("the groups page")
+            check("a node offers Rotate", await click('[aria-label="Rotate e2e-w-1"]'))
+            check("and asks first", await soon(lambda: click('[aria-label="Rotate e2e-w-1 now"]')))
+            check("rotating goes to the host", await soon(lambda: host.saw("rotate", "workers", "e2e-w-1")), host.log)
+            check("the page shows it being replaced and its successor coming", await soon(lambda: cdp.js(
+                "(document.querySelector('[data-node=e2e-w-1]')?.innerText || '').includes('Replacing') && !!document.querySelector('[data-node=e2e-w-3]')"), 20),
+                await cdp.js("document.querySelector('[data-group=workers]')?.innerText"))
 
         # Sign up, at IAM: the console's sign up goes there, the code comes
         # by mail, and it lands back on the console's account page.
@@ -188,12 +209,29 @@ async def main():
         await no_uz("the hosts page")
         ticked = "document.querySelector('input[name=run-workspaces]')?.checked"
         check("with no cluster yet, it runs workspaces by default", await cdp.js(ticked) is True, str(await cdp.js(ticked)))
-        host = FakeHost(API)
+        host = RealHost(API) if HOST == "real" else FakeHost(API)
         running = asyncio.create_task(host.run(found[1] if found else ""))
-        check("the host registers with it and connects", await soon(lambda: asyncio.sleep(0, "connected" in host.events)), str(host.events))
-        check("its token asks for a cluster of its own", "registered for a cluster" in host.events, str(host.events))
+        # How long its quick parts may take, and its slow ones (k3s, a pod).
+        quick, wait = 15 * host.slow, host.patience
+
+        async def ran(where, text):
+            """The shell (its PID) in `where` that wrote `text`."""
+            return next((pid for pid, said in (await host.typed(where)).items() if text in said), None)
+
+        async def opened(where, n):
+            nonlocal shells
+            shells = await host.shells_in(where)
+            return shells == n
+
+        shells = 0
+
+        check("the host registers with it and connects", await soon(lambda: host.saw("connected"), 4 * quick), host.log)
+        check("its token asks for a cluster of its own", await soon(lambda: host.saw("registered for a cluster"), quick), host.log)
         check("the page lists it", await soon(has("e2e-box"), 20))
-        check("and says its Kubernetes is coming up", await soon(lambda: cdp.js("!!document.querySelector('[data-kube=coming]')"), 20))
+        # The real host's k3s may be up by now: it's quick on a fast line.
+        kube = "[data-kube=coming]" if host.held else "[data-kube=coming], [data-kube=up]"
+        check("and says its Kubernetes is coming up" + ("" if host.held else ", or up"), await soon(lambda: cdp.js(f"!!document.querySelector({kube!r})"), 20),
+              await cdp.js("[...document.querySelectorAll('[data-kube]')].map(e => e.dataset.kube + ': ' + e.innerText).join('; ')"))
 
         # A host made at their cloud provider, with their own token, then closed.
         # The sizes and cities are a catalog everyone shares, empty on this new
@@ -235,27 +273,23 @@ async def main():
 
         # The workspaces page waits for its cluster, and offers a workspace once it's there.
         await goto("/workspaces")
-        check("the workspaces page says the cluster is on its way", await soon(has("e2e-box is setting up Kubernetes"), 20),
+        coming = has("e2e-box is setting up Kubernetes")
+        offered = lambda: cdp.js("[...document.querySelectorAll('button')].some(b => b.innerText.trim() === 'New workspace')")
+
+        async def coming_or_there():
+            return await coming() or await offered()
+
+        # The real host brings k3s up as it likes, which may be done by now.
+        check("the workspaces page says the cluster is on its way", await soon(coming if host.held else coming_or_there, 20 if host.held else wait),
               await cdp.js("document.body.innerText.slice(0, 600)"))
         await no_uz("the empty workspaces page")
         await host.come_up()
-        check("once k3s is up, a new workspace is offered by itself", await soon(lambda: cdp.js(
-            "[...document.querySelectorAll('button')].some(b => b.innerText.trim() === 'New workspace')"), 20))
+        check("once k3s is up, a new workspace is offered by itself", await soon(offered, wait), host.log)
 
-        # The node groups: each node, what it costs, and a rotation.
-        await goto("/groups")
-        check("the groups page shows the cluster's groups", await soon(lambda: cdp.js("!!document.querySelector('[data-group=workers]')"), 20),
-              await cdp.js("document.body.innerText.slice(0, 600)"))
-        check("with each node", await soon(lambda: cdp.js("!!document.querySelector('[data-node=e2e-w-1]')")))
-        check("and what it costs now and this month", await soon(has("/h now")) and await soon(has("this month")))
-        check("and what the autoscaler did", await soon(has("NodeCreated")))
-        await no_uz("the groups page")
-        check("a node offers Rotate", await click('[aria-label="Rotate e2e-w-1"]'))
-        check("and asks first", await soon(lambda: click('[aria-label="Rotate e2e-w-1 now"]')))
-        check("rotating goes to the host", await soon(lambda: asyncio.sleep(0, "rotate workers e2e-w-1" in host.events)), str(host.events))
-        check("the page shows it being replaced and its successor coming", await soon(lambda: cdp.js(
-            "(document.querySelector('[data-node=e2e-w-1]')?.innerText || '').includes('Replacing') && !!document.querySelector('[data-node=e2e-w-3]')"), 20),
-            await cdp.js("document.querySelector('[data-group=workers]')?.innerText"))
+        # The node groups: each node, what it costs, and a rotation. The
+        # real host's one-node cluster has no group to show.
+        if host.groups:
+            await groups(host)
         await goto("/workspaces")
 
         # Make a workspace on it.
@@ -266,32 +300,30 @@ async def main():
         user = await cdp.js(f"document.querySelectorAll('{form} input')[1]?.value")
         check("the new workspace has a name and you as its user", bool(name) and bool(user), f"{name} {user}")
         await cdp.js(f"[...document.querySelectorAll('{form} button')].find(b => b.innerText.startsWith('Make'))?.click()")
-        check("making it goes to the host", await soon(lambda: asyncio.sleep(0, f"make {name} {user}" in host.events)), str(host.events))
+        check("making it goes to the host", await soon(lambda: host.saw("make", name, user), quick), host.log)
         shell_button = f'button[title^="A shell in {name},"]'
-        check("it comes up by itself", await soon(lambda: cdp.js(f"document.querySelector({shell_button!r})?.disabled === false"), 20))
+        check("it comes up by itself", await soon(lambda: cdp.js(f"document.querySelector({shell_button!r})?.disabled === false"), wait), host.log)
         await no_uz("the workspaces page")
 
-        def sessions(kind):
-            return [int(e.split()[1]) for e in host.events if e.startswith("open ") and e.split()[2:3] == [kind]]
-
         # Its shell, then split into a second pane with a shell of its own.
+        # Each shell leaves what it's told in a file named by its PID.
         await click(shell_button)
         panes = lambda: cdp.js("document.querySelectorAll('.pane').length")
-        check("a shell opens in it", await soon(lambda: asyncio.sleep(0, len(sessions("ws")) == 1)), str(host.events))
+        check("a shell opens in it", await soon(lambda: opened(name, 1), quick), lambda: f"{shells} shells; {host.log()}")
         await soon(lambda: cdp.js("!document.body.innerText.includes('Loading the terminal')"))
-        await asyncio.sleep(1)
+        await asyncio.sleep(1 * host.slow)
         await focus_terminal()
-        await enter("echo e2e-$((6*7))")
-        first = (sessions("ws") or [0])[0]
-        check("what's typed runs in the workspace's shell", await soon(lambda: asyncio.sleep(0, "e2e-42" in host.said(first)), 10), host.said(first)[-200:])
+        await enter("echo e2e-$((6*7)) | tee -a ~/.e2e-$$")
+        first = await soon(lambda: ran(name, "e2e-42"), quick)
+        check("what's typed runs in the workspace's shell", bool(first), str(await host.typed(name)))
         await cdp.key("KeyO", "O", CTRL | SHIFT)
         check("Ctrl+Shift+O splits it", await soon(lambda: cdp.js("document.querySelectorAll('.pane').length === 2")))
-        check("the new pane opens a shell of its own", await soon(lambda: asyncio.sleep(0, len(sessions("ws")) == 2)), str(host.events))
-        await asyncio.sleep(1)
-        second = (sessions("ws") + [0, 0])[1]
-        await enter("echo pane-$((1+1))")
-        check("typing goes to the new pane's shell", await soon(lambda: asyncio.sleep(0, "pane-2" in host.said(second)), 10), host.said(second)[-200:])
-        check("and not the first's", "pane-2" not in host.said(first))
+        check("the new pane opens a shell of its own", await soon(lambda: opened(name, 2), quick), lambda: f"{shells} shells; {host.log()}")
+        await asyncio.sleep(1 * host.slow)
+        await enter("echo pane-$((1+1)) | tee -a ~/.e2e-$$")
+        second = await soon(lambda: ran(name, "pane-2"), quick)
+        check("typing goes to the new pane's shell", bool(second), str(await host.typed(name)))
+        check("and not the first's", second != first, f"{first} {second}")
         await enter("exit")
         check("exiting its shell closes the pane", await soon(lambda: cdp.js("document.querySelectorAll('.pane').length === 1")), str(await panes()))
 
@@ -302,22 +334,23 @@ async def main():
 
         await picker()
         check("the list offers Stop", await click(f'[aria-label="Stop the workspace {name}"]'))
-        check("stopping goes to the host", await soon(lambda: asyncio.sleep(0, f"stop {name}" in host.events)), str(host.events))
-        check("it says it's stopped", await soon(has("Stopped. Start it for a shell."), 20))
+        check("stopping goes to the host", await soon(lambda: host.saw("stop", name), quick), host.log)
+        check("it says it's stopped", await soon(has("Stopped. Start it for a shell."), 20 * host.slow))
         await picker()
         check("and offers Start", await click(f'[aria-label="Start the workspace {name}"]'))
-        check("starting goes to the host", await soon(lambda: asyncio.sleep(0, f"start {name}" in host.events)), str(host.events))
-        check("it runs again", await soon(lambda: cdp.js(f"document.querySelector({shell_button!r})?.disabled === false"), 20))
+        check("starting goes to the host", await soon(lambda: host.saw("start", name), quick), host.log)
+        check("it runs again", await soon(lambda: cdp.js(f"document.querySelector({shell_button!r})?.disabled === false"), wait))
 
         # The admin shell on the bastion, as this account.
         await picker()
         check("the bastion's admin shell is offered", await click('button[title^="An admin shell on e2e-box"]'))
-        check("it opens on the host as you", await soon(lambda: asyncio.sleep(0, any(e.endswith(f"admin {EMAIL}") for e in host.events))), str(host.events))
+        check("it opens on the host as you", await soon(lambda: host.saw("admin", EMAIL), quick), host.log)
         await asyncio.sleep(2)
         await focus_terminal()
-        admin = (sessions("admin") or [0])[0]
-        await enter("echo admin-$((2+3))")
-        check("what's typed runs in the admin shell", await soon(lambda: asyncio.sleep(0, "admin-5" in host.said(admin)), 10), host.said(admin)[-200:])
+        await enter("echo admin-$((2+3)) | tee -a ~/.e2e-$$")
+        check("what's typed runs in the admin shell", await soon(lambda: ran("admin", "admin-5"), quick), str(await host.typed("admin")))
+        if host.records:
+            check("and it's in the bastion's session logs, with who opened it", await soon(lambda: host.recorded(EMAIL, "admin-5"), quick), host.log)
 
         # Close the workspace.
         await picker()
@@ -325,8 +358,8 @@ async def main():
         asked = f"document.querySelector('[role=\"group\"][aria-label=\"Close {name}\"]')"
         check("it asks first", await soon(lambda: cdp.js(f"!!{asked}")))
         await button(f"Close {name}", asked)
-        check("closing goes to the host", await soon(lambda: asyncio.sleep(0, f"close {name}" in host.events)), str(host.events))
-        check("it's gone from the list", await soon(lambda: cdp.js(f"!document.querySelector({shell_button!r})"), 20))
+        check("closing goes to the host", await soon(lambda: host.saw("close", name), quick), host.log)
+        check("it's gone from the list", await soon(lambda: cdp.js(f"!document.querySelector({shell_button!r})"), 20 * host.slow))
         await no_uz("the workspaces page")
 
         # In the trial, every page has the bar with the days left and Upgrade (#168).
@@ -375,13 +408,8 @@ async def main():
         check("and back to the account on the console",
               await soon(lambda: cdp.js(f"location.origin === {CONSOLE!r} && location.pathname === '/account'")),
               await cdp.js("location.href"))
-        try:
-            await host.heartbeat(host.http)
-            beat = "ok"
-        except Exception as err:  # noqa: BLE001 - say what it was
-            beat = repr(err)
-        check("and the host still calls home", beat == "ok", beat)
-        check("and holds its relay socket", host.ws is not None and not host.ws.closed and not running.done())
+        beat = await host.calls_home()
+        check("and the host still calls home and holds its relay socket", beat == "ok" and not running.done(), beat)
 
         running.cancel()
         await asyncio.gather(running, return_exceptions=True)
