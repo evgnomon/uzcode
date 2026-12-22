@@ -34,8 +34,8 @@ pub struct Settings {
     // so the bot then has exactly the one endpoint asked for.
     pub api_base_url: Option<String>,
 
-    // API key issued by POST /auth/otp/verify. Lets the bot act as an already
-    // logged-in uzcode agent client instead of running the OTP flow on every call.
+    // An API key made in the console (or with create_api_key): the bot acts
+    // as that account. It is the only way in; there is no login of its own.
     pub api_key: Option<String>,
 
     pub request_timeout_seconds: f64,

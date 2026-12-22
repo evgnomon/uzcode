@@ -226,18 +226,6 @@ impl Client {
         self.request(call).await.map(|_| ())
     }
 
-    pub async fn request_otp(&self, phone: &str) -> ApiResult<Value> {
-        self.json(Call::new(Method::POST, "/auth/otp/request").json(json!({"phone": phone})))
-            .await
-    }
-
-    pub async fn verify_otp(&self, phone: &str, code: &str) -> ApiResult<Value> {
-        self.json(
-            Call::new(Method::POST, "/auth/otp/verify").json(json!({"phone": phone, "code": code})),
-        )
-        .await
-    }
-
     pub async fn me(&self, api_key: Option<String>) -> ApiResult<Value> {
         self.json(Call::new(Method::GET, "/auth/me").api_key(api_key))
             .await

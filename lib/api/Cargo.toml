@@ -5,7 +5,7 @@
 name = "uzcode-agent-api"
 version = "0.1.0"
 edition.workspace = true
-description = "HTTP backend for uzcode agent: OTP auth, API keys, cloud servers, tasks and the chat UI"
+description = "HTTP backend for uzcode agent: accounts, API keys, cloud servers and tasks"
 license.workspace = true
 authors.workspace = true
 publish = false
@@ -30,7 +30,6 @@ fernet = { version = "0.2", default-features = false, features = ["rustcrypto"] 
 futures = "0.3"
 hmac = "0.12"
 mail-send = { version = "0.6", default-features = false, features = ["builder", "tls12"] }
-minijinja.workspace = true
 # ES256 for the OpenID Connect tokens: pure Rust, deterministic signatures.
 p256 = { version = "0.13", features = ["ecdsa"] }
 rand = "0.9"

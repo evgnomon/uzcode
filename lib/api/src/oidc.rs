@@ -310,7 +310,7 @@ impl Store {
     pub async fn who(&self, user_id: &Uuid) -> Result<Option<Who>> {
         let users = self.pool_for_user(user_id).await?;
         Ok(
-            sqlx::query_as("SELECT phone, email, username FROM users WHERE id = $1")
+            sqlx::query_as("SELECT email, username FROM users WHERE id = $1")
                 .bind(user_id)
                 .fetch_optional(&users)
                 .await?,

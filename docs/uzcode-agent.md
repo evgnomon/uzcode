@@ -7,8 +7,8 @@ Copyright (C) The uzcode Authors (see AUTHORS)
 
 Messenger for chatting with AI agents.
 
-- `lib/api` — Rust (axum) backend with server-rendered Jinja2 + HTMX UI and OTP auth API.
-- `lib/app` — SCSS source assets compiled into API static CSS.
+- `lib/api` — Rust (axum) backend: accounts, API keys, servers and tasks. The console
+  (`lib/console`, https://uzcode.ai) is its face.
 - `lib/bot` — MCP server (Rust) that operates uzcode agent (wraps `lib/api` as tools for AI agents).
 
 ## Run locally
@@ -18,20 +18,12 @@ cd lib/api
 UZCODE_AGENT_NODE_NAME=api-1 cargo run   # http://localhost:8000
 ```
 
-### Rebuild UI styles (SCSS)
-
-```sh
-cd lib/app
-pnpm install
-pnpm run build:css
-```
-
-See `lib/app/README.md`, `lib/api/README.md`, and `lib/bot/README.md` for details.
+See `lib/api/README.md` and `lib/bot/README.md` for details.
 
 ## MCP bot
 
-`lib/bot` is an MCP server that lets an AI agent operate uzcode agent (OTP login, session lookup,
-logout). It talks to the hosted API at `https://uzcode.ai/api` by default; set
+`lib/bot` is an MCP server that lets an AI agent operate uzcode agent with an API key you make
+in the console (`UZCODE_MCP_API_KEY`). It talks to the hosted API at `https://uzcode.ai/api` by default; set
 `UZCODE_MCP_API_BASE_URLS` to point it at your own `lib/api` instead.
 
 ```sh

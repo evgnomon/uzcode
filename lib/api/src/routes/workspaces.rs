@@ -597,9 +597,8 @@ async fn shell(
         let session = app.relay.next_session();
         // An admin shell's kubectl logs in to the cluster with ID tokens
         // for the account, minted here for this session only (#140).
-        let kube = admin.then(|| {
-            crate::oidc::KubeTokens::new(key, &app.settings.public_url, ticket.user_id)
-        });
+        let kube = admin
+            .then(|| crate::oidc::KubeTokens::new(key, &app.settings.public_url, ticket.user_id));
         if admin {
             tracing::info!(host = %ticket.host_id, who = %ticket.who(), session, "admin shell");
         }
@@ -1082,7 +1081,7 @@ mod tests {
             tokio::spawn(async move { axum::serve(listener, service).await });
         }
 
-        let (user, _) = b.store.get_or_create_user("+14155552673").await.unwrap();
+        let user = testing::user(&b.store, "u14155552673@example.com").await;
         let key = b.store.issue_api_key(&user, "test").await.unwrap();
         let token = b
             .store
@@ -1342,7 +1341,7 @@ mod tests {
             tokio::spawn(async move { axum::serve(listener, service).await });
         }
 
-        let (user, _) = b.store.get_or_create_user("+14155552674").await.unwrap();
+        let user = testing::bare_user(&b.store).await;
         let key = b.store.issue_api_key(&user, "test").await.unwrap();
         let register = |name: &'static str, machine: &'static str, modules: Value| {
             let b = b.clone();

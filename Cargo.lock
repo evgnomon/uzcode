@@ -5987,7 +5987,6 @@ dependencies = [
  "futures",
  "hmac 0.12.1",
  "mail-send",
- "minijinja",
  "p256",
  "rand 0.9.5",
  "reqwest",

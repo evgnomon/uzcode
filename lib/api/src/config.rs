@@ -28,22 +28,6 @@ pub struct Settings {
     // socket is on. Unset, it is this pod's own address and `bind`'s port.
     pub internal_url: Option<String>,
 
-    pub otp_length: usize,
-    pub otp_ttl_seconds: i64,
-    pub otp_resend_cooldown_seconds: i64,
-    pub otp_max_attempts: i32,
-
-    // When true, the OTP code is echoed back in the request-otp response
-    // instead of requiring a real SMS provider. Meant for local development
-    // only.
-    pub debug_expose_otp: bool,
-
-    // Optional generic HTTP SMS provider. Left unset, the server just logs
-    // the code.
-    pub sms_api_url: Option<String>,
-    pub sms_api_key: Option<String>,
-    pub sms_sender_name: String,
-
     pub cors_origins: Vec<String>,
 
     // -- The console -------------------------------------------------------
@@ -129,30 +113,6 @@ fn non_empty(name: &str) -> Option<String> {
     var(name).filter(|value| !value.trim().is_empty())
 }
 
-fn parsed<T: std::str::FromStr>(name: &str, default: T) -> Result<T>
-where
-    T::Err: std::fmt::Display,
-{
-    match non_empty(name) {
-        None => Ok(default),
-        Some(raw) => raw
-            .trim()
-            .parse()
-            .map_err(|err| anyhow::anyhow!("{PREFIX}{name}={raw:?} is invalid: {err}")),
-    }
-}
-
-fn parse_bool(name: &str, default: bool) -> Result<bool> {
-    let Some(raw) = non_empty(name) else {
-        return Ok(default);
-    };
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "1" | "true" | "t" | "yes" | "y" | "on" => Ok(true),
-        "0" | "false" | "f" | "no" | "n" | "off" => Ok(false),
-        _ => bail!("{PREFIX}{name}={raw:?} is not a boolean"),
-    }
-}
-
 fn parse_json<T: serde::de::DeserializeOwned>(name: &str, default: T) -> Result<T> {
     match non_empty(name) {
         None => Ok(default),
@@ -232,14 +192,6 @@ impl Settings {
             node_name,
             bind: non_empty("BIND").unwrap_or_else(|| "0.0.0.0:8000".to_string()),
             internal_url: non_empty("INTERNAL_URL").map(|u| u.trim_end_matches('/').to_string()),
-            otp_length: parsed("OTP_LENGTH", 6)?,
-            otp_ttl_seconds: parsed("OTP_TTL_SECONDS", 300)?,
-            otp_resend_cooldown_seconds: parsed("OTP_RESEND_COOLDOWN_SECONDS", 60)?,
-            otp_max_attempts: parsed("OTP_MAX_ATTEMPTS", 5)?,
-            debug_expose_otp: parse_bool("DEBUG_EXPOSE_OTP", true)?,
-            sms_api_url: non_empty("SMS_API_URL"),
-            sms_api_key: non_empty("SMS_API_KEY"),
-            sms_sender_name: var("SMS_SENDER_NAME").unwrap_or_else(|| "uzcode agent".to_string()),
             cors_origins: parse_json(
                 "CORS_ORIGINS",
                 vec![

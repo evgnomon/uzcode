@@ -1,7 +1,8 @@
 // License-Identifier: HGL
 // Copyright (C) The uzcode Authors (see AUTHORS)
 
-//! /auth: OTP login, the caller's identity, and API key management.
+//! /auth: the caller's identity, logging out, and API key management.
+//! Logging in is the console's email flow (`routes::account`).
 
 use std::sync::Arc;
 
@@ -14,59 +15,19 @@ use axum::{Json, Router};
 use crate::App;
 use crate::error::{AppError, AppResult};
 use crate::extract::{Client, JsonBody, SESSION_COOKIE, credential};
-use crate::models::{
-    ApiKeyCreateIn, ApiKeyCreateOut, ApiKeyListOut, ApiKeyOut, AuthTokenOut, MeOut, OtpRequestIn,
-    OtpRequestOut, OtpVerifyIn,
-};
-use crate::otp;
+use crate::models::{ApiKeyCreateIn, ApiKeyCreateOut, ApiKeyListOut, ApiKeyOut, MeOut};
 use crate::routes::account::set_cookie;
 
 pub fn router() -> Router<Arc<App>> {
     Router::new()
-        .route("/auth/otp/request", post(request_otp))
-        .route("/auth/otp/verify", post(verify_otp))
         .route("/auth/me", get(me))
         .route("/auth/logout", post(logout))
         .route("/auth/api-keys", post(create_api_key).get(list_api_keys))
         .route("/auth/api-keys/{key_id}", delete(revoke_api_key))
 }
 
-async fn request_otp(
-    State(app): State<Arc<App>>,
-    JsonBody(payload): JsonBody<OtpRequestIn>,
-) -> AppResult<Json<OtpRequestOut>> {
-    let payload = payload.validated()?;
-    let code = otp::request(&app, &payload.phone)
-        .await?
-        .map_err(|(status, detail)| AppError::new(status, detail))?;
-    let settings = &app.settings;
-    Ok(Json(OtpRequestOut {
-        phone: payload.phone,
-        expires_in: settings.otp_ttl_seconds,
-        resend_after: settings.otp_resend_cooldown_seconds,
-        debug_code: settings.debug_expose_otp.then_some(code),
-    }))
-}
-
-async fn verify_otp(
-    State(app): State<Arc<App>>,
-    JsonBody(payload): JsonBody<OtpVerifyIn>,
-) -> AppResult<Json<AuthTokenOut>> {
-    let payload = payload.validated()?;
-    otp::verify(&app, &payload.phone, &payload.code)
-        .await?
-        .map_err(|(status, detail)| AppError::new(status, detail))?;
-    let (user_id, _) = app.store.get_or_create_user(&payload.phone).await?;
-    let api_key = app.store.issue_api_key(&user_id, "login").await?;
-    Ok(Json(AuthTokenOut {
-        api_key,
-        phone: payload.phone,
-    }))
-}
-
 async fn me(Client(client): Client) -> Json<MeOut> {
     Json(MeOut {
-        phone: client.phone,
         email: client.email,
         username: client.username,
         created_at: client.created_at,

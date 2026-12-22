@@ -544,7 +544,6 @@ impl Settings {
             json!({"name": "UZCODE_AGENT_OIDC_CLIENTS_DIR", "value": OIDC_CLIENTS_DIR}),
             // Only the console's pages call it from a browser.
             json!({"name": "UZCODE_AGENT_CORS_ORIGINS", "value": "[]"}),
-            json!({"name": "UZCODE_AGENT_DEBUG_EXPOSE_OTP", "value": "false"}),
         ];
         env.extend(STRIPE_ENV.map(|key| {
             json!({"name": format!("UZCODE_AGENT_{key}"), "valueFrom": secret(STRIPE_SECRET, key, true)})
@@ -2325,7 +2324,6 @@ mod tests {
             get("UZCODE_AGENT_PUBLIC_URL")["value"],
             "https://api.uzcode.ai"
         );
-        assert_eq!(get("UZCODE_AGENT_DEBUG_EXPOSE_OTP")["value"], "false");
         // The OpenID Connect clients, from the secret their roles fill.
         let pod = &api["spec"]["template"]["spec"];
         assert_eq!(pod["volumes"][0]["secret"]["secretName"], OIDC_CLIENTS);

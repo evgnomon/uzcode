@@ -109,20 +109,3 @@ impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for JsonBody<T> {
         })
     }
 }
-
-/// A URL-encoded form body, failing with the API's 422 shape.
-pub struct FormBody<T>(pub T);
-
-impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for FormBody<T> {
-    type Rejection = AppError;
-
-    async fn from_request(req: Request, state: &S) -> Result<Self, AppError> {
-        axum::Form::<T>::from_request(req, state)
-            .await
-            .map(|axum::Form(value)| FormBody(value))
-            .map_err(|err| AppError {
-                status: StatusCode::UNPROCESSABLE_ENTITY,
-                detail: json!([{"type": "missing", "loc": ["body"], "msg": err.body_text()}]),
-            })
-    }
-}

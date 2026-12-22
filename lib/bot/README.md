@@ -6,7 +6,8 @@ Copyright (C) The uzcode Authors (see AUTHORS)
 # uz-agent-mcp
 
 MCP server that operates uzcode agent: it wraps the `uz-agent-api` HTTP endpoints as MCP tools so an
-AI agent can log in and act as a uzcode agent client (OTP login, session lookup, logout).
+AI agent can act as your uzcode agent account, with an API key you make in the console
+(https://uzcode.ai).
 
 Written in Rust on top of [`rmcp`](https://crates.io/crates/rmcp), the official MCP Rust SDK, and
 served over stdio.
@@ -53,9 +54,9 @@ directory, and anything already set in the environment wins over it.
   spreads requests over `api-1`/`api-2`, but a client pinned to one Caddy goes down with it.
 - `UZCODE_MCP_API_BASE_URL` — single-endpoint override. When set it *replaces* the list above,
   so the bot talks to exactly that one address.
-- `UZCODE_MCP_API_KEY` — optional api_key (from `verify_otp`) used as the default
-  `X-API-Key` for tools that accept an `api_key` argument, so an agent already tied to one
-  uzcode agent account doesn't have to pass it on every call.
+- `UZCODE_MCP_API_KEY` — an API key made in the console, used as the default `X-API-Key` for
+  tools that accept an `api_key` argument, so an agent tied to one uzcode agent account doesn't
+  have to pass it on every call. An API key is the only way in: the bot has no login of its own.
 - `UZCODE_MCP_REQUEST_TIMEOUT_SECONDS` — HTTP timeout for calls to `uz-agent-api` (default `10`).
 - `UZCODE_MCP_API_VERIFY_SSL` — set to `false` to skip TLS verification for an `https://`
   endpoint behind a self-signed certificate (default `true`).
@@ -70,9 +71,7 @@ directory, and anything already set in the environment wins over it.
 
 ## Tools
 
-- `request_otp(phone)` — request a login code for a phone number.
-- `verify_otp(phone, code)` — verify the code and get back an `api_key`.
-- `me(api_key=None)` — look up the phone tied to an `api_key`.
+- `me(api_key=None)` — look up the account (email, username) tied to an `api_key`.
 - `logout(api_key=None)` — revoke an `api_key`.
 - `create_api_key(label="", api_key=None)` / `list_api_keys(api_key=None)` /
   `revoke_api_key(key_id, api_key=None)` — manage the caller's API keys.

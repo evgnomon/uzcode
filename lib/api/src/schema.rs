@@ -7,16 +7,16 @@
 //! A table with **no foreign key** is partitioned on its **own key**: hash
 //! it into a virtual shard (`db::virtual_shard`), look the bucket up in the
 //! `shard_ranges` rows for that table, and that is the instance holding the
-//! row. `users` hashes the user id; `user_directory` and `otps` hash the
-//! phone number, which is why they need maps of their own rather than
-//! following the user's; `api_keys` hashes the key hash; `tasks` hashes the
+//! row. `users` hashes the user id; `email_directory` hashes the email,
+//! which is why it needs a map of its own rather than following the
+//! user's; `api_keys` hashes the key hash; `tasks` hashes the
 //! assignee. It does *not* mean the row is on the main database — the main
 //! database is simply where a bucket lands when the map points there.
 //!
-//! `api_keys` is a root table for the same reason `otps` is one: a request
-//! carrying an API key has no user id yet — the key is what produces one —
-//! so the key hash is the only address it can have. Its `user_id` is a
-//! plain column rather than a foreign key, since the owning `users` row
+//! `api_keys` is a root table for the same reason `email_codes` is one: a
+//! request carrying an API key has no user id yet — the key is what
+//! produces one — so the key hash is the only address it can have. Its
+//! `user_id` is a plain column rather than a foreign key, since the owning `users` row
 //! hashes elsewhere; `user_api_keys` is the index that answers the reverse
 //! question.
 //!
@@ -32,8 +32,8 @@
 //! *first* foreign key points at — no hashing of its own, it inherits its
 //! parent's placement, so it needs no `shard_ranges` rows at all. Later
 //! foreign keys are ordinary references and say nothing about placement. A
-//! column that names a row on another instance — `web_sessions.api_key_hash`,
-//! `api_keys.user_id` — is deliberately *not* a foreign key, because no
+//! column that names a row on another instance — `api_keys.user_id` — is
+//! deliberately *not* a foreign key, because no
 //! database could enforce it.
 //!
 //! Every lookup therefore names a table: `Db::partition_for_key(table, key)`
@@ -82,9 +82,7 @@ pub struct Table {
 }
 
 pub const SHARD_RANGES: &str = "shard_ranges";
-pub const USER_DIRECTORY: &str = "user_directory";
 pub const USERS: &str = "users";
-pub const OTPS: &str = "otps";
 pub const API_KEYS: &str = "api_keys";
 pub const TASKS: &str = "tasks";
 pub const SERVER_TYPE_MAPPINGS: &str = "server_type_mappings";
@@ -112,22 +110,9 @@ pub const TABLES: &[Table] = &[
         ),
     },
     Table {
-        // Phone number -> user id: at login there is no user id yet, so this
-        // is what turns the phone into one. Its rows do not follow the
-        // user's, which is exactly why it needs a map of its own.
-        name: USER_DIRECTORY,
-        placement: Placement::HashedOn("phone"),
-    },
-    Table {
         // The root of the user-owned tree.
         name: USERS,
         placement: Placement::HashedOn("id"),
-    },
-    Table {
-        // A pending login code; it exists before the user it will log in
-        // does, so it cannot be keyed by user id.
-        name: OTPS,
-        placement: Placement::HashedOn("phone"),
     },
     Table {
         // A bearer token, found by the token and nothing else.
@@ -137,11 +122,6 @@ pub const TABLES: &[Table] = &[
     Table {
         // A user's own index of the API keys they were issued.
         name: "user_api_keys",
-        placement: OWNED_BY_USER,
-    },
-    Table {
-        // A browser cookie, only ever presented after the user is known.
-        name: "web_sessions",
         placement: OWNED_BY_USER,
     },
     Table {
@@ -185,8 +165,8 @@ pub const TABLES: &[Table] = &[
         placement: OWNED_BY_USER,
     },
     Table {
-        // Email -> user id, for logging in with an email; as
-        // `user_directory` is for phones.
+        // Email -> user id, for logging in with an email: at login there
+        // is no user id yet, so this is what turns the email into one.
         name: EMAIL_DIRECTORY,
         placement: Placement::HashedOn("email"),
     },

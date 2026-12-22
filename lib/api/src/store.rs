@@ -7,11 +7,11 @@
 //! foreign key hashes its own key and reads its own map, so every lookup in
 //! this module names the table it is resolving against:
 //!
-//! - `Db::partition_for_key(table, key)` — the phone number against
-//!   `user_directory`'s or `otps`' map, the user id against `users`'.
+//! - `Db::partition_for_key(table, key)` — an email against
+//!   `email_directory`'s map, the user id against `users`'.
 //! - `Db::partition_for_user(user_id)` — the `users` shorthand, used for the
-//!   tables whose first foreign key leads back to a user (web sessions,
-//!   provider credentials, servers, and the `user_api_keys` / `user_tasks`
+//!   tables whose first foreign key leads back to a user (provider
+//!   credentials, servers, hosts, and the `user_api_keys` / `user_tasks`
 //!   indexes). Those inherit their owner's instance and have no map of their
 //!   own, which is exactly why they can carry real foreign keys to `users`.
 //! - `Db::partition_for_table(table)` — the catalog tables, whose map is one
@@ -21,8 +21,7 @@
 //! A method touching a table with a foreign key either resolves the
 //! partition from a user id or takes the partition as its first argument:
 //! such a row is unreachable without it, which is the point. Callers get it
-//! from the authenticated user (`ApiKeyRecord::partition` /
-//! `WebSessionRecord::partition`).
+//! from the authenticated user (`ApiKeyRecord::partition`).
 //!
 //! Two things are looked up by their own hash rather than by a user id, and
 //! they are addressed differently because they arrive at different moments:
@@ -32,11 +31,11 @@
 //!   authentication to one instance. `user_api_keys`, which does live with
 //!   the user, is what turns a user id back into their key hashes for
 //!   listing and revoking.
-//! - A **web session token** is only ever handed out after the user is
-//!   known, so `web_sessions` stays a child of `users` and the token is
-//!   minted with the owner's virtual shard as a short hex prefix
-//!   (`"1a2b.<secret>"`), which routes the cookie lookup to the owner's
-//!   instance.
+//! - A **host's enrollment token and secret** are only ever handed out
+//!   after the user is known, so `host_enrollments` and `hosts` stay
+//!   children of `users` and the token is minted with the owner's virtual
+//!   shard as a short hex prefix (`"1a2b.<secret>"`), which routes the
+//!   lookup to the owner's instance.
 //!
 //! A **task** is a third case, hashed on neither a token nor a user id but
 //! on its `assignee` — the API instance carrying it — because that is the
@@ -57,7 +56,6 @@ use rand::RngCore;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::types::Json;
-use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 use crate::db::{self, Db, Partition};
@@ -87,13 +85,12 @@ pub fn token_urlsafe() -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
-// A web session token is looked up by its own hash, but its row is a child
-// of `users`, so on its own the token says nothing about where that row is.
-// It is therefore minted with the owner's virtual shard in front —
-// "1a2b.<secret>" — which routes the lookup to exactly one instance. The
-// hash stored in the database covers the whole token, prefix included.
-// A host's enrollment token and its secret are minted the same way, for
-// the same reason.
+// A host's enrollment token or secret is looked up by its own hash, but its
+// row is a child of `users`, so on its own the token says nothing about
+// where that row is. It is therefore minted with the owner's virtual shard
+// in front — "1a2b.<secret>" — which routes the lookup to exactly one
+// instance. The hash stored in the database covers the whole token, prefix
+// included.
 
 const TOKEN_PREFIX_WIDTH: usize = 4; // hex digits, enough for db::VIRTUAL_SHARDS - 1
 
@@ -120,20 +117,12 @@ fn session_token_bucket(token: &str) -> Option<u32> {
 }
 
 #[derive(Debug, Clone)]
-pub struct OtpRecord {
-    pub expires_at: f64,
-    pub resend_after: f64,
-    pub attempts: i32,
-}
-
-#[derive(Debug, Clone)]
 pub struct ApiKeyRecord {
     // The key's hash, which is both its identity and its address: it is what
     // routes to the instance holding it, and what the API exposes as the
     // key's id. The token itself is returned exactly once, at issue time.
     pub id: String,
     pub user_id: Uuid,
-    pub phone: Option<String>,
     pub email: Option<String>,
     pub username: Option<String>,
     // The database instance holding this *user's* partitioned rows; passed
@@ -145,19 +134,9 @@ pub struct ApiKeyRecord {
     pub last_used_at: Option<f64>,
 }
 
-#[derive(Debug, Clone)]
-pub struct WebSessionRecord {
-    pub user_id: Uuid,
-    pub phone: String,
-    pub partition: Partition,
-    pub api_key_hash: String,
-    pub created_at: f64,
-}
-
-/// Who a user is: their phone, their email, or both, and their username.
+/// Who a user is: their email and their username.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct Who {
-    pub phone: Option<String>,
     pub email: Option<String>,
     pub username: Option<String>,
 }
@@ -176,7 +155,6 @@ impl ApiKeyRow {
         ApiKeyRecord {
             id: self.key_hash,
             user_id: self.user_id,
-            phone: who.phone.clone(),
             email: who.email.clone(),
             username: who.username.clone(),
             partition,
@@ -476,142 +454,6 @@ impl Store {
         self.pool_for_key(schema::TASKS, assignee).await
     }
 
-    // -- OTP (partitioned on the phone number) ----------------------------
-
-    pub async fn put_otp(
-        &self,
-        phone: &str,
-        code: &str,
-        expires_at: DateTime<Utc>,
-        resend_after: DateTime<Utc>,
-    ) -> Result<()> {
-        let pool = self.pool_for_key(schema::OTPS, phone).await?;
-        sqlx::query(
-            "INSERT INTO otps (phone, code_hash, expires_at, resend_after, attempts, created_at)
-             VALUES ($1, $2, $3, $4, 0, $5)
-             ON CONFLICT (phone) DO UPDATE SET
-                 code_hash = EXCLUDED.code_hash,
-                 expires_at = EXCLUDED.expires_at,
-                 resend_after = EXCLUDED.resend_after,
-                 attempts = 0",
-        )
-        .bind(phone)
-        .bind(hash(code))
-        .bind(expires_at)
-        .bind(resend_after)
-        .bind(Utc::now())
-        .execute(&pool)
-        .await?;
-        Ok(())
-    }
-
-    pub async fn get_otp(&self, phone: &str) -> Result<Option<OtpRecord>> {
-        let pool = self.pool_for_key(schema::OTPS, phone).await?;
-        let row: Option<(DateTime<Utc>, DateTime<Utc>, i32)> =
-            sqlx::query_as("SELECT expires_at, resend_after, attempts FROM otps WHERE phone = $1")
-                .bind(phone)
-                .fetch_optional(&pool)
-                .await?;
-        Ok(row.map(|(expires_at, resend_after, attempts)| OtpRecord {
-            expires_at: ts(expires_at),
-            resend_after: ts(resend_after),
-            attempts,
-        }))
-    }
-
-    pub async fn check_otp_code(&self, phone: &str, code: &str) -> Result<bool> {
-        let pool = self.pool_for_key(schema::OTPS, phone).await?;
-        let stored: Option<String> =
-            sqlx::query_scalar("SELECT code_hash FROM otps WHERE phone = $1")
-                .bind(phone)
-                .fetch_optional(&pool)
-                .await?;
-        Ok(stored.is_some_and(|stored| bool::from(stored.as_bytes().ct_eq(hash(code).as_bytes()))))
-    }
-
-    pub async fn increment_attempts(&self, phone: &str) -> Result<i32> {
-        let pool = self.pool_for_key(schema::OTPS, phone).await?;
-        let attempts: Option<i32> = sqlx::query_scalar(
-            "UPDATE otps SET attempts = attempts + 1 WHERE phone = $1 RETURNING attempts",
-        )
-        .bind(phone)
-        .fetch_optional(&pool)
-        .await?;
-        Ok(attempts.unwrap_or(0))
-    }
-
-    pub async fn clear_otp(&self, phone: &str) -> Result<()> {
-        let pool = self.pool_for_key(schema::OTPS, phone).await?;
-        sqlx::query("DELETE FROM otps WHERE phone = $1")
-            .bind(phone)
-            .execute(&pool)
-            .await?;
-        Ok(())
-    }
-
-    // -- Users (partitioned on the user id, found via the directory) -------
-
-    /// Returns (user_id, partition).
-    ///
-    /// Two maps are read here, which is the whole point of naming the table
-    /// on every lookup: the phone number resolves against
-    /// `user_directory`'s map, and the user id it yields resolves against
-    /// `users`'. The two are unrelated — a phone and the user it names are
-    /// not co-located — so the directory entry is written on one instance
-    /// and the user row on another.
-    pub async fn get_or_create_user(&self, phone: &str) -> Result<(Uuid, Partition)> {
-        let directory = self.pool_for_key(schema::USER_DIRECTORY, phone).await?;
-        let existing: Option<Uuid> =
-            sqlx::query_scalar("SELECT user_id FROM user_directory WHERE phone = $1")
-                .bind(phone)
-                .fetch_optional(&directory)
-                .await?;
-        if let Some(user_id) = existing {
-            return Ok((user_id, self.db.partition_for_user(&user_id).await?));
-        }
-
-        // Write the user row before the directory entry: a crash in between
-        // leaves an unreferenced user row, which is inert, whereas the other
-        // order would leave the directory pointing at a user that does not
-        // exist and lock the phone number out for good.
-        let user_id = Uuid::new_v4();
-        let user_partition = self.db.partition_for_user(&user_id).await?;
-        let users = self.db.pool(&user_partition).await?;
-        sqlx::query("INSERT INTO users (id, phone, created_at) VALUES ($1, $2, $3)")
-            .bind(user_id)
-            .bind(phone)
-            .bind(Utc::now())
-            .execute(&users)
-            .await?;
-
-        let registered: Option<Uuid> = sqlx::query_scalar(
-            "INSERT INTO user_directory (phone, user_id, created_at) VALUES ($1, $2, $3)
-             ON CONFLICT (phone) DO NOTHING RETURNING user_id",
-        )
-        .bind(phone)
-        .bind(user_id)
-        .bind(Utc::now())
-        .fetch_optional(&directory)
-        .await?;
-        if registered.is_some() {
-            return Ok((user_id, user_partition));
-        }
-
-        // Another request registered this phone number first; theirs is the
-        // user that exists as far as everyone else is concerned, so drop ours
-        // rather than leaving two.
-        let winner: Uuid =
-            sqlx::query_scalar("SELECT user_id FROM user_directory WHERE phone = $1")
-                .bind(phone)
-                .fetch_one(&directory)
-                .await?;
-        sqlx::query("DELETE FROM users WHERE id = $1")
-            .bind(user_id)
-            .execute(&users)
-            .await?;
-        Ok((winner, self.db.partition_for_user(&winner).await?))
-    }
-
     // -- API keys (partitioned on the key hash) ---------------------------
     // An arriving request has the token and nothing else, so the token's
     // hash is the whole address: `api_keys` is a root table with its own
@@ -692,11 +534,10 @@ impl Store {
         // call made on their behalf will use.
         let partition = self.db.partition_for_user(&row.user_id).await?;
         let users = self.db.pool(&partition).await?;
-        let who: Option<Who> =
-            sqlx::query_as("SELECT phone, email, username FROM users WHERE id = $1")
-                .bind(row.user_id)
-                .fetch_optional(&users)
-                .await?;
+        let who: Option<Who> = sqlx::query_as("SELECT email, username FROM users WHERE id = $1")
+            .bind(row.user_id)
+            .fetch_optional(&users)
+            .await?;
         Ok(who.map(|who| row.record(&who, partition)))
     }
 
@@ -714,11 +555,10 @@ impl Store {
                 .bind(user_id)
                 .fetch_all(&users)
                 .await?;
-        let who: Option<Who> =
-            sqlx::query_as("SELECT phone, email, username FROM users WHERE id = $1")
-                .bind(user_id)
-                .fetch_optional(&users)
-                .await?;
+        let who: Option<Who> = sqlx::query_as("SELECT email, username FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_optional(&users)
+            .await?;
         let Some(who) = who else {
             return Ok(Vec::new());
         };
@@ -795,66 +635,17 @@ impl Store {
         Ok(revoked.rows_affected() > 0)
     }
 
-    // -- Web sessions (partitioned, routed by the token's shard prefix) ---
-
-    pub async fn issue_web_session(&self, user_id: &Uuid, api_key_hash: &str) -> Result<String> {
-        let token = mint_session_token(user_id);
-        let users = self.pool_for_user(user_id).await?;
-        sqlx::query(
-            "INSERT INTO web_sessions (token_hash, user_id, api_key_hash, created_at)
-             VALUES ($1, $2, $3, $4)",
-        )
-        .bind(hash(&token))
-        .bind(user_id)
-        .bind(api_key_hash)
-        .bind(Utc::now())
-        .execute(&users)
-        .await?;
-        Ok(token)
-    }
+    // -- Tokens routed by their shard prefix ------------------------------
 
     /// The instance holding the row for a token minted with
-    /// [`mint_session_token`]: a web session, a host enrollment or a host
-    /// secret. The prefix is a bucket of the *owner's* `users` map, since
-    /// that is what the row's placement follows.
+    /// [`mint_session_token`]: a host enrollment or a host secret. The
+    /// prefix is a bucket of the *owner's* `users` map, since that is what
+    /// the row's placement follows.
     async fn owner_partition(&self, token: &str) -> Result<Partition> {
         match session_token_bucket(token) {
             Some(bucket) => self.db.partition_for_bucket(schema::USERS, bucket).await,
             None => Ok(None),
         }
-    }
-
-    pub async fn get_web_session(&self, token: &str) -> Result<Option<WebSessionRecord>> {
-        let partition = self.owner_partition(token).await?;
-        let pool = self.db.pool(&partition).await?;
-        let row: Option<(Uuid, String, String, DateTime<Utc>)> = sqlx::query_as(
-            "SELECT s.user_id, COALESCE(u.phone, ''), s.api_key_hash, s.created_at
-             FROM web_sessions s JOIN users u ON u.id = s.user_id
-             WHERE s.token_hash = $1 AND s.revoked_at IS NULL",
-        )
-        .bind(hash(token))
-        .fetch_optional(&pool)
-        .await?;
-        Ok(row.map(
-            |(user_id, phone, api_key_hash, created_at)| WebSessionRecord {
-                user_id,
-                phone,
-                partition,
-                api_key_hash,
-                created_at: ts(created_at),
-            },
-        ))
-    }
-
-    pub async fn revoke_web_session(&self, token: &str) -> Result<()> {
-        let partition = self.owner_partition(token).await?;
-        let pool = self.db.pool(&partition).await?;
-        sqlx::query("UPDATE web_sessions SET revoked_at = $2 WHERE token_hash = $1")
-            .bind(hash(token))
-            .bind(Utc::now())
-            .execute(&pool)
-            .await?;
-        Ok(())
     }
 
     // -- Provider credentials (partitioned) -------------------------------

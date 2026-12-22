@@ -22,83 +22,8 @@ pub fn normalize_server_status(raw: &str) -> &'static str {
     }
 }
 
-pub const PHONE_FORMAT_ERROR: &str = "Phone number must be in E.164-like format, e.g. +14155552671";
-
-/// Strip spaces and dashes and require `+?[1-9]\d{7,14}`; the result always
-/// carries the leading "+".
-pub fn normalize_phone(value: &str) -> Result<String, &'static str> {
-    let value: String = value
-        .trim()
-        .chars()
-        .filter(|c| *c != ' ' && *c != '-')
-        .collect();
-    let digits = value.strip_prefix('+').unwrap_or(&value);
-    let valid = (8..=15).contains(&digits.len())
-        && digits.chars().all(|c| c.is_ascii_digit())
-        && !digits.starts_with('0');
-    if !valid {
-        return Err(PHONE_FORMAT_ERROR);
-    }
-    Ok(format!("+{digits}"))
-}
-
-fn phone_field(phone: &str) -> Result<String, AppError> {
-    normalize_phone(phone)
-        .map_err(|msg| AppError::invalid(&["body", "phone"], format!("Value error, {msg}")))
-}
-
-#[derive(Deserialize)]
-pub struct OtpRequestIn {
-    pub phone: String,
-}
-
-impl OtpRequestIn {
-    pub fn validated(self) -> Result<Self, AppError> {
-        Ok(Self {
-            phone: phone_field(&self.phone)?,
-        })
-    }
-}
-
-#[derive(Serialize)]
-pub struct OtpRequestOut {
-    pub phone: String,
-    pub expires_in: i64,
-    pub resend_after: i64,
-    pub debug_code: Option<String>,
-}
-
-#[derive(Deserialize)]
-pub struct OtpVerifyIn {
-    pub phone: String,
-    pub code: String,
-}
-
-impl OtpVerifyIn {
-    pub fn validated(self) -> Result<Self, AppError> {
-        let code = self.code.trim().to_string();
-        if code.is_empty() || !code.chars().all(|c| c.is_ascii_digit()) {
-            return Err(AppError::invalid(
-                &["body", "code"],
-                "Value error, Code must be numeric",
-            ));
-        }
-        Ok(Self {
-            phone: phone_field(&self.phone)?,
-            code,
-        })
-    }
-}
-
-#[derive(Serialize)]
-pub struct AuthTokenOut {
-    pub api_key: String,
-    pub phone: String,
-}
-
 #[derive(Serialize)]
 pub struct MeOut {
-    pub phone: Option<String>,
     pub email: Option<String>,
     pub username: Option<String>,
     pub created_at: f64,
@@ -482,17 +407,6 @@ pub struct ProviderCredentialsListOut {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn phones_normalize_like_before() {
-        assert_eq!(normalize_phone(" 1 415-555-2671 ").unwrap(), "+14155552671");
-        assert_eq!(normalize_phone("+14155552671").unwrap(), "+14155552671");
-        assert!(normalize_phone("+0123456789").is_err());
-        assert!(normalize_phone("1234567").is_err());
-        assert!(normalize_phone("1234567890123456").is_err());
-        assert!(normalize_phone("++14155552671").is_err());
-        assert!(normalize_phone("+1415abc2671").is_err());
-    }
 
     #[test]
     fn statuses_collapse_to_up_or_paused() {

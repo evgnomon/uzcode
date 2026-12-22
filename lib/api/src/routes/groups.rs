@@ -285,7 +285,7 @@ mod tests {
             let service = crate::routes::router(app);
             tokio::spawn(async move { axum::serve(listener, service).await });
         }
-        let (user, _) = b.store.get_or_create_user("+14155552674").await.unwrap();
+        let user = testing::user(&b.store, "u14155552674@example.com").await;
         let key = b.store.issue_api_key(&user, "test").await.unwrap();
         let token = b
             .store

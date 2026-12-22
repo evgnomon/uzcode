@@ -511,7 +511,7 @@ mod tests {
             return;
         };
         let app = &t.app;
-        let (user, _) = app.store.get_or_create_user("+14155552671").await.unwrap();
+        let user = testing::user(&app.store, "u14155552671@example.com").await;
         let key = app.store.issue_api_key(&user, "test").await.unwrap();
         let as_user = ("x-api-key", key.as_str());
 
@@ -665,7 +665,7 @@ mod tests {
             return;
         };
         let app = &t.app;
-        let (user, _) = app.store.get_or_create_user("+14155552672").await.unwrap();
+        let user = testing::user(&app.store, "u14155552672@example.com").await;
         let key = app.store.issue_api_key(&user, "test").await.unwrap();
         let as_user = ("x-api-key", key.as_str());
 
@@ -774,7 +774,7 @@ mod tests {
             return;
         };
         let app = &t.app;
-        let (user, _) = app.store.get_or_create_user("+14155552673").await.unwrap();
+        let user = testing::user(&app.store, "u14155552673@example.com").await;
         let key = app.store.issue_api_key(&user, "test").await.unwrap();
         let as_user = ("x-api-key", key.as_str());
         let partition = app.store.db().partition_for_user(&user).await.unwrap();
@@ -859,7 +859,7 @@ mod tests {
             return;
         };
         let app = &t.app;
-        let (user, _) = app.store.get_or_create_user("+14155552674").await.unwrap();
+        let user = testing::user(&app.store, "u14155552674@example.com").await;
         let key = app.store.issue_api_key(&user, "test").await.unwrap();
         let as_user = ("x-api-key", key.as_str());
 
@@ -916,7 +916,10 @@ mod tests {
             "POST",
             "/hosts/register",
             ("x-real-ip", "203.0.113.9"),
-            Some(register_body(plain.body["token"].as_str().unwrap(), "m-single")),
+            Some(register_body(
+                plain.body["token"].as_str().unwrap(),
+                "m-single",
+            )),
         )
         .await;
         assert_eq!(again.body["kube"], kube);
@@ -928,7 +931,10 @@ mod tests {
             "POST",
             "/hosts/register",
             ("x-real-ip", "203.0.113.10"),
-            Some(register_body(plain.body["token"].as_str().unwrap(), "m-plain")),
+            Some(register_body(
+                plain.body["token"].as_str().unwrap(),
+                "m-plain",
+            )),
         )
         .await;
         assert_eq!(other.status, StatusCode::OK, "{}", other.body);

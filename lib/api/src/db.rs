@@ -20,8 +20,7 @@
 //! table whose map it belongs to, and every lookup names the table it is
 //! reading. The whole address of a user-owned row is therefore its owner's
 //! id — hash it against the `users` map — and the whole address of a
-//! directory entry is the phone number hashed against the `user_directory`
-//! map. Because a user and everything keyed by their id land on the same
+//! directory entry is the email hashed against the `email_directory` map. Because a user and everything keyed by their id land on the same
 //! instance, those child tables carry **real foreign keys to** `users`.
 //!
 //! The instance a bucket resolves to is its **partition key**:

@@ -19,7 +19,7 @@ use crate::config::Settings;
 use crate::db::Db;
 use crate::mail::{Mailer, Sent};
 use crate::store::Store;
-use crate::{App, accounts, chat_store, crypto, migrate, routes, web};
+use crate::{App, accounts, crypto, migrate, routes};
 
 /// A new, empty database: its URL and its options.
 pub async fn fresh_database() -> Option<(String, PgConnectOptions)> {
@@ -56,8 +56,6 @@ impl TestApp {
         Arc::new(App {
             cipher: crypto::Cipher::new(&settings.secret_key),
             store: Store::new(self.db.clone()),
-            chat: chat_store::ChatStore::default(),
-            templates: web::Templates::new().unwrap(),
             mailer: Mailer::Memory(self.mail.clone()),
             limits: accounts::Limits::default(),
             http: reqwest::Client::new(),
@@ -87,8 +85,6 @@ pub async fn app(change: impl FnOnce(&mut Settings)) -> Option<TestApp> {
     let app = Arc::new(App {
         cipher: crypto::Cipher::new(&settings.secret_key),
         store: Store::new(db.clone()),
-        chat: chat_store::ChatStore::default(),
-        templates: web::Templates::new().unwrap(),
         mailer: Mailer::Memory(mail.clone()),
         limits: accounts::Limits::default(),
         http: reqwest::Client::new(),
@@ -199,4 +195,28 @@ pub async fn request_app(app: &Arc<App>, request: Request<Body>) -> Answer {
         headers,
         body,
     }
+}
+
+/// A new account, made as an email sign up makes one; its user id.
+pub async fn user(store: &Store, email: &str) -> uuid::Uuid {
+    match store
+        .create_email_user(email, None, "no-password", chrono::Utc::now())
+        .await
+        .unwrap()
+    {
+        accounts::Created::Made(id) => id,
+        _ => panic!("{email} is taken"),
+    }
+}
+
+/// A new account with neither an email nor a username; its user id.
+pub async fn bare_user(store: &Store) -> uuid::Uuid {
+    let id = uuid::Uuid::new_v4();
+    let users = store.pool_for_user(&id).await.unwrap();
+    sqlx::query("INSERT INTO users (id, created_at) VALUES ($1, now())")
+        .bind(id)
+        .execute(&users)
+        .await
+        .unwrap();
+    id
 }

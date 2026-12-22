@@ -27,20 +27,6 @@ pub struct ApiKeyArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-pub struct PhoneArgs {
-    /// Phone number in E.164 format, e.g. +14155552671.
-    pub phone: String,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct VerifyOtpArgs {
-    /// Phone number the code was sent to, in E.164 format.
-    pub phone: String,
-    /// The one-time code received by that phone number.
-    pub code: String,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
 pub struct CreateApiKeyArgs {
     /// What the key is for, e.g. "laptop" or "ci".
     #[serde(default)]
@@ -189,20 +175,7 @@ impl UzcodeServer {
         })
     }
 
-    /// Request a one-time login code for a uzcode agent phone number (E.164 format, e.g. +14155552671).
-    #[tool]
-    async fn request_otp(&self, args: Parameters<PhoneArgs>) -> Json<Value> {
-        answer(self.client.request_otp(&args.0.phone).await)
-    }
-
-    /// Verify a uzcode agent OTP code and return an api_key for authenticated calls.
-    #[tool]
-    async fn verify_otp(&self, args: Parameters<VerifyOtpArgs>) -> Json<Value> {
-        let args = args.0;
-        answer(self.client.verify_otp(&args.phone, &args.code).await)
-    }
-
-    /// Get the phone number tied to a uzcode agent api_key. Falls back to the configured UZCODE_MCP_API_KEY.
+    /// Get the account (email, username) tied to a uzcode agent api_key. Falls back to the configured UZCODE_MCP_API_KEY.
     #[tool]
     async fn me(&self, args: Parameters<ApiKeyArgs>) -> Json<Value> {
         answer(self.client.me(args.0.api_key).await)
@@ -599,8 +572,6 @@ mod tests {
             .map(|tool| tool.name.to_string())
             .collect();
         for expected in [
-            "request_otp",
-            "verify_otp",
             "me",
             "logout",
             "create_api_key",
@@ -628,7 +599,9 @@ mod tests {
         ] {
             assert!(names.contains(&expected.to_string()), "missing {expected}");
         }
-        assert_eq!(names.len(), 26);
+        assert_eq!(names.len(), 24);
+        // An API key from the console is the only way in.
+        assert!(!names.iter().any(|name| name.contains("otp")), "{names:?}");
     }
 
     #[test]

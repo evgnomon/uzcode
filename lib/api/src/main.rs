@@ -5,7 +5,6 @@
 
 mod accounts;
 mod billing;
-mod chat_store;
 mod config;
 mod crypto;
 mod db;
@@ -16,17 +15,14 @@ mod mail;
 mod migrate;
 mod models;
 mod oidc;
-mod otp;
 mod relay;
 mod routes;
 mod schema;
 mod server_tasks;
-mod sms;
 mod store;
 mod tasks;
 #[cfg(test)]
 mod testing;
-mod web;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -52,8 +48,6 @@ pub struct App {
     pub settings: Settings,
     pub store: Store,
     pub cipher: crypto::Cipher,
-    pub chat: chat_store::ChatStore,
-    pub templates: web::Templates,
     pub mailer: mail::Mailer,
     pub limits: accounts::Limits,
     pub http: reqwest::Client,
@@ -158,8 +152,6 @@ async fn serve(settings: Settings) -> Result<()> {
         relay,
         cipher: crypto::Cipher::new(&settings.secret_key),
         store: Store::new(db.clone()),
-        chat: chat_store::ChatStore::default(),
-        templates: web::Templates::new()?,
         mailer: mail::Mailer::from_settings(&settings),
         limits: accounts::Limits::default(),
         http: reqwest::Client::new(),

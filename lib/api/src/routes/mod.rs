@@ -1,8 +1,8 @@
 // License-Identifier: HGL
 // Copyright (C) The uzcode Authors (see AUTHORS)
 
-//! The HTTP surface: JSON API routers, the server-rendered web UI, static
-//! files and the health check.
+//! The HTTP surface: the JSON API routers and the health check. `/` sends a
+//! browser to the console; the API has no pages of its own.
 
 pub(crate) mod account;
 mod auth;
@@ -16,10 +16,10 @@ mod workspaces;
 
 use std::sync::Arc;
 
-use axum::extract::{Path, Request, State};
+use axum::extract::{Request, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
-use axum::response::{IntoResponse, Response};
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use serde_json::{Value, json};
@@ -30,7 +30,6 @@ use crate::config::Settings;
 use crate::error::AppError;
 use crate::models::TaskOut;
 use crate::store::TaskRecord;
-use crate::web;
 
 pub fn router(app: Arc<App>) -> Router {
     let origins: Vec<HeaderValue> = allowed_origins(&app.settings)
@@ -44,8 +43,8 @@ pub fn router(app: Arc<App>) -> Router {
         .allow_headers(AllowHeaders::mirror_request());
 
     Router::new()
+        .route("/", get(home))
         .route("/health", get(health))
-        .route("/static/{*path}", get(static_file))
         .merge(account::router())
         .merge(auth::router())
         .merge(groups::router())
@@ -55,7 +54,6 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(servers::router())
         .merge(tasks::router())
         .merge(workspaces::router())
-        .merge(web::router())
         .fallback(|| async { AppError::not_found("Not Found") })
         .method_not_allowed_fallback(|| async {
             AppError::new(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed")
@@ -109,27 +107,9 @@ async fn health(State(app): State<Arc<App>>) -> Json<Value> {
     Json(json!({"status": "ok", "node": app.settings.node_name}))
 }
 
-const STATIC_FILES: &[(&str, &str, &str)] = &[
-    (
-        "css/app.css",
-        "text/css; charset=utf-8",
-        include_str!("../../static/css/app.css"),
-    ),
-    // uzcode's icon, the console's (made by lib/console/scripts/icons.sh).
-    (
-        "icon.svg",
-        "image/svg+xml",
-        include_str!("../../../console/public/icon.svg"),
-    ),
-];
-
-async fn static_file(Path(path): Path<String>) -> Response {
-    match STATIC_FILES.iter().find(|(name, _, _)| *name == path) {
-        Some((_, content_type, body)) => {
-            ([(header::CONTENT_TYPE, *content_type)], *body).into_response()
-        }
-        None => (StatusCode::NOT_FOUND, Json(json!({"detail": "Not Found"}))).into_response(),
-    }
+/// Someone who opens the API in a browser wants the console.
+async fn home(State(app): State<Arc<App>>) -> Redirect {
+    Redirect::to(&app.settings.console_url)
 }
 
 pub fn task_out(task: TaskRecord) -> TaskOut {
@@ -142,5 +122,37 @@ pub fn task_out(task: TaskRecord) -> TaskOut {
         error: task.error,
         created_at: task.created_at,
         updated_at: task.updated_at,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::{StatusCode, header};
+    use serde_json::json;
+
+    use crate::testing::{self, Browser};
+
+    #[tokio::test]
+    async fn no_way_in_but_the_consoles() {
+        let Some(t) = testing::app(|_| {}).await else {
+            return;
+        };
+        let mut browser = Browser::new(&t.app);
+        let home = browser.get("/").await;
+        assert!(home.status.is_redirection(), "{}", home.status);
+        assert_eq!(home.headers[header::LOCATION], "http://localhost:8080");
+        for path in [
+            "/auth/otp/request",
+            "/auth/otp/verify",
+            "/web/auth/request-otp",
+            "/web/auth/verify-otp",
+        ] {
+            let answer = browser.post(path, json!({"phone": "+14155552671"})).await;
+            assert_eq!(answer.status, StatusCode::NOT_FOUND, "{path}");
+        }
+        assert_eq!(
+            browser.get("/static/css/app.css").await.status,
+            StatusCode::NOT_FOUND
+        );
     }
 }

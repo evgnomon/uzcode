@@ -5,26 +5,13 @@ Copyright (C) The uzcode Authors (see AUTHORS)
 
 # uz-agent-api
 
-Rust (axum + sqlx) backend for uzcode agent: OTP login, API keys, cloud
-provider credentials, servers and their background tasks, and a
-server-rendered chat UI.
-
-## Server-rendered app (HTMX + Jinja2 templates)
-
-- `GET /` — serves the chat UI.
-- `POST /web/auth/request-otp` — requests OTP from login form.
-- `POST /web/auth/verify-otp` — verifies OTP and starts web session.
-- `POST /web/auth/logout` — logs out web session.
-- `GET /web/chat/{agent_id}` — loads a chat panel with HTMX.
-- `POST /web/chat/{agent_id}/messages` — sends message and returns updated conversation.
-
-Templates (`templates/`) and styles (`static/css/app.css`, built from
-`lib/app`) are compiled into the binary.
+Rust (axum + sqlx) backend for uzcode agent: accounts, API keys, cloud
+provider credentials, servers and their background tasks. It has no pages
+of its own: `GET /` sends a browser to the console, where accounts are made
+and logged in to (see "The console's account API" below).
 
 ## JSON auth API
 
-- `POST /auth/otp/request` — `{ "phone": "+14155552671" }`
-- `POST /auth/otp/verify` — `{ "phone": "...", "code": "..." }` → returns `{ "api_key": "..." }`
 - `GET /auth/me` — send `X-API-Key: <api_key>` header
 - `POST /auth/logout` — send `X-API-Key: <api_key>` header
 - `POST /auth/api-keys`, `GET /auth/api-keys`, `DELETE /auth/api-keys/{id}` — manage the
@@ -68,8 +55,7 @@ minutes; `uz daemon register` sets that up (see `lib/daemon/README.md`).
   the search, so the console never needs every host at once.
 - `DELETE /hosts/{id}` — forget a host; it stops calling home.
 
-Enrollment tokens and secrets are minted with the owner's shard in front, like web
-sessions, so `host_enrollments` and `hosts` live with the user. Only their hashes are kept.
+Enrollment tokens and secrets are minted with the owner's shard in front, so `host_enrollments` and `hosts` live with the user. Only their hashes are kept.
 
 ## Run
 
@@ -98,12 +84,7 @@ make up   # from the repo root: http://localhost:8430 (and :8431)
 
 Settings are read from `UZCODE_AGENT_*` environment variables, and from a
 `.env` file in the working directory (the environment wins). Copy
-`.env.example` to `.env` and adjust as needed. By default no SMS provider is
-configured, so OTP codes are logged to the console and echoed back in the
-`/auth/otp/request` response (`debug_code`) so the frontend can be exercised
-without a real SMS provider. Set `UZCODE_AGENT_DEBUG_EXPOSE_OTP=false` and
-`UZCODE_AGENT_SMS_API_URL` / `UZCODE_AGENT_SMS_API_KEY` (a generic HTTP
-provider that accepts `{to, sender, message}`) before deploying.
+`.env.example` to `.env` and adjust as needed.
 
 - `UZCODE_AGENT_BIND` — listen address, default `0.0.0.0:8000`.
 - `UZCODE_AGENT_HETZNER_API_BASE` / `UZCODE_AGENT_UPCLOUD_API_BASE` — override a
@@ -204,11 +185,4 @@ The tests that need Postgres run against `make test-db` (podman, port
 - `src/store.rs` — row storage over the shards.
 - `src/tasks.rs`, `src/server_tasks.rs` — the task engine and the server workflows.
 - `../cloud/` — Hetzner and UpCloud clients (the `cloud` crate, shared with the autoscaler).
-- `src/routes/`, `src/web.rs` — the JSON API and the web UI.
-
-## Notes
-
-Mock chat messages are stored in memory, per process — with more than one API instance behind
-the load balancer, a conversation is only visible to whichever instance happens to serve the
-request. Everything else (OTP codes, users, API keys, web sessions, servers, tasks) is in
-PostgreSQL.
+- `src/routes/` — the JSON API.

@@ -84,7 +84,7 @@ fields in order:
   bucket up in **that table's** rows in `shard_ranges`, and that is the
   instance. This does **not** mean the main database — the main database is
   just where a bucket lands when the map points there. `users` hashes the
-  user id; `user_directory` and `otps` hash the phone number.
+  user id; `email_directory` hashes the email.
 - **A foreign key** — the row lives wherever the row it points at lives,
   inheriting that placement rather than hashing anything of its own, so it
   needs no `shard_ranges` rows at all. The **first** foreign key in the
@@ -93,9 +93,8 @@ fields in order:
   the parent chain already put them there).
 
 A column that names a row on *another* instance is therefore deliberately
-**not** a foreign key — `web_sessions.api_key_hash` and `api_keys.user_id`
-are both plain columns, because the row each points at hashes into a map of
-its own and no database could enforce the reference.
+**not** a foreign key — `api_keys.user_id` is a plain column, because the
+row it points at hashes into a map of its own and no database could enforce the reference.
 
 Applied transitively this makes placement total — every table is
 partitioned either directly or through its parent, and every chain of
@@ -123,37 +122,36 @@ resource this provider has"), which no key hash could address.
 
 Which tables are which:
 
-- **Hash their own key** (no foreign key): `users`, `user_directory`,
-  `otps`, `api_keys`, `tasks` (on its `assignee`).
+- **Hash their own key** (no foreign key): `users`, `email_directory`,
+  `email_codes`, `api_keys`, `tasks` (on its `assignee`).
 - **Inherit a parent** (first foreign key decides): `user_api_keys`,
-  `web_sessions`, `provider_credentials`, `servers`, `user_tasks` — all
+  `host_enrollments`, `hosts`, `provider_credentials`, `servers`, `user_tasks` — all
   `user_id` -> `users`.
 - **Whole-space map** (one range, main database): `shard_ranges`,
   `server_type_mappings`, `location_mappings`, `provider_resources`.
 
-Note what the first group means in practice: a phone number and the user it
-names are *not* co-located. `get_or_create_user` reads two unrelated maps
+Note what the first group means in practice: an email and the user it
+names are *not* co-located. `create_email_user` reads two unrelated maps
 and can write the directory entry on one instance and the user row on
 another. That is the scheme working, not a bug — the directory's job is to
-turn a phone into a user id, and the id is what addresses everything after.
+turn an email into a user id, and the id is what addresses everything after.
 
 Three lookups don't start from a user id, and each has an answer:
 
-- **A phone number**, at login. `user_directory` (phone -> user id) is the
-  one mapping that exists, because at that point there is no user id yet to
-  hash. It is deliberately the *only* one — the id it returns is enough to
-  reach every other row. It is partitioned on the phone hash like any other
-  root table.
-- **An API key**, which is looked up by its own hash and, like an OTP,
-  exists before there is a user id to hash: the key is what *produces* the
+- **An email**, at login. `email_directory` (email -> user id) is the
+  mapping that exists, because at that point there is no user id yet to
+  hash; the id it returns is enough to reach every other row. It is
+  partitioned on the email hash like any other root table.
+- **An API key**, which is looked up by its own hash and, like a mailed
+  code, exists before there is a user id to hash: the key is what *produces* the
   user id. So `api_keys` is a root table partitioned on `key_hash` —
   authentication is one lookup on one instance, from the token alone. Its
   `user_id` is a plain column, and `user_api_keys` (a child of `users`) is
   the index that turns a user id back into their key hashes, so listing and
   revoking never scan.
-- **A web session cookie**, also looked up by its own hash, but only ever
-  handed out *after* the user is known — so `web_sessions` stays a child of
-  `users` and the token is instead *minted* with the owner's virtual shard
+- **A host's enrollment token or secret**, also looked up by its own hash,
+  but only ever handed out *after* the user is known — so `host_enrollments`
+  and `hosts` stay children of `users` and the token is instead *minted* with the owner's virtual shard
   in front (`"1a2b.<secret>"`), the prefix routing the lookup to the
   owner's instance. The bucket is one of the `users` map, since that is the
   map the row's placement follows. A token with no prefix predates the
@@ -181,9 +179,8 @@ deliberate operation rather than a side effect of booting.
   `pool(partition)`, and the `shard_ranges` load/seed. `configured_urls`
   (static configuration) exists only for applying migrations — never for
   finding a row.
-- `lib/api/src/store.rs` — partitioned storage methods, the phone
-  directory, the API-key and task indexes, and the shard prefix on session
-  cookies.
+- `lib/api/src/store.rs` — partitioned storage methods, the API-key and
+  task indexes, and the shard prefix on host tokens.
 - `lib/api/src/config.rs` — `node_name` (required),
   `database_url` (the main instance) and `shards` (the
   others, keyed by partition key). `shards` is bootstrap configuration: it

@@ -463,9 +463,8 @@ impl Store {
         password_hash: &str,
         created_at: DateTime<Utc>,
     ) -> Result<Created> {
-        // The user row first, as for phones (see `get_or_create_user`): a
-        // crash in between leaves an inert row, not a directory entry
-        // pointing at nobody.
+        // The user row first: a crash in between leaves an inert row, not a
+        // directory entry pointing at nobody.
         let id = Uuid::new_v4();
         let users = self.pool_for_user(&id).await?;
         sqlx::query(
