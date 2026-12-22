@@ -21,6 +21,8 @@ base64 = "0.22"
 blake2 = "0.10"
 chrono = { version = "0.4", features = ["serde"] }
 cloud = { path = "../cloud" }
+# Groups, roles and permissions; its own service later (#170).
+iam = { path = "../iam" }
 workspace_spec = { path = "../workspace_spec" }
 dotenvy.workspace = true
 # A throwaway login key for an UpCloud host made from the console, which

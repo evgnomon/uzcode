@@ -5,7 +5,7 @@ NAME := uzcode-agent-api
 BIN := uz-agent-api
 # The old name, kept for a release so scripts calling it carry on working.
 ALIASES := uzcode-agent-api
-EXTRA_SOURCES := $(shell find migrations testdata -type f) build.rs
+EXTRA_SOURCES := $(shell find migrations testdata ../iam/src -type f) ../iam/Cargo.toml build.rs
 TEST_DB_PORT ?= 55433
 # The database tests run against it while `make test-db` is up, and skip
 # themselves when it isn't.

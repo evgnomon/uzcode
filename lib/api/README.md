@@ -136,6 +136,22 @@ Horizontal scaling settings:
 An unsafe request with an `Origin` from a page the API doesn't know is turned away (403).
 `uz-agent-api import-console URL` copies the console's old database over.
 
+## Who may do what
+
+A new account gets nothing by default. What it may do comes from roles, which it holds directly
+(maybe until a set time), and from groups it's in (ADR-0003, `lib/iam`). The roles and groups ship
+with the code: `member` is what a paying user needs for their own hosts, workspaces, servers,
+providers, tasks and API keys, and group `staff` holds `member` and `staff`. Who holds what is
+data, and you manage it from the API's own binary:
+
+```sh
+uz-agent-api iam show EMAIL                         # groups, roles, and each permission with its source
+uz-agent-api iam role | group                       # what there is
+uz-agent-api iam grant EMAIL group staff
+uz-agent-api iam grant EMAIL role member --until 2027-01-31
+uz-agent-api iam revoke EMAIL role|group NAME
+```
+
 ## Ship it
 
 `make deploy` builds the image at the latest push (origin/master), pushes it to the cluster's

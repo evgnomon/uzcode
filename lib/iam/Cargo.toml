@@ -1,0 +1,22 @@
+# License-Identifier: HGL
+# Copyright (C) The uzcode Authors (see AUTHORS)
+
+[package]
+name = "iam"
+version = "0.1.0"
+edition.workspace = true
+description = "Identity and access for uzcode: groups, roles and permissions, with nothing allowed by default"
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[lib]
+name = "iam"
+path = "src/lib.rs"
+
+[dependencies]
+anyhow.workspace = true
+chrono = { version = "0.4", features = ["serde"] }
+serde = { workspace = true, features = ["derive"] }
+sqlx = { version = "0.9", default-features = false, features = ["postgres", "uuid", "chrono", "derive"] }
+uuid.workspace = true

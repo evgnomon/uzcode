@@ -15,6 +15,7 @@ members = [
     "lib/daemon",
     "lib/diga",
     "lib/hgl",
+    "lib/iam",
     "lib/ipmesh",
     "lib/jsonc",
     "lib/k8s_ddl",

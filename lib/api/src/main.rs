@@ -10,6 +10,7 @@ mod crypto;
 mod db;
 mod error;
 mod extract;
+mod iam_command;
 mod import;
 mod mail;
 mod migrate;
@@ -102,24 +103,32 @@ async fn shutdown_signal() {
     }
 }
 
-const USAGE: &str = "usage: uz-agent-api [serve]
+const USAGE_LINES: &str = "usage: uz-agent-api [serve]
        uz-agent-api migrate [--status]
-       uz-agent-api import-console POSTGRES_URL
+       uz-agent-api import-console POSTGRES_URL";
 
-  serve             migrate every database, then serve the API (the default)
+const HELP: &str = "  serve             migrate every database, then serve the API (the default)
   migrate           bring every database up to date and exit
   migrate --status  say what each database has applied and what is pending
   import-console    copy the accounts, sessions and billing of the console's
                     own database (before it used this API) into this one;
-                    running it again skips what is already here
+                    running it again skips what is already here";
 
-Settings come from UZCODE_AGENT_* variables (and .env); see the README.";
+const SETTINGS: &str = "Settings come from UZCODE_AGENT_* variables (and .env); see the README.";
+
+fn usage() -> String {
+    format!(
+        "{USAGE_LINES}\n{}\n\n{HELP}\n{}\n\n{SETTINGS}",
+        iam_command::USAGE,
+        iam_command::HELP
+    )
+}
 
 async fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     if args.iter().any(|arg| matches!(*arg, "-h" | "--help")) {
-        println!("{USAGE}");
+        println!("{}", usage());
         return Ok(());
     }
     match args.as_slice() {
@@ -127,12 +136,13 @@ async fn run() -> Result<()> {
         ["migrate"] => migrate::run(&Settings::from_env()?).await,
         ["migrate", "--status"] => migrate::status(&Settings::from_env()?).await,
         ["import-console", source] => import::run(Settings::from_env()?, source).await,
+        ["iam", rest @ ..] => iam_command::run(&Settings::from_env()?, rest).await,
         ["-h" | "--help" | "help"] => {
-            println!("{USAGE}");
+            println!("{}", usage());
             Ok(())
         }
         _ => {
-            eprintln!("{USAGE}");
+            eprintln!("{}", usage());
             std::process::exit(2);
         }
     }

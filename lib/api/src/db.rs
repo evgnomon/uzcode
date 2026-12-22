@@ -531,7 +531,13 @@ impl Db {
     /// map is one whole-space range, which is what makes a scan over non-key
     /// predicates answerable at all. Refuses a table that is spread, because
     /// for one there is no such instance and the caller has to name a key.
+    ///
+    /// A replicated table is on every instance; it is answered with the
+    /// main one.
     pub async fn partition_for_table(&self, table: &str) -> Result<Partition> {
+        if schema::is_replicated(table) {
+            return Ok(None);
+        }
         if !schema::is_whole_space(table) {
             bail!(
                 "{table:?} is not a whole-space table, so it has no single instance to name — \

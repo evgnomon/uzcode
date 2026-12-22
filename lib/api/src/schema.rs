@@ -45,6 +45,14 @@
 //! queries. So is `shard_ranges` itself, by necessity: it is the map, so it
 //! has to be readable before any map has been read.
 //!
+//! A table whose rows **only migrations write** — `roles` and `groups`, the
+//! definitions of access that come with the code — is **replicated**: the
+//! migrations that fill it run on every instance, so every instance holds
+//! all of it, and a row on a user's instance can join it (and carry a real
+//! foreign key to it). That is what lets a request's permissions be one
+//! query on the user's instance. Nothing at run time may write such a
+//! table, since nothing could keep the copies the same.
+//!
 //! None of this is left to be inferred: every table states its placement
 //! in [`TABLES`], and [`check_placements`] refuses to start if a
 //! declaration disagrees with the schema the migrations actually built.
@@ -74,6 +82,11 @@ pub enum Placement {
     /// not to vary by bucket. The reason is required because "don't hash
     /// this one" always needs one.
     WholeSpace(&'static str),
+    /// Every instance holds all of it, because only migrations write it and
+    /// migrations run on every instance. No `shard_ranges` rows; read it on
+    /// whichever instance the query is already on. The reason is required,
+    /// as for `WholeSpace`.
+    Replicated(&'static str),
 }
 
 pub struct Table {
@@ -94,6 +107,8 @@ pub const USERNAME_DIRECTORY: &str = "username_directory";
 pub const OAUTH_CODES: &str = "oauth_codes";
 pub const STRIPE_CUSTOMERS: &str = "stripe_customers";
 pub const STRIPE_EVENTS: &str = "stripe_events";
+pub const ROLES: &str = "roles";
+pub const GROUPS: &str = "groups";
 
 const OWNED_BY_USER: Placement = Placement::InheritsFrom {
     column: "user_id",
@@ -213,6 +228,32 @@ pub const TABLES: &[Table] = &[
         name: "hosts",
         placement: OWNED_BY_USER,
     },
+    Table {
+        // A named set of permissions (lib/iam).
+        name: ROLES,
+        placement: Placement::Replicated(
+            "roles come with the code: only migrations write them, and every user's \
+             instance joins them to answer a request's permissions in one query",
+        ),
+    },
+    Table {
+        // A named set of roles, which its members hold (lib/iam).
+        name: GROUPS,
+        placement: Placement::Replicated(
+            "groups come with the code: only migrations write them, and every user's \
+             instance joins them to answer a request's permissions in one query",
+        ),
+    },
+    Table {
+        // A role a user holds directly, maybe until a time.
+        name: "user_roles",
+        placement: OWNED_BY_USER,
+    },
+    Table {
+        // A user being in a group.
+        name: "group_members",
+        placement: OWNED_BY_USER,
+    },
 ];
 
 pub fn placement_of(table: &str) -> Option<Placement> {
@@ -223,13 +264,22 @@ pub fn is_whole_space(table: &str) -> bool {
     matches!(placement_of(table), Some(Placement::WholeSpace(_)))
 }
 
+pub fn is_replicated(table: &str) -> bool {
+    matches!(placement_of(table), Some(Placement::Replicated(_)))
+}
+
 /// Every table that needs its own map: the ones that hash their own key or
 /// cover the whole space, as opposed to the ones that inherit a parent's
-/// placement.
+/// placement or are on every instance.
 pub fn mapped_tables() -> Vec<&'static str> {
     let mut tables: Vec<_> = TABLES
         .iter()
-        .filter(|t| !matches!(t.placement, Placement::InheritsFrom { .. }))
+        .filter(|t| {
+            !matches!(
+                t.placement,
+                Placement::InheritsFrom { .. } | Placement::Replicated(_)
+            )
+        })
         .map(|t| t.name)
         .collect();
     tables.sort_unstable();
@@ -322,6 +372,14 @@ pub async fn check_placements(pool: &PgPool) -> Result<()> {
                     bail!(
                         "{name} hashes on {key:?}, which is not part of its primary key — a \
                          row has to be addressable by the key callers hold"
+                    );
+                }
+            }
+            Placement::Replicated(_) => {
+                if let Some(first) = first_fk {
+                    bail!(
+                        "{name} is declared Replicated, on every instance, but it has a foreign \
+                         key on {first:?}, which only holds on the instance of the row it names"
                     );
                 }
             }
