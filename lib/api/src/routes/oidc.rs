@@ -6,9 +6,12 @@
 //! The authorization code flow, with PKCE when the site sends it:
 //!
 //! 1. The site sends the browser to `/oauth/authorize`. Someone logged in
-//!    goes straight back with a code; anyone else logs in on the console
-//!    first, and an account without a username picks one, then they're
-//!    sent here again.
+//!    who holds the permission the site names (`login.forgejo` for
+//!    Forgejo) goes straight back with a code; anyone else logs in on the
+//!    console first, and an account without a username picks one, then
+//!    they're sent here again. An account without the permission gets the
+//!    console's "you need access" page (`/access`), and the site no code,
+//!    so it never makes an account for them.
 //! 2. The site's server swaps the code at `/oauth/token`, with its secret,
 //!    for an ID token and an access token.
 //! 3. It may read `/oauth/userinfo` with the access token.
@@ -31,7 +34,7 @@ use url::Url;
 
 use crate::App;
 use crate::error::{AppError, AppResult};
-use crate::extract::MaybeClient;
+use crate::extract::{Client, MaybeClient};
 use crate::oidc::{self, Grant, Keys, TOKEN_SECONDS};
 use crate::routes::access::{Api, Need};
 
@@ -92,8 +95,8 @@ struct AuthorizeIn {
     prompt: Option<String>,
 }
 
-/// Step one: back to the site with a code, once the browser is logged in
-/// and the account has a username.
+/// Step one: back to the site with a code, once the browser is logged in,
+/// the account holds the permission the site needs and has a username.
 async fn authorize(
     State(app): State<Arc<App>>,
     MaybeClient(caller): MaybeClient,
@@ -109,6 +112,16 @@ async fn authorize(
             "That address isn't one this site may be sent back to.",
         ));
     }
+    let Some(needs) = client.needs() else {
+        tracing::error!(
+            client = %q.client_id,
+            permission = ?client.permission,
+            "the OIDC client names no permission lib/iam knows, so nobody may log in to it"
+        );
+        return Err(AppError::bad_request(
+            "That site doesn't say who may log in to it, so nobody can for now.",
+        ));
+    };
     let back = |params: &[(&str, &str)]| -> AppResult<Response> {
         let mut url = Url::parse(&q.redirect_uri)
             .map_err(|_| AppError::bad_request("The address to go back to isn't a URL."))?;
@@ -160,6 +173,31 @@ async fn authorize(
         }
         return Ok(console("/login"));
     };
+    // Before the username: someone who may not log in has no need of one.
+    let caller = Client::with(&app, caller).await?;
+    if !caller.may(needs) {
+        tracing::info!(client = %q.client_id, user = %caller.0.user_id, missing = needs, "no OIDC code");
+        if q.prompt.as_deref() == Some("none") {
+            return error(
+                "access_denied",
+                &format!("This account hasn't got {needs}."),
+            );
+        }
+        // What's needed, and for which site: the address it would go back
+        // to is one of the site's, so its host names it.
+        let site = Url::parse(&q.redirect_uri)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_string))
+            .unwrap_or_else(|| q.client_id.clone());
+        let query: String = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("missing", needs)
+            .append_pair("site", &site)
+            .finish();
+        return Ok(
+            Redirect::to(&format!("{}/access?{query}", app.settings.console_url)).into_response(),
+        );
+    }
+    let caller = caller.0;
     if caller.username.is_none() {
         if q.prompt.as_deref() == Some("none") {
             return error("interaction_required", "The account has no username yet.");
@@ -380,12 +418,19 @@ mod tests {
     const CALLBACK: &str = "https://git.example.com/user/oauth2/uzcode/callback";
     const SECRET: &str = "forgejo-secret";
 
-    /// An app with Forgejo as a client.
+    /// An app with Forgejo as a client, needing `login.forgejo`, and
+    /// `unguarded`, a client naming no permission.
     async fn app() -> Option<TestApp> {
         let dir = std::env::temp_dir().join(format!("oidc-clients-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("forgejo"),
+            json!({"secret": SECRET, "redirect_uris": [CALLBACK], "permission": "login.forgejo"})
+                .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("unguarded"),
             json!({"secret": SECRET, "redirect_uris": [CALLBACK]}).to_string(),
         )
         .unwrap();
@@ -474,9 +519,32 @@ mod tests {
         );
 
         sign_up(&t, &mut ada).await;
-        let answer = ada
-            .get(next.strip_prefix("http://localhost:8000").unwrap())
-            .await;
+        let again = next.strip_prefix("http://localhost:8000").unwrap();
+        // A new account, on its trial, may not log in to Forgejo: the
+        // console says what's needed, and Forgejo gets no code.
+        let answer = ada.get(again).await;
+        assert_eq!(answer.status, StatusCode::SEE_OTHER);
+        let access = location(&answer);
+        assert_eq!(access.path(), "/access");
+        assert_eq!(param(&access, "missing").as_deref(), Some("login.forgejo"));
+        assert_eq!(param(&access, "site").as_deref(), Some("git.example.com"));
+        assert!(param(&access, "code").is_none());
+        let answer = ada.get(&authorize_path("&prompt=none")).await;
+        let denied = location(&answer);
+        assert_eq!(param(&denied, "error").as_deref(), Some("access_denied"));
+        assert!(param(&denied, "code").is_none());
+
+        // In group staff, she may.
+        let ada_id = t
+            .app
+            .store
+            .find_email_user("ada@example.com")
+            .await
+            .unwrap()
+            .unwrap()
+            .id;
+        testing::join(&t.app.store, &ada_id, "staff").await;
+        let answer = ada.get(again).await;
         let back = location(&answer);
         assert_eq!(
             format!(
@@ -556,6 +624,12 @@ mod tests {
             .get(&authorize_path("").replace("client_id=forgejo", "client_id=nobody"))
             .await;
         assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+        // A site naming no permission lets nobody in, and isn't sent back to.
+        let answer = browser
+            .get(&authorize_path("").replace("client_id=forgejo", "client_id=unguarded"))
+            .await;
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+        assert!(answer.headers.get(header::LOCATION).is_none());
         let answer = browser
             .get(&authorize_path("").replace("git.example.com", "evil.example"))
             .await;
@@ -607,6 +681,15 @@ mod tests {
             mail.last().unwrap().subject[..6].to_string()
         };
         old.post("/auth/email/verify", json!({"code": code})).await;
+        let old_id = t
+            .app
+            .store
+            .find_email_user("old@example.com")
+            .await
+            .unwrap()
+            .unwrap()
+            .id;
+        testing::join(&t.app.store, &old_id, "staff").await;
         let answer = old.get(&authorize_path("")).await;
         let to = location(&answer);
         assert_eq!(to.path(), "/account");

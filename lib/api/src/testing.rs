@@ -241,6 +241,14 @@ pub async fn grant(store: &Store, user_id: &uuid::Uuid, role: &str) {
         .unwrap();
 }
 
+/// Put `user_id` in group `group`, as `uz-agent-api iam grant` does.
+pub async fn join(store: &Store, user_id: &uuid::Uuid, group: &str) {
+    let pool = store.pool_for_user(user_id).await.unwrap();
+    iam::join_group(&pool, user_id, group, "test")
+        .await
+        .unwrap();
+}
+
 /// Move the end of `user_id`'s membership to `ended`, as the iam command
 /// does: a trial in the past.
 pub async fn lapse(store: &Store, user_id: &uuid::Uuid, ended: chrono::DateTime<chrono::Utc>) {

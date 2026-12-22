@@ -8,8 +8,10 @@
 //!
 //! - A client is a file in [`Settings::oidc_clients_dir`] named by its id
 //!   (on the cluster, a key of the console/oidc-clients secret): its secret
-//!   and the addresses it may be sent back to. Read on each use, so a new
-//!   one works without a restart.
+//!   the addresses it may be sent back to, and the permission (lib/iam) a
+//!   person needs to log in to it (`forgejo` needs `login.forgejo`). Read
+//!   on each use, so a new one works without a restart. A client naming no
+//!   permission, or one lib/iam doesn't know, logs nobody in.
 //! - Tokens are ES256 JWTs. The key is made from the API's secret key, so
 //!   every instance signs with the same one and nothing new is kept.
 //! - The access token is a JWT too, for the userinfo endpoint only: it
@@ -45,12 +47,22 @@ pub const TOKEN_SECONDS: i64 = 3600;
 pub struct Client {
     pub secret: String,
     pub redirect_uris: Vec<String>,
+    /// What a person needs to log in to it.
+    #[serde(default)]
+    pub permission: Option<String>,
 }
 
 impl Client {
     /// Whether `secret` is this client's, in constant time.
     pub fn is_secret(&self, secret: &str) -> bool {
         !self.secret.is_empty() && bool::from(self.secret.as_bytes().ct_eq(secret.as_bytes()))
+    }
+
+    /// The permission a person needs to log in to it, as lib/iam knows it;
+    /// `None` when it names none, or one lib/iam doesn't know: then nobody
+    /// may.
+    pub fn needs(&self) -> Option<&'static str> {
+        iam::permission(self.permission.as_deref()?).map(|p| p.name)
     }
 }
 
@@ -176,6 +188,9 @@ pub fn claims(user_id: &Uuid, who: &Who) -> Map<String, Value> {
     claims
 }
 
+/// What an admin shell's ID tokens need besides owning the host (#167).
+pub const KUBE_PERMISSION: &str = "shell.admin";
+
 /// What the ID tokens an admin shell carries are made out to (#140): a
 /// cluster's API server takes them for its admins when its controllers'
 /// `oidc` names this issuer, this client id and the account.
@@ -205,10 +220,15 @@ impl KubeTokens {
 
     /// A token good for [`KUBE_TOKEN_SECONDS`] from now: who (`sub`, the
     /// account's id) for kubectl, nothing more. `groups` says it comes
-    /// from the host's owner: only they open an admin shell.
-    pub fn mint(&self) -> String {
+    /// from the host's owner: only they open an admin shell. `None` unless
+    /// the account holds [`KUBE_PERMISSION`] now (`held`, its permissions
+    /// as lib/iam reads them).
+    pub fn mint(&self, held: &iam::Permissions) -> Option<String> {
+        if !held.contains(KUBE_PERMISSION) {
+            return None;
+        }
         let now = Utc::now().timestamp();
-        self.keys.sign(&json!({
+        Some(self.keys.sign(&json!({
             "iss": self.issuer,
             "sub": self.user_id.to_string(),
             "aud": KUBE_CLIENT_ID,
@@ -216,7 +236,7 @@ impl KubeTokens {
             "iat": now,
             "nbf": now - 30,
             "exp": now + KUBE_TOKEN_SECONDS,
-        }))
+        })))
     }
 }
 
@@ -356,7 +376,11 @@ mod tests {
     fn an_admin_shells_token_is_for_the_cluster_and_short_lived() {
         let ada = Uuid::new_v4();
         let tokens = KubeTokens::new("a secret", "https://api.uzcode.ai", ada);
-        let claims = Keys::new("a secret").verify(&tokens.mint()).unwrap();
+        assert!(tokens.mint(&iam::Permissions::new()).is_none());
+        let held = iam::Permissions::from([KUBE_PERMISSION.to_string()]);
+        let claims = Keys::new("a secret")
+            .verify(&tokens.mint(&held).unwrap())
+            .unwrap();
         assert_eq!(claims["iss"], "https://api.uzcode.ai");
         assert_eq!(claims["sub"], ada.to_string());
         assert_eq!(claims["aud"], KUBE_CLIENT_ID);
@@ -383,7 +407,19 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("forgejo"),
-            r#"{"secret": "s3cret", "redirect_uris": ["https://git.example.com/cb"]}"#,
+            r#"{"secret": "s3cret", "redirect_uris": ["https://git.example.com/cb"],
+                "permission": "login.forgejo"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("unguarded"),
+            r#"{"secret": "s3cret", "redirect_uris": ["https://x.example.com/cb"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("made-up"),
+            r#"{"secret": "s3cret", "redirect_uris": ["https://x.example.com/cb"],
+                "permission": "login.anything"}"#,
         )
         .unwrap();
         let mut settings = Settings::from_env().unwrap();
@@ -392,6 +428,15 @@ mod tests {
         assert!(forgejo.is_secret("s3cret"));
         assert!(!forgejo.is_secret("s3cre"));
         assert!(!forgejo.is_secret(""));
+        assert_eq!(forgejo.needs(), Some("login.forgejo"));
+        // Naming no permission, or one nobody can hold, lets nobody in.
+        for id in ["unguarded", "made-up"] {
+            assert_eq!(
+                client(&settings, id).unwrap().unwrap().needs(),
+                None,
+                "{id}"
+            );
+        }
         for id in ["", "nobody", "..data", "../forgejo", "a/b"] {
             assert!(client(&settings, id).unwrap().is_none(), "{id}");
         }

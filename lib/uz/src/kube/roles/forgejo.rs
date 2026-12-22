@@ -49,7 +49,8 @@
 //!   e.g. `https://api.uzcode.ai` (the console's API, see
 //!   [`console`](super::console)). Forgejo then has no logins or accounts
 //!   of its own: no password form, no password over HTTP, and a new account
-//!   comes only from a first login there, named by the username there. Git
+//!   comes only from a first login there, named by the username there, by
+//!   someone the issuer gives `login.forgejo` (group `staff` has it). Git
 //!   over HTTPS takes an access token. There is no local admin then: the
 //!   admin is `forgejo_admin`'s account from the issuer, and the command
 //!   line (`kubectl -n forgejo exec deploy/forgejo -- forgejo admin`) needs
@@ -127,7 +128,9 @@
 //! is editing the secret and restarting the deployment. So is the client
 //! secret Forgejo logs in to the issuer with, in forgejo/forgejo-oauth-uzcode;
 //! the role hands it to the issuer as the `forgejo` key of its
-//! `oidc-clients` secret, with the address to send people back to.
+//! `oidc-clients` secret, with the address to send people back to and the
+//! permission a person needs to log in (`login.forgejo`, ADR-0003): the
+//! issuer hands nobody else a code, so Forgejo makes no account for them.
 
 use crate::configure::ctx::Ctx;
 use crate::configure::engine::{Outcome, Plan, Task};
@@ -211,6 +214,9 @@ const SSH_SERVICE: &str = "forgejo-ssh";
 const OIDC_SOURCE: &str = "uzcode";
 /// The client id Forgejo has with the issuer, and its key in oidc-clients.
 const OIDC_CLIENT_ID: &str = "forgejo";
+/// What the issuer asks of a person before logging them in here: group
+/// `staff` gives it, membership doesn't (ADR-0003, #167).
+const OIDC_PERMISSION: &str = "login.forgejo";
 /// The client id and secret, as the chart reads them (`key`, `secret`).
 const OAUTH_SECRET: &str = "forgejo-oauth-uzcode";
 /// The ConfigMap with the logo and favicons, and where Forgejo looks for
@@ -639,7 +645,9 @@ impl Settings {
                 "existingSecret": OAUTH_SECRET,
                 "autoDiscoverUrl": format!("{issuer}/.well-known/openid-configuration"),
             }]);
-            // Logins and accounts come only from the issuer.
+            // Logins and accounts come only from the issuer, which logs in
+            // only those holding OIDC_PERMISSION: auto-registration makes
+            // no account for anyone else.
             gitea["config"]["service"] = json!({
                 "DISABLE_REGISTRATION": false,
                 "ALLOW_ONLY_EXTERNAL_REGISTRATION": true,
@@ -1373,7 +1381,11 @@ async fn oidc_client(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outco
         }
     };
 
-    let want = json!({"secret": secret, "redirect_uris": [s.callback()]});
+    let want = json!({
+        "secret": secret,
+        "redirect_uris": [s.callback()],
+        "permission": OIDC_PERMISSION,
+    });
     let have = secret_field(cluster, ns, OIDC_CLIENTS, OIDC_CLIENT_ID)
         .await
         .and_then(|v| serde_json::from_str::<Value>(&v).ok());

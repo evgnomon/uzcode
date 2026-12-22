@@ -98,8 +98,9 @@ pub const SIGNED_IN: &[(&str, &str)] = &[
     ("POST", "/auth/logout"),
     ("POST", "/billing/checkout"),
     ("POST", "/billing/portal"),
-    // Logging in to another site; which site needs which permission is
-    // #167.
+    // Logging in to another site: each site names the permission it needs
+    // in its client file (`forgejo` needs `login.forgejo`), and the handler
+    // hands out no code without it (routes::oidc::authorize).
     ("GET", "/oauth/authorize"),
 ];
 

@@ -14,9 +14,10 @@ import { secureHeaders } from "hono/secure-headers";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Config } from "./config.js";
+import { safeNext } from "../src/lib/safe-next.js";
 
 /** The pages the app in src/ has; any other path gets it with a 404. */
-export const PAGES = ["/", "/pricing", "/why", "/docs", "/login", "/signup", "/forgot", "/account", "/hosts", "/groups", "/workspaces"];
+export const PAGES = ["/", "/pricing", "/why", "/docs", "/login", "/signup", "/forgot", "/account", "/hosts", "/groups", "/workspaces", "/access"];
 
 /** Pages for the logged in, and the ones for the logged out. */
 const MEMBERS = ["/account", "/hosts", "/groups", "/workspaces"];
@@ -109,8 +110,8 @@ export function createApp(config: Config, clientDir: string, fetchApi: Fetch = f
   // The pages. Vite names its bundles by their content, so they keep.
   app.get("/assets/*", serveStatic({ root: clientDir, onFound: (_, c) => c.header("cache-control", "public, max-age=31536000, immutable") }));
 
-  const sendTo = (where: string, when: boolean) => async (c: Context, next: () => Promise<void>) => {
-    if ((await loggedIn(config, c.req.header("cookie"), fetchApi)) === when) return c.redirect(where);
+  const sendTo = (where: string | ((c: Context) => string), when: boolean) => async (c: Context, next: () => Promise<void>) => {
+    if ((await loggedIn(config, c.req.header("cookie"), fetchApi)) === when) return c.redirect(typeof where === "string" ? where : where(c));
     await next();
   };
   // Old links to the shells, the shells they named with them.
@@ -122,7 +123,10 @@ export function createApp(config: Config, clientDir: string, fetchApi: Fetch = f
       return sendTo(`/login?next=${path}${search ? encodeURIComponent(search) : ""}`, false)(c, next);
     });
   }
-  for (const path of VISITORS) app.get(path, sendTo("/account", true));
+  // Someone logged in already goes on to where the login was for: a page
+  // here, or the API's login for another site (Forgejo), when it's safe.
+  const onwards = (c: Context) => safeNext(c.req.query("next"), "/account", new URL(config.apiUrl).origin);
+  for (const path of VISITORS) app.get(path, sendTo(onwards, true));
 
   // A prerendered page if there is one, else the app renders it in the browser.
   const page = async (c: Context) => {

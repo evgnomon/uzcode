@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { withApi } from "../server/app.js";
 import { load } from "../server/config.js";
 import { safeNext } from "../src/lib/safe-next.js";
+import { accessAsk, accessNeeded } from "../src/lib/access.js";
 import {
   ago,
   cityLabel,
@@ -347,4 +348,18 @@ test("a key's presets give what the account has, no more", () => {
   assert.deepEqual(presetPermissions("register", ["hosts.list"], []), []);
   assert.deepEqual(presetPermissions("agent", have, []), have);
   assert.deepEqual(presetPermissions("pick", have, ["hosts.list", "catalog.sync"]), ["hosts.list"]);
+});
+
+test("the access page says what's missing, and nothing else", () => {
+  const page = (q: string) => accessNeeded(new URLSearchParams(q));
+  const forgejo = page("missing=login.forgejo&site=git.clusterlean.com");
+  assert.equal(forgejo.missing, "login.forgejo");
+  assert.equal(forgejo.site, "git.clusterlean.com");
+  assert.match(forgejo.way, /staff access, not with a membership/);
+  assert.match(page("missing=hosts.list").way, /membership/);
+  assert.deepEqual(page("missing=<b>hi</b>&site=evil.example/x"), { missing: "", site: "", way: page("").way });
+  const ask = accessAsk("login.forgejo", "git.clusterlean.com", "ada@example.com");
+  assert.match(ask, /^subject=Access%3A%20login.forgejo%20for%20git.clusterlean.com&body=/);
+  assert.doesNotMatch(ask, /\+/);
+  assert.match(decodeURIComponent(ask), /My account is ada@example.com\./);
 });

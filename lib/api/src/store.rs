@@ -490,6 +490,12 @@ impl Store {
         self.db.pool(&partition).await
     }
 
+    /// What a user may do (lib/iam), when only their id is at hand.
+    pub async fn user_permissions(&self, user_id: &Uuid) -> Result<iam::Permissions> {
+        let pool = self.pool_for_user(user_id).await?;
+        iam::permissions(&pool, user_id).await
+    }
+
     /// What a user may do (lib/iam): one query on their own instance.
     pub async fn permissions(
         &self,

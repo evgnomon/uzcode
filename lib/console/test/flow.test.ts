@@ -106,6 +106,16 @@ test("the account is for the logged in, the login for the others", async () => {
   const member = await get("/login", "uz_session=good");
   assert.equal(member.status, 302);
   assert.equal(member.headers.get("location"), "/account");
+  // Logged in already: on to where the login was for, when it's safe.
+  const login = "http://api.test/oauth/authorize?client_id=forgejo&state=x";
+  const onwards = await get(`/login?next=${encodeURIComponent(login)}`, "uz_session=good");
+  assert.equal(onwards.headers.get("location"), login, "the Forgejo round trip carries on");
+  assert.equal((await get("/login?next=%2Fhosts", "uz_session=good")).headers.get("location"), "/hosts");
+  for (const elsewhere of ["https://evil.example/", "//evil.example", "http://api.test.evil.example/oauth/authorize?x"]) {
+    const sent = await get(`/login?next=${encodeURIComponent(elsewhere)}`, "uz_session=good");
+    assert.equal(sent.headers.get("location"), "/account", elsewhere);
+  }
+  assert.equal((await get("/access?missing=login.forgejo")).status, 200, "the access page is for anyone");
   assert.equal((await get("/signup")).status, 200);
 });
 

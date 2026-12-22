@@ -25,6 +25,7 @@ import re
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from browser import browser, check, failures
@@ -152,6 +153,27 @@ async def main():
         check("the key enrolls a host", status == 200, str(status))
         status, body = await asyncio.to_thread(api, "GET", "/servers", key)
         check("and gets 403 naming servers.list on the servers", status == 403 and body.get("missing") == "servers.list", f"{status} {body}")
+
+        # Logging in to Forgejo needs login.forgejo (#167), which a trial
+        # doesn't give: the console says what's needed, and Forgejo gets no code.
+        forgejo = "http://git.e2e.test/user/oauth2/uzcode/callback"
+        authorize = f"{API}/oauth/authorize?" + urllib.parse.urlencode({
+            "response_type": "code", "client_id": "forgejo", "redirect_uri": forgejo,
+            "scope": "openid email profile", "state": "e2e",
+        })
+        await cdp("Page.navigate", url=authorize)
+        check("logging in to Forgejo without login.forgejo lands on the access page",
+              await soon(lambda: cdp.js("location.pathname === '/access' && !!document.querySelector('[data-testid=access]')")), await page())
+        check("which names what's needed and for where",
+              await soon(lambda: cdp.js("document.body.innerText.includes('login.forgejo') && document.body.innerText.includes('git.e2e.test')")),
+              await cdp.js("document.body.innerText.slice(0, 600)"))
+        check("and offers a way to ask", await cdp.js("!!document.querySelector('a[href^=\"mailto:\"][href*=\"login.forgejo\"]')"))
+        await no_uz("the access page")
+        # Logged in already, the console's login goes on with Forgejo's
+        # round trip rather than to the account page.
+        await cdp("Page.navigate", url=f"{CONSOLE}/login?next=" + urllib.parse.quote(authorize, safe=""))
+        check("a logged-in login goes on to where it was for",
+              await soon(lambda: cdp.js("location.pathname === '/access' && document.readyState === 'complete'")), await page())
 
         # A new account is a member for its 7-day trial (#165): it gets a host.
         # Get a host: the hosts page gives one command, and the host it's run on shows up.

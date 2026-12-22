@@ -4,6 +4,7 @@
 import type { ReactNode } from "react";
 import { FillLayout, Layout } from "@/components/layout";
 import { useLocation, useTitle } from "@/lib/router";
+import { Access } from "@/pages/access";
 import { Account } from "@/pages/account";
 import { AuthForm } from "@/pages/auth";
 import { Docs } from "@/pages/docs";
@@ -40,6 +41,7 @@ export const PAGES: Record<string, Page> = {
   "/hosts": { title: "Your hosts · uzcode.ai", render: () => <Hosts /> },
   "/groups": { title: "Your node groups · uzcode.ai", render: () => <Groups /> },
   "/workspaces": { title: "Your workspaces · uzcode.ai", render: () => <Workspaces />, fill: true },
+  "/access": { title: "You need access · uzcode.ai", render: () => <Access /> },
 };
 
 export const NOT_FOUND: Page = { title: "Not found · uzcode.ai", render: () => <NotFound />, prerender: true };

@@ -78,6 +78,11 @@ journey() {
     printf '#!/bin/sh\ncd %q && exec env -i PATH="$PATH" NO_COLOR=1 UZCODE_AGENT_NODE_NAME=e2e-iam UZCODE_AGENT_DATABASE_URL=%q UZCODE_AGENT_SECRET_KEY=%q %q iam "$@"\n' \
         "$tmp" "postgres://postgres:test@127.0.0.1:$port/api" "$secret" "$api_bin" >"$tmp/iam"
     chmod +x "$tmp/iam"
+    # Forgejo as a site that logs in with the API, needing login.forgejo:
+    # the journey's new account gets the "you need access" page.
+    mkdir "$tmp/oidc-clients"
+    printf '{"secret": "e2e-forgejo", "redirect_uris": ["http://git.e2e.test/user/oauth2/uzcode/callback"], "permission": "login.forgejo"}' \
+        >"$tmp/oidc-clients/forgejo"
     (cd "$tmp" && exec env -i PATH="$PATH" HOME="$HOME" RUST_LOG=info NO_COLOR=1 \
         UZCODE_AGENT_NODE_NAME=e2e \
         UZCODE_AGENT_BIND=127.0.0.1:8001 \
@@ -86,6 +91,7 @@ journey() {
         UZCODE_AGENT_CONSOLE_URL=http://localhost:8081 \
         UZCODE_AGENT_DATABASE_URL="postgres://postgres:test@127.0.0.1:$port/api" \
         UZCODE_AGENT_SECRET_KEY="$secret" \
+        UZCODE_AGENT_OIDC_CLIENTS_DIR="$tmp/oidc-clients" \
         UZCODE_AGENT_HETZNER_API_BASE=http://127.0.0.1:8002 \
         "$api_bin" >"$tmp/api.log" 2>&1) &
     pids+=($!)

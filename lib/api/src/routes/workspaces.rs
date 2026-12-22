@@ -50,6 +50,7 @@ use crate::extract::{Client, JsonBody};
 use crate::models::{
     BastionOut, ShellTicketOut, WorkspaceClusterOut, WorkspaceIn, WorkspaceListOut, WorkspaceOut,
 };
+use crate::oidc::KUBE_PERMISSION;
 use crate::relay::{ACT_SECONDS, ADMIN_SHELL, Act, Down, HostLink, Ticket};
 use crate::routes::access::{Api, Need};
 use crate::routes::hosts::{bearer, clip, online_window, takes_admin_shells};
@@ -599,6 +600,15 @@ async fn shell(
             return AppError::unauthorized("That shell ticket was used; open the shell again.")
                 .into_response();
         }
+        // An admin shell needs shell.admin, now and not only when its
+        // ticket was made: its ID tokens are for the cluster's admins.
+        if admin {
+            match app.store.user_permissions(&ticket.user_id).await {
+                Ok(held) if held.contains(KUBE_PERMISSION) => {}
+                Ok(_) => return AppError::missing(KUBE_PERMISSION).into_response(),
+                Err(err) => return AppError::from(err).into_response(),
+            }
+        }
         let session = app.relay.next_session();
         // An admin shell's kubectl logs in to the cluster with ID tokens
         // for the account, minted here for this session only (#140).
@@ -607,7 +617,8 @@ async fn shell(
         if admin {
             tracing::info!(host = %ticket.host_id, who = %ticket.who(), session, "admin shell");
         }
-        return upgrade.on_upgrade(move |ws| serve_shell(link, session, ticket, kube, ws));
+        let app = app.clone();
+        return upgrade.on_upgrade(move |ws| serve_shell(app, link, session, ticket, kube, ws));
     }
 
     let gone = || host_gone().into_response();
@@ -730,6 +741,15 @@ fn from_page(message: Message) -> Option<FromPage> {
 }
 
 /// A server message restty shows: `{"type": "error", "message": ...}`.
+/// What the page says when an admin shell's account hasn't (or no longer
+/// has) shell.admin.
+fn lost_admin() -> String {
+    format!(
+        "An admin shell needs the permission {KUBE_PERMISSION}, which your account hasn't got; \
+         the shell is closed."
+    )
+}
+
 fn page_error(message: &str) -> Message {
     Message::Text(
         json!({"type": "error", "message": message})
@@ -741,6 +761,7 @@ fn page_error(message: &str) -> Message {
 /// One shell, between the page and the host's relay socket here: in the
 /// ticket's workspace, or an admin shell on the host.
 async fn serve_shell(
+    app: Arc<App>,
     link: Arc<HostLink>,
     session: u32,
     ticket: Ticket,
@@ -775,10 +796,32 @@ async fn serve_shell(
         let _ = sink.send(page_error(&why)).await;
         return;
     }
-    link.send(if let Some(kube) = &kube {
+    // The account's ID token for the cluster, while it holds shell.admin:
+    // `None` once it doesn't, and the shell ends.
+    let kube_token = async |kube: &crate::oidc::KubeTokens| -> Option<String> {
+        match app.store.user_permissions(&ticket.user_id).await {
+            Ok(held) => kube.mint(&held),
+            Err(err) => {
+                tracing::warn!(user = %ticket.user_id, "reading permissions for an admin shell: {err:#}");
+                None
+            }
+        }
+    };
+    let open = match &kube {
+        Some(kube) => match kube_token(kube).await {
+            Some(token) => Some(token),
+            None => {
+                let _ = sink.send(page_error(&lost_admin())).await;
+                link.end_session(session);
+                return;
+            }
+        },
+        None => None,
+    };
+    link.send(if let Some(token) = open {
         json!({
             "type": "open", "session": session, "host": true, "who": ticket.who(),
-            "cols": cols, "rows": rows, "kube_token": kube.mint(),
+            "cols": cols, "rows": rows, "kube_token": token,
         })
     } else {
         json!({
@@ -794,8 +837,12 @@ async fn serve_shell(
         tokio::select! {
             _ = refresh.tick(), if admin => {
                 if let Some(kube) = &kube {
+                    let Some(token) = kube_token(kube).await else {
+                        let _ = sink.send(page_error(&lost_admin())).await;
+                        break;
+                    };
                     link.send(json!({
-                        "type": "token", "session": session, "kube_token": kube.mint(),
+                        "type": "token", "session": session, "kube_token": token,
                     }));
                 }
             }
@@ -1500,6 +1547,24 @@ mod tests {
             Some(Ok(W::Binary(bytes))) => assert_eq!(&bytes[..], b"admin@bastion:~$ "),
             other => panic!("wanted the output, got {other:?}"),
         }
+
+        // Owning the bastion isn't enough: a ticket made while the account
+        // held shell.admin opens nothing once it doesn't (#167).
+        let issued = call(format!("/hosts/{}/shell", bastion.id)).await;
+        assert_eq!(issued.status, StatusCode::OK, "{}", issued.body);
+        let ticket = issued.body["ticket"].as_str().unwrap().to_string();
+        testing::revoke(&b.store, &user, "member").await;
+        let shell_url = format!("ws://{b_addr}/workspaces/shell?ticket={ticket}");
+        match connect_async(&shell_url).await {
+            Err(tungstenite::Error::Http(answer)) => {
+                assert_eq!(answer.status().as_u16(), 403);
+                let body: Value = serde_json::from_slice(&answer.into_body().unwrap()).unwrap();
+                assert_eq!(body["missing"], KUBE_PERMISSION);
+            }
+            other => panic!("wanted a 403, got {:?}", other.map(|_| ())),
+        }
+        let refused = call(format!("/hosts/{}/shell", bastion.id)).await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
     }
 
     #[test]
