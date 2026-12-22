@@ -12,10 +12,15 @@
 //!
 //! It answers on `https://<registry_host>` with a Let's Encrypt certificate
 //! from the edge's `letsencrypt` ClusterIssuer
-//! ([`envoy_gateway`](super::envoy_gateway)). The edge passes the TLS
-//! straight through to the registry (a `TLSRoute`), which serves it itself,
-//! so no proxy in between cuts a long push off. The registry reads its
-//! certificate once, so it restarts when cert-manager renews it. With `registry_dns_target` the role
+//! ([`envoy_gateway`](super::envoy_gateway)). The TLS ends at the Envoys
+//! (an HTTPS listener and an `HTTPRoute`, with no limit on how long a
+//! request takes, so a long push isn't cut off), and they reach the
+//! registry through its gate only, by their certificate
+//! ([`mesh`](super::mesh), #196). The registry itself listens on its pod's
+//! loopback, in plain HTTP, where only the gate connects from. The WAF
+//! looks at its URIs and headers, not at its bodies ([`WAF_DIRECTIVES`]).
+//! While k3s's Traefik still runs, nothing serves the name: Traefik has no
+//! certificate the gate lets in. With `registry_dns_target` the role
 //! keeps the name a CNAME to it on Cloudflare's API; otherwise point it
 //! at the workers yourself (`lib/infra/dns.sh <registry_host>`).
 //!
@@ -39,9 +44,10 @@ use crate::configure::ctx::Ctx;
 use crate::configure::engine::{Outcome, Plan, Task};
 use crate::configure::vars::Vars;
 use crate::kube::cluster::{CONTROL_PLANE, Cluster};
-use crate::kube::roles::envoy_gateway::{self, CLASS, ISSUER, Leftovers, forget_traefik};
+use crate::kube::roles::envoy_gateway::{self, ISSUER, Leftovers, Site, forget_traefik};
 use crate::kube::roles::forgejo::{bytes, check_resolves, dns, volume_workers};
 use crate::kube::roles::hcloud_csi::{DRIVER, GENERIC_CLASS, PROVIDER, PROVIDER_KEY};
+use crate::kube::roles::mesh;
 use crate::kube::{apply, get_json, kubectl, restricted_container, restricted_pod, unset, var};
 use crate::password::{self, Charset};
 use anyhow::{Result, bail};
@@ -49,6 +55,14 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 pub const NAMESPACE: &str = "registry";
+/// What the edge's WAF (Coraza, see [`envoy_gateway`](super::envoy_gateway))
+/// skips on the registry, before the Core Rule Set. Its bodies are image
+/// layers, which are compressed bytes, and manifests in content types of
+/// their own (920420), and pushes `PUT`, `PATCH` and `DELETE` (911100), so
+/// no body is read; URIs, query strings and headers are checked.
+pub(super) const WAF_DIRECTIVES: &[&str] = &[
+    r#"SecAction "id:10500,phase:1,pass,nolog,ctl:requestBodyAccess=Off,ctl:ruleRemoveById=911100,ctl:ruleRemoveById=920420""#,
+];
 const NAME: &str = "registry";
 const IMAGE: &str = "registry:3";
 const CLAIM: &str = "registry-data";
@@ -57,15 +71,15 @@ const CLAIM: &str = "registry-data";
 const OLD_CLAIM: &str = "registry";
 pub const AUTH_SECRET: &str = "registry-auth";
 const TLS_SECRET: &str = "registry-tls";
+/// Where the registry listens, on its pod's loopback: only its gate
+/// connects there.
 const PORT: u16 = 5000;
+/// Its debug server (metrics), on the loopback too.
+const DEBUG_PORT: u16 = 5001;
 /// Who the registry runs as: its image has no user of its own, and
 /// runs as root without one. The images it kept as root before become
 /// this user's group's the first time it starts so.
 const UID: u32 = 1000;
-const CERTS: &str = "/certs";
-/// Touched as the registry starts; a certificate newer than it is one the
-/// registry hasn't read yet.
-const STARTED: &str = "/tmp/started";
 
 /// What the user decided, from the variables.
 #[derive(Debug, Clone, Default)]
@@ -122,7 +136,7 @@ impl Settings {
                 "resources": {"requests": {"storage": size}},
             },
         });
-        let deployment = json!({
+        let mut deployment = json!({
             "apiVersion": "apps/v1",
             "kind": "Deployment",
             "metadata": {"name": NAME, "namespace": NAMESPACE, "labels": {"app": NAME}},
@@ -160,10 +174,6 @@ impl Settings {
                             "name": NAME,
                             "image": IMAGE,
                             "securityContext": restricted_container(),
-                            "command": ["sh", "-c", format!(
-                                "touch {STARTED} && exec /entrypoint.sh /etc/distribution/config.yml"
-                            )],
-                            "ports": [{"containerPort": PORT}],
                             "env": [
                                 {"name": "REGISTRY_AUTH", "value": "htpasswd"},
                                 {"name": "REGISTRY_AUTH_HTPASSWD_REALM", "value": NAME},
@@ -171,19 +181,21 @@ impl Settings {
                                 {"name": "REGISTRY_STORAGE_DELETE_ENABLED", "value": "true"},
                                 {"name": "REGISTRY_HTTP_RELATIVEURLS", "value": "true"},
                                 {"name": "REGISTRY_HTTP_SECRET", "valueFrom": secret("http-secret")},
-                                {"name": "REGISTRY_HTTP_TLS_CERTIFICATE", "value": format!("{CERTS}/tls.crt")},
-                                {"name": "REGISTRY_HTTP_TLS_KEY", "value": format!("{CERTS}/tls.key")},
+                                // Plain HTTP on the loopback: the TLS ends
+                                // at the Envoys and at the gate, which
+                                // connects from there.
+                                {"name": "REGISTRY_HTTP_ADDR", "value": format!("127.0.0.1:{PORT}")},
+                                {"name": "REGISTRY_HTTP_DEBUG_ADDR", "value": format!("127.0.0.1:{DEBUG_PORT}")},
                             ],
                             "volumeMounts": [
                                 {"name": "auth", "mountPath": "/auth", "readOnly": true},
-                                {"name": "certs", "mountPath": CERTS, "readOnly": true},
                                 {"name": "data", "mountPath": "/var/lib/registry"},
                             ],
-                            "readinessProbe": {"httpGet": {"path": "/", "port": PORT, "scheme": "HTTPS"}},
-                            // Restart on a renewed certificate.
-                            "livenessProbe": {"exec": {"command": ["sh", "-c", format!(
-                                "test ! {CERTS}/tls.crt -nt {STARTED}"
-                            )]}},
+                            // The kubelet's probes come from outside the
+                            // pod's loopback.
+                            "readinessProbe": {"exec": {"command": [
+                                "wget", "-q", "-O", "/dev/null", format!("http://127.0.0.1:{PORT}/"),
+                            ]}},
                             "resources": {
                                 "requests": {"cpu": "50m", "memory": "64Mi"},
                                 "limits": {"memory": "512Mi"},
@@ -191,20 +203,23 @@ impl Settings {
                         }],
                         "volumes": [
                             {"name": "auth", "emptyDir": {"medium": "Memory"}},
-                            {"name": "certs", "secret": {"secretName": TLS_SECRET}},
                             {"name": "data", "persistentVolumeClaim": {"claimName": CLAIM}},
                         ],
                     },
                 },
             },
         });
+        let gate = self.gate();
+        gate.add_to(&mut deployment);
+        // The gate's port alone: the registry's own isn't on the pod's
+        // address.
         let service = json!({
             "apiVersion": "v1",
             "kind": "Service",
             "metadata": meta(NAME),
             "spec": {
                 "selector": {"app": NAME},
-                "ports": [{"port": PORT, "targetPort": PORT}],
+                "ports": [gate.service_port()],
             },
         });
         let certificate = json!({
@@ -217,55 +232,42 @@ impl Settings {
                 "issuerRef": {"name": ISSUER, "kind": "ClusterIssuer"},
             },
         });
-        let gateway = json!({
-            "apiVersion": "gateway.networking.k8s.io/v1",
-            "kind": "Gateway",
-            "metadata": meta(NAME),
-            "spec": {
-                "gatewayClassName": CLASS,
-                "listeners": [{
-                    "name": "tls",
-                    "port": 443,
-                    "protocol": "TLS",
-                    "hostname": host,
-                    "tls": {"mode": "Passthrough"},
-                    "allowedRoutes": {"namespaces": {"from": "Same"}},
-                }],
-            },
-        });
-        let route = json!({
-            "apiVersion": "gateway.networking.k8s.io/v1",
-            "kind": "TLSRoute",
-            "metadata": meta(NAME),
-            "spec": {
-                "parentRefs": [{"name": NAME, "sectionName": "tls"}],
-                "hostnames": [host],
-                "rules": [{"backendRefs": [{"name": NAME, "port": PORT}]}],
-            },
-        });
-        json!({
-            "apiVersion": "v1",
-            "kind": "List",
-            "items": [claim, deployment, service, certificate, gateway, route],
-        })
+        let mut site = self.site().objects();
+        for o in &mut site {
+            // The registry's certificate is the Certificate above, from
+            // before its TLS ended at the Envoys: the Gateway doesn't ask
+            // cert-manager for another one in the same Secret.
+            if o["kind"] == "Gateway"
+                && let Some(a) = o["metadata"]["annotations"].as_object_mut()
+            {
+                a.remove("cert-manager.io/cluster-issuer");
+            }
+        }
+        let mut items = vec![claim, deployment, service, certificate];
+        items.extend(site);
+        items.extend(gate.objects());
+        json!({"apiVersion": "v1", "kind": "List", "items": items})
     }
 
-    /// What Traefik passes the TLS through with until it is off.
-    pub fn traefik_route(&self) -> Value {
-        let host = self.host.as_deref().unwrap_or_default();
-        json!({
-            "apiVersion": "traefik.io/v1alpha1",
-            "kind": "IngressRouteTCP",
-            "metadata": {"name": NAME, "namespace": NAMESPACE},
-            "spec": {
-                "entryPoints": ["websecure"],
-                "routes": [{
-                    "match": format!("HostSNI(`{host}`)"),
-                    "services": [{"name": NAME, "port": PORT}],
-                }],
-                "tls": {"passthrough": true},
-            },
-        })
+    /// The registry's gate: the Envoys, by their certificate, and no one
+    /// else, onto the registry's loopback port.
+    pub fn gate(&self) -> mesh::Gate<'static> {
+        mesh::Gate::behind_the_edge(NAMESPACE, NAME, PORT)
+    }
+
+    /// Where the registry answers on the edge: through its gate.
+    pub fn site(&self) -> Site<'_> {
+        Site {
+            namespace: NAMESPACE,
+            name: NAME,
+            host: self.host.as_deref().unwrap_or_default(),
+            tls_secret: TLS_SECRET,
+            service: NAME,
+            port: mesh::PORT,
+            also: &[],
+            moved: &[],
+            staff: envoy_gateway::Staff::default(),
+        }
     }
 }
 
@@ -337,6 +339,8 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()>
                 "hcloud_csi/storage-classes",
                 // Its Gateway needs the class.
                 envoy_gateway::READY,
+                // The gate's certificate comes from the mesh's CA.
+                "mesh/ca",
             ])
             .run(move |ctx| async move { install(&ctx, &c, &s).await }),
     );
@@ -351,7 +355,7 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()>
         .after(["registry/install"])
         .when(
             !cluster.traefik(),
-            "Traefik still runs, and serves the registry until it is off",
+            "Traefik still runs; the registry answers through the Envoys once it is off",
         )
         .run(move |ctx| async move {
             let left = Leftovers {
@@ -493,16 +497,43 @@ async fn auth(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
     Ok(Outcome::Changed)
 }
 
-/// What `install` applies on `cluster`: the registry, its route for
-/// Traefik while Traefik runs, else the namespace kept to the edge.
+/// What `install` applies on `cluster`: the registry, and the namespace
+/// kept to the Envoys, on the gate's port, once the edge is Envoy's.
 fn applied(s: &Settings, cluster: &Cluster, size: &str) -> Value {
-    let mut manifest = s.manifest(size);
-    if cluster.traefik()
-        && let Some(items) = manifest["items"].as_array_mut()
-    {
-        items.push(s.traefik_route());
+    envoy_gateway::guarded_gated(s.manifest(size), cluster, NAMESPACE, &[])
+}
+
+/// The `TLSRoute` the registry's TLS passed through the Envoys with,
+/// before it ended there (#196): the Gateway's listener it went by is
+/// gone, so it routes nothing.
+async fn forget_passthrough(ctx: &Ctx, cluster: &Cluster) -> Result<Outcome> {
+    let found = kubectl(ctx, cluster)
+        .args(["-n", NAMESPACE, "get", "tlsroute", NAME])
+        .args(["-o", "name", "--ignore-not-found"])
+        .any_code()
+        .read_only()
+        .output()
+        .await?;
+    if !found.success() || found.stdout.trim().is_empty() {
+        return Ok(Outcome::Ok);
     }
-    envoy_gateway::guarded(manifest, cluster, NAMESPACE, &[])
+    ctx.log(&format!(
+        "removing {NAMESPACE}/tlsroute/{NAME}: the TLS ends at the Envoys now"
+    ));
+    if !ctx.check() {
+        kubectl(ctx, cluster)
+            .args([
+                "-n",
+                NAMESPACE,
+                "delete",
+                "tlsroute",
+                NAME,
+                "--ignore-not-found",
+            ])
+            .output()
+            .await?;
+    }
+    Ok(Outcome::Changed)
 }
 
 async fn install(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
@@ -528,6 +559,9 @@ async fn install(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> 
     let mut outcome = forget_ingress(ctx, cluster).await?;
     let manifest = applied(s, cluster, size);
     if apply(ctx, cluster, &manifest.to_string()).await? == Outcome::Changed {
+        outcome = Outcome::Changed;
+    }
+    if forget_passthrough(ctx, cluster).await? == Outcome::Changed {
         outcome = Outcome::Changed;
     }
     if ctx.check() || outcome == Outcome::Ok {
@@ -659,6 +693,8 @@ async fn verify(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
              and the {ISSUER} ClusterIssuer exists, cert-manager gets it \
              (kubectl -n {NAMESPACE} describe certificate {TLS_SECRET})"
         ));
+    } else if let Some(problem) = answers(host).await {
+        problems.push(problem);
     }
 
     if !problems.is_empty() {
@@ -677,6 +713,27 @@ async fn verify(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
         ));
     }
     Ok(Outcome::Ok)
+}
+
+/// Whether the registry answers on `host` the way it answers anyone who
+/// hasn't logged in, a 401 asking for one: the whole way through the
+/// Envoys, its gate and to the registry. What's wrong, if it doesn't.
+async fn answers(host: &str) -> Option<String> {
+    let url = format!("https://{host}/v2/");
+    let response = crate::kube::cloudflare::client()
+        .get(&url)
+        .timeout(std::time::Duration::from_secs(20))
+        .send()
+        .await;
+    match response {
+        Ok(r) if r.status() == reqwest::StatusCode::UNAUTHORIZED => None,
+        Ok(r) => Some(format!(
+            "{url} answers {}, not 401: the Envoys don't reach the registry through its gate \
+             (kubectl -n {NAMESPACE} logs deployment/{NAME} -c mesh-gate)",
+            r.status()
+        )),
+        Err(err) => Some(format!("{url} doesn't answer: {err}")),
+    }
 }
 
 #[cfg(test)]
@@ -757,27 +814,59 @@ mod tests {
     }
 
     #[test]
-    fn serves_its_own_tls_on_the_host() {
+    fn the_tls_ends_at_the_envoys_and_goes_on_to_the_gate() {
         let m = settings().manifest("10Gi");
+        let items = m["items"].as_array().unwrap();
+        assert!(!items.iter().any(|i| i["kind"] == "TLSRoute"));
+        // An HTTPS listener with the registry's certificate, which stays
+        // its own Certificate's.
         let gateway = item(&m, "Gateway");
         let listener = &gateway["spec"]["listeners"][0];
         assert_eq!(listener["hostname"], "registry.example.com");
-        assert_eq!(listener["protocol"], "TLS");
-        assert_eq!(listener["tls"]["mode"], "Passthrough");
-        let route = item(&m, "TLSRoute");
-        assert_eq!(route["spec"]["rules"][0]["backendRefs"][0]["port"], PORT);
-        let traefik = settings().traefik_route();
-        assert_eq!(
-            traefik["spec"]["routes"][0]["match"],
-            "HostSNI(`registry.example.com`)"
+        assert_eq!(listener["protocol"], "HTTPS");
+        assert_eq!(listener["tls"]["certificateRefs"][0]["name"], TLS_SECRET);
+        assert!(
+            gateway["metadata"]["annotations"]
+                .get("cert-manager.io/cluster-issuer")
+                .is_none()
         );
-        let cert = item(&m, "Certificate");
-        assert_eq!(cert["spec"]["dnsNames"][0], "registry.example.com");
-        assert_eq!(cert["spec"]["secretName"], TLS_SECRET);
-        let container = &item(&m, "Deployment")["spec"]["template"]["spec"]["containers"][0];
-        assert!(container["env"].as_array().unwrap().contains(&json!(
-            {"name": "REGISTRY_HTTP_TLS_CERTIFICATE", "value": "/certs/tls.crt"}
-        )));
+        let certs: Vec<&Value> = items
+            .iter()
+            .filter(|i| i["kind"] == "Certificate" && i["spec"]["secretName"] == TLS_SECRET)
+            .collect();
+        assert_eq!(certs.len(), 1);
+        assert_eq!(certs[0]["spec"]["dnsNames"][0], "registry.example.com");
+        assert_eq!(certs[0]["spec"]["issuerRef"]["name"], ISSUER);
+        // The route goes to the gate, with no limit on a long push, and the
+        // Envoys check the gate back.
+        let route = items
+            .iter()
+            .find(|i| i["kind"] == "HTTPRoute" && i["metadata"]["name"] == NAME)
+            .unwrap();
+        let rule = &route["spec"]["rules"][0];
+        assert_eq!(
+            rule["backendRefs"][0],
+            json!({"name": NAME, "port": mesh::PORT})
+        );
+        assert_eq!(rule["timeouts"]["request"], "0s");
+        let policy = item(&m, "BackendTLSPolicy");
+        assert_eq!(policy["spec"]["targetRefs"][0]["name"], NAME);
+        // The Service has the gate's port alone, and the registry listens
+        // on the loopback, in plain HTTP.
+        let service = item(&m, "Service");
+        assert_eq!(
+            service["spec"]["ports"],
+            json!([settings().gate().service_port()])
+        );
+        let spec = &item(&m, "Deployment")["spec"]["template"]["spec"];
+        assert_eq!(spec["initContainers"][1]["name"], "mesh-gate");
+        let env = spec["containers"][0]["env"].as_array().unwrap();
+        assert!(env.contains(&json!({"name": "REGISTRY_HTTP_ADDR", "value": "127.0.0.1:5000"})));
+        assert!(
+            !env.iter()
+                .any(|e| e["name"] == "REGISTRY_HTTP_TLS_CERTIFICATE")
+        );
+        assert_eq!(settings().gate().callers(), [mesh::edge_identity()]);
     }
 
     #[test]
@@ -795,6 +884,11 @@ mod tests {
         use crate::kube::roles::netpol;
         let m = applied(&settings(), &Cluster::default(), "10Gi");
         assert_eq!(netpol::problems(&m, &[NAMESPACE]), Vec::<String>::new());
-        assert!(netpol::find(&m, NAMESPACE, envoy_gateway::EDGE_ONLY).is_some());
+        let edge = netpol::find(&m, NAMESPACE, envoy_gateway::EDGE_ONLY).unwrap();
+        // The Envoys on the gate's port only.
+        assert_eq!(
+            edge["spec"]["ingress"][0]["ports"],
+            json!([{"port": mesh::PORT, "protocol": "TCP"}])
+        );
     }
 }

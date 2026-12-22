@@ -926,8 +926,9 @@ fn holds(status: &Value, kind: &str) -> bool {
 }
 
 /// The kinds of route the Envoys could carry a client certificate on:
-/// HTTP, TCP (mail, git over SSH, #193) and TLS passthrough, which can't
-/// (the registry, #196), so it is named. UDP can't carry TLS at all.
+/// HTTP, TCP (mail, git over SSH, #193) and TLS passthrough, which can't,
+/// so it is named (none of uz's own: the registry's TLS ends at the Envoys
+/// since #196). UDP can't carry TLS at all.
 const ROUTE_KINDS: [&str; 3] = ["httproute", "tcproute", "tlsroute"];
 
 /// The backends that stay by address by design, and why: [`check`] leaves

@@ -175,7 +175,7 @@ If the cluster runs on k3s, these defaults must change:
 | DDNS account takeover | VPN still requires device keys and SSO; DDNS is only an outer layer |
 | Configuration drift | Everything in Git, admission policies, periodic kube-bench runs |
 | Floods or exploits on the mail and DNS ports, which skip the WAF | Per-address connection and rate limits in the ingress nodes' nftables, which see every client's address, DNS resolvers' too (#29), Envoy's connection limits per Gateway, Stalwart's per-address limits and blocking (it sees the client's address through the PROXY protocol), gVisor for Stalwart and the DNS server (#154) |
-| No firewall can look inside traffic whose TLS ends in the app: mail on every port, the registry (`TLSRoute` passthrough) and Forgejo SSH. `ingress` sees only addresses, ports and the SNI (Amendment 3) | L3/L4 at `ingress`: per-address limits (#29) and a blocklist in the ingress nodes' nftables, fed by Spamhaus DROP (#183) and by the addresses Stalwart bans (#184), so a known-bad client is dropped at the edge, not at the app; past that, the apps' own limits and bans, and gVisor (#154) |
+| No firewall can look inside traffic whose TLS ends in the app: mail on every port and Forgejo SSH (the registry's TLS ends at the Envoys since #196, so the WAF reads its requests). `ingress` sees only addresses, ports and the SNI (Amendment 3) | L3/L4 at `ingress`: per-address limits (#29) and a blocklist in the ingress nodes' nftables, fed by Spamhaus DROP (#183) and by the addresses Stalwart bans (#184), so a known-bad client is dropped at the edge, not at the app; past that, the apps' own limits and bans, and gVisor (#154) |
 | Gateway API's experimental `TCPRoute` and `UDPRoute` change or go away | Pin the Gateway API and Envoy Gateway versions; mail and DNS are a handful of routes to move |
 | Kernel escape from a workspace or a CI job (Amendment 2) | User namespaces, Pod Security `baseline`, nodes of their own that reach only the API and flannel, their pods kept off every node by the host firewall; gVisor later (#30) |
 
@@ -433,7 +433,8 @@ protocol, so it can't end at Envoy anyway.
 ### Consequences
 
 - Mail, the registry and Forgejo SSH have no firewall that reads their
-  traffic. Abuse that stays under the per-address limits, from addresses
+  traffic (the registry's TLS ends at the Envoys since #196, Amendment 4,
+  so the WAF reads its URIs and headers now). Abuse that stays under the per-address limits, from addresses
   on no list, reaches the app, and only the app's own limits and bans stop
   it.
 - A ban decided by Stalwart takes effect at the edge on the next round
@@ -533,13 +534,20 @@ and a gate in each backend's pods.**
 - **What stays by address, and why.** DNS (53, UDP and TCP): UDP can't
   carry TLS, its answers are public, and its TCP port answers the same as
   UDP, so a certificate there would keep out nothing UDP lets in; the
-  NetworkPolicy keeps it to the Envoys. The registry's `TLSRoute` passes
-  its TLS through to the registry, so the Envoys have no connection of
-  their own to add a certificate to; the registry checks every push and
-  pull itself. Ending TLS at the Envoys and re-encrypting to a gate is
-  #196. `mesh/check` names every backend port the Envoys reach by address
-  but DNS's: a policy names a Service's doors, so a route to another port
-  of the same Service is named too.
+  NetworkPolicy keeps it to the Envoys. Nothing else: `mesh/check` names
+  every backend port the Envoys reach by address but DNS's, and names
+  none. A policy names a Service's doors, so a route to another port of
+  the same Service is named too.
+- **The registry** (#196). Its TLS passed through the Envoys (a
+  `TLSRoute`) to the registry, so they had no connection of their own to
+  add a certificate to. Now it ends at the Envoys, as every site's does:
+  an HTTPS listener with the registry's Let's Encrypt certificate and an
+  `HTTPRoute` with no limit on a request, so a long push isn't cut off,
+  to a gate in the registry's pod. The registry listens on its pod's
+  loopback in plain HTTP, its Service has the gate's port alone, and the
+  WAF reads its URIs and headers but not its bodies (image layers and
+  manifests). Pushes and pulls of a 300 MB layer, `docker login`'s basic
+  auth and the nodes' pulls were checked through it on core.
 - **The databases** keep CloudNativePG's own TLS, inside each namespace.
 
 The mesh control plane in `system` and the sidecars' xDS port are gone
@@ -561,8 +569,7 @@ from the zones: the gates' config is static, written by `uz kube sync`.
 - The gates are ours to keep: an Envoy pinned to the one Envoy Gateway
   runs, a config that `uz kube sync` writes, and `mesh/check` to say what
   isn't gated yet. A mesh would do it for us, at the price above.
-- DNS stays by address for good, and the registry until #196 ends its
-  TLS at the Envoys. The TLS of mail and of git over SSH still ends in
+- DNS stays by address for good. The TLS of mail and of git over SSH still ends in
   the app, so no firewall looks inside it (Amendment 3); the gate only
   says who may connect.
 
@@ -703,8 +710,8 @@ What that sets up:
   API server refuses, and `envoy_gateway/verify` checks both. The roles'
   HTTP names each get a Gateway with cert-manager's annotation, an
   `HTTPRoute`, and a redirect on the `edge` Gateway's port 80, where
-  cert-manager's HTTP-01 answers go too; the registry's TLS passes through
-  with a `TLSRoute`. On a cluster that still runs Traefik the roles keep
+  cert-manager's HTTP-01 answers go too; the registry's is one of them
+  since #196, its TLS no longer passed through. On a cluster that still runs Traefik the roles keep
   their Ingresses for it, and delete them once it's off.
 - Mail and DNS go through the edge too (Amendment 1), once Traefik is off:
   each role brings a Gateway with TCP (and for DNS, UDP) listeners and
@@ -975,7 +982,6 @@ Not done by uzcode (yet), and left to the managed services or to you:
   bastions, ahead of Envoy's own check (#187, Amendment 3). Staff tokens
   are behind a passkey touch at IAM (#186).
 - gVisor.
-- The registry's passthrough behind a gate (#196).
 - Image builds and registry pushes from CI jobs (#63), and the internal
   edge that takes the registry off the internet (#64).
 - Default-deny network policies for your own namespaces, and default-deny

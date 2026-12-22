@@ -73,7 +73,7 @@
 //! keeps serving (the Envoys roll with a surge). Not the cluster's own
 //! registry: it answers through the Envoys, so Envoys that all needed it
 //! to start could never start. Floods are not Coraza's; nor is traffic
-//! whose TLS ends in the app (the registry, mail, Forgejo SSH).
+//! whose TLS ends in the app (mail, Forgejo SSH).
 //!
 //! Variables (`-e` or the user config):
 //!
@@ -144,13 +144,14 @@ use super::tokens::API_AUDIENCES;
 pub const READY: &str = "envoy_gateway/edge";
 /// The roles whose Gateways the WAF waits for, so a Gateway made in this
 /// run gets its policy in this run too.
-pub const SITE_ROLES: [&str; 6] = [
+pub const SITE_ROLES: [&str; 7] = [
     "forgejo/*",
     "rustfs/*",
     "console/*",
     "iam/*",
     "clusterlean/*",
     "mail/*",
+    "registry/*",
 ];
 /// Where coraza-proxy-wasm is published, and its repository.
 const CORAZA_SOURCE: &str = "ghcr.io";
@@ -317,6 +318,7 @@ impl Settings {
             super::iam::NAMESPACE => super::iam::WAF_DIRECTIVES,
             super::mail::NAMESPACE => super::mail::WAF_DIRECTIVES,
             super::forgejo::NAMESPACE => super::forgejo::WAF_DIRECTIVES,
+            super::registry::NAMESPACE => super::registry::WAF_DIRECTIVES,
             _ => &[],
         };
         builtin
