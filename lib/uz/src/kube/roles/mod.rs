@@ -21,6 +21,7 @@ pub mod hcloud_csi;
 pub mod iam;
 pub mod isolation;
 pub mod mail;
+pub mod mesh;
 pub mod netpol;
 pub mod obs;
 pub mod registry;

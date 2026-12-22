@@ -40,6 +40,7 @@ pub fn plan(cluster: &Arc<Cluster>, vars: &Vars) -> Result<Plan> {
     let mut plan = Plan::default();
     // The edge first: the other roles' Gateways need its class.
     roles::envoy_gateway::tasks(&mut plan, cluster, vars)?;
+    roles::mesh::tasks(&mut plan, cluster);
     let layout = roles::hcloud_csi::tasks(&mut plan, cluster, vars)?;
     roles::forgejo::tasks(&mut plan, cluster, vars)?;
     roles::registry::tasks(&mut plan, cluster, vars)?;

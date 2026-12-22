@@ -101,7 +101,7 @@ use crate::kube::cluster::{
 };
 use crate::kube::groups;
 use crate::kube::oci::Repo;
-use crate::kube::roles::{controllers, ha, netpol};
+use crate::kube::roles::{controllers, ha, mesh, netpol};
 use crate::kube::{apply, files_dir, get_json, helm, kubectl, var};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -144,7 +144,7 @@ use super::tokens::API_AUDIENCES;
 pub const READY: &str = "envoy_gateway/edge";
 /// The roles whose Gateways the WAF waits for, so a Gateway made in this
 /// run gets its policy in this run too.
-const SITE_ROLES: [&str; 6] = [
+pub const SITE_ROLES: [&str; 6] = [
     "forgejo/*",
     "rustfs/*",
     "console/*",
@@ -794,20 +794,27 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()>
         .run(move |ctx| async move { install(&ctx, &c, &s, &vf).await }),
     );
 
-    let (c, manifest) = (cluster.clone(), settings.manifest().to_string());
+    let (c, manifest) = (cluster.clone(), settings.manifest());
     plan.add(
         Task::new(
             READY,
             "Make the uzcode GatewayClass, its Envoys and the edge on port 80",
         )
         .tags(&["envoy_gateway", "edge"])
-        .after(["envoy_gateway/install"])
+        .after(["envoy_gateway/install", "mesh/ca"])
         .run(move |ctx| async move {
             // Under --check the CRDs may not be there to diff against yet.
             if ctx.check() && ctx.deps_changed() {
                 return Ok(Outcome::Changed);
             }
-            apply(&ctx, &c, &manifest).await
+            let mut manifest = manifest;
+            // The Envoys present their certificate to the gated backends
+            // (#10), once there is one: a reference to a missing Secret
+            // would leave them none.
+            if mesh::edge_ready(&ctx, &c).await? {
+                with_backend_tls(&mut manifest);
+            }
+            apply(&ctx, &c, &manifest.to_string()).await
         }),
     );
 
@@ -2134,6 +2141,56 @@ pub fn edge_only(namespace: &str, also: &[&str]) -> Value {
             "ingress": [{"from": from}],
         },
     })
+}
+
+/// Gives the EnvoyProxy in `manifest` ([`Settings::manifest`]) the
+/// Envoys' client certificate for the gated backends ([`mesh`]).
+pub fn with_backend_tls(manifest: &mut Value) {
+    for item in manifest["items"].as_array_mut().into_iter().flatten() {
+        if item["kind"] == "EnvoyProxy" {
+            item["spec"]["backendTLS"] = mesh::edge_backend_tls();
+        }
+    }
+}
+
+/// [`edge_only`] for a namespace whose backends are gated ([`mesh`]): the
+/// Envoys come in on the gates' port only, so the apps' own ports take
+/// nothing from the edge but through a gate. Its own pods and `also` reach
+/// every port.
+pub fn edge_only_gated(namespace: &str, also: &[&str]) -> Value {
+    let mut policy = edge_only(namespace, also);
+    let envoys = policy["spec"]["ingress"][0]["from"][0].take();
+    if let Some(from) = policy["spec"]["ingress"][0]["from"].as_array_mut() {
+        from.remove(0);
+    }
+    if let Some(rules) = policy["spec"]["ingress"].as_array_mut() {
+        rules.insert(
+            0,
+            json!({
+                "from": [envoys],
+                "ports": [{"port": mesh::PORT, "protocol": "TCP"}],
+            }),
+        );
+    }
+    policy
+}
+
+/// [`guarded`] for a namespace whose backends are gated: the Envoys reach
+/// the gates' port only ([`edge_only_gated`]).
+pub fn guarded_gated(
+    mut manifest: Value,
+    cluster: &Cluster,
+    namespace: &str,
+    also: &[&str],
+) -> Value {
+    if cluster.traefik() {
+        return manifest;
+    }
+    if let Some(items) = manifest["items"].as_array_mut() {
+        items.push(netpol::deny(namespace));
+        items.push(edge_only_gated(namespace, also));
+    }
+    manifest
 }
 
 /// [`edge_only`]'s name.

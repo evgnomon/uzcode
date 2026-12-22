@@ -14,7 +14,8 @@
 //! with Let's Encrypt certificates and the WAF, the `www.` name sent to the
 //! apex, and the names on the cluster's own name servers
 //! ([`dns`](super::dns)). The namespace takes connections from the Envoys
-//! only (ADR-0001).
+//! only (ADR-0001), and those through the site's gate, by the Envoys'
+//! certificate ([`mesh`](super::mesh), #10).
 //!
 //! Variables (`-e` or the user config):
 //!
@@ -49,7 +50,7 @@ use crate::kube::cluster::{CONTROL_PLANE, Cluster};
 use crate::kube::roles::console::{registry_login, secret_field};
 use crate::kube::roles::envoy_gateway::{self, ISSUER, Site};
 use crate::kube::roles::forgejo::check_resolves;
-use crate::kube::roles::{ha, mail};
+use crate::kube::roles::{ha, mail, mesh};
 use crate::kube::{apply, get_json, kubectl, restricted_container, restricted_pod, unset, var};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
@@ -60,7 +61,6 @@ use std::time::Duration;
 
 pub(super) const NAMESPACE: &str = "clusterlean";
 const NAME: &str = "web";
-const PORT: u16 = 80;
 const CONTAINER_PORT: u16 = 8080;
 /// `node`, as the image runs.
 const UID: u32 = 1000;
@@ -157,6 +157,11 @@ impl Settings {
             .filter(|r| self.image.starts_with(&format!("{r}/")))
     }
 
+    /// The site's gate: the Envoys, by their certificate, and no one else.
+    pub fn gate(&self) -> mesh::Gate<'static> {
+        mesh::Gate::behind_the_edge(NAMESPACE, NAME, CONTAINER_PORT)
+    }
+
     /// Where the site answers on the edge.
     pub fn site(&self) -> Site<'_> {
         Site {
@@ -165,7 +170,7 @@ impl Settings {
             host: self.host(),
             tls_secret: TLS_SECRET,
             service: NAME,
-            port: PORT,
+            port: mesh::PORT,
             also: &[],
             moved: &self.moved,
             staff: envoy_gateway::Staff::default(),
@@ -179,17 +184,22 @@ impl Settings {
         if self.pull_registry().is_some() {
             web["spec"]["template"]["spec"]["imagePullSecrets"] = json!([{"name": PULL_SECRET}]);
         }
+        let gate = self.gate();
+        gate.add_to(&mut web);
         let service = json!({
             "apiVersion": "v1",
             "kind": "Service",
             "metadata": {"name": NAME, "namespace": NAMESPACE},
             "spec": {
                 "selector": labels(),
-                "ports": [{"name": "http", "port": PORT, "targetPort": "http"}],
+                // The gate only: the app's own port takes nothing from the
+                // edge.
+                "ports": [gate.service_port()],
             },
         });
         let items = [
             vec![web, service, ha::pdb(NAME, NAMESPACE, &labels())],
+            gate.objects(),
             self.site().objects(),
         ]
         .concat();
@@ -337,6 +347,8 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()>
             // there, so the names have to resolve by then.
             "clusterlean/dns",
             envoy_gateway::READY,
+            // The gate's certificate comes from the mesh's CA.
+            "mesh/ca",
         ])
         .run(move |ctx| async move { install(&ctx, &c, &s).await }),
     );
@@ -410,7 +422,7 @@ async fn running_image(ctx: &Ctx, cluster: &Cluster) -> Option<String> {
 /// to the edge once the edge is Envoy's.
 fn applied(s: &Settings, cluster: &Cluster, image: &str) -> Value {
     let manifest = envoy_gateway::with_traefik(s.manifest(image), cluster, &[s.site()]);
-    envoy_gateway::guarded(manifest, cluster, NAMESPACE, &[])
+    envoy_gateway::guarded_gated(manifest, cluster, NAMESPACE, &[])
 }
 
 async fn install(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
@@ -675,7 +687,18 @@ mod tests {
         ] {
             assert!(has(name), "{name}");
         }
-        assert_eq!(find("Service", NAME)["spec"]["ports"][0]["port"], PORT);
+        // The Envoys go through the gate, by their certificate (#10).
+        let ports = find("Service", NAME)["spec"]["ports"].as_array().unwrap();
+        assert_eq!(ports.len(), 1);
+        assert_eq!(ports[0]["port"], mesh::PORT);
+        let route = find("HTTPRoute", NAME);
+        assert_eq!(
+            route["spec"]["rules"][0]["backendRefs"][0]["port"],
+            mesh::PORT
+        );
+        find("BackendTLSPolicy", NAME);
+        let pod = &web["spec"]["template"]["spec"];
+        assert_eq!(pod["initContainers"][0]["name"], "mesh-gate");
         find("PodDisruptionBudget", NAME);
         let gateway = find("Gateway", NAME);
         let hosts: Vec<&str> = gateway["spec"]["listeners"]
@@ -722,6 +745,17 @@ mod tests {
         use crate::kube::roles::netpol;
         let m = applied(&settings(), &Cluster::default(), "web:abc");
         assert_eq!(netpol::problems(&m, &[NAMESPACE]), Vec::<String>::new());
-        assert!(netpol::find(&m, NAMESPACE, envoy_gateway::EDGE_ONLY).is_some());
+        let edge = netpol::find(&m, NAMESPACE, envoy_gateway::EDGE_ONLY).unwrap();
+        // The Envoys on the gate's port only.
+        let envoys = &edge["spec"]["ingress"][0];
+        assert_eq!(
+            envoys["ports"],
+            json!([{"port": mesh::PORT, "protocol": "TCP"}])
+        );
+        assert_eq!(
+            envoys["from"][0]["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"],
+            envoy_gateway::NAMESPACE
+        );
+        assert!(edge["spec"]["ingress"][1]["ports"].is_null());
     }
 }

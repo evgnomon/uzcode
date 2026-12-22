@@ -6,7 +6,7 @@ Copyright (C) The uzcode Authors (see AUTHORS)
 # ADR-0001: Network zoning and cluster topology
 
 - **Status:** Proposed
-- **Date:** 2026-11-28 (revised 2026-11-28: role-based VM names; `dmz` renamed `ingress`, `app` renamed `worker`; amended 2026-11-28: public mail and DNS through `ingress`, see [Amendment 1](#amendment-1-public-mail-and-dns-through-the-ingress-zone); amended 2026-12-18: `workspace` and `ci` zones, CI in the cluster, see [Amendment 2](#amendment-2-workspace-and-ci-zones-ci-in-the-cluster); amended 2026-12-22: the open questions settled, the firewall gap where TLS ends in the app, DNS stays ours, the `staff` zone, see [Amendment 3](#amendment-3-the-open-questions-settled))
+- **Date:** 2026-11-28 (revised 2026-11-28: role-based VM names; `dmz` renamed `ingress`, `app` renamed `worker`; amended 2026-11-28: public mail and DNS through `ingress`, see [Amendment 1](#amendment-1-public-mail-and-dns-through-the-ingress-zone); amended 2026-12-18: `workspace` and `ci` zones, CI in the cluster, see [Amendment 2](#amendment-2-workspace-and-ci-zones-ci-in-the-cluster); amended 2026-12-22: the open questions settled, the firewall gap where TLS ends in the app, DNS stays ours, the `staff` zone, see [Amendment 3](#amendment-3-the-open-questions-settled); amended 2026-12-22: mTLS between services without a service mesh, see [Amendment 4](#amendment-4-mtls-between-services-without-a-service-mesh))
 - **Deciders:** Platform team
 
 ## Context
@@ -68,7 +68,7 @@ We run **one Kubernetes cluster, `core`**, separated into zones by node pools, t
 Implicit flows, allowed explicitly but only on their specific ports:
 
 - Kubelets on all `core` nodes → API server on 6443.
-- `worker` sidecars and `ingress` proxies → `system` mesh config port.
+- `worker` sidecars and `ingress` proxies → `system` mesh config port. With no mesh (Amendment 4) only the `ingress` proxies' xDS port is left.
 - Every VM → managed observability (logs, metrics) and the audit log bucket.
 - `workspace` and `ci` nodes → the API server on 6443 and the other nodes' flannel ports, and nothing else; their pods reach no node at all (Amendment 2).
 
@@ -122,7 +122,7 @@ Total: **11 VMs**. VMs are named after their role. If `system` later moves to it
 
 - Restricted Pod Security Standards in all application namespaces. `workspace` and `ci` enforce `baseline` with user namespaces instead (Amendment 2).
 - `automountServiceAccountToken: false` unless needed; RBAC namespaced and minimal, especially for DaemonSets, CI/CD and GitOps.
-- Default-deny NetworkPolicies; mesh mTLS with per-service authorization.
+- Default-deny NetworkPolicies; mTLS with per-service authorization, by a gate in each service's pods rather than a service mesh (Amendment 4).
 - gVisor for pods that handle untrusted input.
 - Runtime detection (Falco or Tetragon) on all nodes. Falco it is, on each node's host (#31, see below).
 
@@ -444,6 +444,88 @@ protocol, so it can't end at Envoy anyway.
   at the edge, not in PowerDNS.
 - Staff can't grant roles or sync the catalog from anywhere but the mesh.
 
+## Amendment 4: mTLS between services without a service mesh
+
+- **Date:** 2026-12-22
+- **Status:** Proposed
+
+### Context
+
+The decision asks for "mesh mTLS with per-service authorization" between
+`ingress` and `worker` and between `worker` services, and names a mesh
+control plane in `system`. Traffic between nodes is already encrypted
+(flannel over WireGuard), and default-deny NetworkPolicies (#24) say which
+addresses may connect. But a backend still can't tell the Envoys from any
+other pod that gets their address, and the policies can't say who is
+calling, only from where (#10).
+
+The meshes we looked at each put something on every node the edge can't
+take:
+
+- **Linkerd** needs `NET_ADMIN` and `NET_RAW` in every meshed pod (its
+  proxy-init), which Pod Security `restricted` refuses, or its CNI plugin, a
+  DaemonSet with host paths on every node. Its stable releases are no
+  longer open source, only weekly edge ones.
+- **Istio's ambient mode** runs ztunnel, a privileged DaemonSet, and
+  istio-cni on every node.
+- **Cilium** would replace flannel, with a privileged agent on every node,
+  and its mutual authentication needs SPIRE.
+
+Every one of those is a privileged or host-path pod on the ingress nodes,
+which the edge rules forbid and `edge_pods/check` (#27) fails on.
+
+### Decision
+
+**No service mesh. Envoy Gateway's `BackendTLSPolicy` for the edge hop,
+and a gate in each backend's pods.**
+
+- **One CA.** cert-manager's ClusterIssuer `uzcode-mesh`, its key in
+  `cert-manager` on the controllers, where every Secret can be read
+  anyway. A service's identity is a SPIFFE URI in its certificate,
+  `spiffe://cluster.local/ns/<namespace>/svc/<name>`, good for a week and
+  renewed with a new key.
+- **The edge hop.** The Envoys present their own certificate
+  (`ns/envoy-gateway-system/svc/envoy`) to the backends, set on the
+  EnvoyProxy (`backendTLS.clientCertificateRef`). The controller hands it
+  to them over xDS, so nothing new is mounted on the ingress nodes and no
+  pod there changes. A `BackendTLSPolicy` on each gated Service has them
+  check the backend back: the CA, the Service's name and its identity.
+- **The gate.** An Envoy beside the app in its pod (a native sidecar):
+  no capability, no token, no iptables, since the Service points at the
+  gate's port (15443) instead of the app's. It takes TLS 1.3 only, with a
+  client certificate from the CA whose identity is on the gate's list of
+  callers, and passes the bytes on to the app on 127.0.0.1. No
+  certificate, or one for another service, fails the handshake. It picks
+  up a renewed certificate on its own.
+- **Address and identity together.** The namespace's NetworkPolicy lets
+  the Envoys in on the gate's port only, so a backend takes the edge only
+  from the Envoys' pods *and* only with their certificate.
+- **Between `worker` services** the callee's gate lists the caller's
+  identity, and the caller gets a gate of its own on 127.0.0.1 that opens
+  the mTLS connection with its certificate (#191).
+
+The mesh control plane in `system` and the sidecars' xDS port are gone
+from the zones: the gates' config is static, written by `uz kube sync`.
+
+### Consequences
+
+- A pod broken into that reaches a backend's address gets nowhere without
+  a certificate the backend lets in; the Envoys' key never sits in a file
+  on the edge.
+- Each gated pod runs one more container, about 18 MB and a few
+  millicores of CPU.
+- Authorization is per service (who may connect), not per path or
+  method; what a caller may do once in is still the app's own check.
+- Anyone who can create a cert-manager `Certificate` in any namespace can
+  have `uzcode-mesh` sign any identity. Today that is the admins alone (no
+  workload's account can); cert-manager's approver-policy would narrow it
+  if that changes.
+- The gates are ours to keep: an Envoy pinned to the one Envoy Gateway
+  runs, a config that `uz kube sync` writes, and `mesh/check` to say what
+  isn't gated yet. A mesh would do it for us, at the price above.
+- DNS over UDP can't carry TLS and the registry's TLS is passed through,
+  so those stay by address until #193 decides them.
+
 ## In uzcode
 
 Here's how far `uz kube` and the uzcode daemon take this today, so you can
@@ -641,6 +723,16 @@ What that sets up:
   kube-router has no FQDN rules, so what goes out (ACME, mail, webhooks)
   could only be "anywhere but the cluster", which the ingress side
   already closes.
+- Calls through the edge are mTLS (Amendment 4, #10): `uz kube sync`
+  keeps the CA (`mesh/ca`: cert-manager's ClusterIssuer `uzcode-mesh`)
+  and the Envoys' certificate, which the EnvoyProxy presents to the
+  backends. clusterlean.com's `web` takes them through its gate only:
+  its Service's one port is the gate's (15443), a `BackendTLSPolicy` has
+  the Envoys check the gate's certificate, and its namespace's
+  `from-the-edge` lets the Envoys in on that port alone. A pod with no
+  certificate, or a valid one for another service, fails the handshake.
+  `mesh/check` checks the CA, the Envoys' certificate and every gate's
+  policy, and names each backend the Envoys still reach by address alone.
 - Runtime detection (#31): Falco, not Tetragon, on the host of every
   node, ingress nodes too, installed and kept running by the daemon (its
   `runtime` module): a host service, not a privileged pod, so the edge
@@ -818,7 +910,13 @@ Not done by uzcode (yet), and left to the managed services or to you:
 - The staff port closed in the ingress nodes' firewall to all but the
   bastions, ahead of Envoy's own check (#187, Amendment 3). Staff tokens
   are behind a passkey touch at IAM (#186).
-- gVisor and the mesh.
+- gVisor.
+- The gates for the other backends: the console, its API and IAM (#190);
+  Forgejo, RustFS and Stalwart's admin (#192); the calls between worker
+  services, clusterlean's contact form to Stalwart and obs to RustFS
+  (#191); the edge's TCP routes and the registry's passthrough (#193).
+  A probe that proves a gate refuses the wrong caller, like
+  `netpol/probe` (#194).
 - Image builds and registry pushes from CI jobs (#63), and the internal
   edge that takes the registry off the internet (#64).
 - Default-deny network policies for your own namespaces, and default-deny
