@@ -791,6 +791,12 @@ What that sets up:
   `mesh/check` checks the CA, the Envoys' certificate and every gate's
   policy, and names each backend of an HTTP, TCP or TLS route the Envoys
   still reach by address alone, but DNS, which stays so by design.
+  `mesh/probe` proves the refusal on every sync (#194): in each namespace
+  with a gate, a throwaway pod with a short-lived certificate from the CA
+  for an identity no gate lets in tries every door of every gated pod,
+  with no certificate and with its own, and each must end the handshake
+  with an alert; the pod, the Certificate and its Secret are gone after,
+  under `--check` too.
 - Runtime detection (#31): Falco, not Tetragon, on the host of every
   node, ingress nodes too, installed and kept running by the daemon (its
   `runtime` module): a host service, not a privileged pod, so the edge
@@ -969,8 +975,7 @@ Not done by uzcode (yet), and left to the managed services or to you:
   bastions, ahead of Envoy's own check (#187, Amendment 3). Staff tokens
   are behind a passkey touch at IAM (#186).
 - gVisor.
-- The registry's passthrough behind a gate (#196). A probe that proves a
-  gate refuses the wrong caller, like `netpol/probe` (#194).
+- The registry's passthrough behind a gate (#196).
 - Image builds and registry pushes from CI jobs (#63), and the internal
   edge that takes the registry off the internet (#64).
 - Default-deny network policies for your own namespaces, and default-deny

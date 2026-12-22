@@ -57,6 +57,16 @@
 //!   HTTP, TCP and TLS routes that still go to a port no policy names are
 //!   named in a note, but the ones by address by design ([`BY_ADDRESS`]:
 //!   DNS).
+//! * `mesh/probe` (#194): proof the gates refuse the wrong caller, as
+//!   `netpol/probe` is for the NetworkPolicies. In each namespace with a
+//!   gate, a throwaway pod (the namespace's own, so its NetworkPolicy
+//!   lets it in, and what turns it away is the gate) with a certificate
+//!   from the CA for `ns/<namespace>/svc/uz-probe-mesh`, an identity no
+//!   gate lets in, tries every door of every gated pod with no
+//!   certificate and with its own ([`PROBE_IMAGE`], curl). Each must show
+//!   the gate's certificate and end the handshake with an alert. The
+//!   Certificate, its Secret and the pod are gone when it's done, under
+//!   `--check` too.
 
 use crate::configure::ctx::Ctx;
 use crate::configure::engine::{Outcome, Plan, Task};
@@ -100,6 +110,8 @@ const CALLER_CONFIG_ANNOTATION: &str = "uzcode.ai/mesh-caller-config";
 const EARLY_DATA: u32 = 65536;
 /// Where the gate finds its config and its certificate.
 const CONFIG_DIR: &str = "/etc/mesh/config";
+/// The gate's container in a gated pod.
+const GATE_CONTAINER: &str = "mesh-gate";
 const TLS_DIR: &str = "/etc/mesh/tls";
 
 /// The identity of `name` in `namespace`, as its certificate says it.
@@ -495,7 +507,7 @@ impl Gate<'_> {
     /// The gate as a native sidecar: it starts before the app and stops
     /// after it, and the pod is ready once it listens.
     pub fn sidecar(&self) -> Value {
-        let mut sidecar = sidecar("mesh-gate", "mesh");
+        let mut sidecar = sidecar(GATE_CONTAINER, "mesh");
         let ports: Vec<Value> = self
             .doors
             .iter()
@@ -831,6 +843,18 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>) {
         .after(envoy_gateway::SITE_ROLES)
         .run(move |ctx| async move { check(&ctx, &c).await }),
     );
+
+    let c = cluster.clone();
+    plan.add(
+        Task::new(
+            "mesh/probe",
+            "Probe every gate with no certificate and the wrong one, and find it refuses both",
+        )
+        .tags(&["mesh", "security", "probe"])
+        .after(["mesh/ca", "mesh/check", envoy_gateway::READY])
+        .after(envoy_gateway::SITE_ROLES)
+        .run(move |ctx| async move { probe_gates(&ctx, &c).await }),
+    );
 }
 
 async fn cert_manager(ctx: &Ctx, cluster: &Cluster) -> Result<bool> {
@@ -1055,6 +1079,416 @@ async fn check(ctx: &Ctx, cluster: &Cluster) -> Result<Outcome> {
         "{gated} services take the Envoys by their certificate, {} still by address",
         notes.len()
     ));
+    Ok(Outcome::Ok)
+}
+
+/// The probe's pod, Certificate and Secret in each namespace with a gate,
+/// and the service in its identity there, which no gate lets in.
+const PROBE: &str = "uz-probe-mesh";
+/// The probe's image: curl with OpenSSL, which opens TLS with a client
+/// certificate or none, checks the gate's, and says which alert ended it.
+pub const PROBE_IMAGE: &str = "docker.io/curlimages/curl:8.24.0@sha256:7e4453d5b75226300a567e6b7b865d8c0da503d1550bbf5cd57849d69c8d9d4c";
+/// The probe's certificate lives the least cert-manager issues for; the
+/// probe and the certificate are gone in a minute or two.
+const PROBE_DURATION: &str = "1h";
+/// Where the probe pod finds its certificate.
+const PROBE_TLS_DIR: &str = "/tls";
+/// How long the probe keeps trying a door it can't connect to: kube-router
+/// takes a few seconds to count a new pod among the peers a NetworkPolicy
+/// lets in, and turns it away until then.
+const PROBE_SETTLE_SECS: u32 = 60;
+/// How long one try may take.
+const PROBE_TRY_SECS: u32 = 5;
+/// The probe's user, `nobody`.
+const PROBE_UID: u32 = 65534;
+/// The two callers the probe is, as its output names them.
+const NO_CERT: &str = "none";
+const OWN_CERT: &str = "own";
+
+/// One of a gate's doors as it runs: a pod's address and the door's port.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Doorway {
+    pub namespace: String,
+    pub pod: String,
+    pub ip: String,
+    pub port: u16,
+    /// The gate's Service's name in the cluster, which its certificate
+    /// names ([`Gate::dns_names`]).
+    pub host: String,
+    /// Whether the door takes a PROXY protocol header before its TLS
+    /// ([`Proxy::Pass`]): without one it turns anyone away before TLS.
+    pub pass: bool,
+    pub callers: Vec<String>,
+}
+
+impl Doorway {
+    fn what(&self) -> String {
+        format!("{}/{}'s gate on {}", self.namespace, self.pod, self.port)
+    }
+
+    /// The address curl connects to for the gate's name.
+    fn connect_to(&self) -> String {
+        if self.ip.contains(':') {
+            format!("[{}]", self.ip)
+        } else {
+            self.ip.clone()
+        }
+    }
+}
+
+/// Whether `pod` has a gate: a native sidecar ([`Gate::sidecar`]) or a
+/// container beside the app ([`Gate::container`]).
+fn gated(pod: &Value) -> bool {
+    ["initContainers", "containers"]
+        .iter()
+        .flat_map(|k| pod["spec"][*k].as_array().into_iter().flatten())
+        .any(|c| c["name"] == GATE_CONTAINER)
+}
+
+/// The doors of every running gate in `pods`, each read from its gate's
+/// ConfigMap in `configs` (the bootstrap [`Gate::envoy_config`] wrote):
+/// its port, its callers and whether it takes a PROXY header. A gate
+/// whose ConfigMap isn't there is a problem.
+pub fn doorways(pods: &Value, configs: &Value) -> (Vec<Doorway>, Vec<String>) {
+    let mut doors = Vec::new();
+    let mut problems = Vec::new();
+    for pod in pods["items"].as_array().into_iter().flatten() {
+        let ns = pod["metadata"]["namespace"].as_str().unwrap_or_default();
+        let name = pod["metadata"]["name"].as_str().unwrap_or_default();
+        let ip = pod["status"]["podIP"].as_str().unwrap_or_default();
+        let spec = &pod["spec"];
+        if !gated(pod)
+            || pod["status"]["phase"] != "Running"
+            || !pod["metadata"]["deletionTimestamp"].is_null()
+            || ip.parse::<std::net::IpAddr>().is_err()
+        {
+            continue;
+        }
+        let config = spec["volumes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|v| v["name"] == "mesh-config")
+            .and_then(|v| v["configMap"]["name"].as_str())
+            .unwrap_or_default();
+        let envoy = configs["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|c| c["metadata"]["namespace"] == ns && c["metadata"]["name"] == config)
+            .and_then(|c| c["data"]["envoy.yaml"].as_str())
+            .and_then(|s| serde_json::from_str::<Value>(s).ok());
+        let Some(envoy) = envoy else {
+            problems.push(format!(
+                "{ns}/{name}'s gate: its ConfigMap {config:?} isn't there to say its doors"
+            ));
+            continue;
+        };
+        let service = envoy["node"]["id"].as_str().unwrap_or_default();
+        let host = format!("{service}.{ns}.svc.{TRUST_DOMAIN}");
+        let listeners = envoy["static_resources"]["listeners"].as_array();
+        for l in listeners.into_iter().flatten() {
+            let Some(port) = l["address"]["socket_address"]["port_value"]
+                .as_u64()
+                .and_then(|p| u16::try_from(p).ok())
+            else {
+                continue;
+            };
+            let pass = l["listener_filters"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|f| f["name"] == "envoy.filters.listener.proxy_protocol");
+            let callers = l["filter_chains"][0]["transport_socket"]["typed_config"]
+                ["common_tls_context"]["combined_validation_context"]
+                ["default_validation_context"]["match_typed_subject_alt_names"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|m| m["matcher"]["exact"].as_str().map(String::from))
+                .collect();
+            doors.push(Doorway {
+                namespace: ns.into(),
+                pod: name.into(),
+                ip: ip.into(),
+                port,
+                host: host.clone(),
+                pass,
+                callers,
+            });
+        }
+    }
+    (doors, problems)
+}
+
+/// The script the probe pod runs: each door with no certificate and with
+/// the probe's own, checking the gate's certificate against the CA and
+/// its name, a line `mesh CALLER IP PORT CODE MESSAGE` for each with
+/// curl's exit code and what it said. A door it can't connect to it tries
+/// again until [`PROBE_SETTLE_SECS`] are up.
+///
+/// It speaks implicit FTPS, not HTTPS: an FTP client waits for the server
+/// to speak first, so curl reads the gate's alert after the handshake.
+/// Over HTTPS it writes its request straight away, and when the gate's
+/// alert and close come first, all it says is a broken pipe.
+pub fn probe_script(doors: &[Doorway]) -> String {
+    let mut s = format!(
+        r#"end=$(( $(date +%s) + {PROBE_SETTLE_SECS} ))
+try() {{
+  who=$1 ip=$2 port=$3 host=$4 to=$5 pass=$6
+  set -- -sS -o /dev/null --max-time {PROBE_TRY_SECS} --tlsv1.3 --cacert {PROBE_TLS_DIR}/ca.crt --connect-to "$host:$port:$to:$port"
+  [ "$pass" = 1 ] && set -- "$@" --haproxy-protocol
+  [ "$who" = {OWN_CERT} ] && set -- "$@" --cert {PROBE_TLS_DIR}/tls.crt --key {PROBE_TLS_DIR}/tls.key
+  while :; do
+    msg=$(curl "$@" "ftps://$host:$port/" 2>&1)
+    code=$?
+    case $code in 7|28) if [ "$(date +%s)" -lt "$end" ]; then sleep 2; continue; fi ;; esac
+    break
+  done
+  echo "mesh $who $ip $port $code $(echo "$msg" | tr '\n' ' ')"
+}}
+while read -r ip port host to pass; do
+  try {NO_CERT} "$ip" "$port" "$host" "$to" "$pass"
+  try {OWN_CERT} "$ip" "$port" "$host" "$to" "$pass"
+done <<'EOF'
+"#
+    );
+    for d in doors {
+        s += &format!(
+            "{} {} {} {} {}\n",
+            d.ip,
+            d.port,
+            d.host,
+            d.connect_to(),
+            u8::from(d.pass)
+        );
+    }
+    s += "EOF\n";
+    s
+}
+
+/// Holds the probe's output against what every door should do: refuse
+/// both callers with a TLS alert, after showing the gate's certificate.
+/// `identity` is the probe's own. Returns how many tries it found, and
+/// the problems.
+pub fn probe_verdict(identity: &str, doors: &[Doorway], output: &str) -> (usize, Vec<String>) {
+    let mut found = std::collections::BTreeMap::new();
+    for line in output.lines() {
+        let mut words = line.splitn(6, ' ');
+        let (Some("mesh"), Some(who), Some(ip), Some(port), Some(code)) = (
+            words.next(),
+            words.next(),
+            words.next(),
+            words.next(),
+            words.next(),
+        ) else {
+            continue;
+        };
+        let (Ok(port), Ok(code)) = (port.parse::<u16>(), code.parse::<u32>()) else {
+            continue;
+        };
+        let msg = words.next().unwrap_or_default().trim().to_string();
+        found.insert((who.to_string(), ip.to_string(), port), (code, msg));
+    }
+    let mut problems = Vec::new();
+    for d in doors {
+        for (who, with) in [
+            (NO_CERT, "no certificate".to_string()),
+            (OWN_CERT, format!("a certificate for {identity}")),
+        ] {
+            let what = d.what();
+            match found.get(&(who.to_string(), d.ip.clone(), d.port)) {
+                None => problems.push(format!("{what} wasn't tried with {with}")),
+                // The gate's alert: certificate required, or unknown.
+                Some((35 | 55 | 56, msg)) if msg.contains("alert") => {}
+                Some((7, msg)) => problems.push(format!(
+                    "{what} can't be reached from its own namespace, with {with}: {msg}"
+                )),
+                Some((28, msg)) => problems.push(format!(
+                    "{what} neither refused {with} nor answered in {PROBE_TRY_SECS}s, as an app \
+                     it let it in to would (or a NetworkPolicy drops the probe): {msg}"
+                )),
+                Some((60, msg)) => problems.push(format!(
+                    "{what} doesn't show {}'s certificate from the CA: {msg}",
+                    d.host
+                )),
+                Some((code, msg)) => problems.push(format!(
+                    "{what} didn't refuse {with} with a TLS alert (curl {code}: {msg})"
+                )),
+            }
+        }
+    }
+    (found.len(), problems)
+}
+
+/// The probe's certificate in `namespace`: from the CA, for an identity no
+/// gate lets in, a client's only.
+fn probe_certificate(namespace: &str) -> Value {
+    let mut cert = certificate(namespace, PROBE, PROBE, &[]);
+    cert["spec"]["duration"] = json!(PROBE_DURATION);
+    cert["spec"]["usages"] = json!(["digital signature", "client auth"]);
+    cert
+}
+
+/// The probe pod in `namespace`, trying `doors` with its certificate in
+/// [`PROBE_TLS_DIR`]: no token, a user namespace of its own, and
+/// Pod Security `restricted`, which a hardened cluster enforces.
+fn probe_pod(namespace: &str, doors: &[Doorway]) -> Value {
+    let mut pod = crate::kube::probe::pod(PROBE, namespace, None, PROBE_IMAGE, &json!([]), "");
+    let spec = &mut pod["spec"];
+    spec["securityContext"] = crate::kube::restricted_pod(PROBE_UID);
+    spec["volumes"] = json!([{"name": "tls", "secret": {"secretName": PROBE}}]);
+    let container = &mut spec["containers"][0];
+    container["command"] = json!(["sh", "-c", probe_script(doors)]);
+    let mut sc = restricted_container();
+    sc["readOnlyRootFilesystem"] = json!(true);
+    container["securityContext"] = sc;
+    container["volumeMounts"] =
+        json!([{"name": "tls", "mountPath": PROBE_TLS_DIR, "readOnly": true}]);
+    pod
+}
+
+/// Probes `doors`, all in `namespace`, from a pod there: the namespace's
+/// NetworkPolicy lets its own pods in, so what turns the probe away is the
+/// gate. The Certificate, its Secret and the pod go either way.
+async fn probe_namespace(
+    context: &str,
+    namespace: &str,
+    doors: &[Doorway],
+) -> Result<(usize, Vec<String>)> {
+    use crate::kube::remote::{kubectl, kubectl_stdin};
+    let id = identity(namespace, PROBE);
+    if let Some(d) = doors.iter().find(|d| d.callers.contains(&id)) {
+        bail!("{} lets the probe's identity {id} in", d.what());
+    }
+    let delete = |wait: &'static str| async move {
+        kubectl(
+            context,
+            &[
+                "-n",
+                namespace,
+                "delete",
+                "certificate,secret",
+                PROBE,
+                "--ignore-not-found",
+                wait,
+            ],
+        )
+        .await
+    };
+    // One left by a run that was stopped.
+    delete("--wait=true").await?;
+    let run = async {
+        kubectl_stdin(
+            context,
+            &["apply", "-f", "-"],
+            &probe_certificate(namespace).to_string(),
+        )
+        .await?;
+        let ready = kubectl(
+            context,
+            &[
+                "-n",
+                namespace,
+                "wait",
+                "certificate",
+                PROBE,
+                "--for=condition=Ready",
+                "--timeout=60s",
+            ],
+        )
+        .await;
+        if let Err(e) = ready {
+            bail!("the probe's certificate isn't ready: {e:#}");
+        }
+        let output =
+            crate::kube::probe::run_pod(context, namespace, PROBE, &probe_pod(namespace, doors))
+                .await?;
+        Ok(probe_verdict(&id, doors, &output))
+    };
+    let found = run.await;
+    let gone = delete("--wait=false").await;
+    let found = found?;
+    gone?;
+    Ok(found)
+}
+
+async fn probe_gates(ctx: &Ctx, cluster: &Cluster) -> Result<Outcome> {
+    if !cert_manager(ctx, cluster).await? {
+        return Ok(Outcome::Skipped("cert-manager is not installed".into()));
+    }
+    let issuer = kubectl(ctx, cluster)
+        .args([
+            "get",
+            "clusterissuer",
+            ISSUER,
+            "--ignore-not-found",
+            "-o",
+            "json",
+        ])
+        .read_only()
+        .output()
+        .await?;
+    let ready = serde_json::from_str::<Value>(&issuer.stdout).is_ok_and(|i| ready(&i, "Ready"));
+    if !ready {
+        return Ok(Outcome::Skipped(format!(
+            "the ClusterIssuer {ISSUER} isn't ready (mesh/check)"
+        )));
+    }
+    let pods = get_json(ctx, cluster, &["get", "pods", "-A"]).await?;
+    let namespaces: BTreeSet<&str> = pods["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| gated(p))
+        .filter_map(|p| p["metadata"]["namespace"].as_str())
+        .collect();
+    let mut configs = Vec::new();
+    for ns in &namespaces {
+        let list = get_json(ctx, cluster, &["-n", ns, "get", "configmap"]).await?;
+        configs.extend(list["items"].as_array().cloned().unwrap_or_default());
+    }
+    let (doors, mut problems) = doorways(&pods, &json!({"items": configs}));
+    if doors.is_empty() && problems.is_empty() {
+        return Ok(Outcome::Skipped("no gates to probe".into()));
+    }
+    let mut by_namespace: std::collections::BTreeMap<&str, Vec<Doorway>> = Default::default();
+    for d in &doors {
+        by_namespace
+            .entry(d.namespace.as_str())
+            .or_default()
+            .push(d.clone());
+    }
+    let runs = by_namespace.iter().map(|(ns, doors)| async move {
+        (*ns, probe_namespace(&cluster.context, ns, doors).await)
+    });
+    let mut tried = 0;
+    for (ns, found) in futures_util::future::join_all(runs).await {
+        match found {
+            Ok((n, found)) => {
+                tried += n;
+                problems.extend(found);
+            }
+            Err(e) => problems.push(format!("{ns}: the probe didn't run: {e:#}")),
+        }
+    }
+    let pods: BTreeSet<(&str, &str)> = doors
+        .iter()
+        .map(|d| (d.namespace.as_str(), d.pod.as_str()))
+        .collect();
+    ctx.note(&format!(
+        "{tried} tries at {} door(s) of {} gated pod(s) in {} namespace(s), with no certificate \
+         and with one for an identity no gate lets in",
+        doors.len(),
+        pods.len(),
+        by_namespace.len()
+    ));
+    if !problems.is_empty() {
+        bail!(
+            "the gates don't all refuse the wrong caller:\n- {}",
+            problems.join("\n- ")
+        );
+    }
     Ok(Outcome::Ok)
 }
 
@@ -1399,5 +1833,137 @@ mod tests {
         }]});
         let (problems, _) = findings(&routes, &broken, &none);
         assert_eq!(problems.len(), 1);
+    }
+
+    /// A running pod of `gate` at `ip`, and the gate's ConfigMap.
+    fn running(gate: &Gate, pod: &str, ip: &str) -> (Value, Value) {
+        let mut d = json!({"spec": {"template": {"metadata": {}, "spec": {
+            "containers": [{"name": "app", "image": "x"}],
+        }}}});
+        gate.add_to(&mut d);
+        let pod = json!({
+            "metadata": {"namespace": gate.namespace, "name": pod},
+            "spec": d["spec"]["template"]["spec"],
+            "status": {"phase": "Running", "podIP": ip},
+        });
+        let config = config_map(gate.namespace, &gate.object_name(), gate.config_data());
+        (pod, config)
+    }
+
+    #[test]
+    fn the_probe_finds_every_door_of_every_running_gate() {
+        let (mail, mail_config) = running(&mail_gate(), "stalwart-1", "10.42.1.5");
+        let (web, web_config) = running(&gate(), "web-1", "10.42.2.6");
+        let mut gone = web.clone();
+        gone["metadata"]["deletionTimestamp"] = json!("2026-01-01T00:00:00Z");
+        let (lost, _) = running(&gate(), "web-2", "10.42.2.7");
+        let plain = json!({"metadata": {"namespace": "dns", "name": "pdns"},
+            "spec": {"containers": [{"name": "pdns"}]},
+            "status": {"phase": "Running", "podIP": "10.42.3.1"}});
+        let pods = json!({"items": [mail, web, gone, plain]});
+        let configs = json!({"items": [mail_config, web_config.clone()]});
+        let (doors, problems) = doorways(&pods, &configs);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(doors.len(), 3, "{doors:?}");
+        assert_eq!(doors[0].port, PORT);
+        assert!(!doors[0].pass);
+        assert_eq!(doors[0].callers, [caller().identity()]);
+        assert_eq!(doors[0].host, "stalwart.mail.svc.cluster.local");
+        assert_eq!((doors[1].port, doors[1].pass), (15025, true));
+        assert_eq!(doors[1].callers, [edge_identity()]);
+        assert_eq!(doors[2].host, "web.clusterlean.svc.cluster.local");
+        assert_eq!(doors[2].ip, "10.42.2.6");
+
+        let (_, problems) = doorways(&json!({"items": [lost]}), &json!({"items": []}));
+        assert_eq!(problems.len(), 1, "{problems:?}");
+    }
+
+    #[test]
+    fn the_probe_tries_each_door_twice_and_sends_a_header_where_one_is_taken() {
+        let (mail, config) = running(&mail_gate(), "stalwart-1", "10.42.1.5");
+        let (doors, _) = doorways(&json!({"items": [mail]}), &json!({"items": [config]}));
+        let s = probe_script(&doors);
+        assert!(s.contains("--haproxy-protocol"));
+        assert!(s.contains("--cert /tls/tls.crt --key /tls/tls.key"));
+        assert!(s.contains("--cacert /tls/ca.crt"));
+        assert!(s.ends_with(
+            "<<'EOF'\n10.42.1.5 15443 stalwart.mail.svc.cluster.local 10.42.1.5 0\n\
+             10.42.1.5 15025 stalwart.mail.svc.cluster.local 10.42.1.5 1\nEOF\n"
+        ));
+        let v6 = Doorway {
+            ip: "fd00::5".into(),
+            ..doors[0].clone()
+        };
+        assert_eq!(v6.connect_to(), "[fd00::5]");
+    }
+
+    #[test]
+    fn a_door_must_refuse_both_callers_with_an_alert() {
+        let (mail, config) = running(&mail_gate(), "stalwart-1", "10.42.1.5");
+        let (doors, _) = doorways(&json!({"items": [mail]}), &json!({"items": [config]}));
+        let id = identity("mail", PROBE);
+        // What the gates say, as the probe found them on a cluster.
+        let refused = "\
+mesh none 10.42.1.5 15443 56 curl: (56) OpenSSL SSL_read: OpenSSL/3.5.10: error:0A00045C:SSL routines::tlsv13 alert certificate required, errno 0 
+mesh own 10.42.1.5 15443 56 curl: (56) OpenSSL SSL_read: OpenSSL/3.5.10: error:0A000416:SSL routines::ssl/tls alert certificate unknown, errno 0 
+mesh none 10.42.1.5 15025 55 curl: (55) OpenSSL SSL_write: error:0A00045C:SSL routines::tlsv13 alert certificate required 
+mesh own 10.42.1.5 15025 56 curl: (56) OpenSSL SSL_read: error:0A000416:SSL routines::ssl/tls alert certificate unknown 
+";
+        let (tried, problems) = probe_verdict(&id, &doors, refused);
+        assert_eq!(tried, 4);
+        assert!(problems.is_empty(), "{problems:?}");
+
+        let wrong = "\
+mesh none 10.42.1.5 15443 0 
+mesh own 10.42.1.5 15443 35 curl: (35) Recv failure: Connection reset by peer 
+mesh none 10.42.1.5 15025 7 curl: (7) Failed to connect 
+mesh own 10.42.1.5 15025 60 curl: (60) SSL certificate problem: unable to get local issuer certificate 
+";
+        let (_, problems) = probe_verdict(&id, &doors, wrong);
+        assert_eq!(problems.len(), 4, "{problems:?}");
+        let silent = "mesh none 10.42.1.5 15443 28 curl: (28) Operation timed out\n";
+        let (_, quiet) = probe_verdict(&id, &doors, silent);
+        assert!(
+            quiet[0].contains("neither refused no certificate"),
+            "{quiet:?}"
+        );
+        assert!(
+            problems[0].contains("didn't refuse no certificate"),
+            "{problems:?}"
+        );
+        assert!(
+            problems[1]
+                .contains("a certificate for spiffe://cluster.local/ns/mail/svc/uz-probe-mesh")
+        );
+        assert!(problems[2].contains("can't be reached"));
+        assert!(problems[3].contains("doesn't show stalwart.mail.svc.cluster.local's certificate"));
+
+        let (_, problems) = probe_verdict(&id, &doors, "");
+        assert_eq!(problems.len(), 4);
+        assert!(problems[0].contains("wasn't tried"));
+    }
+
+    #[test]
+    fn the_probe_is_a_restricted_pod_with_a_clients_certificate_no_gate_takes() {
+        let (mail, config) = running(&mail_gate(), "stalwart-1", "10.42.1.5");
+        let (doors, _) = doorways(&json!({"items": [mail]}), &json!({"items": [config]}));
+        let pod = probe_pod("mail", &doors);
+        let spec = &pod["spec"];
+        assert!(
+            restricted_violations(spec).is_empty(),
+            "{:?}",
+            restricted_violations(spec)
+        );
+        assert_eq!(spec["automountServiceAccountToken"], false);
+        assert_eq!(spec["volumes"][0]["secret"]["secretName"], PROBE);
+        assert_eq!(spec["containers"][0]["command"][0], "sh");
+        let cert = probe_certificate("mail");
+        assert_eq!(cert["spec"]["secretName"], PROBE);
+        assert_eq!(
+            cert["spec"]["usages"],
+            json!(["digital signature", "client auth"])
+        );
+        let id = cert["spec"]["uris"][0].as_str().unwrap();
+        assert!(doors.iter().all(|d| !d.callers.iter().any(|c| c == id)));
     }
 }
