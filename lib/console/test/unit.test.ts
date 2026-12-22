@@ -24,6 +24,7 @@ import {
   type ServerType,
 } from "../src/lib/hosts.js";
 import { filter, opensPalette, score } from "../src/lib/palette.js";
+import { presetPermissions } from "../src/lib/api-keys.js";
 import { clusterCost, decisionsOf, liveNodes, money, monthName, nodeLook, rotatePath, sizeText } from "../src/lib/groups.js";
 import {
   ADMIN,
@@ -338,4 +339,12 @@ test("a group says its size, its nodes' states and its cost", () => {
   assert.deepEqual(decisionsOf({ events }, "ci").map((d) => d.at), [2]);
   assert.deepEqual(decisionsOf({ events }, "").map((d) => d.reason), ["ApiNotReady"]);
   assert.equal(rotatePath("h 1", "ci"), "/groups/h%201/ci/rotate");
+});
+
+test("a key's presets give what the account has, no more", () => {
+  const have = ["api_keys.manage", "hosts.enroll", "hosts.list"];
+  assert.deepEqual(presetPermissions("register", have, []), ["hosts.enroll"]);
+  assert.deepEqual(presetPermissions("register", ["hosts.list"], []), []);
+  assert.deepEqual(presetPermissions("agent", have, []), have);
+  assert.deepEqual(presetPermissions("pick", have, ["hosts.list", "catalog.sync"]), ["hosts.list"]);
 });

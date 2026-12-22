@@ -13,6 +13,8 @@ export interface Me {
   billing: boolean;
   subscription: { status: string; currentPeriodEnd: string | null; cancelAtPeriodEnd: boolean } | null;
   subscribed: boolean;
+  /** What this session may do (lib/iam's names); absent when logged out. */
+  permissions?: string[];
 }
 
 export class ApiError extends Error {

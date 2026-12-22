@@ -594,25 +594,29 @@ pub async fn enroll(enrollers: &BTreeMap<String, Enroller>, first: &[&str]) -> R
             "{}/hosts/enrollments",
             enroller.endpoint.trim_end_matches('/')
         );
-        let answer = client
+        let answer = match client
             .post(&url)
             .bearer_auth(&enroller.secret)
             .json(&json!({}))
             .send()
             .await
-            .and_then(|r| r.error_for_status());
-        let token = match answer {
-            Ok(r) => r.json::<Value>().await.ok().and_then(|v| {
-                v["token"]
-                    .as_str()
-                    .filter(|t| !t.is_empty())
-                    .map(str::to_string)
-            }),
+        {
+            Ok(r) => r,
             Err(e) => {
                 failed.push(format!("{name}: {e}"));
                 continue;
             }
         };
+        let status = answer.status();
+        let body = answer.json::<Value>().await.unwrap_or(Value::Null);
+        if !status.is_success() {
+            failed.push(format!("{name}: {}", refusal(&url, status, &body)));
+            continue;
+        }
+        let token = body["token"]
+            .as_str()
+            .filter(|t| !t.is_empty())
+            .map(str::to_string);
         match token {
             Some(token) => {
                 return Ok(CallHome {
@@ -624,6 +628,18 @@ pub async fn enroll(enrollers: &BTreeMap<String, Enroller>, first: &[&str]) -> R
         }
     }
     bail!("no enrollment token: {}", failed.join("; "))
+}
+
+/// Why the API turned an enrollment down: for a 403, the permission it
+/// names as missing.
+fn refusal(url: &str, status: reqwest::StatusCode, body: &Value) -> String {
+    let detail = body["detail"].as_str().unwrap_or_default();
+    match body["missing"].as_str() {
+        Some(missing) if status == reqwest::StatusCode::FORBIDDEN => {
+            format!("{url}: 403, the permission {missing} is missing: {detail}")
+        }
+        _ => format!("{url}: {status} {detail}").trim_end().to_string(),
+    }
 }
 
 /// `bundle` with `callhome` as its `callhome` section, to register with
@@ -956,6 +972,19 @@ rm -f /etc/uz/join.toml
 mod tests {
     use super::*;
     use crate::kube::groups::FloatingIp;
+
+    #[test]
+    fn a_refused_enrollment_names_the_missing_permission() {
+        let url = "https://api.uzcode.ai/hosts/enrollments";
+        let body = json!({"detail": "This needs hosts.enroll.", "missing": "hosts.enroll"});
+        let why = refusal(url, reqwest::StatusCode::FORBIDDEN, &body);
+        assert!(
+            why.contains("the permission hosts.enroll is missing"),
+            "{why}"
+        );
+        let why = refusal(url, reqwest::StatusCode::BAD_GATEWAY, &Value::Null);
+        assert_eq!(why, format!("{url}: 502 Bad Gateway"));
+    }
 
     fn group() -> Group {
         serde_yaml::from_str(

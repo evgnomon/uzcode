@@ -16,7 +16,7 @@ session gets the uzcode tools.
 
 ## What you need
 
-1. **An API key.** Sign in at [uzcode.ai](https://uzcode.ai) and grab one.
+1. **An API key.** Sign in at [uzcode.ai](https://uzcode.ai/account) and make one with the "agent: everything I have" preset, or pick just what your agent should do.
 2. **The `uz-agent-mcp` binary on your `PATH`.** From a checkout of this repo:
 
    ```bash

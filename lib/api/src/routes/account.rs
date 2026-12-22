@@ -30,7 +30,7 @@ use crate::accounts::{
 use crate::billing;
 use crate::config::Settings;
 use crate::error::{AppError, AppResult};
-use crate::extract::{JsonBody, MaybeClient, SESSION_COOKIE, cookie};
+use crate::extract::{Client, JsonBody, MaybeClient, SESSION_COOKIE, cookie};
 use crate::routes::access::{Api, Need};
 
 /// The cookie holding the token of the code waiting to be typed in.
@@ -90,6 +90,7 @@ async fn account(
         Some(client) => {
             let sub = app.store.subscription(&client.user_id).await?;
             let membership = app.store.membership(&client.user_id).await?;
+            let Client(client, permissions) = Client::with(&app, client).await?;
             json!({
                 "user": {
                     // What a cluster names you by (a token's `sub`), e.g.
@@ -110,6 +111,9 @@ async fn account(
                     "cancelAtPeriodEnd": s.cancel_at_period_end,
                 })),
                 "subscribed": membership.state == iam::MembershipState::Paid,
+                // What this credential may do now: a session, all the
+                // user has; an API key, what it carries of that.
+                "permissions": permissions,
             })
         }
     };

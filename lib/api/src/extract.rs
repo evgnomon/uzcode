@@ -23,8 +23,9 @@ pub const SESSION_COOKIE: &str = "uz_session";
 
 /// The caller, authenticated by the `X-API-Key` header or, from a browser,
 /// the session cookie, and what it may do: its user's permissions from
-/// lib/iam, read at each request so a grant taken away lands at once.
-/// (An API key will carry fewer than its user, #166.)
+/// lib/iam, read at each request so a grant taken away lands at once, cut
+/// down to what the credential carries (a session carries all of them, an
+/// API key what was chosen for it).
 #[derive(Debug, Clone)]
 pub struct Client(pub ApiKeyRecord, pub iam::Permissions);
 
@@ -34,8 +35,14 @@ impl Client {
         let Some(key) = app.store.get_api_key(api_key).await? else {
             return Ok(None);
         };
-        let permissions = app.store.permissions(&key.partition, &key.user_id).await?;
-        Ok(Some(Client(key, permissions)))
+        Ok(Some(Client::with(app, key).await?))
+    }
+
+    /// The caller with the live credential `key`.
+    pub async fn with(app: &App, key: ApiKeyRecord) -> AppResult<Client> {
+        let held = app.store.permissions(&key.partition, &key.user_id).await?;
+        let permissions = key.carries.cut(held);
+        Ok(Client(key, permissions))
     }
 
     /// The caller of a request, or the 401 for one without a live
@@ -53,12 +60,15 @@ impl Client {
         self.1.contains(permission)
     }
 
-    /// The 403 naming `permission` unless the caller holds it.
+    /// The 403 naming `permission` unless the caller holds it: one saying
+    /// the key wasn't given it, or that the account hasn't got it.
     pub fn require(&self, permission: &'static str) -> AppResult<()> {
         if self.may(permission) {
             Ok(())
-        } else {
+        } else if self.0.carries.given(permission) {
             Err(AppError::missing(permission))
+        } else {
+            Err(AppError::missing_on_key(permission))
         }
     }
 }

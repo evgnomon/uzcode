@@ -360,15 +360,15 @@ mod tests {
         let app = &t.app;
         let store = &app.store;
         let new = testing::user(store, "new@example.com").await;
-        let new = store.issue_api_key(&new, "test").await.unwrap();
+        let new = testing::session(store, &new).await;
         let member = testing::member(store, "member@example.com").await;
-        let member = store.issue_api_key(&member, "test").await.unwrap();
+        let member = testing::session(store, &member).await;
         let staff = testing::user(store, "staff@example.com").await;
         let pool = store.pool_for_user(&staff).await.unwrap();
         iam::join_group(&pool, &staff, "staff", "test")
             .await
             .unwrap();
-        let staff = store.issue_api_key(&staff, "test").await.unwrap();
+        let staff = testing::session(store, &staff).await;
 
         let mut checked = 0;
         for route in api().routes() {
@@ -433,7 +433,7 @@ mod tests {
         let mut made = Vec::new();
         for (who, provider_id) in [("ada@example.com", "1"), ("bob@example.com", "2")] {
             let user = testing::member(store, who).await;
-            let key = store.issue_api_key(&user, "test").await.unwrap();
+            let key = testing::session(store, &user).await;
             let enrolled = call(app, &Method::POST, "/hosts/enrollments", Some(&key), None).await;
             assert_eq!(enrolled.status, StatusCode::OK, "{}", enrolled.body);
             let registered = call(

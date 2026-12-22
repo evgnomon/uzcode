@@ -1087,7 +1087,7 @@ mod tests {
         }
 
         let user = testing::member(&b.store, "u14155552673@example.com").await;
-        let key = b.store.issue_api_key(&user, "test").await.unwrap();
+        let key = testing::session(&b.store, &user).await;
         let token = b
             .store
             .issue_host_enrollment(&user, Utc::now() + chrono::Duration::hours(1), None)
@@ -1353,7 +1353,7 @@ mod tests {
 
         let user = testing::bare_user(&b.store).await;
         testing::grant(&b.store, &user, "member").await;
-        let key = b.store.issue_api_key(&user, "test").await.unwrap();
+        let key = testing::session(&b.store, &user).await;
         let register = |name: &'static str, machine: &'static str, modules: Value| {
             let b = b.clone();
             async move {

@@ -132,6 +132,42 @@ pub struct ApiKeyRecord {
     pub label: String,
     pub created_at: f64,
     pub last_used_at: Option<f64>,
+    /// When it runs out, if it does.
+    pub expires_at: Option<f64>,
+    /// What it carries: everything its user has, as a browser session
+    /// does, or only what was chosen when it was made.
+    pub carries: Carries,
+    /// Made before keys carried permissions, and given `hosts.enroll`
+    /// only (#166).
+    pub legacy: bool,
+}
+
+/// What a credential carries of its user's permissions (ADR-0003).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Carries {
+    /// A browser session: all of them, as they are at each request.
+    All,
+    /// An API key: these, and at use never more than the user still has.
+    Only(iam::Permissions),
+}
+
+impl Carries {
+    /// What a caller with this credential may do, given its user's
+    /// `permissions` now: the smaller of the two.
+    pub fn cut(&self, permissions: iam::Permissions) -> iam::Permissions {
+        match self {
+            Carries::All => permissions,
+            Carries::Only(chosen) => permissions.intersection(chosen).cloned().collect(),
+        }
+    }
+
+    /// Whether it was given `permission`, whatever its user has now.
+    pub fn given(&self, permission: &str) -> bool {
+        match self {
+            Carries::All => true,
+            Carries::Only(chosen) => chosen.contains(permission),
+        }
+    }
 }
 
 /// Who a user is: their email and their username.
@@ -148,6 +184,10 @@ struct ApiKeyRow {
     label: String,
     created_at: DateTime<Utc>,
     last_used_at: Option<DateTime<Utc>>,
+    expires_at: Option<DateTime<Utc>>,
+    session: bool,
+    permissions: Vec<String>,
+    legacy: bool,
 }
 
 impl ApiKeyRow {
@@ -161,6 +201,13 @@ impl ApiKeyRow {
             label: self.label,
             created_at: ts(self.created_at),
             last_used_at: self.last_used_at.map(ts),
+            expires_at: self.expires_at.map(ts),
+            carries: if self.session {
+                Carries::All
+            } else {
+                Carries::Only(self.permissions.into_iter().collect())
+            },
+            legacy: self.legacy,
         }
     }
 }
@@ -470,19 +517,36 @@ impl Store {
     // map. The reverse direction — a user's own keys — goes through the
     // `user_api_keys` index, which lives with the user.
 
-    pub async fn issue_api_key(&self, user_id: &Uuid, label: &str) -> Result<String> {
+    /// An API key carrying `permissions` and no more, running out at
+    /// `expires_at` if given. Checking that its user holds them is the
+    /// caller's.
+    pub async fn issue_api_key(
+        &self,
+        user_id: &Uuid,
+        label: &str,
+        permissions: &iam::Permissions,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Result<String> {
         let api_key = token_urlsafe();
-        self.insert_api_key(user_id, &hash(&api_key), label, None)
+        let carries = Carries::Only(permissions.clone());
+        self.insert_api_key(user_id, &hash(&api_key), label, &carries, expires_at)
             .await?;
         Ok(api_key)
     }
 
-    /// A browser's session: an API key that runs out at `expires_at`, and
-    /// is left out of the user's list of keys.
+    /// A browser's session: a key carrying all of its user's permissions,
+    /// that runs out at `expires_at`, and is left out of the user's list
+    /// of keys.
     pub async fn issue_session(&self, user_id: &Uuid, expires_at: DateTime<Utc>) -> Result<String> {
         let token = token_urlsafe();
-        self.insert_api_key(user_id, &hash(&token), "session", Some(expires_at))
-            .await?;
+        self.insert_api_key(
+            user_id,
+            &hash(&token),
+            "session",
+            &Carries::All,
+            Some(expires_at),
+        )
+        .await?;
         Ok(token)
     }
 
@@ -492,19 +556,26 @@ impl Store {
         user_id: &Uuid,
         key_hash: &str,
         label: &str,
+        carries: &Carries,
         expires_at: Option<DateTime<Utc>>,
     ) -> Result<()> {
         let now = Utc::now();
+        let (session, permissions): (bool, Vec<&String>) = match carries {
+            Carries::All => (true, Vec::new()),
+            Carries::Only(chosen) => (false, chosen.iter().collect()),
+        };
         let keys = self.pool_for_key(schema::API_KEYS, key_hash).await?;
         sqlx::query(
-            "INSERT INTO api_keys (key_hash, user_id, label, created_at, expires_at)
-             VALUES ($1, $2, $3, $4, $5) ON CONFLICT (key_hash) DO NOTHING",
+            "INSERT INTO api_keys (key_hash, user_id, label, created_at, expires_at, session, permissions)
+             VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (key_hash) DO NOTHING",
         )
         .bind(key_hash)
         .bind(user_id)
         .bind(label)
         .bind(now)
         .bind(expires_at)
+        .bind(session)
+        .bind(permissions)
         .execute(&keys)
         .await?;
 
@@ -530,7 +601,8 @@ impl Store {
         let row: Option<ApiKeyRow> = sqlx::query_as(
             "UPDATE api_keys SET last_used_at = $2
              WHERE key_hash = $1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > $2)
-             RETURNING key_hash, user_id, label, created_at, last_used_at",
+             RETURNING key_hash, user_id, label, created_at, last_used_at, expires_at, session,
+                       permissions, legacy",
         )
         .bind(&key_hash)
         .bind(Utc::now())
@@ -551,7 +623,7 @@ impl Store {
         Ok(who.map(|who| row.record(&who, partition)))
     }
 
-    /// This user's live keys, read through the `user_api_keys` index.
+    /// This user's live keys, not their sessions, read through the `user_api_keys` index.
     ///
     /// The index says *which* keys exist; each key's own row — label, last
     /// use, whether it is revoked — is on the instance its hash resolves to,
@@ -589,12 +661,15 @@ impl Store {
         for (key_partition, group) in by_partition {
             let keys = self.db.pool(&key_partition).await?;
             let rows: Vec<ApiKeyRow> = sqlx::query_as(
-                "SELECT key_hash, user_id, label, created_at, last_used_at FROM api_keys
-                 WHERE key_hash = ANY($1) AND user_id = $2 AND revoked_at IS NULL
-                   AND expires_at IS NULL",
+                "SELECT key_hash, user_id, label, created_at, last_used_at, expires_at, session,
+                        permissions, legacy
+                   FROM api_keys
+                  WHERE key_hash = ANY($1) AND user_id = $2 AND revoked_at IS NULL
+                    AND NOT session AND (expires_at IS NULL OR expires_at > $3)",
             )
             .bind(&group)
             .bind(user_id)
+            .bind(Utc::now())
             .fetch_all(&keys)
             .await?;
             records.extend(

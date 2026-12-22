@@ -29,10 +29,15 @@ pub struct MeOut {
     pub created_at: f64,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize)]
 pub struct ApiKeyCreateIn {
     #[serde(default)]
     pub label: String,
+    /// What the key may do, by lib/iam's names; each one the caller has.
+    pub permissions: Vec<String>,
+    /// When it runs out (RFC 3339); left out, it doesn't.
+    #[serde(default)]
+    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 #[derive(Serialize)]
@@ -41,6 +46,8 @@ pub struct ApiKeyCreateOut {
     pub api_key: String,
     pub label: String,
     pub created_at: f64,
+    pub permissions: Vec<String>,
+    pub expires_at: Option<f64>,
 }
 
 #[derive(Serialize)]
@@ -49,6 +56,12 @@ pub struct ApiKeyOut {
     pub label: String,
     pub created_at: f64,
     pub last_used_at: Option<f64>,
+    /// What it was given; at use, never more than its owner has then.
+    pub permissions: Vec<String>,
+    pub expires_at: Option<f64>,
+    /// Made before keys carried permissions: it was given `hosts.enroll`
+    /// only, what `uz daemon register` needs.
+    pub legacy: bool,
 }
 
 #[derive(Serialize)]

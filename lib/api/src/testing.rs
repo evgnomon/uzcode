@@ -209,6 +209,22 @@ pub async fn user(store: &Store, email: &str) -> uuid::Uuid {
     }
 }
 
+/// A browser session for `user_id`, carrying all of its permissions, as
+/// an `X-API-Key`.
+pub async fn session(store: &Store, user_id: &uuid::Uuid) -> String {
+    let expires = chrono::Utc::now() + chrono::Duration::days(1);
+    store.issue_session(user_id, expires).await.unwrap()
+}
+
+/// An API key for `user_id` carrying `permissions` only.
+pub async fn key(store: &Store, user_id: &uuid::Uuid, permissions: &[&str]) -> String {
+    let permissions = permissions.iter().map(|p| p.to_string()).collect();
+    store
+        .issue_api_key(user_id, "test", &permissions, None)
+        .await
+        .unwrap()
+}
+
 /// A new account holding role `member`, as a paying user does
 /// (ADR-0003); its user id.
 pub async fn member(store: &Store, email: &str) -> uuid::Uuid {

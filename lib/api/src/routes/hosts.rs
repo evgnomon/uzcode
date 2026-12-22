@@ -518,7 +518,7 @@ mod tests {
         };
         let app = &t.app;
         let user = testing::member(&app.store, "lapsed@example.com").await;
-        let key = app.store.issue_api_key(&user, "test").await.unwrap();
+        let key = testing::session(&app.store, &user).await;
         let as_user = ("x-api-key", key.as_str());
         let enrolled = call(app, "POST", "/hosts/enrollments", as_user, None).await;
         assert_eq!(enrolled.status, StatusCode::OK, "{}", enrolled.body);
@@ -572,7 +572,7 @@ mod tests {
         let app = &t.app;
         let user = testing::user(&app.store, "trial@example.com").await;
         assert!(app.store.start_trial(&user, Utc::now()).await.unwrap());
-        let key = app.store.issue_api_key(&user, "test").await.unwrap();
+        let key = testing::session(&app.store, &user).await;
         let as_user = ("x-api-key", key.as_str());
         let enrolled = call(app, "POST", "/hosts/enrollments", as_user, None).await;
         assert_eq!(enrolled.status, StatusCode::OK, "{}", enrolled.body);
@@ -633,7 +633,7 @@ mod tests {
         };
         let app = &t.app;
         let user = testing::member(&app.store, "u14155552671@example.com").await;
-        let key = app.store.issue_api_key(&user, "test").await.unwrap();
+        let key = testing::session(&app.store, &user).await;
         let as_user = ("x-api-key", key.as_str());
 
         let enrolled = call(app, "POST", "/hosts/enrollments", as_user, None).await;
@@ -787,7 +787,7 @@ mod tests {
         };
         let app = &t.app;
         let user = testing::member(&app.store, "u14155552672@example.com").await;
-        let key = app.store.issue_api_key(&user, "test").await.unwrap();
+        let key = testing::session(&app.store, &user).await;
         let as_user = ("x-api-key", key.as_str());
 
         for i in 0..120 {
@@ -896,7 +896,7 @@ mod tests {
         };
         let app = &t.app;
         let user = testing::member(&app.store, "u14155552673@example.com").await;
-        let key = app.store.issue_api_key(&user, "test").await.unwrap();
+        let key = testing::session(&app.store, &user).await;
         let as_user = ("x-api-key", key.as_str());
         let partition = app.store.db().partition_for_user(&user).await.unwrap();
 
@@ -981,7 +981,7 @@ mod tests {
         };
         let app = &t.app;
         let user = testing::member(&app.store, "u14155552674@example.com").await;
-        let key = app.store.issue_api_key(&user, "test").await.unwrap();
+        let key = testing::session(&app.store, &user).await;
         let as_user = ("x-api-key", key.as_str());
 
         let bad = call(

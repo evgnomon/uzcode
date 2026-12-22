@@ -608,7 +608,7 @@ impl Store {
         self.end_sessions(user_id).await
     }
 
-    /// Log the user out everywhere: revoke the keys that run out, leaving
+    /// Log the user out everywhere: revoke their sessions, leaving
     /// their API keys alone.
     pub async fn end_sessions(&self, user_id: &Uuid) -> Result<()> {
         let users = self.pool_for_user(user_id).await?;
@@ -633,7 +633,7 @@ impl Store {
             sqlx::query(
                 "UPDATE api_keys SET revoked_at = $3
                  WHERE key_hash = ANY($1) AND user_id = $2
-                   AND expires_at IS NOT NULL AND revoked_at IS NULL",
+                   AND session AND revoked_at IS NULL",
             )
             .bind(&group)
             .bind(user_id)

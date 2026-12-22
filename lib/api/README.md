@@ -15,7 +15,13 @@ and logged in to (see "The console's account API" below).
 - `GET /auth/me` — send `X-API-Key: <api_key>` header
 - `POST /auth/logout` — send `X-API-Key: <api_key>` header
 - `POST /auth/api-keys`, `GET /auth/api-keys`, `DELETE /auth/api-keys/{id}` — manage the
-  caller's API keys
+  caller's API keys. `POST` takes `permissions` (required: what the key may do, each one
+  the caller has, else a 403 naming it) and an optional `expires_at` (RFC 3339). At use a
+  key does what it was given and its owner still has, whichever is less, so a key made in
+  the trial stops when the trial does. A browser session (`uz_session`) carries all of its
+  user's permissions and runs out after 30 days. Keys made before keys carried permissions
+  were given `hosts.enroll` only (`legacy: true` in the list). `GET /account` says what the
+  credential it's called with may do (`permissions`).
 
 Errors are `{"detail": "..."}`; a request that fails validation is a 422 whose
 `detail` is a list of `{type, loc, msg}`, and one the caller hasn't the permission for is a

@@ -10,6 +10,7 @@ import { ErrorNote, Notice, Section } from "@/components/layout";
 import { TEAM_PRICE, PLANS } from "@/content";
 import { apiUrl, goTo, post, useMe, type Me } from "@/lib/api";
 import { safeNext } from "@/lib/safe-next";
+import { ApiKeys } from "@/pages/api-keys";
 import { UsernameField } from "@/pages/auth";
 import { Link, navigate, useLocation } from "@/lib/router";
 
@@ -147,6 +148,7 @@ export function Account() {
             <Subscription me={me} />
           </CardContent>
         </Card>
+        <ApiKeys have={me.permissions ?? []} />
         <h2 className="mb-3 text-base">Hosts</h2>
         <p className="mb-3 text-muted-foreground">
           Every host running the uzcode daemon can check in here, so you see which are up and how they're doing.

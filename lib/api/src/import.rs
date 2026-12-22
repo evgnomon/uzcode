@@ -24,7 +24,7 @@ use crate::accounts::Created;
 use crate::config::Settings;
 use crate::db::Db;
 use crate::migrate;
-use crate::store::Store;
+use crate::store::{Carries, Store};
 
 pub async fn run(settings: Settings, source: &str) -> Result<()> {
     migrate::run(&settings).await?;
@@ -99,7 +99,13 @@ pub async fn copy(store: &Store, src: &mut PgConnection) -> Result<Counts> {
     for (token_hash, old, expires_at) in sessions {
         let Some(id) = ids.get(&old) else { continue };
         store
-            .insert_api_key(id, &hex(&token_hash), "session", Some(expires_at))
+            .insert_api_key(
+                id,
+                &hex(&token_hash),
+                "session",
+                &Carries::All,
+                Some(expires_at),
+            )
             .await?;
         counts.sessions += 1;
     }

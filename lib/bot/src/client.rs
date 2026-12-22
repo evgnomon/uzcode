@@ -236,10 +236,20 @@ impl Client {
             .await
     }
 
-    pub async fn create_api_key(&self, label: &str, api_key: Option<String>) -> ApiResult<Value> {
+    pub async fn create_api_key(
+        &self,
+        label: &str,
+        permissions: &[String],
+        expires_at: Option<&str>,
+        api_key: Option<String>,
+    ) -> ApiResult<Value> {
+        let mut body = json!({"label": label, "permissions": permissions});
+        if let Some(at) = expires_at {
+            body["expires_at"] = json!(at);
+        }
         self.json(
             Call::new(Method::POST, "/auth/api-keys")
-                .json(json!({"label": label}))
+                .json(body)
                 .api_key(api_key),
         )
         .await

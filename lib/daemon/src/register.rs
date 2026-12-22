@@ -78,7 +78,8 @@ pub fn run(args: &[String]) -> Result<()> {
         .or_else(|| env("UZCODE_MCP_API_KEY"))
         .ok_or_else(|| {
             err!(
-                "this needs your uzcode.ai API key: sign in at https://uzcode.ai, make one, \
+                "this needs a uzcode.ai API key with hosts.enroll: sign in at \
+                 https://uzcode.ai/account, make one (\"register hosts\"), \
                  and give it with --uzcode-api-key, UZ_UZCODE_API_KEY or uzcode_api_key \
                  under uz: in config.yaml"
             )

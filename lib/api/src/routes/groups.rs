@@ -288,7 +288,7 @@ mod tests {
             tokio::spawn(async move { axum::serve(listener, service).await });
         }
         let user = testing::member(&b.store, "u14155552674@example.com").await;
-        let key = b.store.issue_api_key(&user, "test").await.unwrap();
+        let key = testing::session(&b.store, &user).await;
         let token = b
             .store
             .issue_host_enrollment(&user, Utc::now() + chrono::Duration::hours(1), None)

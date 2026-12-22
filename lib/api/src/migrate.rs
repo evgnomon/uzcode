@@ -562,6 +562,44 @@ mod tests {
         assert_eq!(ledger[0].1, "alembic");
     }
 
+    /// Keys made before keys carried permissions get `hosts.enroll` only;
+    /// sessions carry everything still (#166).
+    #[tokio::test]
+    async fn keys_from_before_get_hosts_enroll_only() {
+        let Some(options) = fresh_database().await else {
+            return;
+        };
+        let mut conn = PgConnection::connect_with(&options).await.unwrap();
+        let at = MIGRATIONS
+            .iter()
+            .position(|m| m.version == "0024_api_key_permissions")
+            .unwrap();
+        let (old, _) = MIGRATIONS.split_at(at);
+        upgrade(&mut conn, old, "old").await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO api_keys (key_hash, user_id, label, created_at, expires_at) VALUES
+                 ('key', gen_random_uuid(), 'laptop', now(), NULL),
+                 ('session', gen_random_uuid(), 'session', now(), now() + interval '30 days')",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        upgrade(&mut conn, MIGRATIONS, "new").await.unwrap();
+        let rows: Vec<(String, bool, Vec<String>, bool)> = sqlx::query_as(
+            "SELECT key_hash, session, permissions, legacy FROM api_keys ORDER BY key_hash",
+        )
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            [
+                ("key".into(), false, vec!["hosts.enroll".into()], true),
+                ("session".into(), true, vec![], false),
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn an_older_build_leaves_a_newer_schema_alone() {
         let Some(options) = fresh_database().await else {

@@ -19,10 +19,13 @@ their trial is over, the hosts page says what's missing while their host
 still calls home. No page may tell them to run `uz`.
 """
 import asyncio
+import json
 import os
 import re
 import subprocess
 import sys
+import urllib.error
+import urllib.request
 
 from browser import browser, check, failures
 from fake_cloud import TOKEN as CLOUD_TOKEN, FakeCloud
@@ -50,6 +53,16 @@ async def soon(fn, timeout=15):
 def iam(*args):
     """`uz-agent-api iam ARGS...` on the API's database: what the account holds."""
     subprocess.run([IAM, *args], check=True, stdout=subprocess.DEVNULL)
+
+
+def api(method, path, key):
+    """`method path` on the API with `key`: the status and the JSON answer."""
+    request = urllib.request.Request(API + path, method=method, headers={"x-api-key": key, "content-type": "application/json"}, data=b"{}" if method == "POST" else None)
+    try:
+        with urllib.request.urlopen(request, timeout=10) as answer:
+            return answer.status, json.loads(answer.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read() or b"{}")
 
 
 async def mailed(n):
@@ -120,6 +133,25 @@ async def main():
         await fill("#code", code or "")
         await button("Log in")
         check("the code logs in", await soon(lambda: cdp.js("location.pathname === '/account'")), await page())
+
+        # An API key for registering hosts (#166): it enrolls a host, and
+        # does nothing else.
+        await goto("/account")
+        keys = 'form[aria-label="New API key"]'
+        check("the account page makes API keys", await soon(exists(keys)), await cdp.js("document.body.innerText.slice(0, 600)"))
+        preset = await cdp.js("document.querySelector('#key-preset').value")
+        check("the key form picks registering hosts first", preset == "register", str(preset))
+        await fill("#key-label", "e2e laptop")
+        await button("Make a key", f"document.querySelector('{keys}')")
+        check("the new key is shown once", await soon(exists("[data-testid=new-api-key]")))
+        key = (await cdp.js("document.querySelector('[data-testid=new-api-key]')?.innerText") or "").strip()
+        check("and listed with what it may do", await soon(lambda: cdp.js(
+            "[...document.querySelectorAll('[data-testid=api-key]')].some(li => li.innerText.includes('e2e laptop') && li.innerText.includes('hosts.enroll'))")))
+        await no_uz("the account page")
+        status, _ = await asyncio.to_thread(api, "POST", "/hosts/enrollments", key)
+        check("the key enrolls a host", status == 200, str(status))
+        status, body = await asyncio.to_thread(api, "GET", "/servers", key)
+        check("and gets 403 naming servers.list on the servers", status == 403 and body.get("missing") == "servers.list", f"{status} {body}")
 
         # A new account is a member for its 7-day trial (#165): it gets a host.
         # Get a host: the hosts page gives one command, and the host it's run on shows up.

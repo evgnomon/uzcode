@@ -47,6 +47,22 @@ impl AppError {
         }
     }
 
+    /// The 403 for an API key that wasn't given `permission`, whatever its
+    /// account holds.
+    pub fn missing_on_key(permission: &'static str) -> Self {
+        let opens = iam::permission(permission).map_or(permission, |p| p.opens);
+        Self {
+            missing: Some(permission),
+            ..Self::new(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "This needs the permission {permission} ({opens}), which this API key \
+                     wasn't given. Make a key with it on your account page."
+                ),
+            )
+        }
+    }
+
     pub fn bad_request(detail: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, detail)
     }

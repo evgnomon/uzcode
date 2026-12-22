@@ -73,8 +73,10 @@ directory, and anything already set in the environment wins over it.
 
 - `me(api_key=None)` — look up the account (email, username) tied to an `api_key`.
 - `logout(api_key=None)` — revoke an `api_key`.
-- `create_api_key(label="", api_key=None)` / `list_api_keys(api_key=None)` /
-  `revoke_api_key(key_id, api_key=None)` — manage the caller's API keys.
+- `create_api_key(permissions, label="", expires_at=None, api_key=None)` /
+  `list_api_keys(api_key=None)` / `revoke_api_key(key_id, api_key=None)` — manage the
+  caller's API keys. A key does only what it's given in `permissions` (e.g.
+  `["hosts.enroll"]` for `uz daemon register`), and never more than its owner has.
 - `health()` — check that uzcode agent is reachable, reporting every configured endpoint
   rather than just the next one in the rotation (so a single dead load balancer is visible
   instead of being silently failed over). Each reachable entry names the API node that

@@ -31,6 +31,14 @@ pub struct CreateApiKeyArgs {
     /// What the key is for, e.g. "laptop" or "ci".
     #[serde(default)]
     pub label: String,
+    /// What the key may do, by permission name, e.g. ["hosts.enroll"] for
+    /// `uz daemon register`. Each has to be one the caller has; at use the
+    /// key never does more than its owner still has.
+    pub permissions: Vec<String>,
+    /// When the key runs out, as RFC 3339 (e.g. "2027-01-31T00:00:00Z");
+    /// left out, it doesn't.
+    #[serde(default)]
+    pub expires_at: Option<String>,
     #[serde(default)]
     pub api_key: Option<String>,
 }
@@ -189,11 +197,21 @@ impl UzcodeServer {
 
     /// Generate a new uzcode agent API key for the caller's account, authenticated
     /// with an existing api_key (or the configured UZCODE_MCP_API_KEY). Use
-    /// `label` to note what the key is for (e.g. "laptop", "ci").
+    /// `label` to note what the key is for (e.g. "laptop", "ci"), and
+    /// `permissions` for what it may do (e.g. ["hosts.enroll"]).
     #[tool]
     async fn create_api_key(&self, args: Parameters<CreateApiKeyArgs>) -> Json<Value> {
         let args = args.0;
-        answer(self.client.create_api_key(&args.label, args.api_key).await)
+        answer(
+            self.client
+                .create_api_key(
+                    &args.label,
+                    &args.permissions,
+                    args.expires_at.as_deref(),
+                    args.api_key,
+                )
+                .await,
+        )
     }
 
     /// List the caller's uzcode agent API keys (id, label, timestamps — never the

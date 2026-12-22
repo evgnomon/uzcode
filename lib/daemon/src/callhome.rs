@@ -233,6 +233,14 @@ fn post(
     if status == reqwest::StatusCode::UNAUTHORIZED {
         return Ok(Answer::Refused(detail));
     }
+    if status == reqwest::StatusCode::FORBIDDEN
+        && let Some(missing) = answer["missing"].as_str()
+    {
+        bail!(
+            "{url}: the API key hasn't got the permission {missing} (403): make a key with \
+             {missing} on your account page at uzcode.ai and give it here. {detail}"
+        );
+    }
     if !status.is_success() {
         bail!("{url}: {status} {detail}");
     }
@@ -474,6 +482,34 @@ mod tests {
         // Settings that don't hold together are not taken.
         assert_eq!(kube_of(&json!({"kube": {"agent": true, "enabled": true}})), None);
         assert_eq!(kube_of(&json!({"kube": "single"})), None);
+    }
+
+    /// A key without `hosts.enroll` is told so by name.
+    #[test]
+    fn a_403_names_the_missing_permission() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut request = [0u8; 4096];
+            let _ = conn.read(&mut request).unwrap();
+            let body =
+                r#"{"detail":"This needs the permission hosts.enroll.","missing":"hosts.enroll"}"#;
+            write!(
+                conn,
+                "HTTP/1.1 403 Forbidden\r\ncontent-type: application/json\r\n\
+                 content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        let err = enroll(&endpoint, "key").unwrap_err().to_string();
+        server.join().unwrap();
+        assert!(
+            err.contains("hasn't got the permission hosts.enroll"),
+            "{err}"
+        );
     }
 
     #[test]
