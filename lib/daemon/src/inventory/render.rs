@@ -221,15 +221,21 @@ pub const KUBE_NODES: &str = "kube-nodes";
 /// A gateway destination that stands for every Kubernetes controller in
 /// the inventory, e.g. `tcp:6443:kube-controllers`.
 pub const KUBE_CONTROLLERS: &str = "kube-controllers";
+/// A gateway destination that stands for where the cluster's edge answers
+/// for good: the ingress groups' Floating IPs, else every node, e.g.
+/// `tcp:8443:kube-edge`, the port the `staff` zone answers on (#185).
+pub const KUBE_EDGE: &str = "kube-edge";
 
 impl Inventory {
     /// Whether a bastion's gateway follows the cluster: names
-    /// [`KUBE_NODES`] or [`KUBE_CONTROLLERS`].
+    /// [`KUBE_NODES`], [`KUBE_CONTROLLERS`] or [`KUBE_EDGE`].
     pub fn follows_kube(&self) -> bool {
-        self.hosts
-            .iter()
-            .flat_map(|h| &h.gateway)
-            .any(|s| matches!(s.splitn(3, ':').nth(2), Some(KUBE_NODES | KUBE_CONTROLLERS)))
+        self.hosts.iter().flat_map(|h| &h.gateway).any(|s| {
+            matches!(
+                s.splitn(3, ':').nth(2),
+                Some(KUBE_NODES | KUBE_CONTROLLERS | KUBE_EDGE)
+            )
+        })
     }
 
     /// Turn every gateway entry that names [`KUBE_NODES`] or
@@ -238,11 +244,14 @@ impl Inventory {
     /// `uz kube` adds and takes out nodes. Mesh members are left out:
     /// they are reached over the mesh itself. An entry covering the API's
     /// port also gets the API's Floating IPs (`api_ips`, #112), the
-    /// address kubeconfigs point at whichever controller holds it.
+    /// address kubeconfigs point at whichever controller holds it. An
+    /// entry naming [`KUBE_EDGE`] gets the ingress groups' Floating IPs
+    /// (`edge_ips`), or every node when there are none.
     pub fn expand_gateways(
         &mut self,
         public: impl Fn(&Host) -> Option<Ipv4Addr>,
         api_ips: &[String],
+        edge_ips: &[String],
     ) -> Result<()> {
         if !self.follows_kube() {
             return Ok(());
@@ -250,9 +259,13 @@ impl Inventory {
         let symbolic = |spec: &str| {
             matches!(
                 spec.splitn(3, ':').nth(2),
-                Some(KUBE_NODES | KUBE_CONTROLLERS)
+                Some(KUBE_NODES | KUBE_CONTROLLERS | KUBE_EDGE)
             )
         };
+        let edge: Vec<&String> = edge_ips
+            .iter()
+            .filter(|ip| ip.parse::<Ipv4Addr>().is_ok())
+            .collect();
         let mut nodes: Vec<(bool, Ipv4Addr)> = Vec::new();
         for h in self
             .hosts
@@ -273,12 +286,16 @@ impl Inventory {
             for spec in &h.gateway {
                 let parts: Vec<&str> = spec.splitn(3, ':').collect();
                 let expanded: Vec<String> = match parts.as_slice() {
+                    [proto, port, dest] if *dest == KUBE_EDGE && !edge.is_empty() => edge
+                        .iter()
+                        .map(|ip| format!("{proto}:{port}:{ip}"))
+                        .collect(),
                     [proto, port, dest] if symbolic(spec) => {
                         let api = *proto == "tcp"
                             && port_covers(&port.replace('-', ":"), crate::kube::API_PORT);
                         nodes
                             .iter()
-                            .filter(|(controller, _)| *dest == KUBE_NODES || *controller)
+                            .filter(|(controller, _)| *dest != KUBE_CONTROLLERS || *controller)
                             .map(|(_, ip)| ip.to_string())
                             .chain(
                                 api_ips
@@ -591,6 +608,7 @@ mod tests {
                 _ => None,
             },
             &["203.0.113.50".to_string()],
+            &[],
         )
         .unwrap();
         assert_eq!(
@@ -605,8 +623,45 @@ mod tests {
         );
 
         let (_tmp, mut inv) = new_inventory(SETTINGS, &vars);
-        let err = inv.expand_gateways(|_| None, &[]).unwrap_err().to_string();
+        let err = inv
+            .expand_gateways(|_| None, &[], &[])
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("public address"), "{err}");
+    }
+
+    #[test]
+    fn the_edge_is_its_floating_ips_or_every_node() {
+        let gateway = "uzcode_endpoint: 198.51.100.1:51820\nuzcode_gateway:\n  - \
+                       tcp:8443:kube-edge\n";
+        let vars = BTreeMap::from([
+            ("bastion", member("10.10.0.1", gateway)),
+            ("cp-1", "uzcode_kube: controller\n".to_string()),
+            ("worker-1", "uzcode_kube: worker\n".to_string()),
+        ]);
+        let public = |h: &crate::inventory::Host| match h.name.as_str() {
+            "cp-1" => Some("203.0.113.1".parse().unwrap()),
+            "worker-1" => Some("203.0.113.2".parse().unwrap()),
+            _ => None,
+        };
+        let (_tmp, mut inv) = new_inventory(SETTINGS, &vars);
+        inv.expand_gateways(
+            public,
+            &[],
+            &["203.0.113.60".to_string(), "203.0.113.61".to_string()],
+        )
+        .unwrap();
+        assert_eq!(
+            inv.host("bastion").unwrap().gateway,
+            ["tcp:8443:203.0.113.60", "tcp:8443:203.0.113.61"]
+        );
+        // No ingress zone: the edge runs on the nodes.
+        let (_tmp, mut inv) = new_inventory(SETTINGS, &vars);
+        inv.expand_gateways(public, &[], &[]).unwrap();
+        assert_eq!(
+            inv.host("bastion").unwrap().gateway,
+            ["tcp:8443:203.0.113.1", "tcp:8443:203.0.113.2"]
+        );
     }
 
     #[test]

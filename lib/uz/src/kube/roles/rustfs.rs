@@ -116,6 +116,7 @@ impl Settings {
             port: PORT,
             also: &[],
             moved: &[],
+            staff: envoy_gateway::Staff::default(),
         }
     }
 

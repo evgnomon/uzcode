@@ -46,7 +46,7 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(account::routes())
         .merge(billing::routes())
         .merge(oidc::routes())
-        .merge(manage::routes())
+        .merge(manage::routes(app.clone()))
         .fallback(|| async { AppError::not_found("Not Found") })
         .layer(middleware::from_fn(same_site_only))
         .with_state(app)

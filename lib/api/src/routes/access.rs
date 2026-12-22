@@ -208,19 +208,90 @@ pub fn check(method: &Method, path: &str, need: Need) -> Result<(), String> {
 /// The check in front of a route that names a permission: the caller, who
 /// has to hold it. The caller goes on to the handler in the request's
 /// extensions, so it isn't looked up twice.
+///
+/// A call to a route of ADR-0001's `staff` zone ([`iam::staff_only`], #185)
+/// goes in the audit log too, let through or not: who, what, from where
+/// (as the edge saw it) and how it went. The edge serves those routes only
+/// to the mesh; this is the record of what came through.
 async fn guard(
     State((app, need)): State<(Arc<App>, Need)>,
     mut request: Request,
     next: Next,
 ) -> Response {
-    match caller(&app, need, request.headers()).await {
+    let staff = need
+        .permission()
+        .filter(|p| iam::staff_only(p))
+        .map(|permission| Audit::of(permission, &request));
+    let mut who = None;
+    let response = match caller(&app, need, request.headers()).await {
         Ok(Some(client)) => {
+            who = Some(Audit::who(&client));
             request.extensions_mut().insert(client);
+            next.run(request).await
         }
-        Ok(None) => {}
-        Err(err) => return err.into_response(),
+        Ok(None) => next.run(request).await,
+        Err(err) => err.into_response(),
+    };
+    if let Some(audit) = staff {
+        if who.is_none() {
+            // Refused: still say whose credential it was, if any.
+            who = Client::of(&app, &audit.headers)
+                .await
+                .ok()
+                .map(|c| Audit::who(&c));
+        }
+        audit.write(who.as_deref(), response.status().as_u16());
     }
-    next.run(request).await
+    response
+}
+
+/// A staff call, for the audit log.
+struct Audit {
+    permission: &'static str,
+    method: Method,
+    path: String,
+    headers: HeaderMap,
+}
+
+impl Audit {
+    fn of(permission: &'static str, request: &Request) -> Audit {
+        Audit {
+            permission,
+            method: request.method().clone(),
+            path: request.uri().path().to_string(),
+            headers: request.headers().clone(),
+        }
+    }
+
+    /// Who a caller is: the account's email and id, and the key's label.
+    fn who(client: &Client) -> String {
+        let key = &client.0;
+        format!(
+            "{} ({}, key {:?})",
+            key.email.as_deref().unwrap_or("-"),
+            key.user_id,
+            key.label
+        )
+    }
+
+    fn write(&self, who: Option<&str>, status: u16) {
+        let from = iam::forwarded_for(
+            self.headers
+                .get("x-forwarded-for")
+                .and_then(|v| v.to_str().ok()),
+        )
+        .unwrap_or("-");
+        tracing::info!(
+            target: iam::AUDIT,
+            who = who.unwrap_or("-"),
+            permission = self.permission,
+            method = %self.method,
+            path = self.path,
+            status,
+            from,
+            "staff call"
+        );
+    }
 }
 
 /// The caller of a request to a route needing `need`, once it's checked;

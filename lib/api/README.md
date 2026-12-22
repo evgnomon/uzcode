@@ -172,7 +172,10 @@ be on one of two short lists there, or the router won't build: `PUBLIC` (the hea
 logging in at IAM and back, the keys the clusters check admin shells' tokens with, and what a host calls with its own secret, so hosts keep running whatever their
 owner holds) and `SIGNED_IN` (what any account may do: see it, log out). A test walks the route table to keep it that way. Permissions are always over your own
 things: `hosts.delete` deletes your hosts. `POST /servers/sync` writes the catalog everyone
-shares, so it needs `catalog.sync`, which `member` hasn't got.
+shares, so it needs `catalog.sync`, which `member` hasn't got. It's staff's only, so the edge
+keeps it off the internet (a 404 on `api.<host>`) and serves it on `api.<host>:8443` to the mesh
+alone, through the bastion (ADR-0001's `staff` zone); every call to it, let through or not, is a
+line under the `audit` target in the log.
 
 ### Membership
 

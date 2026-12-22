@@ -1502,6 +1502,8 @@ pub const HSTS: (&str, &str) = ("Strict-Transport-Security", "max-age=31536000")
 /// names served just like `host`, `moved` are names that send each request
 /// to the same path on `host` with a 301. Each has a listener and a
 /// certificate of its own.
+///
+/// What only staff call on a site ([`Staff`]) stays off the internet.
 #[derive(Debug, Clone, Copy)]
 pub struct Site<'a> {
     pub namespace: &'a str,
@@ -1515,6 +1517,139 @@ pub struct Site<'a> {
     pub also: &'a [String],
     /// Old names that redirect to `host`.
     pub moved: &'a [String],
+    /// The paths only staff call, and who may call them.
+    pub staff: Staff<'a>,
+}
+
+/// The port the staff listener answers on (ADR-0001's `staff` zone, #185).
+pub const STAFF_PORT: u16 = 8443;
+/// Its listener's name on a site's Gateway.
+pub const STAFF_LISTENER: &str = "staff";
+
+/// What only staff call on a site, ADR-0001's `staff` zone (#185): IAM's
+/// management API (`iam.manage`), the API's `POST /servers/sync`
+/// (`catalog.sync`). On the site's own name and port 443 Envoy answers
+/// them with the app's own 404, so from the internet they aren't there,
+/// whatever token comes with them. They're served on [`STAFF_PORT`] of
+/// the same name instead, to [`Staff::from`] only: the bastions' Floating
+/// IPs, which everything a mesh member sends through a bastion leaves
+/// with. A mesh member's daemon steers the port to the edge through the
+/// bastion (its `tcp:8443:kube-edge` gateway), so from the mesh it's
+/// `https://<name>:8443/...`; anyone else gets 403 there.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Staff<'a> {
+    pub paths: &'a [StaffPath],
+    /// The addresses staff calls come from. None: nobody.
+    pub from: &'a [IpAddr],
+}
+
+/// A path only staff call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StaffPath {
+    /// The path and everything under it.
+    Prefix(&'static str),
+    /// The path itself.
+    Exact(&'static str),
+}
+
+impl StaffPath {
+    /// The route match for it.
+    fn matches(self) -> Value {
+        match self {
+            StaffPath::Prefix(p) => json!({"path": {"type": "PathPrefix", "value": p}}),
+            StaffPath::Exact(p) => json!({"path": {"type": "Exact", "value": p}}),
+        }
+    }
+}
+
+/// The body of the 404 the internet gets for a staff path: what the apps
+/// answer for a path they don't have, so nothing says it's there.
+const NOT_FOUND: &str = r#"{"detail":"Not Found"}"#;
+
+impl Staff<'_> {
+    /// The `HTTPRouteFilter` that answers a staff path on the public
+    /// listeners with a 404, and the rule on the public route that uses it.
+    fn hidden(&self, namespace: &str, site: &str) -> (Value, Value) {
+        let name = format!("{site}-staff-hidden");
+        let filter = json!({
+            "apiVersion": "gateway.envoyproxy.io/v1alpha1",
+            "kind": "HTTPRouteFilter",
+            "metadata": {"name": name, "namespace": namespace},
+            "spec": {"directResponse": {
+                "contentType": "application/json",
+                "statusCode": 404,
+                "body": {"type": "Inline", "inline": NOT_FOUND},
+            }},
+        });
+        let rule = json!({
+            "matches": self.paths.iter().map(|p| p.matches()).collect::<Vec<_>>(),
+            "filters": [{
+                "type": "ExtensionRef",
+                "extensionRef": {
+                    "group": "gateway.envoyproxy.io",
+                    "kind": "HTTPRouteFilter",
+                    "name": name,
+                },
+            }],
+        });
+        (filter, rule)
+    }
+
+    /// The route on the staff listener to `service:port`, and the
+    /// `SecurityPolicy` that lets [`Staff::from`] alone through it.
+    fn served(&self, site: &Site) -> [Value; 2] {
+        let name = format!("{}-staff", site.name);
+        let route = json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "HTTPRoute",
+            "metadata": {"name": name, "namespace": site.namespace},
+            "spec": {
+                "parentRefs": [{"name": site.name, "sectionName": STAFF_LISTENER}],
+                "hostnames": [site.host],
+                // Only the staff paths: anything else on the port is a 404.
+                "rules": [{
+                    "matches": self.paths.iter().map(|p| p.matches()).collect::<Vec<_>>(),
+                    "backendRefs": [{"name": site.service, "port": site.port}],
+                    "filters": [{
+                        "type": "ResponseHeaderModifier",
+                        "responseHeaderModifier": {"set": [{"name": HSTS.0, "value": HSTS.1}]},
+                    }],
+                }],
+            },
+        });
+        let cidrs: Vec<String> = self
+            .from
+            .iter()
+            .map(|ip| match ip {
+                IpAddr::V4(_) => format!("{ip}/32"),
+                IpAddr::V6(_) => format!("{ip}/128"),
+            })
+            .collect();
+        let mut rules = Vec::new();
+        if !cidrs.is_empty() {
+            rules.push(json!({
+                "name": "bastions",
+                "action": "Allow",
+                "principal": {"clientCIDRs": cidrs},
+            }));
+        }
+        let policy = json!({
+            "apiVersion": "gateway.envoyproxy.io/v1alpha1",
+            "kind": "SecurityPolicy",
+            "metadata": {"name": name, "namespace": site.namespace},
+            "spec": {
+                "targetRefs": [{
+                    "group": "gateway.networking.k8s.io",
+                    "kind": "HTTPRoute",
+                    "name": name,
+                }],
+                // The Envoys see the client's own address: their Service
+                // keeps it, and a client's X-Forwarded-For isn't believed.
+                "authorization": {"defaultAction": "Deny", "rules": rules},
+            },
+        });
+        [route, policy]
+    }
 }
 
 impl Site<'_> {
@@ -1567,6 +1702,14 @@ impl Site<'_> {
             listeners.push(listener(&section, host, &secret));
             moved_sections.push(json!({"name": self.name, "sectionName": section}));
         }
+        let staffed = !self.staff.paths.is_empty();
+        if staffed {
+            // The same name and certificate, on the port only the mesh
+            // reaches through a bastion.
+            let mut staff = listener(STAFF_LISTENER, self.host, self.tls_secret);
+            staff["port"] = json!(STAFF_PORT);
+            listeners.push(staff);
+        }
         let gateway = json!({
             "apiVersion": "gateway.networking.k8s.io/v1",
             "kind": "Gateway",
@@ -1580,7 +1723,7 @@ impl Site<'_> {
                 "listeners": listeners,
             },
         });
-        let route = json!({
+        let mut route = json!({
             "apiVersion": "gateway.networking.k8s.io/v1",
             "kind": "HTTPRoute",
             "metadata": meta(self.name),
@@ -1600,6 +1743,17 @@ impl Site<'_> {
                 }],
             },
         });
+        let mut staff_objects = Vec::new();
+        if staffed {
+            // A path match beats the catch-all, so the staff paths get the
+            // 404 on every public name.
+            let (filter, rule) = self.staff.hidden(self.namespace, self.name);
+            if let Some(rules) = route["spec"]["rules"].as_array_mut() {
+                rules.push(rule);
+            }
+            staff_objects.push(filter);
+            staff_objects.extend(self.staff.served(self));
+        }
         let mut plain = vec![self.host];
         plain.extend(self.also.iter().map(String::as_str));
         let mut objects = vec![gateway, route, redirect(self.namespace, self.name, &plain)];
@@ -1628,6 +1782,7 @@ impl Site<'_> {
             }));
         }
         objects.push(connection_limit(self.namespace, self.name, &[]));
+        objects.extend(staff_objects);
         objects
     }
 
@@ -2300,6 +2455,7 @@ mod tests {
             port: 9000,
             also: &[],
             moved: &[],
+            staff: Staff::default(),
         };
         let objects = site.objects();
         assert_eq!(objects.len(), 4);
@@ -2357,6 +2513,7 @@ mod tests {
             port: 3000,
             also: &also,
             moved: &moved,
+            staff: Staff::default(),
         };
         let objects = site.objects();
         let listeners = &objects[0]["spec"]["listeners"];
@@ -2391,6 +2548,104 @@ mod tests {
         let to = &moved["spec"]["rules"][0]["filters"][0]["requestRedirect"];
         assert_eq!(to["hostname"], "new.example");
         assert_eq!(to["statusCode"], 301);
+    }
+
+    #[test]
+    fn staff_paths_are_a_404_on_the_internet_and_served_to_the_bastions() {
+        let also = ["api.old.example".to_string()];
+        let bastion: IpAddr = "198.51.100.7".parse().unwrap();
+        let site = Site {
+            namespace: "console",
+            name: "api",
+            host: "api.example",
+            tls_secret: "api-tls",
+            service: "api",
+            port: 8000,
+            also: &also,
+            moved: &[],
+            staff: Staff {
+                paths: &[StaffPath::Exact("/servers/sync")],
+                from: std::slice::from_ref(&bastion),
+            },
+        };
+        let objects = site.objects();
+        let named = |kind: &str, name: &str| {
+            objects
+                .iter()
+                .find(|o| o["kind"] == kind && o["metadata"]["name"] == name)
+                .unwrap_or_else(|| panic!("no {kind} {name}"))
+                .clone()
+        };
+        // The staff listener: the same name and certificate, its own port.
+        let listeners = named("Gateway", "api")["spec"]["listeners"].clone();
+        let staff = listeners
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["name"] == STAFF_LISTENER)
+            .unwrap()
+            .clone();
+        assert_eq!(staff["port"], STAFF_PORT);
+        assert_eq!(staff["hostname"], "api.example");
+        assert_eq!(staff["tls"]["certificateRefs"][0]["name"], "api-tls");
+        // On the public names, Envoy answers the path itself, with a 404.
+        let public = named("HTTPRoute", "api");
+        let hidden = &public["spec"]["rules"][1];
+        assert_eq!(
+            hidden["matches"][0]["path"],
+            json!({"type": "Exact", "value": "/servers/sync"})
+        );
+        assert!(hidden.get("backendRefs").is_none());
+        assert_eq!(
+            hidden["filters"][0]["extensionRef"]["name"],
+            "api-staff-hidden"
+        );
+        assert_eq!(
+            public["spec"]["hostnames"],
+            json!(["api.example", "api.old.example"])
+        );
+        let filter = named("HTTPRouteFilter", "api-staff-hidden");
+        assert_eq!(filter["spec"]["directResponse"]["statusCode"], 404);
+        assert_eq!(
+            filter["spec"]["directResponse"]["body"]["inline"],
+            NOT_FOUND
+        );
+        // On the staff listener, only the path, to the app.
+        let served = named("HTTPRoute", "api-staff");
+        assert_eq!(
+            served["spec"]["parentRefs"],
+            json!([{"name": "api", "sectionName": STAFF_LISTENER}])
+        );
+        assert_eq!(
+            served["spec"]["rules"][0]["backendRefs"][0],
+            json!({"name": "api", "port": 8000})
+        );
+        assert_eq!(served["spec"]["rules"].as_array().unwrap().len(), 1);
+        // And only for the bastions.
+        let policy = named("SecurityPolicy", "api-staff");
+        assert_eq!(policy["spec"]["targetRefs"][0]["kind"], "HTTPRoute");
+        assert_eq!(policy["spec"]["targetRefs"][0]["name"], "api-staff");
+        let authz = &policy["spec"]["authorization"];
+        assert_eq!(authz["defaultAction"], "Deny");
+        assert_eq!(
+            authz["rules"][0]["principal"]["clientCIDRs"],
+            json!(["198.51.100.7/32"])
+        );
+        // Without a bastion, nobody.
+        let none = Site {
+            staff: Staff {
+                paths: &[StaffPath::Prefix("/iam")],
+                from: &[],
+            },
+            ..site
+        };
+        let objects = none.objects();
+        let policy = objects
+            .iter()
+            .find(|o| o["kind"] == "SecurityPolicy")
+            .unwrap();
+        assert_eq!(policy["spec"]["authorization"]["rules"], json!([]));
+        assert_eq!(policy["spec"]["authorization"]["defaultAction"], "Deny");
     }
 
     #[test]

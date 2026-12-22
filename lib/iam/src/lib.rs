@@ -79,6 +79,31 @@ pub const PERMISSIONS: &[Permission] = &[
     p("iam.manage", "granting and taking away roles and groups"),
 ];
 
+/// The permissions of ADR-0001's `staff` zone (#185): powers over what
+/// every user shares, which only staff hold. Their routes answer only to
+/// the mesh (through the bastion), never through the public edge, and
+/// every call to them, let through or not, goes in the audit log: a line
+/// under the [`AUDIT`] target in the server's log.
+pub const STAFF_ONLY: &[&str] = &["catalog.sync", "iam.manage"];
+
+/// Whether `permission` is one of the [`STAFF_ONLY`] ones.
+pub fn staff_only(permission: &str) -> bool {
+    STAFF_ONLY.contains(&permission)
+}
+
+/// The log target staff calls are written under, the audit log.
+pub const AUDIT: &str = "audit";
+
+/// The address a call came from, as the edge saw it: the last entry of
+/// `X-Forwarded-For`, which Envoy adds after whatever the client sent.
+pub fn forwarded_for(header: Option<&str>) -> Option<&str> {
+    header?
+        .rsplit(',')
+        .next()
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+}
+
 /// The permission named `name`, if there is one.
 pub fn permission(name: &str) -> Option<&'static Permission> {
     PERMISSIONS.iter().find(|p| p.name == name)
@@ -559,6 +584,26 @@ mod tests {
         }
         assert!(permission("hosts.enroll").is_some());
         assert!(permission("hosts.everything").is_none());
+    }
+
+    #[test]
+    fn the_staff_zone_is_permissions_there_are() {
+        for p in STAFF_ONLY {
+            assert!(permission(p).is_some(), "{p}");
+        }
+        assert!(staff_only("iam.manage"));
+        assert!(!staff_only("hosts.list"));
+    }
+
+    #[test]
+    fn the_address_is_the_one_the_edge_added() {
+        assert_eq!(
+            forwarded_for(Some("6.6.6.6, 198.51.100.7")),
+            Some("198.51.100.7")
+        );
+        assert_eq!(forwarded_for(Some("198.51.100.7")), Some("198.51.100.7"));
+        assert_eq!(forwarded_for(Some(" ")), None);
+        assert_eq!(forwarded_for(None), None);
     }
 
     #[test]

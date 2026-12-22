@@ -150,6 +150,45 @@ pub fn all_api_ips(home: &Path) -> Vec<String> {
     out
 }
 
+/// [`all_edge_ips`] of your user config (`$HOME`).
+pub fn user_edge_ips() -> Vec<String> {
+    std::env::var_os("HOME")
+        .map(|home| all_edge_ips(Path::new(&home)))
+        .unwrap_or_default()
+}
+
+/// The ingress groups' Floating IPs of every cluster with a groups file
+/// under `home`'s user config: where the edge answers for good, what a
+/// bastion's `kube-edge` gateway passes on to (#185).
+pub fn all_edge_ips(home: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(dirs) = fs::read_dir(home.join(".config/uzcode/kube")) else {
+        return out;
+    };
+    let mut paths: Vec<PathBuf> = dirs
+        .flatten()
+        .map(|d| d.path().join("groups.yaml"))
+        .filter(|p| p.is_file())
+        .collect();
+    paths.sort();
+    for path in paths {
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(doc) = serde_yaml::from_str::<Value>(&text) else {
+            continue;
+        };
+        for (_, group) in groups_of(&doc).into_iter().flatten() {
+            for ip in ips_of(group, "ingress") {
+                if !out.contains(&ip) {
+                    out.push(ip);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The groups' mapping of a groups file's text.
 fn groups_of(doc: &Value) -> Option<&Mapping> {
     doc.get("groups").and_then(Value::as_mapping)

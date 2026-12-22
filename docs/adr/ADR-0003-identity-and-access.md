@@ -133,7 +133,10 @@ The first roles and groups:
   `iam.manage`. `shell.admin` is in it because a customer's bastions are
   their own; owning the host is still required (below).
 - Role **`staff`**: `membership.waived`, `login.forgejo`, `catalog.sync`,
-  `iam.manage`.
+  `iam.manage`. The last two are ADR-0001's `staff` zone (`iam::STAFF_ONLY`,
+  #185): their routes answer 404 on the internet and are served on port
+  8443 of the same name to the mesh only, through the bastion, and every
+  call to them is in the audit log.
 - Group **`staff`**: roles `member` and `staff`.
   hamed.ghasemzadeh@clusterlean.com is in it.
 

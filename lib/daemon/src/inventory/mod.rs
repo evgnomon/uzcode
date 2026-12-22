@@ -144,7 +144,9 @@ pub struct Host {
     /// `"<tcp|udp>:<port>:<destination>"` (e.g. `"tcp:6443:203.0.113.5"`):
     /// a bastion. The other members steer those ports through it. The
     /// destination may also be `kube-nodes` or `kube-controllers`, every
-    /// such host as `uz kube` keeps them ([`Host::kube`]).
+    /// such host as `uz kube` keeps them ([`Host::kube`]), or `kube-edge`,
+    /// the ingress groups' Floating IPs (`tcp:8443:kube-edge`: the `staff`
+    /// zone, #185).
     #[serde(
         rename = "uzcode_gateway",
         default,

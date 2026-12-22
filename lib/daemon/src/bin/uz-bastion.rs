@@ -190,6 +190,7 @@ fn apply(context: &str) -> Result<()> {
     inv.expand_gateways(
         uz_daemon::apply::public_ipv4,
         &uz_daemon::kube_groups::user_api_ips(),
+        &uz_daemon::kube_groups::user_edge_ips(),
     )?;
     let vault = Vault::new(&inv, "");
     let private_keys = vault.private_keys()?;

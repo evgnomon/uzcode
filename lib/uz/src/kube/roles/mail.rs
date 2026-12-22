@@ -278,6 +278,7 @@ impl Settings {
             port: HTTP_PORT,
             also: &[],
             moved: &[],
+            staff: envoy_gateway::Staff::default(),
         }
     }
 

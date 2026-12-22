@@ -609,6 +609,22 @@ What that sets up:
   gets a NetworkPolicy, `from-the-edge`, that only lets in the Envoys and
   the namespace's own pods (and `obs` for rustfs, where it keeps its
   dashboards), once Traefik is off.
+- The `staff` zone (Amendment 3, #185): what only staff do, IAM's
+  management API (`/iam/*`, `iam.manage`) and the API's
+  `POST /servers/sync` (`catalog.sync`), isn't on the internet. On the
+  sites' own port 443 Envoy answers those paths itself with the apps' own
+  404 (an `HTTPRouteFilter`), whatever token comes with them. The same
+  names serve them on port 8443, a listener of the site's Gateway with
+  the same certificate, to the bastions' Floating IPs only (a
+  `SecurityPolicy`; anyone else gets 403): a bastion with
+  `tcp:8443:kube-edge` in its gateway (the ingress groups' Floating IPs)
+  passes the port on, so from a mesh member it's
+  `https://iam.clusterlean.com:8443/iam/roles`. The console's hosts page
+  syncs the catalog there, so it does for staff on the mesh and nobody
+  else. Every staff call, let through or not, is a line under the
+  `audit` target in IAM's and the API's logs: who, what, from where and
+  how it went. `uz-iam iam` through `kubectl exec` stays the break-glass
+  way.
 - `uz kube traefik off cp-1 cp-2 cp-3` turns k3s's Traefik off on a
   cluster founded without hardening, one controller at a time (each
   restarts k3s and serves again before the next), and waits for k3s to
@@ -701,8 +717,9 @@ Not done by uzcode (yet), and left to the managed services or to you:
   and the object-locked audit bucket (nothing ships the audit log there yet).
 - The blocklist fed by Spamhaus DROP and Stalwart's bans (#183, #184)
   (Amendment 3).
-- The `staff` zone: `iam.manage` and `catalog.sync` only from the mesh
-  (#185).
+- Staff tokens behind a passkey (#152), and the staff port closed in the
+  ingress nodes' firewall to all but the bastions, ahead of Envoy's own
+  check (Amendment 3).
 - gVisor, Falco/Tetragon and the mesh.
 - Image builds and registry pushes from CI jobs (#63), and the internal
   edge that takes the registry off the internet (#64).

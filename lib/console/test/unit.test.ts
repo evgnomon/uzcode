@@ -27,6 +27,7 @@ import {
 } from "../src/lib/hosts.js";
 import { filter, opensPalette, score } from "../src/lib/palette.js";
 import { presetPermissions } from "../src/lib/api-keys.js";
+import { staffUrl } from "../src/lib/staff.js";
 import { daysLeft, locked, lockedPage, trialNote, UPGRADE, type Membership } from "../src/lib/membership.js";
 import { clusterCost, decisionsOf, liveNodes, money, monthName, nodeLook, rotatePath, sizeText } from "../src/lib/groups.js";
 import {
@@ -389,4 +390,11 @@ test("only an account with no membership is locked, and only out of hosts, group
   for (const path of ["/account", "/pricing", "/access", "/"]) assert.equal(lockedPage(path, over), false, path);
   assert.equal(lockedPage("/hosts", { state: "waived", until: null }), false);
   assert.equal(UPGRADE, "/account?upgrade=1");
+});
+
+test("what only staff do is on the API's staff port, unless it runs without the edge", () => {
+  assert.equal(staffUrl("https://api.uzcode.ai"), "https://api.uzcode.ai:8443");
+  assert.equal(staffUrl("https://api.uzcode.ai/"), "https://api.uzcode.ai:8443");
+  assert.equal(staffUrl("http://localhost:8000"), "http://localhost:8000");
+  assert.equal(staffUrl("https://api.example:9000"), "https://api.example:9000");
 });

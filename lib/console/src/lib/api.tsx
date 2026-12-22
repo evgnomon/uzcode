@@ -6,6 +6,7 @@
 
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
 import { locked, type Membership } from "@/lib/membership";
+import { staffUrl } from "@/lib/staff";
 
 /** GET /account, as the API sends it. */
 export interface Me {
@@ -39,10 +40,10 @@ export function apiUrl(): string {
 }
 
 /** Calls the API with the session cookie; the reply's `detail` becomes an ApiError. */
-async function call<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+async function call<T>(method: string, path: string, body?: unknown, signal?: AbortSignal, base = apiUrl()): Promise<T> {
   let res: Response;
   try {
-    res = await fetch(`${apiUrl()}${path}`, {
+    res = await fetch(`${base}${path}`, {
       method,
       credentials: "include",
       headers: body === undefined ? {} : { "content-type": "application/json" },
@@ -74,6 +75,22 @@ export const put = <T = unknown,>(path: string, body: unknown) => call<T>("PUT",
 
 /** DELETEs on the API. */
 export const del = (path: string) => call<unknown>("DELETE", path);
+
+/**
+ * POSTs to what only staff do, at its {@link staffUrl}. Off the mesh it can't
+ * get there (the edge turns it away, a browser sees no answer), and an
+ * account without the permission gets a 403: both are a `false`, not an
+ * error, and so is no answer within `wait` ms. Any other error is thrown.
+ */
+export async function staffPost(path: string, body: unknown = {}, wait = 8000): Promise<boolean> {
+  try {
+    await call("POST", path, body, AbortSignal.timeout(wait), staffUrl(apiUrl()));
+    return true;
+  } catch (err) {
+    if (!(err instanceof ApiError) || [0, 403, 404].includes(err.status)) return false;
+    throw err;
+  }
+}
 
 const MeContext = createContext<{ me: Me | null; refresh: () => Promise<void> }>({
   me: null,

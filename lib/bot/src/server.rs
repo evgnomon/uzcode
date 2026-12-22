@@ -491,8 +491,10 @@ impl UzcodeServer {
     /// mirrors each configured provider's full catalog (locations, server
     /// types, OS images) into uzcode agent's database, and fixes the series/city
     /// mappings used by "x1-fsn1"/"y1-nyc3"-style type strings — see
-    /// list_catalog to inspect what was stored. Falls back to the
-    /// configured UZCODE_MCP_API_KEY.
+    /// list_catalog to inspect what was stored. Staff only (catalog.sync),
+    /// and only from the mesh, on the API's port 8443: anywhere else it
+    /// answers 404, and list_catalog shows what staff last synced. Falls
+    /// back to the configured UZCODE_MCP_API_KEY.
     #[tool]
     async fn sync_servers(&self, args: Parameters<ApiKeyArgs>) -> Json<Value> {
         answer(self.client.sync_servers(args.0.api_key).await)

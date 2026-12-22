@@ -99,8 +99,11 @@ use crate::configure::ctx::Ctx;
 use crate::configure::engine::{Outcome, Plan, Task};
 use crate::configure::vars::Vars;
 use crate::kube::cluster::{CONTROL_PLANE, Cluster};
+use crate::kube::groups;
 use crate::kube::roles::cnpg;
-use crate::kube::roles::envoy_gateway::{self, ISSUER, Leftovers, Site, forget_traefik};
+use crate::kube::roles::envoy_gateway::{
+    self, ISSUER, Leftovers, Site, Staff, StaffPath, forget_traefik,
+};
 use crate::kube::roles::forgejo::{bytes, check_resolves, dns, volume_workers};
 use crate::kube::roles::ha::{self, HOST_KEY, REGION_KEY};
 use crate::kube::roles::hcloud_csi::{ANY_CLASS, DRIVER, GENERIC_CLASS, PROVIDER, PROVIDER_KEY};
@@ -111,6 +114,7 @@ use crate::password::{self, Charset};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -211,7 +215,15 @@ pub struct Settings {
     pub smtp_password: Option<String>,
     /// IAM, where people log in: `https://<iam_host>`.
     pub iam_url: String,
+    /// Where staff calls come from: the bastions' Floating IPs
+    /// ([`groups::bastion_ips`]).
+    pub staff_from: Vec<IpAddr>,
 }
+
+/// What only staff call on the API: writing the catalog every user shares
+/// (`catalog.sync`), served only to the mesh (ADR-0001's `staff` zone,
+/// #185).
+pub const API_STAFF_PATHS: &[StaffPath] = &[StaffPath::Exact("/servers/sync")];
 
 impl Settings {
     pub fn load(vars: &Vars) -> Result<Settings> {
@@ -283,6 +295,7 @@ impl Settings {
                 "https://{}",
                 name(var(vars, "iam_host")?).unwrap_or_else(|| "iam.clusterlean.com".into())
             ),
+            staff_from: Vec::new(),
         })
     }
 
@@ -491,6 +504,7 @@ impl Settings {
                 port: PORT,
                 also: &[],
                 moved: &self.old_hosts,
+                staff: Staff::default(),
             },
             Site {
                 namespace: NAMESPACE,
@@ -501,6 +515,10 @@ impl Settings {
                 port: API_PORT,
                 also: &self.old_api_hosts,
                 moved: &[],
+                staff: Staff {
+                    paths: API_STAFF_PATHS,
+                    from: &self.staff_from,
+                },
             },
         ]
     }
@@ -734,7 +752,9 @@ fn fingerprint(keys: &[(String, String)]) -> Option<String> {
 }
 
 pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()> {
-    let settings = Arc::new(Settings::load(vars)?);
+    let mut settings = Settings::load(vars)?;
+    settings.staff_from = groups::context_bastion_ips(&cluster.context)?;
+    let settings = Arc::new(settings);
     let start = plan.tasks().len();
 
     let (c, s) = (cluster.clone(), settings.clone());
@@ -2015,6 +2035,7 @@ mod tests {
             smtp_user: "no-reply@uzcode.ai".into(),
             smtp_password: None,
             iam_url: "https://iam.clusterlean.com".into(),
+            staff_from: vec!["198.51.100.7".parse().unwrap()],
         }
     }
 

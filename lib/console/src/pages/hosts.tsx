@@ -19,7 +19,7 @@ import { Input } from "@/components/ui/input";
 import { Dot, List, Pill, type State } from "@/components/console";
 import { KeyLegend } from "@/components/kbd";
 import { ErrorNote, problem, Section } from "@/components/layout";
-import { ApiError, apiUrl, del, get, isMember, post, put, useMe } from "@/lib/api";
+import { ApiError, apiUrl, del, get, isMember, post, put, staffPost, useMe } from "@/lib/api";
 import { UPGRADE } from "@/lib/membership";
 import { adminShellHref } from "@/lib/workspaces";
 import {
@@ -660,8 +660,8 @@ type Step = "loading" | "token" | "checking" | "form";
 /**
  * Makes a cloud server to be a host, with the user's own provider token:
  * it asks for one the first time (PUT /providers/{name}/credentials),
- * fills the catalog everyone shares when the account may (POST /servers/sync,
- * `catalog.sync`), checks the token and offers the sizes and cities (GET
+ * fills the catalog everyone shares when the account may and the browser is on
+ * the mesh (POST /servers/sync on the staff port, `catalog.sync`), checks the token and offers the sizes and cities (GET
  * /servers/types, which asks the provider with it), and makes the server (POST /servers
  * with `host`, and `cluster` when it runs workspaces: on by default while
  * you have no cluster). The provider bills the user's own account for it.
@@ -710,10 +710,9 @@ function NewHost({
     setStep("checking");
     setError("");
     try {
-      // Only staff write the shared catalog; a member reads what's there.
-      await post("/servers/sync").catch((err: unknown) => {
-        if (!(err instanceof ApiError && err.missing === "catalog.sync")) throw err;
-      });
+      // Only staff write the shared catalog, from the mesh; a member, or
+      // staff off the mesh, reads what's there.
+      await staffPost("/servers/sync");
       const { types: all } = await get<{ types: ServerType[] }>("/servers/types");
       setTypes(all);
       setConfigured(on);

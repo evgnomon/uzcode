@@ -641,6 +641,7 @@ impl Settings {
             port: HTTP_PORT,
             also: &[],
             moved: &self.old_hosts,
+            staff: envoy_gateway::Staff::default(),
         }
     }
 

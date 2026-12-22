@@ -61,9 +61,10 @@ use crate::configure::ctx::Ctx;
 use crate::configure::engine::{Outcome, Plan, Task};
 use crate::configure::vars::Vars;
 use crate::kube::cluster::{CONTROL_PLANE, Cluster};
+use crate::kube::groups;
 use crate::kube::roles::cnpg;
 use crate::kube::roles::console::{registry_login, secret_field};
-use crate::kube::roles::envoy_gateway::{self, ISSUER, Site};
+use crate::kube::roles::envoy_gateway::{self, ISSUER, Site, Staff, StaffPath};
 use crate::kube::roles::forgejo::{check_resolves, dns};
 use crate::kube::roles::ha::{self, HOST_KEY, REGION_KEY};
 use crate::kube::roles::hcloud_csi::{ANY_CLASS, GENERIC_CLASS, PROVIDER, PROVIDER_KEY};
@@ -73,6 +74,7 @@ use crate::password::{self, Charset};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -159,7 +161,14 @@ pub struct Settings {
     pub stripe_key: Option<String>,
     pub stripe_price: Option<String>,
     pub stripe_webhook_secret: Option<String>,
+    /// Where staff calls come from: the bastions' Floating IPs
+    /// ([`groups::bastion_ips`]).
+    pub staff_from: Vec<IpAddr>,
 }
+
+/// What only staff call on IAM: the management API (`iam.manage`), served
+/// only to the mesh (ADR-0001's `staff` zone, #185).
+pub const STAFF_PATHS: &[StaffPath] = &[StaffPath::Prefix("/iam")];
 
 impl Settings {
     pub fn load(vars: &Vars) -> Result<Settings> {
@@ -216,6 +225,7 @@ impl Settings {
             stripe_key: Stripe::from_env()?.map(|s| s.key().to_string()),
             stripe_price: env(STRIPE_PRICE),
             stripe_webhook_secret: env(STRIPE_WEBHOOK_SECRET),
+            staff_from: Vec::new(),
         })
     }
 
@@ -241,6 +251,10 @@ impl Settings {
             port: PORT,
             also: &[],
             moved: &[],
+            staff: Staff {
+                paths: STAFF_PATHS,
+                from: &self.staff_from,
+            },
         }
     }
 
@@ -454,7 +468,9 @@ fn fingerprint(value: &str) -> String {
 }
 
 pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()> {
-    let settings = Arc::new(Settings::load(vars)?);
+    let mut settings = Settings::load(vars)?;
+    settings.staff_from = groups::context_bastion_ips(&cluster.context)?;
+    let settings = Arc::new(settings);
     let start = plan.tasks().len();
 
     let (c, s) = (cluster.clone(), settings.clone());
@@ -1090,7 +1106,30 @@ mod tests {
             stripe_key: None,
             stripe_price: None,
             stripe_webhook_secret: None,
+            staff_from: vec!["198.51.100.7".parse().unwrap()],
         }
+    }
+
+    #[test]
+    fn the_management_api_is_only_for_the_bastions() {
+        let objects = settings().site().objects();
+        let find = |kind: &str, name: &str| {
+            objects
+                .iter()
+                .find(|o| o["kind"] == kind && o["metadata"]["name"] == name)
+                .unwrap_or_else(|| panic!("no {kind} {name}"))
+        };
+        let hidden = &find("HTTPRoute", "iam")["spec"]["rules"][1];
+        assert_eq!(
+            hidden["matches"][0]["path"],
+            json!({"type": "PathPrefix", "value": "/iam"})
+        );
+        let served = find("HTTPRoute", "iam-staff");
+        assert_eq!(served["spec"]["hostnames"], json!(["iam.example.com"]));
+        assert_eq!(
+            find("SecurityPolicy", "iam-staff")["spec"]["authorization"]["rules"][0]["principal"]["clientCIDRs"],
+            json!(["198.51.100.7/32"])
+        );
     }
 
     #[test]

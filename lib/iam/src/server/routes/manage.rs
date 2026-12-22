@@ -4,11 +4,18 @@
 //! The management API: who holds which roles and groups, and why, and
 //! giving and taking them. Every route needs `iam.manage`, read at each
 //! request. `uz-iam iam ...` does the same on the database straight, which
-//! is also the way in before anyone holds it.
+//! is also the way in before anyone holds it, and the break-glass way
+//! (`kubectl exec`).
+//!
+//! It's ADR-0001's `staff` zone (#185): the edge serves it only to the
+//! mesh, on port 8443 of IAM's name through the bastion, and answers 404
+//! for it from the internet. Every call is in the audit log ([`audit`]).
 
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Request, State};
+use axum::middleware::{self, Next};
+use axum::response::Response;
 use axum::routing::{get, put};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
@@ -24,7 +31,7 @@ use crate::server::store::Who;
 /// What every route here needs.
 const MANAGE: &str = "iam.manage";
 
-pub fn routes() -> Router<Arc<App>> {
+pub fn routes(app: Arc<App>) -> Router<Arc<App>> {
     Router::new()
         .route("/iam/roles", get(roles))
         .route("/iam/groups", get(groups))
@@ -37,6 +44,39 @@ pub fn routes() -> Router<Arc<App>> {
             "/iam/users/{email}/groups/{group}",
             put(join_group).delete(leave_group),
         )
+        .route_layer(middleware::from_fn_with_state(app, audit))
+}
+
+/// Puts every call in the audit log, let through or not: who (by the
+/// token or session it came with), what, from where (as the edge saw it)
+/// and how it went.
+async fn audit(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
+    let who = match Caller::find(&app, request.headers()).await {
+        Ok(Some(caller)) => caller.0.email,
+        Ok(None) => "-".to_string(),
+        Err(_) => "?".to_string(),
+    };
+    let method = request.method().clone();
+    let path = request.uri().path().to_string();
+    let from = iam::forwarded_for(
+        request
+            .headers()
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok()),
+    )
+    .map(str::to_string);
+    let response = next.run(request).await;
+    tracing::info!(
+        target: iam::AUDIT,
+        who,
+        permission = MANAGE,
+        method = %method,
+        path,
+        status = response.status().as_u16(),
+        from = from.as_deref().unwrap_or("-"),
+        "staff call"
+    );
+    response
 }
 
 /// The account with `email`, or a 404.

@@ -656,10 +656,23 @@ pub type Groups = BTreeMap<String, Group>;
 /// are made, which go to each replacement node (#100), so names pointing
 /// at them outlive the nodes. Empty when no ingress group has one.
 pub fn edge_ips(groups: &Groups) -> Vec<std::net::IpAddr> {
+    ips_for(groups, Purpose::Ingress)
+}
+
+/// Where the bastions' traffic leaves from: their groups' Floating IPs,
+/// which a bastion SNATs what it passes on to. So what a mesh member sends
+/// through a bastion arrives from one of these: the `staff` zone takes
+/// its calls from them alone (ADR-0001, #185).
+pub fn bastion_ips(groups: &Groups) -> Vec<std::net::IpAddr> {
+    ips_for(groups, Purpose::Bastion)
+}
+
+/// The made Floating IPs for `purpose`, sorted.
+fn ips_for(groups: &Groups, purpose: Purpose) -> Vec<std::net::IpAddr> {
     let mut ips: Vec<std::net::IpAddr> = groups
         .values()
         .flat_map(|g| &g.floating_ips)
-        .filter(|ip| ip.purpose == Purpose::Ingress)
+        .filter(|ip| ip.purpose == purpose)
         .filter_map(|ip| ip.ip.parse().ok())
         .collect();
     ips.sort();
@@ -667,14 +680,22 @@ pub fn edge_ips(groups: &Groups) -> Vec<std::net::IpAddr> {
     ips
 }
 
+/// `context`'s groups in the user config; none without a groups.yaml.
+fn context_groups(context: &str) -> Result<Groups> {
+    let home = std::env::var_os("HOME").context("HOME is not set")?;
+    read_groups(&groups_path(Path::new(&home), context))
+}
+
 /// [`edge_ips`] of `context`'s groups in the user config; none without
 /// a groups.yaml.
 pub fn context_edge_ips(context: &str) -> Result<Vec<std::net::IpAddr>> {
-    let home = std::env::var_os("HOME").context("HOME is not set")?;
-    Ok(edge_ips(&read_groups(&groups_path(
-        Path::new(&home),
-        context,
-    ))?))
+    Ok(edge_ips(&context_groups(context)?))
+}
+
+/// [`bastion_ips`] of `context`'s groups in the user config; none without
+/// a groups.yaml.
+pub fn context_bastion_ips(context: &str) -> Result<Vec<std::net::IpAddr>> {
+    Ok(bastion_ips(&context_groups(context)?))
 }
 
 /// `30s`, `10m`, `2h`, `30d` or plain seconds, as seconds.

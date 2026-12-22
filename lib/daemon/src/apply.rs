@@ -32,7 +32,11 @@ pub fn run(args: &[String]) -> Result<()> {
     }
     let mut inv = Inventory::load(&inventory::find()?)?;
     inv.check_addresses()?;
-    inv.expand_gateways(public_ipv4, &crate::kube_groups::user_api_ips())?;
+    inv.expand_gateways(
+        public_ipv4,
+        &crate::kube_groups::user_api_ips(),
+        &crate::kube_groups::user_edge_ips(),
+    )?;
 
     for name in args {
         if inv.host(name).is_none() {
