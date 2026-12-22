@@ -34,7 +34,10 @@
 //!
 //! It answers on `https://<console_host>` through the edge
 //! ([`envoy_gateway`](super::envoy_gateway)), with a Let's Encrypt
-//! certificate from its `letsencrypt` ClusterIssuer. With `console_dns_target` the role
+//! certificate from its `letsencrypt` ClusterIssuer. The Envoys reach the
+//! console and the API through their gates only, by their certificate
+//! ([`mesh`](super::mesh), #10); the console calls the API on its own port,
+//! inside the namespace. With `console_dns_target` the role
 //! keeps the name a CNAME to it on Cloudflare's API; otherwise point it at
 //! the workers yourself (`lib/infra/dns.sh <console_host>`).
 //!
@@ -108,6 +111,7 @@ use crate::kube::roles::forgejo::{bytes, check_resolves, dns, volume_workers};
 use crate::kube::roles::ha::{self, HOST_KEY, REGION_KEY};
 use crate::kube::roles::hcloud_csi::{ANY_CLASS, DRIVER, GENERIC_CLASS, PROVIDER, PROVIDER_KEY};
 use crate::kube::roles::iam::keep_client;
+use crate::kube::roles::mesh;
 use crate::kube::roles::registry::{AUTH_SECRET, NAMESPACE as REGISTRY_NAMESPACE};
 use crate::kube::{apply, get_json, kubectl, restricted_container, restricted_pod, unset, var};
 use crate::password::{self, Charset};
@@ -448,13 +452,17 @@ impl Settings {
                 },
             },
         });
+        let [gate, api_gate] = self.gates();
+        gate.add_to(&mut console);
         let service = json!({
             "apiVersion": "v1",
             "kind": "Service",
             "metadata": meta(NAME),
             "spec": {
                 "selector": {"app": NAME},
-                "ports": [{"name": "http", "port": PORT, "targetPort": PORT}],
+                // The gate only: the console's own port takes nothing from
+                // the edge.
+                "ports": [gate.service_port()],
             },
         });
         let mut api = self.api_manifest(smtp_fingerprint);
@@ -463,13 +471,20 @@ impl Settings {
                 json!([{"name": PULL_SECRET}]);
             api["spec"]["template"]["spec"]["imagePullSecrets"] = json!([{"name": PULL_SECRET}]);
         }
+        api_gate.add_to(&mut api);
         let api_service = json!({
             "apiVersion": "v1",
             "kind": "Service",
             "metadata": meta(API),
             "spec": {
                 "selector": {"app": API},
-                "ports": [{"name": "http", "port": API_PORT, "targetPort": API_PORT}],
+                // The gate for the edge; the API's own port for the console
+                // (`API_INTERNAL_URL`), which the namespace's policy keeps
+                // to its own pods.
+                "ports": [
+                    api_gate.service_port(),
+                    {"name": "http", "port": API_PORT, "targetPort": API_PORT},
+                ],
             },
         });
         let [site, api_site] = self.sites(&api_host);
@@ -484,11 +499,22 @@ impl Settings {
                 service,
                 ha::pdb(NAME, NAMESPACE, &json!({"app": NAME})),
             ],
+            gate.objects(),
+            api_gate.objects(),
             site.objects(),
             api_site.objects(),
         ]
         .concat();
         json!({"apiVersion": "v1", "kind": "List", "items": items})
+    }
+
+    /// The console's and the API's gates: the Envoys, by their
+    /// certificate, and no one else.
+    pub fn gates(&self) -> [mesh::Gate<'static>; 2] {
+        [
+            mesh::Gate::behind_the_edge(NAMESPACE, NAME, PORT),
+            mesh::Gate::behind_the_edge(NAMESPACE, API, API_PORT),
+        ]
     }
 
     /// Where the console and the API answer on the edge; `api_host` is
@@ -501,7 +527,7 @@ impl Settings {
                 host: self.host.as_deref().unwrap_or_default(),
                 tls_secret: TLS_SECRET,
                 service: NAME,
-                port: PORT,
+                port: mesh::PORT,
                 also: &[],
                 moved: &self.old_hosts,
                 staff: Staff::default(),
@@ -512,7 +538,7 @@ impl Settings {
                 host: api_host,
                 tls_secret: API_TLS_SECRET,
                 service: API,
-                port: API_PORT,
+                port: mesh::PORT,
                 also: &self.old_api_hosts,
                 moved: &[],
                 staff: Staff {
@@ -915,6 +941,8 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()>
             cnpg::READY,
             // Its Gateways need the class.
             envoy_gateway::READY,
+            // The gates' certificates come from the mesh's CA.
+            "mesh/ca",
         ])
         .run(move |ctx| async move { install(&ctx, &c, &s).await }),
     );
@@ -1352,7 +1380,7 @@ async fn keep_secret(
 /// sites, and the namespace kept to the edge once the edge is Envoy's.
 fn applied(cluster: &Cluster, manifest: Value, sites: &[Site]) -> Value {
     let manifest = envoy_gateway::with_traefik(manifest, cluster, sites);
-    envoy_gateway::guarded(manifest, cluster, NAMESPACE, &[])
+    envoy_gateway::guarded_gated(manifest, cluster, NAMESPACE, &[])
 }
 
 async fn install(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
@@ -2339,6 +2367,36 @@ mod tests {
     }
 
     #[test]
+    fn the_edge_goes_through_the_gates() {
+        let m = settings().manifest("10Gi", None, &Bootstrap::Fresh);
+        let ports = |name: &str| {
+            item(&m, "Service", name)["spec"]["ports"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p["port"].as_u64().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ports(NAME), [u64::from(mesh::PORT)]);
+        // The console still calls the API on its own port, in the namespace.
+        assert_eq!(ports(API), [u64::from(mesh::PORT), u64::from(API_PORT)]);
+        // The site's routes and the staff listener's go to the gate.
+        for route in [NAME, API, "api-staff"] {
+            let route = item(&m, "HTTPRoute", route);
+            for rule in route["spec"]["rules"].as_array().unwrap() {
+                for b in rule["backendRefs"].as_array().into_iter().flatten() {
+                    assert_eq!(b["port"], mesh::PORT, "{route}");
+                }
+            }
+        }
+        for (kind, name) in [("Deployment", NAME), ("StatefulSet", API)] {
+            item(&m, "BackendTLSPolicy", name);
+            let pod = &item(&m, kind, name)["spec"]["template"]["spec"];
+            assert_eq!(pod["initContainers"][0]["name"], "mesh-gate");
+        }
+    }
+
+    #[test]
     fn serves_https_on_the_host() {
         let m = settings().manifest("10Gi", None, &Bootstrap::Fresh);
         let gateway = item(&m, "Gateway", NAME);
@@ -2409,7 +2467,13 @@ mod tests {
             &s.sites(&api),
         );
         assert_eq!(netpol::problems(&m, &[NAMESPACE]), Vec::<String>::new());
-        assert!(netpol::find(&m, NAMESPACE, envoy_gateway::EDGE_ONLY).is_some());
+        let edge = netpol::find(&m, NAMESPACE, envoy_gateway::EDGE_ONLY).unwrap();
+        // The Envoys on the gates' port only; the namespace's own pods on any.
+        assert_eq!(
+            edge["spec"]["ingress"][0]["ports"],
+            json!([{"port": mesh::PORT, "protocol": "TCP"}])
+        );
+        assert!(edge["spec"]["ingress"][1]["ports"].is_null());
         assert!(netpol::find(&m, NAMESPACE, "from-the-cnpg-operator").is_some());
     }
 }

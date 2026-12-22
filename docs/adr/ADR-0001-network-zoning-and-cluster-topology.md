@@ -726,10 +726,12 @@ What that sets up:
 - Calls through the edge are mTLS (Amendment 4, #10): `uz kube sync`
   keeps the CA (`mesh/ca`: cert-manager's ClusterIssuer `uzcode-mesh`)
   and the Envoys' certificate, which the EnvoyProxy presents to the
-  backends. clusterlean.com's `web` takes them through its gate only:
-  its Service's one port is the gate's (15443), a `BackendTLSPolicy` has
-  the Envoys check the gate's certificate, and its namespace's
-  `from-the-edge` lets the Envoys in on that port alone. A pod with no
+  backends. clusterlean.com's `web`, the console, its API and IAM take
+  them through their gates only (#190): each Service's port for the edge
+  is the gate's (15443), a `BackendTLSPolicy` has the Envoys check the
+  gate's certificate, and the namespace's `from-the-edge` lets the Envoys
+  in on that port alone. The API's Service keeps its own port 8000 for
+  the console beside it, which only the namespace's own pods reach. A pod with no
   certificate, or a valid one for another service, fails the handshake.
   `mesh/check` checks the CA, the Envoys' certificate and every gate's
   policy, and names each backend the Envoys still reach by address alone.
@@ -911,8 +913,8 @@ Not done by uzcode (yet), and left to the managed services or to you:
   bastions, ahead of Envoy's own check (#187, Amendment 3). Staff tokens
   are behind a passkey touch at IAM (#186).
 - gVisor.
-- The gates for the other backends: the console, its API and IAM (#190);
-  Forgejo, RustFS and Stalwart's admin (#192); the calls between worker
+- The gates for the other backends: Forgejo, RustFS and Stalwart's admin
+  (#192); the calls between worker
   services, clusterlean's contact form to Stalwart and obs to RustFS
   (#191); the edge's TCP routes and the registry's passthrough (#193).
   A probe that proves a gate refuses the wrong caller, like

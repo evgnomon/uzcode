@@ -12,7 +12,8 @@
 //! `Cluster` (the [`cnpg`](super::cnpg) operator), a primary and a replica
 //! on two Hetzner workers in two locations, as the console's is. IAM makes
 //! its tables itself on each start. The namespace takes connections from
-//! the Envoys only (ADR-0001).
+//! the Envoys only (ADR-0001), and those through IAM's gate, by the Envoys'
+//! certificate ([`mesh`](super::mesh), #10).
 //!
 //! Variables (`-e` or the user config):
 //!
@@ -71,6 +72,7 @@ use crate::kube::roles::envoy_gateway::{self, ISSUER, Site, Staff, StaffPath};
 use crate::kube::roles::forgejo::{check_resolves, dns};
 use crate::kube::roles::ha::{self, HOST_KEY, REGION_KEY};
 use crate::kube::roles::hcloud_csi::{ANY_CLASS, GENERIC_CLASS, PROVIDER, PROVIDER_KEY};
+use crate::kube::roles::mesh;
 use crate::kube::stripe::{self, Stripe, Webhook};
 use crate::kube::{apply, kubectl, restricted_container, restricted_pod, unset, var};
 use crate::password::{self, Charset};
@@ -249,6 +251,11 @@ impl Settings {
             .filter(|r| self.image.starts_with(&format!("{r}/")))
     }
 
+    /// IAM's gate: the Envoys, by their certificate, and no one else.
+    pub fn gate(&self) -> mesh::Gate<'static> {
+        mesh::Gate::behind_the_edge(NAMESPACE, NAME, PORT)
+    }
+
     /// Where IAM answers on the edge.
     pub fn site(&self) -> Site<'_> {
         Site {
@@ -257,7 +264,7 @@ impl Settings {
             host: self.host(),
             tls_secret: TLS_SECRET,
             service: NAME,
-            port: PORT,
+            port: mesh::PORT,
             also: &[],
             moved: &[],
             staff: Staff {
@@ -297,13 +304,16 @@ impl Settings {
         if self.pull_registry().is_some() {
             iam["spec"]["template"]["spec"]["imagePullSecrets"] = json!([{"name": PULL_SECRET}]);
         }
+        let gate = self.gate();
+        gate.add_to(&mut iam);
         let service = json!({
             "apiVersion": "v1",
             "kind": "Service",
             "metadata": meta(NAME),
             "spec": {
                 "selector": {"app": NAME},
-                "ports": [{"name": "http", "port": PORT, "targetPort": PORT}],
+                // The gate only: IAM's own port takes nothing from the edge.
+                "ports": [gate.service_port()],
             },
         });
         let items = [
@@ -314,6 +324,7 @@ impl Settings {
                 service,
                 ha::pdb(NAME, NAMESPACE, &json!({"app": NAME})),
             ],
+            gate.objects(),
             self.site().objects(),
         ]
         .concat();
@@ -617,6 +628,8 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()>
             "hcloud_csi/storage-classes",
             cnpg::READY,
             envoy_gateway::READY,
+            // The gate's certificate comes from the mesh's CA.
+            "mesh/ca",
         ])
         .run(move |ctx| async move { install(&ctx, &c, &s).await }),
     );
@@ -881,7 +894,7 @@ async fn stripe_fingerprint(cluster: &Cluster) -> Option<String> {
 /// namespace kept to the edge once the edge is Envoy's.
 fn applied(s: &Settings, cluster: &Cluster, smtp: Option<&str>, stripe: Option<&str>) -> Value {
     let manifest = envoy_gateway::with_traefik(s.manifest(smtp, stripe), cluster, &[s.site()]);
-    envoy_gateway::guarded(manifest, cluster, NAMESPACE, &[])
+    envoy_gateway::guarded_gated(manifest, cluster, NAMESPACE, &[])
 }
 
 async fn install(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
@@ -1170,6 +1183,17 @@ mod tests {
         );
         let served = find("HTTPRoute", "iam-staff");
         assert_eq!(served["spec"]["hostnames"], json!(["iam.example.com"]));
+        // Through the gate, as the site's own routes (#10).
+        for route in ["iam", "iam-staff"] {
+            for rule in find("HTTPRoute", route)["spec"]["rules"]
+                .as_array()
+                .unwrap()
+            {
+                for b in rule["backendRefs"].as_array().into_iter().flatten() {
+                    assert_eq!(b["port"], mesh::PORT, "{route}");
+                }
+            }
+        }
         assert_eq!(
             find("SecurityPolicy", "iam-staff")["spec"]["authorization"]["rules"][0]["principal"]["clientCIDRs"],
             json!(["198.51.100.7/32"])
@@ -1226,6 +1250,14 @@ mod tests {
             gateway["spec"]["listeners"][0]["hostname"],
             "iam.example.com"
         );
+        // The edge goes through the gate, by the Envoys' certificate (#10).
+        let service = items.iter().find(|i| i["kind"] == "Service").unwrap();
+        assert_eq!(
+            service["spec"]["ports"],
+            json!([{"name": mesh::PORT_NAME, "port": mesh::PORT, "targetPort": mesh::PORT_NAME}])
+        );
+        assert!(items.iter().any(|i| i["kind"] == "BackendTLSPolicy"));
+        assert_eq!(spec["initContainers"][0]["name"], "mesh-gate");
     }
 
     #[test]
@@ -1254,7 +1286,12 @@ mod tests {
         use crate::kube::roles::netpol;
         let m = applied(&settings(), &Cluster::default(), None, None);
         assert_eq!(netpol::problems(&m, &[NAMESPACE]), Vec::<String>::new());
-        assert!(netpol::find(&m, NAMESPACE, envoy_gateway::EDGE_ONLY).is_some());
+        let edge = netpol::find(&m, NAMESPACE, envoy_gateway::EDGE_ONLY).unwrap();
+        // The Envoys on the gate's port only.
+        assert_eq!(
+            edge["spec"]["ingress"][0]["ports"],
+            json!([{"port": mesh::PORT, "protocol": "TCP"}])
+        );
         assert!(netpol::find(&m, NAMESPACE, "from-the-cnpg-operator").is_some());
     }
 }
