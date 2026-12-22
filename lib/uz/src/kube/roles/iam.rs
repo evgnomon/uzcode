@@ -85,8 +85,14 @@ pub(super) const NAMESPACE: &str = "iam";
 /// What the edge's WAF skips on IAM's site, before the Core Rule Set: the
 /// management API takes `PUT` and `DELETE` (granting and taking away),
 /// which the CRS turns down unless they are `tx.allowed_methods` (911100).
+/// And `uz iam` logs in back to the loopback address (#186): its
+/// `redirect_uri`, and the `next` of IAM's pages carrying it on, are
+/// `http://127.0.0.1:PORT/callback`, which the CRS takes for SSRF and RFI
+/// (934110, 931100). IAM never fetches either: the browser goes there, and
+/// only to an address a client lists.
 pub(super) const WAF_DIRECTIVES: &[&str] = &[
     r#"SecAction "id:10400,phase:1,pass,nolog,setvar:'tx.allowed_methods=GET HEAD POST OPTIONS PUT DELETE'""#,
+    r#"SecAction "id:10401,phase:1,pass,nolog,ctl:ruleRemoveTargetById=934110;ARGS:redirect_uri,ctl:ruleRemoveTargetById=931100;ARGS:redirect_uri,ctl:ruleRemoveTargetById=934110;ARGS:next,ctl:ruleRemoveTargetById=931100;ARGS:next""#,
 ];
 const NAME: &str = "iam";
 const PORT: u16 = 8000;
