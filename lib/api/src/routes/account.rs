@@ -85,10 +85,11 @@ async fn account(
     let billing = app.settings.stripe.is_some();
     let body = match client {
         None => {
-            json!({"user": null, "billing": billing, "subscription": null, "subscribed": false})
+            json!({"user": null, "billing": billing, "membership": null, "subscription": null, "subscribed": false})
         }
         Some(client) => {
             let sub = app.store.subscription(&client.user_id).await?;
+            let membership = app.store.membership(&client.user_id).await?;
             json!({
                 "user": {
                     // What a cluster names you by (a token's `sub`), e.g.
@@ -98,12 +99,17 @@ async fn account(
                     "username": client.username,
                 },
                 "billing": billing,
+                // trial|paid|waived|none, and when it ends (or ended).
+                "membership": {
+                    "state": membership.state,
+                    "until": membership.until.map(|t| t.to_rfc3339()),
+                },
                 "subscription": sub.as_ref().map(|s| json!({
                     "status": s.status,
                     "currentPeriodEnd": s.current_period_end.map(|t| t.to_rfc3339()),
                     "cancelAtPeriodEnd": s.cancel_at_period_end,
                 })),
-                "subscribed": billing::is_live(sub.as_ref()),
+                "subscribed": membership.state == iam::MembershipState::Paid,
             })
         }
     };
@@ -306,7 +312,12 @@ async fn verify(
                 .create_email_user(&pending.email, username, hash, Utc::now())
                 .await?
             {
-                Created::Made(id) => id,
+                Created::Made(id) => {
+                    // The trial: member for 7 days, once per identity, as
+                    // only a sign-up makes one.
+                    app.store.start_trial(&id, Utc::now()).await?;
+                    id
+                }
                 Created::EmailTaken => {
                     return Err(fail(
                         StatusCode::CONFLICT,
@@ -393,7 +404,7 @@ async fn pick_username(
 }
 
 /// Where to send the browser to subscribe: Stripe's checkout, or the
-/// account when they already have a live subscription.
+/// account when their membership is paid for already, or has no end.
 async fn checkout(
     State(app): State<Arc<App>>,
     MaybeClient(client): MaybeClient,
@@ -403,11 +414,15 @@ async fn checkout(
         return Err(fail(StatusCode::CONFLICT, "Subscriptions aren't open yet."));
     };
     let console = &app.settings.console_url;
-    if billing::is_live(app.store.subscription(&client.user_id).await?.as_ref()) {
+    let membership = app.store.membership(&client.user_id).await?;
+    if matches!(
+        membership.state,
+        iam::MembershipState::Paid | iam::MembershipState::Waived
+    ) {
         return Ok(Json(json!({"url": format!("{console}/account")})));
     }
     let email = client.email.clone().unwrap_or_default();
-    let url = billing::checkout_url(&app, stripe, &client.user_id, &email).await?;
+    let url = billing::checkout_url(&app, stripe, &client.user_id, &email, &membership).await?;
     Ok(Json(json!({"url": url})))
 }
 
@@ -524,6 +539,7 @@ mod tests {
             "{me}"
         );
         assert_eq!(me["subscribed"], false);
+        assert_eq!(me["membership"]["state"], "trial", "{me}");
         // The code is used up.
         assert_eq!(
             ada.post(VERIFY_PATH, json!({"code": code})).await.status,
@@ -782,11 +798,25 @@ mod tests {
         assert_eq!(browser.get("/account").await.body["billing"], false);
     }
 
+    /// What the fake Stripe answers for a subscription, and what it was
+    /// asked for a checkout.
+    #[derive(Default)]
+    struct Stripe {
+        status: String,
+        period_end: i64,
+        cancel_at_period_end: bool,
+        checkout: Vec<(String, String)>,
+    }
+
+    type Shared = std::sync::Arc<std::sync::Mutex<Stripe>>;
+
     /// Stripe, as much of it as billing uses.
-    async fn fake_stripe() -> String {
+    async fn fake_stripe() -> (String, Shared) {
         use axum::Router;
-        use axum::extract::Path;
+        use axum::extract::{Form, Path};
         use axum::routing::{get, post};
+        let shared = Shared::default();
+        let state = shared.clone();
         let app = Router::new()
             .route(
                 "/customers",
@@ -794,22 +824,31 @@ mod tests {
             )
             .route(
                 "/checkout/sessions",
-                post(|| async { Json(json!({"url": "https://checkout.stripe.test/s"})) }),
+                post(
+                    |State(s): State<Shared>, Form(form): Form<Vec<(String, String)>>| async move {
+                        s.lock().unwrap().checkout = form;
+                        Json(json!({"url": "https://checkout.stripe.test/s"}))
+                    },
+                ),
             )
             .route(
                 "/subscriptions/{id}",
-                get(|Path(id): Path<String>| async move {
-                    Json(json!({
-                        "id": id, "customer": "cus_1", "status": "active",
-                        "cancel_at_period_end": false,
-                        "items": {"data": [{"current_period_end": 1_900_000_000}]},
-                    }))
-                }),
-            );
+                get(
+                    |State(s): State<Shared>, Path(id): Path<String>| async move {
+                        let s = s.lock().unwrap();
+                        Json(json!({
+                            "id": id, "customer": "cus_1", "status": s.status,
+                            "cancel_at_period_end": s.cancel_at_period_end,
+                            "items": {"data": [{"current_period_end": s.period_end}]},
+                        }))
+                    },
+                ),
+            )
+            .with_state(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await });
-        format!("http://{addr}")
+        (format!("http://{addr}"), shared)
     }
 
     fn signed(payload: &str, secret: &str) -> String {
@@ -826,11 +865,14 @@ mod tests {
         format!("t={t},v1={sig}")
     }
 
+    /// A sign-up is a member for 7 days; paying moves the end to the end
+    /// of each paid period, starting when the trial ends; cancelling lets
+    /// it run to the end of what was paid for.
     #[tokio::test]
     async fn subscribing_through_stripe() {
-        let stripe = fake_stripe().await;
+        let (base, stripe) = fake_stripe().await;
         let Some(t) = testing::app(|s| {
-            s.stripe_api_base = stripe;
+            s.stripe_api_base = base;
             s.stripe = Some(crate::config::Stripe {
                 secret_key: "sk_test".into(),
                 price_id: "price_1".into(),
@@ -842,37 +884,114 @@ mod tests {
             return;
         };
         let mut browser = Browser::new(&t.app);
+        let before = Utc::now();
         sign_up(&t, &mut browser, ADA, "0123456789").await;
+        let me = browser.get("/account").await.body;
+        assert_eq!(me["membership"]["state"], "trial", "{me}");
+        assert_eq!(me["subscribed"], false);
+        let trial_end: chrono::DateTime<Utc> =
+            me["membership"]["until"].as_str().unwrap().parse().unwrap();
+        let days = (trial_end - before).num_seconds() as f64 / 86400.0;
+        assert!((6.99..=7.01).contains(&days), "{me}");
+
+        // Paying during the trial: the first period starts when it ends.
         let answer = browser.post("/billing/checkout", json!({})).await;
         assert_eq!(
             answer.body["url"], "https://checkout.stripe.test/s",
             "{}",
             answer.body
         );
+        let trial_end_ts = trial_end.timestamp().to_string();
+        assert!(
+            stripe
+                .lock()
+                .unwrap()
+                .checkout
+                .iter()
+                .any(|(k, v)| k == "subscription_data[trial_end]" && *v == trial_end_ts),
+            "{:?}",
+            stripe.lock().unwrap().checkout
+        );
 
-        let event = json!({
-            "id": "evt_1", "type": "customer.subscription.updated",
-            "data": {"object": {"id": "sub_1"}},
-        })
-        .to_string();
-        let hook = |signature: String| {
+        let mut n = 0;
+        let mut event = |status: &str, period_end: i64, cancel: bool| {
+            let mut s = stripe.lock().unwrap();
+            s.status = status.into();
+            s.period_end = period_end;
+            s.cancel_at_period_end = cancel;
+            n += 1;
+            json!({
+                "id": format!("evt_{n}"), "type": "customer.subscription.updated",
+                "data": {"object": {"id": "sub_1"}},
+            })
+            .to_string()
+        };
+        let hook = |event: &str, signature: String| {
             axum::http::Request::post("/stripe/webhook")
                 .header("stripe-signature", signature)
-                .body(axum::body::Body::from(event.clone()))
+                .body(axum::body::Body::from(event.to_string()))
                 .unwrap()
         };
-        let bad = testing::request_app(&t.app, hook("t=1,v1=00".into())).await;
+        let send = |event: String| {
+            let app = t.app.clone();
+            async move {
+                let ok = testing::request_app(&app, hook(&event, signed(&event, "whsec_1"))).await;
+                assert_eq!(ok.status, StatusCode::OK, "{}", ok.body);
+            }
+        };
+
+        let first = event("trialing", trial_end.timestamp(), false);
+        let bad = testing::request_app(&t.app, hook(&first, "t=1,v1=00".into())).await;
         assert_eq!(bad.status, StatusCode::BAD_REQUEST);
-        let ok = testing::request_app(&t.app, hook(signed(&event, "whsec_1"))).await;
-        assert_eq!(ok.status, StatusCode::OK, "{}", ok.body);
+        send(first.clone()).await;
+        let now = browser.get("/account").await.body["membership"].clone();
+        assert_eq!(now["state"], "paid", "{now}");
+        assert_eq!(now["until"], trial_end.to_rfc3339(), "{now}");
+
+        // The first charge, then a month on.
+        send(event("active", 1_900_000_000, false)).await;
+        let now = browser.get("/account").await.body["membership"].clone();
+        assert_eq!(now["state"], "paid");
+        assert_eq!(now["until"], "2030-03-17T17:46:40+00:00", "{now}");
         let me = browser.get("/account").await.body;
         assert_eq!(me["subscribed"], true);
         assert_eq!(me["subscription"]["status"], "active");
         // Sent again, it's the same event.
-        let again = testing::request_app(&t.app, hook(signed(&event, "whsec_1"))).await;
-        assert_eq!(again.status, StatusCode::OK);
-        // Subscribed already: back to the account.
+        send(first).await;
+        // Paid already: back to the account.
         let answer = browser.post("/billing/checkout", json!({})).await;
         assert_eq!(answer.body["url"], "http://localhost:8080/account");
+
+        // Cancelling, and Stripe ending it: it runs to the period's end.
+        send(event("active", 1_900_000_000, true)).await;
+        send(event("canceled", 1_900_000_000, true)).await;
+        // A renewal that didn't pay moves nothing either.
+        send(event("past_due", 1_910_000_000, false)).await;
+        let now = browser.get("/account").await.body["membership"].clone();
+        assert_eq!(now["state"], "paid");
+        assert_eq!(now["until"], "2030-03-17T17:46:40+00:00", "{now}");
+    }
+
+    /// The trial runs out: the account is still there, and says so.
+    #[tokio::test]
+    async fn a_trial_runs_out() {
+        let Some(t) = testing::app(|_| {}).await else {
+            return;
+        };
+        let mut browser = Browser::new(&t.app);
+        sign_up(&t, &mut browser, ADA, "0123456789").await;
+        let id = t.app.store.find_email_user(ADA).await.unwrap().unwrap().id;
+        let ended = chrono::DateTime::from_timestamp(Utc::now().timestamp() - 86400, 0).unwrap();
+        testing::lapse(&t.app.store, &id, ended).await;
+        let me = browser.get("/account").await.body;
+        assert_eq!(me["user"]["email"], ADA);
+        assert_eq!(me["membership"]["state"], "none", "{me}");
+        assert_eq!(me["membership"]["until"], ended.to_rfc3339());
+        // Once per identity: nothing gives it again.
+        assert!(!t.app.store.start_trial(&id, Utc::now()).await.unwrap());
+        assert_eq!(
+            browser.get("/account").await.body["membership"]["state"],
+            "none"
+        );
     }
 }

@@ -561,6 +561,71 @@ mod tests {
         assert_eq!(more.status, StatusCode::OK, "{}", more.body);
     }
 
+    /// A new account in its trial enrolls a host; once the trial is over
+    /// it gets 403, its host still calls home, and nothing is gone: paying
+    /// brings it all back.
+    #[tokio::test]
+    async fn a_trial_enrolls_a_host_and_its_end_leaves_the_host_running() {
+        let Some(t) = testing::app(|_| {}).await else {
+            return;
+        };
+        let app = &t.app;
+        let user = testing::user(&app.store, "trial@example.com").await;
+        assert!(app.store.start_trial(&user, Utc::now()).await.unwrap());
+        let key = app.store.issue_api_key(&user, "test").await.unwrap();
+        let as_user = ("x-api-key", key.as_str());
+        let enrolled = call(app, "POST", "/hosts/enrollments", as_user, None).await;
+        assert_eq!(enrolled.status, StatusCode::OK, "{}", enrolled.body);
+        let token = enrolled.body["token"].as_str().unwrap().to_string();
+        let registered = call(
+            app,
+            "POST",
+            "/hosts/register",
+            ("x-real-ip", "203.0.113.7"),
+            Some(register_body(&token, "m1")),
+        )
+        .await;
+        assert_eq!(registered.status, StatusCode::OK, "{}", registered.body);
+        let bearer = format!("Bearer {}", registered.body["secret"].as_str().unwrap());
+        let beat = || {
+            call(
+                app,
+                "POST",
+                "/hosts/heartbeat",
+                ("authorization", bearer.as_str()),
+                Some(json!({"version": "0.1.1"})),
+            )
+        };
+        assert_eq!(beat().await.status, StatusCode::OK);
+
+        testing::lapse(&app.store, &user, Utc::now() - chrono::Duration::days(1)).await;
+        for (method, path, missing) in [
+            ("POST", "/hosts/enrollments", "hosts.enroll"),
+            ("GET", "/hosts", "hosts.list"),
+        ] {
+            let refused = call(app, method, path, as_user, None).await;
+            assert_eq!(refused.status, StatusCode::FORBIDDEN, "{path}");
+            assert_eq!(refused.body["missing"], missing);
+        }
+        let account = call(app, "GET", "/account", as_user, None).await;
+        assert_eq!(account.body["membership"]["state"], "none");
+        let still = beat().await;
+        assert_eq!(still.status, StatusCode::OK, "{}", still.body);
+
+        let paid_until = Utc::now() + chrono::Duration::days(30);
+        assert!(
+            app.store
+                .extend_membership(&user, paid_until, "billing:stripe")
+                .await
+                .unwrap()
+        );
+        let hosts = call(app, "GET", "/hosts", as_user, None).await;
+        assert_eq!(hosts.status, StatusCode::OK, "{}", hosts.body);
+        assert_eq!(hosts.body["hosts"].as_array().unwrap().len(), 1);
+        let account = call(app, "GET", "/account", as_user, None).await;
+        assert_eq!(account.body["membership"]["state"], "paid");
+    }
+
     #[tokio::test]
     async fn a_host_registers_calls_home_and_is_forgotten() {
         let Some(t) = testing::app(|_| {}).await else {

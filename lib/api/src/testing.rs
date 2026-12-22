@@ -225,6 +225,15 @@ pub async fn grant(store: &Store, user_id: &uuid::Uuid, role: &str) {
         .unwrap();
 }
 
+/// Move the end of `user_id`'s membership to `ended`, as the iam command
+/// does: a trial in the past.
+pub async fn lapse(store: &Store, user_id: &uuid::Uuid, ended: chrono::DateTime<chrono::Utc>) {
+    let pool = store.pool_for_user(user_id).await.unwrap();
+    iam::grant_role(&pool, user_id, iam::MEMBER, Some(ended), "test")
+        .await
+        .unwrap();
+}
+
 /// Take role `role` away from `user_id`.
 pub async fn revoke(store: &Store, user_id: &uuid::Uuid, role: &str) {
     let pool = store.pool_for_user(user_id).await.unwrap();

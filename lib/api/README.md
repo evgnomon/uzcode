@@ -126,7 +126,8 @@ Horizontal scaling settings:
 
 ## The console's account API
 
-- `GET /account` — who's looking (`user` is null for nobody), and their billing.
+- `GET /account` — who's looking (`user` is null for nobody), their membership
+  (`{state: trial|paid|waived|none, until}`) and their billing.
 - `POST /auth/email/signup`, `/auth/email/login`, `/auth/email/reset` — `{email, password}`;
   mails a six digit code and sets the `uz_otp` cookie.
 - `POST /auth/email/verify` — `{code}`; logs the browser in with the `uz_session` cookie, a
@@ -162,6 +163,22 @@ owner holds) and `SIGNED_IN` (what any account may do: see it, pick a username, 
 pay). A test walks the route table to keep it that way. Permissions are always over your own
 things: `hosts.delete` deletes your hosts. `POST /servers/sync` writes the catalog everyone
 shares, so it needs `catalog.sync`, which `member` hasn't got.
+
+### Membership
+
+Membership is role `member`, held for a while:
+
+- **Trial:** a sign-up holds it for 7 days, once (a `user_roles` row with `until`, given by
+  `trial`).
+- **Paid:** each Stripe event for a subscription that's `active` or `trialing` moves `until` to
+  the end of the period it paid for (given by `billing:stripe`); it never moves back. Paying
+  during the trial starts the first period when the trial ends. Cancelling, or a renewal that
+  doesn't pay, moves nothing, so it runs out where the last paid period ended.
+- **Waived:** `membership.waived` (role `staff`, so group `staff`) holds `member` with no end.
+
+When it runs out nothing is deleted and hosts keep calling home on their own secret; only the
+routes behind `member`'s permissions answer 403, naming what's missing. To try that out on an
+account, move its end: `uz-agent-api iam grant EMAIL role member --until 2000-01-01`.
 
 ## Ship it
 

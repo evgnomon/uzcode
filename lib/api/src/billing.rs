@@ -1,14 +1,22 @@
 // License-Identifier: HGL
 // Copyright (C) The uzcode Authors (see AUTHORS)
 
-//! The Team plan: $10 a month per user, any number of nodes. Individual
-//! accounts are free and never come here.
+//! Membership, and paying for it: €10 a month per person, after a 7-day
+//! trial (ADR-0003).
 //!
-//! Stripe holds the truth. Checkout takes the payment, the customer portal
-//! handles card changes and cancelling, and the webhook copies the
-//! subscription's state here. The subscription is read back from Stripe
-//! rather than taken from the event, so events arriving late or out of
-//! order still leave its latest state.
+//! Membership is role `member` (lib/iam): a sign-up holds it for the trial,
+//! each paid period moves its end to the period's end, and
+//! `membership.waived` holds it with no end. Cancelling lets it run to the
+//! end of what was paid for. When it ends nothing is deleted: only the
+//! routes behind member's permissions answer 403, and hosts keep calling
+//! home on their own secret.
+//!
+//! Stripe holds the truth about payments. Checkout takes the payment, the
+//! customer portal handles card changes and cancelling, and the webhook
+//! copies the subscription's state here and moves the membership's end.
+//! The subscription is read back from Stripe rather than taken from the
+//! event, so events arriving late or out of order still leave its latest
+//! state.
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, TimeZone, Utc};
@@ -33,8 +41,17 @@ pub const EVENTS: [&str; 4] = [
     "customer.subscription.deleted",
 ];
 
-/// A subscription in one of these keeps the user's nodes supervised.
-const LIVE: [&str; 3] = ["active", "trialing", "past_due"];
+/// A subscription in one of these has paid (or, trialing, will pay at its
+/// end) for the period it's in: membership runs to that period's end. A
+/// failed renewal (past_due, unpaid) and a cancelled one move nothing, so
+/// membership runs out where the last paid period ended.
+const PAYING: [&str; 2] = ["active", "trialing"];
+
+/// Who a paid period from Stripe is given by, in `user_roles.granted_by`.
+const GRANTED_BY: &str = "billing:stripe";
+
+/// Stripe takes a trial end for a checkout only this far ahead, or more.
+const SHORTEST_TRIAL_HOURS: i64 = 49;
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct Subscription {
@@ -43,8 +60,12 @@ pub struct Subscription {
     pub cancel_at_period_end: bool,
 }
 
-pub fn is_live(sub: Option<&Subscription>) -> bool {
-    sub.is_some_and(|s| LIVE.contains(&s.status.as_str()))
+impl Subscription {
+    /// The end of the period it has paid for, if it has.
+    pub fn paid_until(&self) -> Option<DateTime<Utc>> {
+        self.current_period_end
+            .filter(|_| PAYING.contains(&self.status.as_str()))
+    }
 }
 
 async fn call(
@@ -79,6 +100,30 @@ async fn call(
 }
 
 impl Store {
+    /// The user's membership now: trial, paid, waived or none.
+    pub async fn membership(&self, user_id: &Uuid) -> Result<iam::MembershipStatus> {
+        let pool = self.pool_for_user(user_id).await?;
+        iam::membership(&pool, user_id).await
+    }
+
+    /// A new identity's trial: role `member` for 7 days from `from`. It is
+    /// given once, at sign-up.
+    pub async fn start_trial(&self, user_id: &Uuid, from: DateTime<Utc>) -> Result<bool> {
+        let pool = self.pool_for_user(user_id).await?;
+        iam::start_trial(&pool, user_id, from).await
+    }
+
+    /// Membership runs to at least `until`, paid through `granted_by`.
+    pub async fn extend_membership(
+        &self,
+        user_id: &Uuid,
+        until: DateTime<Utc>,
+        granted_by: &str,
+    ) -> Result<bool> {
+        let pool = self.pool_for_user(user_id).await?;
+        iam::extend_role(&pool, user_id, iam::MEMBER, until, granted_by).await
+    }
+
     /// The user's subscription, once they have one.
     pub async fn subscription(&self, user_id: &Uuid) -> Result<Option<Subscription>> {
         let pool = self.pool_for_user(user_id).await?;
@@ -211,29 +256,50 @@ async fn customer(app: &App, stripe: &Stripe, user_id: &Uuid, email: &str) -> Re
         .unwrap_or_else(|| id.to_string()))
 }
 
+/// When the first paid period starts for someone with `membership`: when
+/// their trial ends, so paying during it loses none of it, as long as
+/// Stripe takes that end; `None` is now.
+pub fn first_period_starts(
+    membership: &iam::MembershipStatus,
+    now: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    let until = membership.until?;
+    (membership.state == iam::MembershipState::Trial
+        && until > now + chrono::Duration::hours(SHORTEST_TRIAL_HOURS))
+    .then_some(until)
+}
+
 /// Where to send the user to pay for the subscription.
 pub async fn checkout_url(
     app: &App,
     stripe: &Stripe,
     user_id: &Uuid,
     email: &str,
+    membership: &iam::MembershipStatus,
 ) -> Result<String> {
     let console = &app.settings.console_url;
+    let mut params = vec![
+        ("mode", "subscription".into()),
+        ("customer", customer(app, stripe, user_id, email).await?),
+        ("client_reference_id", user_id.to_string()),
+        ("line_items[0][price]", stripe.price_id.clone()),
+        ("line_items[0][quantity]", "1".into()),
+        ("allow_promotion_codes", "true".into()),
+        ("success_url", format!("{console}/account?subscribed=1")),
+        ("cancel_url", format!("{console}/pricing")),
+    ];
+    if let Some(start) = first_period_starts(membership, Utc::now()) {
+        params.push((
+            "subscription_data[trial_end]",
+            start.timestamp().to_string(),
+        ));
+    }
     let session = call(
         app,
         stripe,
         reqwest::Method::POST,
         "/checkout/sessions",
-        &[
-            ("mode", "subscription".into()),
-            ("customer", customer(app, stripe, user_id, email).await?),
-            ("client_reference_id", user_id.to_string()),
-            ("line_items[0][price]", stripe.price_id.clone()),
-            ("line_items[0][quantity]", "1".into()),
-            ("allow_promotion_codes", "true".into()),
-            ("success_url", format!("{console}/account?subscribed=1")),
-            ("cancel_url", format!("{console}/pricing")),
-        ],
+        &params,
     )
     .await?;
     Ok(session["url"].as_str().unwrap_or_default().to_string())
@@ -376,7 +442,13 @@ pub async fn handle_event(app: &App, stripe: &Stripe, event: &Event) -> Result<(
             sub["id"].as_str().unwrap_or(&id),
             &state,
         )
-        .await
+        .await?;
+    if let Some(until) = state.paid_until() {
+        app.store
+            .extend_membership(&user_id, until, GRANTED_BY)
+            .await?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -408,15 +480,33 @@ mod tests {
     }
 
     #[test]
-    fn live_statuses() {
+    fn paying_statuses_pay_to_the_period_end() {
+        let end = Utc::now() + chrono::Duration::days(30);
         let sub = |status: &str| Subscription {
             status: status.into(),
-            current_period_end: None,
+            current_period_end: Some(end),
             cancel_at_period_end: false,
         };
-        assert!(is_live(Some(&sub("active"))));
-        assert!(is_live(Some(&sub("past_due"))));
-        assert!(!is_live(Some(&sub("canceled"))));
-        assert!(!is_live(None));
+        assert_eq!(sub("active").paid_until(), Some(end));
+        assert_eq!(sub("trialing").paid_until(), Some(end));
+        for unpaid in ["past_due", "unpaid", "canceled", "incomplete"] {
+            assert_eq!(sub(unpaid).paid_until(), None, "{unpaid}");
+        }
+    }
+
+    #[test]
+    fn paying_during_the_trial_starts_at_its_end() {
+        let now = Utc::now();
+        let status = |state, days: i64| iam::MembershipStatus {
+            state,
+            until: Some(now + chrono::Duration::days(days)),
+        };
+        let trial = status(iam::MembershipState::Trial, 5);
+        assert_eq!(first_period_starts(&trial, now), trial.until);
+        // Too close to its end for Stripe: the period starts now.
+        let last_day = status(iam::MembershipState::Trial, 1);
+        assert_eq!(first_period_starts(&last_day, now), None);
+        let over = status(iam::MembershipState::None, -1);
+        assert_eq!(first_period_starts(&over, now), None);
     }
 }

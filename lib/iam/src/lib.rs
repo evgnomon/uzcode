@@ -87,26 +87,75 @@ pub fn permission(name: &str) -> Option<&'static Permission> {
 /// What a user may do.
 pub type Permissions = BTreeSet<String>;
 
+/// The role membership is: what a paying user does with their own
+/// resources. It's held for a trial, for a paid period, or with no end
+/// ([`WAIVED`]).
+pub const MEMBER: &str = "member";
+
+/// Holds [`MEMBER`] with no end, wherever the permission comes from.
+pub const WAIVED: &str = "membership.waived";
+
+/// Who gives the trial, in `user_roles.granted_by`.
+pub const TRIAL: &str = "trial";
+
+/// How long the trial lasts, from sign-up.
+pub const TRIAL_DAYS: i64 = 7;
+
+/// What `granted_by` starts with for a paid period: `billing:stripe`,
+/// `billing:paddle`.
+pub const BILLING: &str = "billing:";
+
 /// Everything the user's current roles and groups give, in one query on
-/// the user's instance. A user with no grant gets an empty set.
+/// the user's instance, and [`MEMBER`]'s permissions with [`WAIVED`]. A
+/// user with no grant gets an empty set.
 pub async fn permissions(pool: &PgPool, user_id: &Uuid) -> Result<Permissions> {
     let held: Vec<String> = sqlx::query_scalar(
-        "SELECT DISTINCT permission FROM (
+        "WITH held AS (
              SELECT unnest(r.permissions) AS permission
                FROM user_roles ur JOIN roles r ON r.name = ur.role
               WHERE ur.user_id = $1 AND (ur.until IS NULL OR ur.until > now())
-             UNION ALL
+             UNION
              SELECT unnest(r.permissions)
                FROM group_members gm
                JOIN groups g ON g.name = gm.group_name
                JOIN roles r ON r.name = ANY (g.roles)
               WHERE gm.user_id = $1
-         ) AS held",
+         )
+         SELECT permission FROM held
+         UNION
+         SELECT unnest(permissions) FROM roles
+          WHERE name = $2 AND EXISTS (SELECT 1 FROM held WHERE permission = $3)",
     )
     .bind(user_id)
+    .bind(MEMBER)
+    .bind(WAIVED)
     .fetch_all(pool)
     .await?;
     Ok(held.into_iter().collect())
+}
+
+/// Which kind of membership a user has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MembershipState {
+    /// [`MEMBER`] until a time, not paid for: the trial, or a grant with
+    /// an end.
+    Trial,
+    /// [`MEMBER`] to the end of a paid period.
+    Paid,
+    /// [`MEMBER`] with no end: [`WAIVED`], a group giving it, or a grant
+    /// with no end.
+    Waived,
+    /// No [`MEMBER`].
+    None,
+}
+
+/// A user's membership: what `GET /account` says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct MembershipStatus {
+    pub state: MembershipState,
+    /// When it ends (`Trial`, `Paid`) or ended (`None`, if it ever began).
+    pub until: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
@@ -158,6 +207,8 @@ pub enum Reason {
     },
     /// A role of a group the user is in.
     Group { role: String, group: String },
+    /// [`MEMBER`], held with no end because the user holds [`WAIVED`].
+    Waived,
 }
 
 impl fmt::Display for Reason {
@@ -169,6 +220,7 @@ impl fmt::Display for Reason {
                 until: Some(until),
             } => write!(f, "{role} until {}", until.format("%Y-%m-%d %H:%M UTC")),
             Reason::Group { role, group } => write!(f, "{role} through {group}"),
+            Reason::Waived => write!(f, "{MEMBER} through {WAIVED}"),
         }
     }
 }
@@ -229,7 +281,44 @@ impl Grants {
                 }
             }
         }
+        if held.contains_key(WAIVED)
+            && let Some(member) = role(MEMBER)
+        {
+            for permission in &member.permissions {
+                held.entry(permission.clone())
+                    .or_default()
+                    .insert(Reason::Waived);
+            }
+        }
         held
+    }
+
+    /// The user's membership at `now`.
+    pub fn membership(&self, now: DateTime<Utc>) -> MembershipStatus {
+        let status = |state, until| MembershipStatus { state, until };
+        if self.permissions(now).contains_key(WAIVED) {
+            return status(MembershipState::Waived, None);
+        }
+        let in_group = self.groups.iter().any(|m| {
+            self.group_defs
+                .iter()
+                .any(|g| g.name == m.group_name && g.roles.iter().any(|r| r == MEMBER))
+        });
+        if in_group {
+            return status(MembershipState::Waived, None);
+        }
+        let Some(grant) = self.roles.iter().find(|g| g.role == MEMBER) else {
+            return status(MembershipState::None, None);
+        };
+        if !grant.current(now) {
+            return status(MembershipState::None, grant.until);
+        }
+        let state = match grant.until {
+            None => MembershipState::Waived,
+            Some(_) if grant.granted_by.starts_with(BILLING) => MembershipState::Paid,
+            Some(_) => MembershipState::Trial,
+        };
+        status(state, grant.until)
     }
 }
 
@@ -256,7 +345,9 @@ pub async fn grants(pool: &PgPool, user_id: &Uuid) -> Result<Grants> {
     .bind(&group_names)
     .fetch_all(pool)
     .await?;
+    // MEMBER always: WAIVED gives it, wherever WAIVED comes from.
     let mut role_names: BTreeSet<&str> = roles.iter().map(|r| r.role.as_str()).collect();
+    role_names.insert(MEMBER);
     role_names.extend(
         group_defs
             .iter()
@@ -338,6 +429,64 @@ pub async fn grant_role(
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// Hold `role` until at least `until`, from `granted_by`: what a paid
+/// period does. A grant that ends later, or never, stays as it is; one
+/// ending earlier (or within a minute after) moves to `until` and becomes
+/// `granted_by`'s, so a trial paid for through its end turns paid. Whether
+/// it changed.
+pub async fn extend_role(
+    pool: &PgPool,
+    user_id: &Uuid,
+    role: &str,
+    until: DateTime<Utc>,
+    granted_by: &str,
+) -> Result<bool> {
+    let done = sqlx::query(
+        "INSERT INTO user_roles (user_id, role, until, granted_by, granted_at)
+         VALUES ($1, $2, $3, $4, now())
+         ON CONFLICT (user_id, role) DO UPDATE
+            SET until = GREATEST(user_roles.until, EXCLUDED.until),
+                granted_by = EXCLUDED.granted_by, granted_at = EXCLUDED.granted_at
+          WHERE user_roles.until IS NOT NULL
+            AND user_roles.until <= EXCLUDED.until + interval '1 minute'
+            AND (user_roles.until <> GREATEST(user_roles.until, EXCLUDED.until)
+                 OR user_roles.granted_by <> EXCLUDED.granted_by)",
+    )
+    .bind(user_id)
+    .bind(role)
+    .bind(until)
+    .bind(granted_by)
+    .execute(pool)
+    .await?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// Give `user_id` the trial: [`MEMBER`] for [`TRIAL_DAYS`] from `from`,
+/// unless they hold it already in any way. Whether it was given.
+pub async fn start_trial(pool: &PgPool, user_id: &Uuid, from: DateTime<Utc>) -> Result<bool> {
+    // Whole seconds, as billing providers count: a paid period starting at
+    // the trial's end then meets it exactly.
+    let end = from + chrono::Duration::days(TRIAL_DAYS);
+    let end = DateTime::from_timestamp(end.timestamp(), 0).unwrap_or(end);
+    let done = sqlx::query(
+        "INSERT INTO user_roles (user_id, role, until, granted_by, granted_at)
+         VALUES ($1, $2, $3, $4, now())
+         ON CONFLICT (user_id, role) DO NOTHING",
+    )
+    .bind(user_id)
+    .bind(MEMBER)
+    .bind(end)
+    .bind(TRIAL)
+    .execute(pool)
+    .await?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// `user_id`'s membership now.
+pub async fn membership(pool: &PgPool, user_id: &Uuid) -> Result<MembershipStatus> {
+    Ok(grants(pool, user_id).await?.membership(Utc::now()))
 }
 
 /// Put `user_id` in group `group`. Already in it is fine.
@@ -459,15 +608,115 @@ mod tests {
             "an ended role gives nothing"
         );
         let why: Vec<String> = held["hosts.list"].iter().map(Reason::to_string).collect();
-        assert_eq!(why.len(), 2);
+        assert_eq!(why.len(), 3);
         assert!(why[0].starts_with("trial until "), "{why:?}");
         assert_eq!(why[1], "member through staff");
+        assert_eq!(why[2], "member through membership.waived");
         assert_eq!(
             held["membership.waived"]
                 .iter()
                 .map(Reason::to_string)
                 .collect::<Vec<_>>(),
             ["staff through staff"]
+        );
+    }
+
+    fn grant(role: &str, until: Option<DateTime<Utc>>, by: &str) -> RoleGrant {
+        RoleGrant {
+            role: role.into(),
+            until,
+            granted_by: by.into(),
+            granted_at: Utc::now(),
+        }
+    }
+
+    fn defs() -> Vec<Role> {
+        vec![
+            role(MEMBER, &["hosts.list", "hosts.enroll"]),
+            role("staff", &[WAIVED]),
+        ]
+    }
+
+    #[test]
+    fn membership_says_trial_paid_waived_or_none() {
+        let now = Utc::now();
+        let later = now + chrono::Duration::days(3);
+        let earlier = now - chrono::Duration::days(3);
+        let direct = |until, by: &str| {
+            Grants {
+                roles: vec![grant(MEMBER, until, by)],
+                role_defs: defs(),
+                ..Grants::default()
+            }
+            .membership(now)
+        };
+        let status = |state, until| MembershipStatus { state, until };
+
+        assert_eq!(
+            Grants::default().membership(now),
+            status(MembershipState::None, None)
+        );
+        assert_eq!(
+            direct(Some(later), TRIAL),
+            status(MembershipState::Trial, Some(later))
+        );
+        assert_eq!(
+            direct(Some(later), "hamed (uz-agent-api iam)"),
+            status(MembershipState::Trial, Some(later)),
+            "a grant with an end isn't paid for"
+        );
+        assert_eq!(
+            direct(Some(later), "billing:stripe"),
+            status(MembershipState::Paid, Some(later))
+        );
+        assert_eq!(
+            direct(Some(earlier), "billing:stripe"),
+            status(MembershipState::None, Some(earlier)),
+            "it says when it ran out"
+        );
+        assert_eq!(
+            direct(None, "hamed (uz-agent-api iam)"),
+            status(MembershipState::Waived, None)
+        );
+
+        // membership.waived, from wherever: member with no end.
+        let waived = Grants {
+            roles: vec![
+                grant("staff", None, "test"),
+                grant(MEMBER, Some(earlier), TRIAL),
+            ],
+            role_defs: defs(),
+            ..Grants::default()
+        };
+        assert_eq!(
+            waived.membership(now),
+            status(MembershipState::Waived, None)
+        );
+        let held = waived.permissions(now);
+        assert!(held.contains_key("hosts.enroll"), "{held:?}");
+        assert_eq!(
+            held["hosts.enroll"].iter().collect::<Vec<_>>(),
+            [&Reason::Waived]
+        );
+
+        // A group giving member: no end either.
+        let grouped = Grants {
+            groups: vec![Membership {
+                group_name: "members".into(),
+                granted_by: "test".into(),
+                granted_at: now,
+            }],
+            group_defs: vec![Group {
+                name: "members".into(),
+                roles: vec![MEMBER.into()],
+                description: String::new(),
+            }],
+            role_defs: defs(),
+            ..Grants::default()
+        };
+        assert_eq!(
+            grouped.membership(now),
+            status(MembershipState::Waived, None)
         );
     }
 }

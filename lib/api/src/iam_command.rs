@@ -387,7 +387,8 @@ mod tests {
                 .to_string()
         };
         assert!(
-            line("hosts.enroll").ends_with("member through staff"),
+            line("hosts.enroll")
+                .ends_with("member through staff; member through membership.waived"),
             "{out}"
         );
         assert!(

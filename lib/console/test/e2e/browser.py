@@ -31,6 +31,7 @@ def check(what, ok, detail=""):
 class Cdp:
     def __init__(self, ws):
         self.ws, self.n, self.waiting, self.console = ws, 0, {}, []
+        self.dialogs = []
 
     async def pump(self):
         async for msg in self.ws:
@@ -39,6 +40,10 @@ class Cdp:
                 self.waiting.pop(m["id"]).set_result(m)
             elif m.get("method") == "Runtime.consoleAPICalled":
                 self.console.append(" ".join(str(a.get("value", a.get("description", ""))) for a in m["params"]["args"]))
+            elif m.get("method") == "Page.javascriptDialogOpening" and m["params"].get("type") == "beforeunload":
+                # "Leave the page?": yes, as someone moving on would.
+                self.dialogs.append("beforeunload")
+                asyncio.ensure_future(self("Page.handleJavaScriptDialog", accept=True))
             elif m.get("method") == "Runtime.exceptionThrown":
                 self.console.append("EXC " + json.dumps(m["params"]["exceptionDetails"])[:400])
 

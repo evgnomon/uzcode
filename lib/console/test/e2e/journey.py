@@ -5,8 +5,8 @@ A new user's whole journey in the console, on a fresh browser profile,
 against the real API built from this checkout (scripts/e2e.sh starts it
 with its database, and the console, and says where with CONSOLE, API,
 API_LOG and IAM): sign up and log in with the mailed codes (read from the
-API's log), find the hosts page closed to an account holding nothing,
-become a member, get a host by its one command (fake_host.FakeHost runs it), which
+API's log), find the hosts page open in their 7-day trial, get a host by
+its one command (fake_host.FakeHost runs it), which
 runs workspaces as the page asks by default and says so while its
 Kubernetes comes up, make a host at their cloud provider with their own
 token (fake_cloud.FakeCloud is Hetzner) and close it again, see the empty
@@ -14,7 +14,9 @@ workspaces page wait for the cluster and offer a workspace once it's there,
 make a workspace, work in its shell with
 split panes, stop and start it, open the admin shell on the bastion,
 and close the workspace. Once the cluster is up, they see its node
-groups, their cost and what the autoscaler did, and rotate a node. No page may tell them to run `uz`.
+groups, their cost and what the autoscaler did, and rotate a node. Once
+their trial is over, the hosts page says what's missing while their host
+still calls home. No page may tell them to run `uz`.
 """
 import asyncio
 import os
@@ -119,12 +121,7 @@ async def main():
         await button("Log in")
         check("the code logs in", await soon(lambda: cdp.js("location.pathname === '/account'")), await page())
 
-        # A new account holds nothing: the hosts page says what it's missing.
-        await goto("/hosts")
-        check("a new account is told what it's missing", await soon(has("hosts.list")), await cdp.js("document.body.innerText.slice(0, 400)"))
-        # Membership opens it (the trial will give it, #165).
-        iam("grant", EMAIL, "role", "member")
-
+        # A new account is a member for its 7-day trial (#165): it gets a host.
         # Get a host: the hosts page gives one command, and the host it's run on shows up.
         await goto("/hosts")
         found = await soon(lambda: cdp.js(r"(document.body.innerText.match(/curl -fsSL (\S+)\/hosts\/install \| sh -s ([A-Za-z0-9._-]+)/) || []).slice(1)"))
@@ -272,6 +269,21 @@ async def main():
         check("closing goes to the host", await soon(lambda: asyncio.sleep(0, f"close {name}" in host.events)), str(host.events))
         check("it's gone from the list", await soon(lambda: cdp.js(f"!document.querySelector({shell_button!r})"), 20))
         await no_uz("the workspaces page")
+
+        # The trial is over (moved to the past): the pages say what's missing,
+        # and the host still calls home and holds its relay socket.
+        iam("grant", EMAIL, "role", "member", "--until", "2000-01-01")
+        await goto("/hosts")
+        check("leaving with the admin shell open asks first", "beforeunload" in cdp.dialogs, str(cdp.dialogs))
+        check("once the trial is over, the hosts page says what's missing", await soon(has("hosts.list")),
+              await cdp.js("document.body.innerText.slice(0, 400)"))
+        try:
+            await host.heartbeat(host.http)
+            beat = "ok"
+        except Exception as err:  # noqa: BLE001 - say what it was
+            beat = repr(err)
+        check("and the host still calls home", beat == "ok", beat)
+        check("and holds its relay socket", host.ws is not None and not host.ws.closed and not running.done())
 
         running.cancel()
         await asyncio.gather(running, return_exceptions=True)
