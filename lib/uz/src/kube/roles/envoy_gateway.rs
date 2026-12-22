@@ -172,7 +172,9 @@ const WAF_LABEL: &str = "uzcode.ai/waf";
 const WAF_PULL: &str = "waf-pull";
 /// How much of a request body Envoy may hold for Coraza: more than the
 /// 128KiB `SecRequestBodyLimit` of its recommended settings, plus a chunk.
-const WAF_BUFFER: &str = "1Mi";
+/// A route's own `BackendTrafficPolicy` takes the place of its Gateway's,
+/// so one with a `requestBuffer` needs at least this much for the WAF.
+pub const WAF_BUFFER: &str = "1Mi";
 /// The Envoys' memory limit, unless `envoy_gateway_memory` says otherwise.
 const MEMORY: &str = "512Mi";
 /// The default with the WAF on: about 10 policies' worth (see

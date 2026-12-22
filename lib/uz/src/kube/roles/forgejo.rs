@@ -87,6 +87,18 @@
 //!   besides `forgejo_admin` (default: `[uzcode]`). The role puts them in
 //!   Forgejo's `uncapped` quota group; one that doesn't exist yet is put
 //!   there on a later run.
+//! * `forgejo_rate_limit`: how many requests a minute one address may make
+//!   (default: 300; 0 for no limit). Past it, Envoy answers 429.
+//! * `forgejo_rate_limit_expensive`: how many of them may go to the pages
+//!   that cost the most to make: blame, compare, search, explore, source
+//!   archives (default: 30; 0 for no limit).
+//!
+//! No one client can wear the forge down (#70). Besides the rate limits,
+//! a request has a minute, except git over HTTPS, LFS, uploads and
+//! downloads, the registries and the Actions runners, which have an hour;
+//! a client has 10s to send a request's headers; an idle connection
+//! closes after a minute; Forgejo gets one core at most; and there are no
+//! source archives to download (releases attach their own files).
 //!
 //! Only an admin makes organizations. With the quota and the repository
 //! limit, a new account can fork and open a pull request, but can't fill
@@ -245,6 +257,50 @@ const SMTP_SECRET: &str = "forgejo-smtp";
 const SMTP_KEY: &str = "password";
 const SMTP_PASSWORD: &str = "FORGEJO_SMTP_PASSWORD";
 
+/// Requests a minute each address may make (`forgejo_rate_limit`), and of
+/// those to the [`EXPENSIVE`] pages (`forgejo_rate_limit_expensive`).
+const RATE_LIMIT: u32 = 300;
+const RATE_LIMIT_EXPENSIVE: u32 = 30;
+/// The pages that cost Forgejo the most to make, which crawlers love:
+/// source archives, blame, compare, search, explore. Matched on the path,
+/// with or without its query.
+const EXPENSIVE: &str = r"/([^/]+/[^/]+/((archive|blame|compare)/.*|search([/?].*)?)|explore([/?].*)?|api/v1/repos/search([/?].*)?)";
+/// The route for what may take long: git over HTTPS and LFS, uploads,
+/// downloads, the registries and the Actions runners. Everything else is
+/// on Forgejo's own route, which gives a request [`REQUEST_TIMEOUT`].
+const LONG_ROUTE: &str = "forgejo-git";
+const LONG_REGEX: [&str; 4] = [
+    // git over HTTPS and LFS.
+    r"/[^/]+/[^/]+/(info/refs|git-upload-pack|git-receive-pack|info/lfs/.*)",
+    // Uploads in the web UI and to the API.
+    r"/[^/]+/[^/]+/((issues|releases)/attachments|upload-file)",
+    r"/api/v1/repos/[^/]+/[^/]+/(releases|issues|issues/comments)/[0-9]+/assets",
+    // Release files, raw files and LFS objects.
+    r"/[^/]+/[^/]+/(releases/download|raw|media)/.*",
+];
+const LONG_PREFIXES: [&str; 6] = [
+    "/attachments",
+    "/api/packages",
+    "/v2",
+    "/api/actions",
+    "/api/actions_pipeline",
+    "/twirp",
+];
+/// How long a request on Forgejo's route may take, and on [`LONG_ROUTE`]:
+/// a big clone or push over a slow line.
+const REQUEST_TIMEOUT: &str = "60s";
+const LONG_TIMEOUT: &str = "1h";
+/// How long a client has to send a request's headers, and how long a
+/// connection stays open with no request on it.
+const HEADER_TIMEOUT: &str = "10s";
+const IDLE_TIMEOUT: &str = "60s";
+/// The most requests at once on one HTTP/2 connection.
+const STREAMS: u32 = 100;
+/// The policy on the Gateway with them, and the connection limit.
+const CLIENT_POLICY: &str = "forgejo-client";
+/// Forgejo's share of a worker's two cores.
+const CPU_LIMIT: &str = "1";
+
 /// The files of the `forgejo-brand` ConfigMap, with uzcode's own.
 const BRAND_FILES: [(&str, &[u8]); 5] = [
     ("logo.svg", ICON_SVG.as_bytes()),
@@ -253,6 +309,34 @@ const BRAND_FILES: [(&str, &[u8]); 5] = [
     ("favicon.png", ICON_192),
     ("apple-touch-icon.png", APPLE_TOUCH_ICON),
 ];
+
+/// The `ClientTrafficPolicy` of Forgejo's Gateway, so slow clients can't
+/// hold connections: a client has [`HEADER_TIMEOUT`] to send a request's
+/// headers, a connection with no request on it closes after
+/// [`IDLE_TIMEOUT`], one HTTP/2 connection carries at most [`STREAMS`]
+/// requests at once, and the Gateway keeps to
+/// [`envoy_gateway::CONNECTION_LIMIT`], which it can't take from a policy
+/// of its own beside this one.
+fn client_policy() -> Value {
+    json!({
+        "apiVersion": "gateway.envoyproxy.io/v1alpha1",
+        "kind": "ClientTrafficPolicy",
+        "metadata": {"name": CLIENT_POLICY, "namespace": NAMESPACE},
+        "spec": {
+            "targetRefs": [{
+                "group": "gateway.networking.k8s.io",
+                "kind": "Gateway",
+                "name": RELEASE,
+            }],
+            "timeout": {"http": {
+                "requestHeadersReceivedTimeout": HEADER_TIMEOUT,
+                "idleTimeout": IDLE_TIMEOUT,
+            }},
+            "http2": {"maxConcurrentStreams": STREAMS},
+            "connection": {"connectionLimit": {"value": envoy_gateway::CONNECTION_LIMIT}},
+        },
+    })
+}
 
 /// The files in `forgejo_brand`'s directory, by name: the ones Forgejo
 /// knows, and nothing else, so a misspelt one doesn't go unnoticed.
@@ -372,6 +456,10 @@ pub struct Settings {
     pub uncapped: Vec<String>,
     /// The site's own logo and favicons from `forgejo_brand`, by file name.
     pub brand: BTreeMap<String, Vec<u8>>,
+    /// Requests a minute from one address, all told and to the expensive
+    /// pages; 0 is no limit.
+    pub rate_limit: u32,
+    pub rate_limit_expensive: u32,
 }
 
 impl Settings {
@@ -441,6 +529,9 @@ impl Settings {
         };
         Ok(Settings {
             brand,
+            rate_limit: var(vars, "forgejo_rate_limit")?.unwrap_or(RATE_LIMIT),
+            rate_limit_expensive: var(vars, "forgejo_rate_limit_expensive")?
+                .unwrap_or(RATE_LIMIT_EXPENSIVE),
             old_hosts,
             repo_limit,
             quota,
@@ -511,6 +602,95 @@ impl Settings {
         }
     }
 
+    /// The site on the edge, held to what one client may take (#70): its
+    /// route split in two, [`LONG_ROUTE`] with a long timeout and Forgejo's
+    /// own with [`REQUEST_TIMEOUT`]; a rate limit for each address on both;
+    /// and on the Gateway, header and idle timeouts, the connection limit
+    /// and a cap on requests at once on one connection.
+    pub fn edge(&self) -> Vec<Value> {
+        let connections = envoy_gateway::connection_limit_name(RELEASE);
+        let mut objects: Vec<Value> = self
+            .site()
+            .objects()
+            .into_iter()
+            .filter(|o| o["metadata"]["name"] != connections.as_str())
+            .collect();
+        let route = objects
+            .iter_mut()
+            .find(|o| o["kind"] == "HTTPRoute" && o["metadata"]["name"] == RELEASE)
+            .expect("a site has its route");
+        let mut long = route.clone();
+        route["spec"]["rules"][0]["timeouts"] = json!({"request": REQUEST_TIMEOUT});
+        let matches: Vec<Value> = LONG_REGEX
+            .iter()
+            .map(|r| json!({"path": {"type": "RegularExpression", "value": r}}))
+            .chain(
+                LONG_PREFIXES
+                    .iter()
+                    .map(|p| json!({"path": {"type": "PathPrefix", "value": p}})),
+            )
+            .collect();
+        long["metadata"]["name"] = json!(LONG_ROUTE);
+        long["spec"]["rules"][0]["matches"] = json!(matches);
+        long["spec"]["rules"][0]["timeouts"] = json!({"request": LONG_TIMEOUT});
+        objects.push(long);
+        objects.push(self.route_policy(RELEASE, true));
+        objects.push(self.route_policy(LONG_ROUTE, false));
+        objects.push(client_policy());
+        objects
+    }
+
+    /// The `BackendTrafficPolicy` of the route `route`: each address gets
+    /// `rate_limit` requests a minute on it, and with `expensive`, only
+    /// `rate_limit_expensive` of them to the [`EXPENSIVE`] pages. Envoy
+    /// sees the client's own address: its Service keeps it
+    /// (`externalTrafficPolicy: Local`). Each Envoy counts on its own, and
+    /// each route has its own counters.
+    ///
+    /// It takes the place of the Gateway's policy for the route, so it
+    /// carries the WAF's request buffer: Envoy holds at most that much of
+    /// a body for Coraza and streams the rest (`LimitOnly`). That is no cap
+    /// on a body's size: one would have Envoy hold every body whole, in the
+    /// memory every site shares. Forgejo caps uploads itself.
+    fn route_policy(&self, route: &str, expensive: bool) -> Value {
+        let rule = |limit: u32, cidr: &str, path: Option<&str>| {
+            let mut select = json!({"sourceCIDR": {"type": "Distinct", "value": cidr}});
+            if let Some(path) = path {
+                select["path"] = json!({"type": "RegularExpression", "value": path});
+            }
+            json!({
+                "clientSelectors": [select],
+                "limit": {"requests": limit, "unit": "Minute"},
+            })
+        };
+        let mut tiers = vec![(self.rate_limit, None)];
+        if expensive {
+            tiers.push((self.rate_limit_expensive, Some(EXPENSIVE)));
+        }
+        let rules: Vec<Value> = tiers
+            .into_iter()
+            .filter(|(limit, _)| *limit > 0)
+            .flat_map(|(limit, path)| ["0.0.0.0/0", "::/0"].map(|cidr| rule(limit, cidr, path)))
+            .collect();
+        let mut spec = json!({
+            "targetRefs": [{
+                "group": "gateway.networking.k8s.io",
+                "kind": "HTTPRoute",
+                "name": route,
+            }],
+            "requestBuffer": {"limit": envoy_gateway::WAF_BUFFER, "mode": "LimitOnly"},
+        });
+        if !rules.is_empty() {
+            spec["rateLimit"] = json!({"local": {"rules": rules}});
+        }
+        json!({
+            "apiVersion": "gateway.envoyproxy.io/v1alpha1",
+            "kind": "BackendTrafficPolicy",
+            "metadata": {"name": route, "namespace": NAMESPACE},
+            "spec": spec,
+        })
+    }
+
     /// The chart values.
     pub fn values(&self) -> Value {
         let host = self.host.as_deref().unwrap_or_default();
@@ -527,11 +707,7 @@ impl Settings {
             None => server["DISABLE_SSH"] = json!(true),
         }
         let header = header(&self.brand);
-        let mut extra = [
-            self.site().objects(),
-            vec![brand(&self.brand), theme(&header)],
-        ]
-        .concat();
+        let mut extra = [self.edge(), vec![brand(&self.brand), theme(&header)]].concat();
         if !self.traefik {
             if let Some(port) = self.ssh_port {
                 extra.extend(ssh_objects(port));
@@ -586,9 +762,10 @@ impl Settings {
                 {"name": "brand", "mountPath": BRAND_DIR, "readOnly": true},
                 {"name": "theme", "mountPath": THEME_DIR, "readOnly": true},
             ],
+            // One busy request can't take the node's every core.
             "resources": {
                 "requests": {"cpu": "100m", "memory": "256Mi"},
-                "limits": {"memory": "1Gi"},
+                "limits": {"cpu": CPU_LIMIT, "memory": "1Gi"},
             },
             // Restricted Pod Security; the chart's init containers take the
             // container's context too.
@@ -694,11 +871,14 @@ impl Settings {
         // accounts and organizations. Due dates have no setting; the
         // theme hides them (`forgejo-theme/unused.tmpl`). No wiki either,
         // Forgejo's or an external one.
+        // No source archives either: each is a whole repository packed on
+        // request, a crawler's favourite. Releases attach their own files.
         config["repository"] = json!({
             "MAX_CREATION_LIMIT": self.repo_limit,
             "FORCE_PRIVATE": true,
             "DEFAULT_PRIVATE": "private",
             "DISABLED_REPO_UNITS": "repo.projects,repo.wiki,repo.ext_wiki",
+            "DISABLE_DOWNLOAD_SOURCE_ARCHIVES": true,
         });
         // And not much room for them: nobody fills the volume.
         config["quota"] = json!({"ENABLED": true});
@@ -1586,6 +1766,21 @@ async fn verify(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
         ));
     }
 
+    // The limits on the edge are only there once Envoy Gateway took them.
+    for (kind, name) in [
+        ("backendtrafficpolicy", RELEASE),
+        ("backendtrafficpolicy", LONG_ROUTE),
+        ("clienttrafficpolicy", CLIENT_POLICY),
+    ] {
+        let why = match get_json(ctx, cluster, &["-n", NAMESPACE, "get", kind, name]).await {
+            Ok(policy) => envoy_gateway::policy_refused(&policy),
+            Err(e) => Some(format!("{e:#}")),
+        };
+        if let Some(why) = why {
+            problems.push(format!("the {kind} {name} isn't in force: {why}"));
+        }
+    }
+
     if !problems.is_empty() {
         bail!("{}\n\n{}", problems.join("\n"), logs(ctx, cluster).await);
     }
@@ -2185,6 +2380,8 @@ mod tests {
             quota: "1GiB".into(),
             uncapped: vec!["uzcode".into()],
             brand: BTreeMap::new(),
+            rate_limit: RATE_LIMIT,
+            rate_limit_expensive: RATE_LIMIT_EXPENSIVE,
         }
     }
 
@@ -2539,6 +2736,123 @@ mod tests {
             v["gitea"]["config"]["server"]["ROOT_URL"],
             "https://git.example.com/"
         );
+    }
+
+    #[test]
+    fn no_client_wears_it_down() {
+        let v = settings(None).values();
+        let extra = v["extraDeploy"].as_array().unwrap();
+        let named = |kind: &str, name: &str| {
+            extra
+                .iter()
+                .find(|o| o["kind"] == kind && o["metadata"]["name"] == name)
+                .cloned()
+        };
+        // Everything but the long-running paths has a minute.
+        let web = named("HTTPRoute", RELEASE).unwrap();
+        assert_eq!(web["spec"]["rules"][0]["timeouts"]["request"], "60s");
+        assert!(web["spec"]["rules"][0].get("matches").is_none());
+        let git = named("HTTPRoute", LONG_ROUTE).unwrap();
+        let rule = &git["spec"]["rules"][0];
+        assert_eq!(rule["timeouts"]["request"], "1h");
+        assert_eq!(rule["backendRefs"], web["spec"]["rules"][0]["backendRefs"]);
+        assert_eq!(git["spec"]["parentRefs"], web["spec"]["parentRefs"]);
+        let regex = |path: &str| {
+            rule["matches"].as_array().unwrap().iter().any(|m| {
+                m["path"]["type"] == "RegularExpression"
+                    && regex::Regex::new(&format!("^{}$", m["path"]["value"].as_str().unwrap()))
+                        .unwrap()
+                        .is_match(path)
+            })
+        };
+        assert!(regex("/uzcode/uzcode.git/info/refs"));
+        assert!(regex("/uzcode/uzcode/git-receive-pack"));
+        assert!(regex("/uzcode/uzcode.git/info/lfs/objects/batch"));
+        assert!(regex("/uzcode/uzcode/releases/download/v1/uz.deb"));
+        assert!(!regex("/uzcode/uzcode/issues/70"));
+        // Each address has its limits, the expensive pages a tighter one.
+        let web = named("BackendTrafficPolicy", RELEASE).unwrap();
+        assert_eq!(web["spec"]["targetRefs"][0]["kind"], "HTTPRoute");
+        let rules = web["spec"]["rateLimit"]["local"]["rules"]
+            .as_array()
+            .unwrap();
+        assert_eq!(rules.len(), 4);
+        assert!(
+            rules
+                .iter()
+                .all(|r| r["clientSelectors"][0]["sourceCIDR"]["type"] == "Distinct")
+        );
+        let tight = &rules[2];
+        assert_eq!(tight["limit"], json!({"requests": 30, "unit": "Minute"}));
+        let expensive = regex::Regex::new(&format!(
+            "^{}$",
+            tight["clientSelectors"][0]["path"]["value"]
+                .as_str()
+                .unwrap()
+        ))
+        .unwrap();
+        for page in [
+            "/uzcode/uzcode/archive/main.tar.gz",
+            "/uzcode/uzcode/blame/branch/main/README.md",
+            "/uzcode/uzcode/compare/main...dev",
+            "/uzcode/uzcode/search?q=x",
+            "/explore/repos",
+            "/explore",
+            "/api/v1/repos/search?q=x",
+        ] {
+            assert!(expensive.is_match(page), "{page}");
+        }
+        for page in [
+            "/uzcode/uzcode",
+            "/uzcode/uzcode/issues",
+            "/explorers/repo",
+            "/user/login",
+        ] {
+            assert!(!expensive.is_match(page), "{page}");
+        }
+        // The WAF still gets its buffer.
+        assert_eq!(web["spec"]["requestBuffer"]["mode"], "LimitOnly");
+        let git = named("BackendTrafficPolicy", LONG_ROUTE).unwrap();
+        assert_eq!(
+            git["spec"]["rateLimit"]["local"]["rules"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        // Slow clients are cut off; the Gateway takes one client policy.
+        let client = named("ClientTrafficPolicy", CLIENT_POLICY).unwrap();
+        assert_eq!(
+            client["spec"]["timeout"]["http"]["requestHeadersReceivedTimeout"],
+            "10s"
+        );
+        assert!(
+            extra
+                .iter()
+                .filter(|o| o["kind"] == "ClientTrafficPolicy")
+                .count()
+                == 1
+        );
+        assert_eq!(v["resources"]["limits"]["cpu"], "1");
+        assert_eq!(
+            v["gitea"]["config"]["repository"]["DISABLE_DOWNLOAD_SOURCE_ARCHIVES"],
+            true
+        );
+        // 0 is no limit.
+        let off = Settings {
+            rate_limit: 0,
+            rate_limit_expensive: 0,
+            ..settings(None)
+        }
+        .values();
+        let web = off["extraDeploy"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["kind"] == "BackendTrafficPolicy" && o["metadata"]["name"] == RELEASE)
+            .unwrap()
+            .clone();
+        assert!(web["spec"].get("rateLimit").is_none());
     }
 
     #[test]
