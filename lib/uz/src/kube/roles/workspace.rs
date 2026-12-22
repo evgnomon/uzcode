@@ -17,6 +17,7 @@ use crate::configure::ctx::Ctx;
 use crate::configure::engine::{Outcome, Plan, Task};
 use crate::configure::vars::Vars;
 use crate::kube::cluster::Cluster;
+use crate::kube::roles::tokens;
 use crate::kube::{apply, kubectl, var};
 use crate::workspace::{self as ws, NAMESPACE};
 use anyhow::Result;
@@ -26,7 +27,8 @@ use std::sync::Arc;
 /// The namespace and the policy, for the nodes the cluster has now.
 pub fn manifest(cluster: &Cluster, forgejo_ssh: Option<u16>) -> Value {
     let policy = ws::network_policy(&cluster.nodes, &ws::edge_ports(forgejo_ssh));
-    json!({"apiVersion": "v1", "kind": "List", "items": [ws::namespace(), policy]})
+    let account = tokens::no_token_account(NAMESPACE);
+    json!({"apiVersion": "v1", "kind": "List", "items": [ws::namespace(), policy, account]})
 }
 
 pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()> {
@@ -89,5 +91,17 @@ mod tests {
                 .contains(&json!("116.203.18.39/32"))
         );
         assert_eq!(items[1]["spec"]["egress"][2]["ports"][2]["port"], 2222);
+    }
+
+    #[test]
+    fn the_default_account_mounts_no_token() {
+        let m = manifest(&Cluster::default(), None);
+        let account = &m["items"][2];
+        assert_eq!(account["kind"], "ServiceAccount");
+        assert_eq!(
+            account["metadata"],
+            json!({"name": "default", "namespace": NAMESPACE})
+        );
+        assert_eq!(account["automountServiceAccountToken"], false);
     }
 }

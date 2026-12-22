@@ -338,6 +338,8 @@ impl Settings {
                             "nodeSelectorTerms": [{"matchExpressions": placement}]
                         }}},
                         "securityContext": restricted_pod(UID),
+                        // Stalwart never calls the Kubernetes API.
+                        "automountServiceAccountToken": false,
                         // A native sidecar: it starts, and answers, before
                         // Stalwart does, which checks its resolver at start.
                         "initContainers": [{
@@ -762,11 +764,11 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()>
     );
 
     let c = cluster.clone();
-    let namespace = json!({
+    let namespace = super::tokens::namespace_without_token(json!({
         "apiVersion": "v1",
         "kind": "Namespace",
         "metadata": {"name": NAMESPACE},
-    })
+    }))
     .to_string();
     plan.add(
         Task::new("mail/namespace", "Create the mail namespace")
@@ -1906,6 +1908,16 @@ mod tests {
                 .unwrap()
                 .values()
                 .any(|s| s["protocol"] == "tcp")
+        );
+    }
+
+    #[test]
+    fn holds_no_kubernetes_api_token() {
+        let m = settings().manifest("10Gi", None);
+        assert_eq!(crate::kube::roles::tokens::workload_specs(&m).len(), 1);
+        assert_eq!(
+            crate::kube::roles::tokens::problems(&m),
+            Vec::<String>::new()
         );
     }
 }

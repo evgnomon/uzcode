@@ -490,11 +490,11 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()>
     );
 
     let c = cluster.clone();
-    let namespace = json!({
+    let namespace = super::tokens::namespace_without_token(json!({
         "apiVersion": "v1",
         "kind": "Namespace",
         "metadata": {"name": NAMESPACE},
-    })
+    }))
     .to_string();
     plan.add(
         Task::new("iam/namespace", "Create the iam namespace")
@@ -1235,5 +1235,20 @@ mod tests {
     fn the_zone_is_the_parent_of_the_name() {
         assert_eq!(zone_of("iam.clusterlean.com"), "clusterlean.com");
         assert_eq!(zone_of("clusterlean.com"), "clusterlean.com");
+    }
+
+    #[test]
+    fn holds_no_kubernetes_api_token() {
+        let m = settings().manifest(Some("abc"), Some("def"));
+        assert_eq!(crate::kube::roles::tokens::workload_specs(&m).len(), 1);
+        assert_eq!(
+            crate::kube::roles::tokens::problems(&m),
+            Vec::<String>::new()
+        );
+        // The database's pods, which the operator makes, keep theirs.
+        assert!(crate::kube::roles::tokens::may_mount(
+            NAMESPACE,
+            &format!("Cluster/{DB}")
+        ));
     }
 }

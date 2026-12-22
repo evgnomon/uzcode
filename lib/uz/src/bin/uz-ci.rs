@@ -343,6 +343,7 @@ async fn apply_list(context: &str, items: Vec<Value>) -> Result<()> {
 async fn base(context: &str, vars: &Vars) -> Result<bool> {
     let nodes = nodes(context).await?;
     let mut items = ci::namespaces();
+    items.extend(ci::default_accounts());
     items.push(ci::job_policy(
         &nodes,
         &edge_ports(var(vars, "forgejo_ssh_port")?),

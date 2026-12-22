@@ -23,10 +23,13 @@ use anyhow::Result;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-/// The jobs' policy, for the nodes the cluster has now.
+/// The jobs' policy, for the nodes the cluster has now, and both
+/// namespaces' default account, mounting no token.
 pub fn manifest(cluster: &Cluster, forgejo_ssh: Option<u16>) -> Value {
     let policy = ci::job_policy(&cluster.nodes, &edge_ports(forgejo_ssh));
-    json!({"apiVersion": "v1", "kind": "List", "items": [policy]})
+    let mut items = vec![policy];
+    items.extend(ci::default_accounts());
+    json!({"apiVersion": "v1", "kind": "List", "items": items})
 }
 
 pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()> {
@@ -85,5 +88,21 @@ mod tests {
             .as_array()
             .unwrap();
         assert!(except.contains(&json!("116.203.18.39/32")));
+    }
+
+    #[test]
+    fn the_namespaces_default_accounts_mount_no_token() {
+        let m = manifest(&Cluster::default(), None);
+        let accounts: Vec<&Value> = m["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|o| o["kind"] == "ServiceAccount")
+            .collect();
+        assert_eq!(accounts.len(), 2);
+        for a in accounts {
+            assert_eq!(a["metadata"]["name"], "default");
+            assert_eq!(a["automountServiceAccountToken"], false);
+        }
     }
 }

@@ -58,6 +58,7 @@ pub fn plan(cluster: &Arc<Cluster>, vars: &Vars) -> Result<Plan> {
     roles::autoscaler::tasks(&mut plan, cluster, vars)?;
     roles::ha::tasks(&mut plan, cluster);
     roles::controllers::tasks(&mut plan, cluster);
+    roles::tokens::tasks(&mut plan, cluster);
     Ok(plan)
 }
 

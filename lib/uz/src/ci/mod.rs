@@ -347,6 +347,14 @@ pub fn namespaces() -> Vec<Value> {
     ]
 }
 
+/// Both namespaces' default ServiceAccount, mounting no token: the jobs
+/// run on it, and the controller has an account of its own.
+pub fn default_accounts() -> Vec<Value> {
+    [NAMESPACE, SYSTEM_NAMESPACE]
+        .map(crate::kube::roles::tokens::no_token_account)
+        .to_vec()
+}
+
 /// The jobs' NetworkPolicy: the workspaces' one, see
 /// [`crate::workspace::network_policy`].
 pub fn job_policy(nodes: &[Node], edge_ports: &[u16]) -> Value {
@@ -1082,6 +1090,8 @@ mod tests {
         let d = controller(&setup());
         let pod = &d["spec"]["template"]["spec"];
         assert!(crate::kube::restricted_violations(pod).is_empty());
+        // It starts the jobs' pods through the API, so it's on the list.
+        assert!(crate::kube::roles::tokens::problems(&d).is_empty());
         assert_eq!(d["spec"]["strategy"]["type"], "Recreate");
         let env = &pod["containers"][0]["env"];
         assert_eq!(env[4]["valueFrom"]["secretKeyRef"]["name"], TOKEN_SECRET);

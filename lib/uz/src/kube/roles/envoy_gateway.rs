@@ -136,8 +136,7 @@ pub const ENABLE_LB: &str = "svccontroller.k3s.cattle.io/enablelb";
 const LB_TOLERATIONS: &str = "svccontroller.k3s.cattle.io/tolerations";
 /// The taint hardened controllers carry, which `system` pods tolerate.
 const CRITICAL_ADDONS: &str = "CriticalAddonsOnly";
-/// The audiences the k3s API server takes tokens for.
-const API_AUDIENCES: [&str; 2] = ["https://kubernetes.default.svc.cluster.local", "k3s"];
+use super::tokens::API_AUDIENCES;
 /// The task the roles' Gateways wait for: the class and the edge exist.
 pub const READY: &str = "envoy_gateway/edge";
 /// The roles whose Gateways the WAF waits for, so a Gateway made in this
@@ -452,6 +451,9 @@ impl Settings {
                     "topologySpreadConstraints": ha::spread(&labels),
                 },
             },
+            // The controller keeps its token: it turns Gateways and routes
+            // into the Envoys' config (tokens::MAY_MOUNT). The Envoys get
+            // none ([`token_problems`]).
             "podDisruptionBudget": {"maxUnavailable": 1},
         })
     }
@@ -736,7 +738,7 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()>
     );
 
     let c = cluster.clone();
-    let ns = namespace().to_string();
+    let ns = super::tokens::namespace_without_token(namespace()).to_string();
     plan.add(
         Task::new(
             "envoy_gateway/namespace",
@@ -3111,5 +3113,12 @@ spec: {group: gateway.networking.k8s.io}
         assert!(Waf::parse(&json!("on")).is_err());
         assert!(Waf::parse(&json!(true)).is_err());
         assert_eq!(Waf::default(), Waf::Block);
+    }
+
+    #[test]
+    fn only_the_controller_keeps_its_token() {
+        use crate::kube::roles::tokens::may_mount;
+        assert!(may_mount(NAMESPACE, "Deployment/envoy-gateway"));
+        assert!(!may_mount(NAMESPACE, "DaemonSet/envoy-uzcode-926937ce"));
     }
 }

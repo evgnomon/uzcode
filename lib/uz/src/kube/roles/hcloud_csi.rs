@@ -71,6 +71,8 @@ const CHART: &str = "hcloud/hcloud-csi";
 /// The chart version this role was written against.
 const CHART_VERSION: &str = "2.23.0";
 const SECRET: &str = "hcloud";
+/// The node plugin's ServiceAccount, mounting no token ([`node_account`]).
+const NODE_ACCOUNT: &str = "hcloud-csi-node";
 pub const GENERIC_CLASS: &str = "hcloud-volumes";
 /// The class whose volumes go where their pod first lands, in any location.
 pub const ANY_CLASS: &str = "hcloud-volumes-any";
@@ -450,6 +452,10 @@ impl Layout {
             // The workspace and ci nodes drop anything their pods send
             // there (the daemon's pod guard), so it asks from the host.
             "hostNetwork": true,
+            // It mounts volumes through the kubelet's socket and asks
+            // nothing of the API: an account of its own mounting no token
+            // ([`node_account`]), not kube-system's default.
+            "serviceAccountName": NODE_ACCOUNT,
         });
         controller["tolerations"] = Value::Array(controller_tolerations);
         if !node_tolerations.is_empty() {
@@ -458,6 +464,9 @@ impl Layout {
         json!({
             "controller": controller,
             "node": node,
+            // The controller keeps its token: its sidecars make, attach
+            // and grow the volumes through the API (tokens::MAY_MOUNT).
+            "serviceAccount": {"automountServiceAccountToken": true},
             "storageClasses": [],
         })
     }
@@ -748,6 +757,18 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<Arc
         .run(move |ctx| async move { helm_repo(&ctx, REPO, REPO_URL, CHART, &version).await }),
     );
 
+    let c = cluster.clone();
+    let account = node_account().to_string();
+    plan.add(
+        Task::new(
+            "hcloud_csi/node-account",
+            "Give the node plugin an account that mounts no token",
+        )
+        .tags(&["storage", "tokens"])
+        .after(["hcloud_csi/report"])
+        .run(move |ctx| async move { apply(&ctx, &c, &account).await }),
+    );
+
     let (c, l, vf) = (cluster.clone(), layout.clone(), values_file);
     plan.add(
         Task::new(
@@ -760,6 +781,7 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<Arc
             "hcloud_csi/token",
             "hcloud_csi/files",
             "hcloud_csi/repo",
+            "hcloud_csi/node-account",
         ])
         .run(move |ctx| async move { install(&ctx, &c, &l, &vf).await }),
     );
@@ -1150,6 +1172,17 @@ async fn verify(ctx: &Ctx, cluster: &Cluster, layout: &Layout) -> Result<Outcome
     bail!("{}\n\n{logs}", problems.join("\n"))
 }
 
+/// The node plugin's own ServiceAccount, mounting no token: the chart
+/// makes none for it, and kube-system's default is k3s's to keep.
+fn node_account() -> Value {
+    json!({
+        "apiVersion": "v1",
+        "kind": "ServiceAccount",
+        "metadata": {"name": NODE_ACCOUNT, "namespace": NAMESPACE},
+        "automountServiceAccountToken": false,
+    })
+}
+
 /// The smoke test pod: nothing but the claim, as any deployment would be.
 fn test_pod() -> Value {
     json!({
@@ -1158,6 +1191,7 @@ fn test_pod() -> Value {
         "metadata": {"name": TEST_NAME, "namespace": TEST_NAMESPACE},
         "spec": {
             "terminationGracePeriodSeconds": 0,
+            "automountServiceAccountToken": false,
             "containers": [{
                 "name": "busybox",
                 "image": "busybox:1.37",
@@ -1646,5 +1680,25 @@ mod tests {
             ..Settings::default()
         };
         assert!(!Layout::new(&c, s, no_api).problems.is_empty());
+    }
+
+    #[test]
+    fn only_the_controller_keeps_its_token() {
+        let v = Layout::default().values();
+        assert_eq!(v["node"]["serviceAccountName"], NODE_ACCOUNT);
+        assert_eq!(node_account()["automountServiceAccountToken"], false);
+        assert_eq!(v["serviceAccount"]["automountServiceAccountToken"], true);
+        assert!(crate::kube::roles::tokens::may_mount(
+            NAMESPACE,
+            "Deployment/hcloud-csi-controller"
+        ));
+        assert!(!crate::kube::roles::tokens::may_mount(
+            NAMESPACE,
+            "DaemonSet/hcloud-csi-node"
+        ));
+        assert_eq!(
+            crate::kube::roles::tokens::problems(&test_pod()),
+            Vec::<String>::new()
+        );
     }
 }

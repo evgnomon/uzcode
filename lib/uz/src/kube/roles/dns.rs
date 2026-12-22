@@ -277,6 +277,8 @@ impl Settings {
                     "spec": {
                         "affinity": affinity,
                         "securityContext": restricted_pod(UID),
+                        // PowerDNS never calls the Kubernetes API.
+                        "automountServiceAccountToken": false,
                         "initContainers": [{
                             "name": "schema",
                             "image": self.image,
@@ -399,11 +401,11 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars, layout: &Layo
     );
 
     let c = cluster.clone();
-    let namespace = json!({
+    let namespace = super::tokens::namespace_without_token(json!({
         "apiVersion": "v1",
         "kind": "Namespace",
         "metadata": {"name": NAMESPACE},
-    })
+    }))
     .to_string();
     plan.add(
         Task::new("dns/namespace", "Create the dns namespace")
@@ -913,6 +915,17 @@ mod tests {
         assert_eq!(
             item(&m, "Deployment")["spec"]["strategy"]["type"],
             "Recreate"
+        );
+    }
+
+    #[test]
+    fn holds_no_kubernetes_api_token() {
+        let s = settings(&layout(&[("w1", "fsn1"), ("w2", "hel1")]), &[]);
+        let m = s.manifest(1, "10Gi", "hcloud-volumes");
+        assert_eq!(crate::kube::roles::tokens::workload_specs(&m).len(), 1);
+        assert_eq!(
+            crate::kube::roles::tokens::problems(&m),
+            Vec::<String>::new()
         );
     }
 }

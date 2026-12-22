@@ -397,6 +397,8 @@ impl Settings {
         match release.name {
             "node-exporter" => json!({
                 "fullnameOverride": release.name,
+                // It reads the host, never the API.
+                "serviceAccount": {"automountServiceAccountToken": false},
                 "tolerations": collector_tolerations(),
                 "service": {"annotations": port(9100)},
             }),
@@ -407,6 +409,9 @@ impl Settings {
                 // ClusterRole reads no Secret either (#151): the chart builds
                 // both --resources and the role from this list.
                 "collectorsExclude": ["secrets"],
+                // It watches every object of the cluster: it keeps its token
+                // (tokens::MAY_MOUNT).
+                "automountServiceAccountToken": true,
                 // It may stay on the controllers, to say what's off while the
                 // workers are.
                 "tolerations": [controllers::toleration()],
@@ -419,6 +424,9 @@ impl Settings {
                     "retentionPeriod": self.metrics_retention,
                     "persistentVolume": {"enabled": true, "existingClaim": METRICS_CLAIM},
                     "scrape": {"enabled": true},
+                    // Its scraping finds the targets with Kubernetes service
+                    // discovery: it keeps its token (tokens::MAY_MOUNT).
+                    "serviceAccount": {"automountToken": true},
                     "affinity": on_volume_workers,
                     "podSecurityContext": pod_sc,
                     "securityContext": container_sc,
@@ -462,9 +470,13 @@ impl Settings {
                     Some(url) => server["notifier"] = json!({"url": url}),
                     None => server["extraArgs"] = json!({"notifier.blackhole": true}),
                 }
-                json!({"server": server})
+                // It asks VictoriaMetrics, never the API.
+                json!({"server": server, "serviceAccount": {"automountToken": false}})
             }
             LOGS => json!({
+                // It stores what it's sent and asks the API nothing: the
+                // namespace's default account, mounting no token.
+                "serviceAccount": {"create": false, "name": "default", "automountToken": false},
                 "server": {
                     "fullnameOverride": LOGS,
                     "mode": "deployment",
@@ -485,6 +497,9 @@ impl Settings {
             "vl-collector" => json!({
                 "fullnameOverride": release.name,
                 "remoteWrite": [{"url": format!("http://{LOGS}.{NAMESPACE}.svc:{LOGS_PORT}")}],
+                // It adds each line's pod, namespace and labels from the
+                // API: it keeps its token (tokens::MAY_MOUNT).
+                "serviceAccount": {"automount": true},
                 "tolerations": collector_tolerations(),
             }),
             other => unreachable!("no values for {other}"),
@@ -763,6 +778,8 @@ fn namespaces() -> Value {
                     },
                 },
             },
+            super::tokens::no_token_account(NAMESPACE),
+            super::tokens::no_token_account(AGENTS_NAMESPACE),
         ],
     })
 }
@@ -1603,7 +1620,8 @@ mod tests {
             alerts["server"]["tolerations"],
             json!([controllers::toleration()])
         );
-        for ns in namespaces()["items"].as_array().unwrap() {
+        let items = namespaces()["items"].as_array().unwrap().clone();
+        for ns in items.iter().filter(|o| o["kind"] == "Namespace") {
             assert_eq!(
                 ns["metadata"]["labels"][controllers::NAMESPACE_LABEL],
                 "true"
@@ -1701,5 +1719,28 @@ mod tests {
         for r in RELEASES {
             assert!(s.values(r).is_object(), "{}", r.name);
         }
+    }
+
+    #[test]
+    fn only_what_uses_the_api_keeps_its_token() {
+        let s = settings(None);
+        for r in RELEASES {
+            let v = s.values(r);
+            // Each chart says it its own way.
+            let mounts = match r.name {
+                "node-exporter" => &v["serviceAccount"]["automountServiceAccountToken"],
+                "kube-state-metrics" => &v["automountServiceAccountToken"],
+                METRICS => &v["server"]["serviceAccount"]["automountToken"],
+                "vmalert" | LOGS => &v["serviceAccount"]["automountToken"],
+                "vl-collector" => &v["serviceAccount"]["automount"],
+                other => panic!("no token setting for {other}"),
+            };
+            let kind = if r.daemon { "DaemonSet" } else { "Deployment" };
+            let listed =
+                crate::kube::roles::tokens::may_mount(r.namespace(), &format!("{kind}/{}", r.name));
+            assert_eq!(mounts, &json!(listed), "{}", r.name);
+        }
+        // VictoriaLogs runs on the default account, which mounts none.
+        assert_eq!(s.values(release(LOGS))["serviceAccount"]["name"], "default");
     }
 }

@@ -157,6 +157,8 @@ impl Settings {
                         }}},
                         // A fresh volume belongs to root; the group lets RustFS write it.
                         "securityContext": restricted_pod(UID),
+                        // RustFS never calls the Kubernetes API.
+                        "automountServiceAccountToken": false,
                         "containers": [{
                             "name": NAME,
                             "image": IMAGE,
@@ -221,11 +223,11 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()>
     );
 
     let c = cluster.clone();
-    let namespace = json!({
+    let namespace = super::tokens::namespace_without_token(json!({
         "apiVersion": "v1",
         "kind": "Namespace",
         "metadata": {"name": NAMESPACE},
-    })
+    }))
     .to_string();
     plan.add(
         Task::new("rustfs/namespace", "Create the rustfs namespace")
@@ -650,6 +652,16 @@ mod tests {
                 .unwrap()
                 .iter()
                 .all(|i| i["kind"] != "Ingress")
+        );
+    }
+
+    #[test]
+    fn holds_no_kubernetes_api_token() {
+        let m = settings().manifest("10Gi");
+        assert_eq!(crate::kube::roles::tokens::workload_specs(&m).len(), 1);
+        assert_eq!(
+            crate::kube::roles::tokens::problems(&m),
+            Vec::<String>::new()
         );
     }
 }

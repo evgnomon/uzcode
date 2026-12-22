@@ -327,7 +327,9 @@ async fn up(
 ) -> Result<()> {
     let obj = ws::object(&spec.name);
     // The namespace and its policy before any pod starts in it.
-    let list = json!({"apiVersion": "v1", "kind": "List", "items": [ws::namespace(), policy]});
+    let account = uz::kube::roles::tokens::no_token_account(NAMESPACE);
+    let list =
+        json!({"apiVersion": "v1", "kind": "List", "items": [ws::namespace(), policy, account]});
     kubectl_stdin(context, &["apply", "-f", "-"], &list.to_string()).await?;
     if let Some(registry) = pull_from {
         pull_secret(context, NAMESPACE, PULL_SECRET, registry).await?;

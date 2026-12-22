@@ -142,6 +142,8 @@ impl Settings {
                             ]}]
                         }}},
                         "securityContext": restricted_pod(UID),
+                        // The registry never calls the Kubernetes API.
+                        "automountServiceAccountToken": false,
                         "initContainers": [{
                             "name": "htpasswd",
                             "image": "httpd:2.4-alpine",
@@ -282,11 +284,11 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()>
     );
 
     let c = cluster.clone();
-    let namespace = json!({
+    let namespace = super::tokens::namespace_without_token(json!({
         "apiVersion": "v1",
         "kind": "Namespace",
         "metadata": {"name": NAMESPACE},
-    })
+    }))
     .to_string();
     plan.add(
         Task::new("registry/namespace", "Create the registry namespace")
@@ -770,5 +772,15 @@ mod tests {
         assert!(container["env"].as_array().unwrap().contains(&json!(
             {"name": "REGISTRY_HTTP_TLS_CERTIFICATE", "value": "/certs/tls.crt"}
         )));
+    }
+
+    #[test]
+    fn holds_no_kubernetes_api_token() {
+        let m = settings().manifest("10Gi");
+        assert_eq!(crate::kube::roles::tokens::workload_specs(&m).len(), 1);
+        assert_eq!(
+            crate::kube::roles::tokens::problems(&m),
+            Vec::<String>::new()
+        );
     }
 }

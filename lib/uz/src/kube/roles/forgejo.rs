@@ -836,6 +836,9 @@ impl Settings {
             // container's context too.
             "podSecurityContext": restricted_pod(UID),
             "containerSecurityContext": restricted_container(),
+            // Forgejo never calls the Kubernetes API: an account of its own
+            // that mounts no token (the chart sets none on the pod).
+            "serviceAccount": {"create": true, "automountServiceAccountToken": false},
         });
         if self.traefik {
             values["ingress"] = json!({
@@ -995,11 +998,11 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()>
     );
 
     let c = cluster.clone();
-    let namespace = json!({
+    let namespace = super::tokens::namespace_without_token(json!({
         "apiVersion": "v1",
         "kind": "Namespace",
         "metadata": {"name": NAMESPACE},
-    })
+    }))
     .to_string();
     plan.add(
         Task::new("forgejo/namespace", "Create the forgejo namespace")
@@ -3031,5 +3034,13 @@ mod tests {
                 .iter()
                 .all(|o| o["kind"] != "TCPRoute" && o["kind"] != "NetworkPolicy")
         );
+    }
+
+    #[test]
+    fn holds_no_kubernetes_api_token() {
+        // The chart sets nothing on the pod: its own account mounts none.
+        let v = settings(None).values();
+        assert_eq!(v["serviceAccount"]["create"], true);
+        assert_eq!(v["serviceAccount"]["automountServiceAccountToken"], false);
     }
 }

@@ -130,11 +130,14 @@ pub fn rbac() -> Value {
         b
     };
     let items = vec![
+        // It watches pods and nodes, and replaces nodes: its own account
+        // mounts a token (tokens::MAY_MOUNT), the namespace's default none.
         json!({
             "apiVersion": "v1",
             "kind": "ServiceAccount",
             "metadata": {"name": NAME, "namespace": NAMESPACE, "labels": labels()},
         }),
+        super::tokens::no_token_account(NAMESPACE),
         json!({
             "apiVersion": "rbac.authorization.k8s.io/v1",
             "kind": "ClusterRole",
@@ -232,6 +235,8 @@ pub fn manifest(s: &Settings, image: &str) -> Value {
     let mut security = restricted_container();
     security["readOnlyRootFilesystem"] = json!(true);
     let mut pod = json!({
+        // Its own account, with a token: it watches pods and nodes, and
+        // replaces nodes (tokens::MAY_MOUNT).
         "serviceAccountName": NAME,
         "securityContext": restricted_pod(UID),
         "nodeSelector": {CONTROL_PLANE_LABEL: "true"},
@@ -577,5 +582,28 @@ mod tests {
         let m = manifest(&s, s.image.as_deref().unwrap());
         let c = &m["items"][0]["spec"]["template"]["spec"]["containers"][0];
         assert_eq!(c["imagePullPolicy"], "IfNotPresent");
+    }
+
+    #[test]
+    fn keeps_its_token_and_its_namespace_mounts_none() {
+        let s = settings();
+        let m = manifest(&s, s.image.as_deref().unwrap());
+        // It talks to the API, so it's on the list.
+        assert_eq!(
+            crate::kube::roles::tokens::problems(&m),
+            Vec::<String>::new()
+        );
+        assert!(crate::kube::roles::tokens::may_mount(
+            NAMESPACE,
+            &format!("DaemonSet/{NAME}")
+        ));
+        let r = rbac();
+        let default = r["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["kind"] == "ServiceAccount" && o["metadata"]["name"] == "default")
+            .unwrap();
+        assert_eq!(default["automountServiceAccountToken"], false);
     }
 }

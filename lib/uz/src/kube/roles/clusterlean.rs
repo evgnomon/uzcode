@@ -276,11 +276,11 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()>
     );
 
     let c = cluster.clone();
-    let namespace = json!({
+    let namespace = super::tokens::namespace_without_token(json!({
         "apiVersion": "v1",
         "kind": "Namespace",
         "metadata": {"name": NAMESPACE},
-    })
+    }))
     .to_string();
     plan.add(
         Task::new("clusterlean/namespace", "Create the clusterlean namespace")
@@ -700,5 +700,15 @@ mod tests {
         let apex = &wanted[&("clusterlean.example.".to_string(), "A".to_string())];
         assert_eq!(apex.records, ["198.51.100.1", "198.51.100.2"]);
         assert!(wanted.contains_key(&("www.clusterlean.example.".to_string(), "A".to_string())));
+    }
+
+    #[test]
+    fn holds_no_kubernetes_api_token() {
+        let m = settings().manifest("registry.example.com/clusterlean-web:abc");
+        assert_eq!(crate::kube::roles::tokens::workload_specs(&m).len(), 1);
+        assert_eq!(
+            crate::kube::roles::tokens::problems(&m),
+            Vec::<String>::new()
+        );
     }
 }

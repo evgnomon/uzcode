@@ -64,6 +64,9 @@ pub fn values() -> Value {
             controllers::toleration(),
         ],
         "topologySpreadConstraints": ha::spread(&labels()),
+        // The operator runs the databases through the API: it keeps its
+        // token (tokens::MAY_MOUNT).
+        "serviceAccount": {"create": true},
         "resources": {
             "requests": {"cpu": "50m", "memory": "128Mi"},
             "limits": {"memory": "512Mi"},
@@ -79,11 +82,11 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()>
 
     let c = cluster.clone();
     // The operator runs on the controllers (#151).
-    let namespace = json!({
+    let namespace = super::tokens::namespace_without_token(json!({
         "apiVersion": "v1",
         "kind": "Namespace",
         "metadata": {"name": NAMESPACE, "labels": {controllers::NAMESPACE_LABEL: "true"}},
-    })
+    }))
     .to_string();
     plan.add(
         Task::new("cnpg/namespace", "Create the cnpg-system namespace")
@@ -205,5 +208,13 @@ mod tests {
         let pdbs = json!({"items": [ha::pdb(DEPLOYMENT, NAMESPACE, &labels())]});
         let found = ha::findings(&workload, &pdbs);
         assert_eq!(found.ok, 1, "{:?}", found.problems);
+    }
+
+    #[test]
+    fn the_operator_keeps_its_token() {
+        assert!(crate::kube::roles::tokens::may_mount(
+            NAMESPACE,
+            &format!("Deployment/{DEPLOYMENT}")
+        ));
     }
 }

@@ -768,11 +768,11 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()>
     );
 
     let c = cluster.clone();
-    let namespace = json!({
+    let namespace = super::tokens::namespace_without_token(json!({
         "apiVersion": "v1",
         "kind": "Namespace",
         "metadata": {"name": NAMESPACE},
-    })
+    }))
     .to_string();
     plan.add(
         Task::new("console/namespace", "Create the console namespace")
@@ -2078,9 +2078,16 @@ mod tests {
     fn holds_no_kubernetes_api_token() {
         let s = settings();
         let m = s.manifest(&s.size, None, &Bootstrap::Fresh);
-        for (name, pod) in crate::kube::pod_specs(&m) {
-            assert_eq!(pod["automountServiceAccountToken"], false, "{name}");
-        }
+        assert_eq!(crate::kube::roles::tokens::workload_specs(&m).len(), 2);
+        assert_eq!(
+            crate::kube::roles::tokens::problems(&m),
+            Vec::<String>::new()
+        );
+        // The database's pods, which the operator makes, keep theirs.
+        assert!(crate::kube::roles::tokens::may_mount(
+            NAMESPACE,
+            &format!("Cluster/{DB}")
+        ));
     }
 
     #[test]
