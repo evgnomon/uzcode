@@ -35,6 +35,19 @@ pub struct Settings {
     /// What the token signing key is made from. Keep it stable: a new one
     /// makes every token out there worthless.
     pub secret_key: String,
+    /// Paying for membership, on once all three Stripe settings are there.
+    pub stripe: Option<Stripe>,
+    /// Stripe's API; a fake one in the tests.
+    pub stripe_api_base: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Stripe {
+    pub secret_key: String,
+    /// The membership's monthly price.
+    pub price_id: String,
+    /// What the webhook endpoint signs its events with.
+    pub webhook_secret: String,
 }
 
 #[derive(Debug, Clone)]
@@ -96,6 +109,22 @@ impl Settings {
             database_url: var("DATABASE_URL")
                 .unwrap_or_else(|| "postgres://iam:iam@localhost:5432/iam".to_string()),
             secret_key: var("SECRET_KEY").unwrap_or_else(|| DEV_SECRET.to_string()),
+            stripe: match (
+                var("STRIPE_SECRET_KEY"),
+                var("STRIPE_PRICE_ID"),
+                var("STRIPE_WEBHOOK_SECRET"),
+            ) {
+                (Some(secret_key), Some(price_id), Some(webhook_secret)) => Some(Stripe {
+                    secret_key: secret_key.trim().to_string(),
+                    price_id: price_id.trim().to_string(),
+                    webhook_secret: webhook_secret.trim().to_string(),
+                }),
+                _ => None,
+            },
+            stripe_api_base: var("STRIPE_API_BASE")
+                .unwrap_or_else(|| "https://api.stripe.com/v1".to_string())
+                .trim_end_matches('/')
+                .to_string(),
             public_url,
         })
     }

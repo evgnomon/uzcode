@@ -72,7 +72,6 @@ pub async fn app(change: impl FnOnce(&mut Settings)) -> Option<TestApp> {
     settings.shards.clear();
     settings.console_url = "http://localhost:8080".into();
     settings.cookie_domain = None;
-    settings.stripe = None;
     settings.iam_url = "http://iam.test".into();
     settings.iam_client_id = "uzcode-console".into();
     change(&mut settings);
@@ -255,6 +254,31 @@ pub async fn grant(store: &Store, user_id: &uuid::Uuid, role: &str) {
     iam::grant_role(&pool, user_id, role, None, "test")
         .await
         .unwrap();
+}
+
+impl Store {
+    /// A new identity's trial: role `member` for 7 days from `from`, as
+    /// IAM gives it at the first login to the console; once.
+    pub async fn start_trial(
+        &self,
+        user_id: &uuid::Uuid,
+        from: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<bool> {
+        let pool = self.pool_for_user(user_id).await?;
+        iam::start_trial(&pool, user_id, from).await
+    }
+
+    /// Membership runs to at least `until`, paid through `granted_by`, as
+    /// IAM's billing moves it.
+    pub async fn extend_membership(
+        &self,
+        user_id: &uuid::Uuid,
+        until: chrono::DateTime<chrono::Utc>,
+        granted_by: &str,
+    ) -> anyhow::Result<bool> {
+        let pool = self.pool_for_user(user_id).await?;
+        iam::extend_role(&pool, user_id, iam::MEMBER, until, granted_by).await
+    }
 }
 
 /// Move the end of `user_id`'s membership to `ended`, as the iam command

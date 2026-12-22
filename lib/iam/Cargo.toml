@@ -31,6 +31,7 @@ server = [
     "dep:mail-send",
     "dep:p256",
     "dep:rand",
+    "dep:reqwest",
     "dep:rustls-graviola",
     "dep:scrypt",
     "dep:serde_json",
@@ -64,6 +65,8 @@ mail-send = { version = "0.6", optional = true, default-features = false, featur
 # ES256 for the OpenID Connect tokens, as uz-agent-api signs them.
 p256 = { version = "0.13", optional = true, features = ["ecdsa"] }
 rand = { version = "0.9", optional = true }
+# Billing calls the payment provider's API (#174).
+reqwest = { workspace = true, optional = true, features = ["json", "query", "form", "rustls-no-provider"] }
 rustls-graviola = { version = "0.4", optional = true }
 scrypt = { version = "0.11", optional = true, default-features = false }
 serde_json = { workspace = true, optional = true }

@@ -13,11 +13,14 @@
 //! - The management API, behind `iam.manage` (`routes/manage.rs`), and the
 //!   same on the database straight (`uz-iam iam ...`).
 //! - `uz-iam import-api`, the accounts of uz-agent-api's databases.
+//! - Paying for membership (`routes/billing.rs`, `billing.rs`): Stripe's
+//!   checkout and portal, and its webhook moving `member`'s end.
 //!
 //! A new identity holds nothing. Roles and groups come with the code (the
 //! migrations seed them, as the API's do); who holds which is data.
 
 mod accounts;
+mod billing;
 mod command;
 mod config;
 mod error;
@@ -40,6 +43,8 @@ pub struct App {
     pub store: Store,
     pub mailer: mail::Mailer,
     pub limits: accounts::Limits,
+    /// For the payment provider's API.
+    pub http: reqwest::Client,
 }
 
 const USAGE: &str = "usage: uz-iam [serve]
@@ -53,8 +58,10 @@ const HELP: &str = "  serve             migrate the database, then serve IAM (th
                     it again brings what's here up to date";
 
 const SETTINGS: &str = "Settings come from UZ_IAM_* variables (and .env): DATABASE_URL, PUBLIC_URL,
-SECRET_KEY, BIND, COOKIE_DOMAIN, OIDC_CLIENTS_DIR, BRAND and SMTP_HOST, _PORT,
-_USER, _PASSWORD, _FROM.";
+SECRET_KEY, BIND, COOKIE_DOMAIN, OIDC_CLIENTS_DIR, BRAND, HOME_URL, SMTP_HOST,
+_PORT, _USER, _PASSWORD, _FROM, and STRIPE_SECRET_KEY, _PRICE_ID and
+_WEBHOOK_SECRET, which switch paying on (Stripe's webhook goes to
+<PUBLIC_URL>/stripe/webhook).";
 
 fn usage() -> String {
     format!(
@@ -112,9 +119,13 @@ async fn serve(settings: Settings) -> Result<()> {
     let app = std::sync::Arc::new(App {
         mailer: mail::Mailer::from_settings(&settings),
         limits: accounts::Limits::default(),
+        http: reqwest::Client::new(),
         store,
         settings,
     });
+    if app.settings.stripe.is_none() {
+        tracing::info!("paying is off: the Stripe settings aren't all there");
+    }
     let listener = tokio::net::TcpListener::bind(&app.settings.bind)
         .await
         .with_context(|| format!("binding {}", app.settings.bind))?;

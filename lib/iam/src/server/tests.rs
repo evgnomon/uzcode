@@ -54,6 +54,11 @@ struct TestApp {
 }
 
 async fn app() -> Option<TestApp> {
+    app_with(|_| {}).await
+}
+
+/// The app, with `change` made to its settings.
+async fn app_with(change: impl FnOnce(&mut Settings)) -> Option<TestApp> {
     let url = fresh_database().await?;
     let dir = std::env::temp_dir().join(format!("iam-clients-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -82,14 +87,19 @@ async fn app() -> Option<TestApp> {
     settings.cookie_domain = None;
     settings.smtp = None;
     settings.oidc_clients_dir = dir.display().to_string();
+    settings.stripe = None;
+    change(&mut settings);
     let store = Store::connect(&settings.database_url).await.unwrap();
     store.migrate().await.unwrap();
     let mail = Arc::new(Mutex::new(Vec::new()));
+    // As main does: the HTTP client below needs a TLS provider.
+    let _ = rustls_graviola::default_provider().install_default();
     let app = Arc::new(App {
         settings,
         store,
         mailer: Mailer::Memory(mail.clone()),
         limits: accounts::Limits::default(),
+        http: reqwest::Client::new(),
     });
     Some(TestApp { app, mail })
 }
@@ -343,11 +353,258 @@ async fn the_membership_page_sends_people_back_only_to_known_sites() {
         assert_eq!(back.location(), "/", "{elsewhere}");
     }
     assert_eq!(anyone.get("/back").await.location(), "/");
-    // Paying isn't here yet (#174): the page says how to ask instead.
+    // Without Stripe's settings paying is off: the page says how to ask.
+    assert_eq!(
+        anyone.post("/billing/checkout", json!({})).await.status,
+        StatusCode::UNAUTHORIZED
+    );
     sign_up(&t, &mut anyone, "mia", "mia@example.com").await;
     let account = anyone.get("/account").await;
     assert_eq!(account.body["billing"], false);
     assert_eq!(account.body["membership"]["state"], "none");
+    assert_eq!(account.body["subscription"], Value::Null);
+    let checkout = anyone.post("/billing/checkout", json!({})).await;
+    assert_eq!(checkout.status, StatusCode::CONFLICT);
+    let portal = anyone.post("/billing/portal", json!({})).await;
+    assert_eq!(portal.body["url"], "http://localhost:8100/membership");
+}
+
+/// What the fake Stripe answers for a subscription, and what it was asked
+/// for a checkout and a portal.
+#[derive(Default)]
+struct FakeStripe {
+    status: String,
+    period_end: i64,
+    cancel_at_period_end: bool,
+    checkout: Vec<(String, String)>,
+    portal: Vec<(String, String)>,
+}
+
+type Stripe = Arc<Mutex<FakeStripe>>;
+
+/// Stripe, as much of it as billing uses.
+async fn fake_stripe() -> (String, Stripe) {
+    use axum::extract::{Form, Path, State};
+    use axum::routing::{get, post};
+    let shared = Stripe::default();
+    let app = axum::Router::new()
+        .route(
+            "/customers",
+            post(|| async { axum::Json(json!({"id": "cus_1"})) }),
+        )
+        .route(
+            "/checkout/sessions",
+            post(
+                |State(s): State<Stripe>, Form(form): Form<Vec<(String, String)>>| async move {
+                    s.lock().unwrap().checkout = form;
+                    axum::Json(json!({"url": "https://checkout.stripe.test/s"}))
+                },
+            ),
+        )
+        .route(
+            "/billing_portal/sessions",
+            post(
+                |State(s): State<Stripe>, Form(form): Form<Vec<(String, String)>>| async move {
+                    s.lock().unwrap().portal = form;
+                    axum::Json(json!({"url": "https://billing.stripe.test/p"}))
+                },
+            ),
+        )
+        .route(
+            "/subscriptions/{id}",
+            get(
+                |State(s): State<Stripe>, Path(id): Path<String>| async move {
+                    let s = s.lock().unwrap();
+                    axum::Json(json!({
+                        "id": id, "customer": "cus_1", "status": s.status,
+                        "cancel_at_period_end": s.cancel_at_period_end,
+                        "items": {"data": [{"current_period_end": s.period_end}]},
+                    }))
+                },
+            ),
+        )
+        .with_state(shared.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    (format!("http://{addr}"), shared)
+}
+
+fn stripe_signed(payload: &str, secret: &str) -> String {
+    use hmac::{Hmac, Mac};
+    let t = chrono::Utc::now().timestamp();
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+    mac.update(format!("{t}.{payload}").as_bytes());
+    let sig: String = mac
+        .finalize()
+        .into_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("t={t},v1={sig}")
+}
+
+fn form_value(form: &[(String, String)], key: &str) -> String {
+    form.iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default()
+}
+
+/// A trial, then a checkout during it: the first period starts when the
+/// trial ends and the identity is `paid` to each period's end; cancelling
+/// lets it run to the end of what was paid for.
+#[tokio::test]
+async fn paying_through_stripe() {
+    let (base, stripe) = fake_stripe().await;
+    let Some(t) = app_with(|s| {
+        s.stripe_api_base = base;
+        s.stripe = Some(super::config::Stripe {
+            secret_key: "sk_test".into(),
+            price_id: "price_1".into(),
+            webhook_secret: "whsec_1".into(),
+        });
+    })
+    .await
+    else {
+        return;
+    };
+    let mut ada = Browser::new(&t);
+    sign_up(&t, &mut ada, "ada", "ada@example.com").await;
+    let me = ada.get("/account").await.body;
+    assert_eq!(me["billing"], true, "{me}");
+    let id: uuid::Uuid = me["user"]["id"].as_str().unwrap().parse().unwrap();
+    assert!(t.app.store.start_trial(&id).await.unwrap());
+    let me = ada.get("/account").await.body;
+    assert_eq!(me["membership"]["state"], "trial", "{me}");
+    assert_eq!(me["subscribed"], false);
+    let trial_end: chrono::DateTime<chrono::Utc> =
+        me["membership"]["until"].as_str().unwrap().parse().unwrap();
+
+    // From uzcode.ai's account page: back there once paid.
+    let checkout = ada
+        .post(
+            "/billing/checkout",
+            json!({"next": "https://example.com/account"}),
+        )
+        .await;
+    assert_eq!(checkout.status, StatusCode::OK, "{}", checkout.body);
+    assert_eq!(checkout.body["url"], "https://checkout.stripe.test/s");
+    let form = stripe.lock().unwrap().checkout.clone();
+    assert_eq!(form_value(&form, "line_items[0][price]"), "price_1");
+    assert_eq!(form_value(&form, "client_reference_id"), id.to_string());
+    assert_eq!(
+        form_value(&form, "subscription_data[trial_end]"),
+        trial_end.timestamp().to_string()
+    );
+    assert_eq!(
+        form_value(&form, "success_url"),
+        "http://localhost:8100/membership?paid=1&next=https%3A%2F%2Fexample.com%2Faccount"
+    );
+    assert_eq!(
+        form_value(&form, "cancel_url"),
+        "http://localhost:8100/membership?next=https%3A%2F%2Fexample.com%2Faccount"
+    );
+    // Nowhere IAM doesn't know: back to the membership page.
+    ada.post(
+        "/billing/checkout",
+        json!({"next": "https://evil.example/"}),
+    )
+    .await;
+    let form = stripe.lock().unwrap().checkout.clone();
+    assert_eq!(
+        form_value(&form, "success_url"),
+        "http://localhost:8100/membership?paid=1"
+    );
+
+    let mut n = 0;
+    let mut event = |status: &str, period_end: i64, cancel: bool| {
+        let mut s = stripe.lock().unwrap();
+        s.status = status.into();
+        s.period_end = period_end;
+        s.cancel_at_period_end = cancel;
+        n += 1;
+        json!({
+            "id": format!("evt_{n}"), "type": "customer.subscription.updated",
+            "data": {"object": {"id": "sub_1"}},
+        })
+        .to_string()
+    };
+    let hook = |event: &str, signature: String| {
+        Request::post("/stripe/webhook")
+            .header("stripe-signature", signature)
+            .body(Body::from(event.to_string()))
+            .unwrap()
+    };
+    let send = |event: String| {
+        let app = t.app.clone();
+        async move {
+            let signature = stripe_signed(&event, "whsec_1");
+            let ok = request_app(&app, hook(&event, signature)).await;
+            assert_eq!(ok.status, StatusCode::OK, "{}", ok.body);
+        }
+    };
+
+    let first = event("trialing", trial_end.timestamp(), false);
+    let bad = request_app(&t.app, hook(&first, "t=1,v1=00".into())).await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+    send(first.clone()).await;
+    let now = ada.get("/account").await.body["membership"].clone();
+    assert_eq!(now["state"], "paid", "{now}");
+    assert_eq!(now["until"], trial_end.to_rfc3339(), "{now}");
+
+    // The first charge, then a month on.
+    send(event("active", 1_900_000_000, false)).await;
+    let me = ada.get("/account").await.body;
+    assert_eq!(me["membership"]["state"], "paid");
+    assert_eq!(
+        me["membership"]["until"], "2030-03-17T17:46:40+00:00",
+        "{me}"
+    );
+    assert_eq!(me["subscribed"], true);
+    assert_eq!(me["subscription"]["status"], "active");
+    assert_eq!(me["subscription"]["cancelAtPeriodEnd"], false);
+    // What the console's API sees.
+    let subject = subject(&t, &id.to_string(), Some(("console", CONSOLE_SECRET))).await;
+    assert_eq!(
+        subject.body["membership"]["state"], "paid",
+        "{}",
+        subject.body
+    );
+    // Sent again, it's the same event.
+    send(first).await;
+    // Paid already: straight back.
+    let checkout = ada
+        .post("/billing/checkout", json!({"next": "/membership"}))
+        .await;
+    assert_eq!(checkout.body["url"], "http://localhost:8100/membership");
+    // The portal, back to the membership page and on to uzcode.ai.
+    let portal = ada
+        .post(
+            "/billing/portal",
+            json!({"next": "https://example.com/account"}),
+        )
+        .await;
+    assert_eq!(portal.body["url"], "https://billing.stripe.test/p");
+    let form = stripe.lock().unwrap().portal.clone();
+    assert_eq!(form_value(&form, "customer"), "cus_1");
+    assert_eq!(
+        form_value(&form, "return_url"),
+        "http://localhost:8100/membership?next=https%3A%2F%2Fexample.com%2Faccount"
+    );
+
+    // Cancelling, and Stripe ending it: it runs to the period's end.
+    send(event("active", 1_900_000_000, true)).await;
+    send(event("canceled", 1_900_000_000, true)).await;
+    // A renewal that didn't pay moves nothing either.
+    send(event("past_due", 1_910_000_000, false)).await;
+    let me = ada.get("/account").await.body;
+    assert_eq!(me["membership"]["state"], "paid");
+    assert_eq!(
+        me["membership"]["until"], "2030-03-17T17:46:40+00:00",
+        "{me}"
+    );
+    assert_eq!(me["subscription"]["status"], "past_due");
 }
 
 #[tokio::test]

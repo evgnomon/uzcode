@@ -1,22 +1,23 @@
 // License-Identifier: HGL
 // Copyright (C) The uzcode Authors (see AUTHORS)
 
-//! Membership, and paying for it: €10 a month per person, after a 7-day
-//! trial (ADR-0003).
+//! Paying for membership: €10 a month per person (ADR-0003), through
+//! Stripe, moved here from uz-agent-api (#174). Paddle takes its place
+//! with #169.
 //!
-//! Membership is role `member` (lib/iam): a sign-up holds it for the trial,
-//! each paid period moves its end to the period's end, and
-//! `membership.waived` holds it with no end. Cancelling lets it run to the
-//! end of what was paid for. When it ends nothing is deleted: only the
-//! routes behind member's permissions answer 403, and hosts keep calling
-//! home on their own secret.
+//! Membership is role `member`. The trial is ours, not Stripe's: 7 days
+//! from sign-up, given by the first site that starts it (#165). Each paid
+//! period moves the role's end to the period's end (`granted_by`
+//! `billing:stripe`), and never back; cancelling lets it run to the end of
+//! what was paid for. A checkout during the trial asks Stripe to start
+//! charging when the trial ends, so paying early loses none of it.
 //!
 //! Stripe holds the truth about payments. Checkout takes the payment, the
 //! customer portal handles card changes and cancelling, and the webhook
-//! copies the subscription's state here and moves the membership's end.
-//! The subscription is read back from Stripe rather than taken from the
-//! event, so events arriving late or out of order still leave its latest
-//! state.
+//! copies the subscription's state into `subscriptions` and moves the
+//! membership's end. The subscription is read back from Stripe rather than
+//! taken from the event, so events arriving late or out of order still
+//! leave its latest state.
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, TimeZone, Utc};
@@ -27,19 +28,14 @@ use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
-use crate::App;
-use crate::config::Stripe;
-use crate::schema;
-use crate::store::Store;
+use super::App;
+use super::config::Stripe;
+use super::store::{Store, Who};
 
-/// The events the webhook endpoint in Stripe has to send.
-#[allow(dead_code)]
-pub const EVENTS: [&str; 4] = [
-    "checkout.session.completed",
-    "customer.subscription.created",
-    "customer.subscription.updated",
-    "customer.subscription.deleted",
-];
+/// Where Stripe sends its events, on IAM's host: those of a checkout
+/// completed and of a subscription made, changed or ended (the `iam` kube
+/// role registers the endpoint, lib/uz/src/kube/roles/iam.rs).
+pub const WEBHOOK_PATH: &str = "/stripe/webhook";
 
 /// A subscription in one of these has paid (or, trialing, will pay at its
 /// end) for the period it's in: membership runs to that period's end. A
@@ -52,6 +48,9 @@ const GRANTED_BY: &str = "billing:stripe";
 
 /// Stripe takes a trial end for a checkout only this far ahead, or more.
 const SHORTEST_TRIAL_HOURS: i64 = 49;
+
+/// How old a signed event may be.
+const TOLERANCE_SECONDS: i64 = 300;
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct Subscription {
@@ -100,69 +99,29 @@ async fn call(
 }
 
 impl Store {
-    /// The user's membership now: trial, paid, waived or none.
-    pub async fn membership(&self, user_id: &Uuid) -> Result<iam::MembershipStatus> {
-        let pool = self.pool_for_user(user_id).await?;
-        iam::membership(&pool, user_id).await
-    }
-
-    /// A new identity's trial: role `member` for 7 days from `from`. It is
-    /// given once, at sign-up.
-    pub async fn start_trial(&self, user_id: &Uuid, from: DateTime<Utc>) -> Result<bool> {
-        let pool = self.pool_for_user(user_id).await?;
-        iam::start_trial(&pool, user_id, from).await
-    }
-
-    /// Membership runs to at least `until`, paid through `granted_by`.
-    pub async fn extend_membership(
-        &self,
-        user_id: &Uuid,
-        until: DateTime<Utc>,
-        granted_by: &str,
-    ) -> Result<bool> {
-        let pool = self.pool_for_user(user_id).await?;
-        iam::extend_role(&pool, user_id, iam::MEMBER, until, granted_by).await
-    }
-
     /// The user's subscription, once they have one.
     pub async fn subscription(&self, user_id: &Uuid) -> Result<Option<Subscription>> {
-        let pool = self.pool_for_user(user_id).await?;
         Ok(sqlx::query_as(
             "SELECT status, current_period_end, cancel_at_period_end FROM subscriptions
              WHERE user_id = $1 AND stripe_subscription_id IS NOT NULL",
         )
         .bind(user_id)
-        .fetch_optional(&pool)
+        .fetch_optional(&self.pool)
         .await?)
     }
 
     pub async fn stripe_customer(&self, user_id: &Uuid) -> Result<Option<String>> {
-        let pool = self.pool_for_user(user_id).await?;
         Ok(
             sqlx::query_scalar("SELECT stripe_customer_id FROM subscriptions WHERE user_id = $1")
                 .bind(user_id)
-                .fetch_optional(&pool)
+                .fetch_optional(&self.pool)
                 .await?,
         )
     }
 
     /// Note that `customer` is `user_id`'s; the first one saved for a user
-    /// wins. The directory goes first, so a webhook can always find the
-    /// user of a customer the user has.
+    /// wins.
     pub async fn save_stripe_customer(&self, user_id: &Uuid, customer: &str) -> Result<()> {
-        let directory = self
-            .pool_for_key(schema::STRIPE_CUSTOMERS, customer)
-            .await?;
-        sqlx::query(
-            "INSERT INTO stripe_customers (stripe_customer_id, user_id, created_at)
-             VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
-        )
-        .bind(customer)
-        .bind(user_id)
-        .bind(Utc::now())
-        .execute(&directory)
-        .await?;
-        let pool = self.pool_for_user(user_id).await?;
         sqlx::query(
             "INSERT INTO subscriptions (user_id, stripe_customer_id, updated_at)
              VALUES ($1, $2, $3) ON CONFLICT (user_id) DO NOTHING",
@@ -170,34 +129,29 @@ impl Store {
         .bind(user_id)
         .bind(customer)
         .bind(Utc::now())
-        .execute(&pool)
+        .execute(&self.pool)
         .await?;
         Ok(())
     }
 
     pub async fn stripe_customer_user(&self, customer: &str) -> Result<Option<Uuid>> {
-        let directory = self
-            .pool_for_key(schema::STRIPE_CUSTOMERS, customer)
-            .await?;
-        Ok(
-            sqlx::query_scalar(
-                "SELECT user_id FROM stripe_customers WHERE stripe_customer_id = $1",
-            )
-            .bind(customer)
-            .fetch_optional(&directory)
-            .await?,
+        Ok(sqlx::query_scalar(
+            "SELECT user_id FROM subscriptions WHERE stripe_customer_id = $1
+              ORDER BY updated_at LIMIT 1",
         )
+        .bind(customer)
+        .fetch_optional(&self.pool)
+        .await?)
     }
 
     /// Whether the event is new; it is marked seen either way.
     pub async fn first_stripe_event(&self, id: &str) -> Result<bool> {
-        let pool = self.pool_for_key(schema::STRIPE_EVENTS, id).await?;
         let fresh = sqlx::query(
             "INSERT INTO stripe_events (id, received_at) VALUES ($1, $2) ON CONFLICT DO NOTHING",
         )
         .bind(id)
         .bind(Utc::now())
-        .execute(&pool)
+        .execute(&self.pool)
         .await?;
         Ok(fresh.rows_affected() > 0)
     }
@@ -209,7 +163,6 @@ impl Store {
         subscription_id: &str,
         sub: &Subscription,
     ) -> Result<()> {
-        let pool = self.pool_for_user(user_id).await?;
         sqlx::query(
             "UPDATE subscriptions SET stripe_subscription_id = $3, status = $4,
                  current_period_end = $5, cancel_at_period_end = $6, updated_at = $7
@@ -222,15 +175,15 @@ impl Store {
         .bind(sub.current_period_end)
         .bind(sub.cancel_at_period_end)
         .bind(Utc::now())
-        .execute(&pool)
+        .execute(&self.pool)
         .await?;
         Ok(())
     }
 }
 
 /// The user's Stripe customer, made the first time they subscribe.
-async fn customer(app: &App, stripe: &Stripe, user_id: &Uuid, email: &str) -> Result<String> {
-    if let Some(known) = app.store.stripe_customer(user_id).await? {
+async fn customer(app: &App, stripe: &Stripe, who: &Who) -> Result<String> {
+    if let Some(known) = app.store.stripe_customer(&who.id).await? {
         return Ok(known);
     }
     let made = call(
@@ -239,19 +192,19 @@ async fn customer(app: &App, stripe: &Stripe, user_id: &Uuid, email: &str) -> Re
         reqwest::Method::POST,
         "/customers",
         &[
-            ("email", email.to_string()),
-            ("metadata[user_id]", user_id.to_string()),
+            ("email", who.email.clone()),
+            ("metadata[user_id]", who.id.to_string()),
         ],
     )
     .await?;
     let id = made["id"]
         .as_str()
         .context("Stripe made a customer without an id")?;
-    app.store.save_stripe_customer(user_id, id).await?;
+    app.store.save_stripe_customer(&who.id, id).await?;
     // Two clicks at once: the first customer saved wins.
     Ok(app
         .store
-        .stripe_customer(user_id)
+        .stripe_customer(&who.id)
         .await?
         .unwrap_or_else(|| id.to_string()))
 }
@@ -269,24 +222,25 @@ pub fn first_period_starts(
     .then_some(until)
 }
 
-/// Where to send the user to pay for the subscription.
+/// Where to send `who` to pay: Stripe's checkout, coming back to
+/// `success` once paid and to `cancel` if not.
 pub async fn checkout_url(
     app: &App,
     stripe: &Stripe,
-    user_id: &Uuid,
-    email: &str,
+    who: &Who,
     membership: &iam::MembershipStatus,
+    success: &str,
+    cancel: &str,
 ) -> Result<String> {
-    let console = &app.settings.console_url;
     let mut params = vec![
         ("mode", "subscription".into()),
-        ("customer", customer(app, stripe, user_id, email).await?),
-        ("client_reference_id", user_id.to_string()),
+        ("customer", customer(app, stripe, who).await?),
+        ("client_reference_id", who.id.to_string()),
         ("line_items[0][price]", stripe.price_id.clone()),
         ("line_items[0][quantity]", "1".into()),
         ("allow_promotion_codes", "true".into()),
-        ("success_url", format!("{console}/account?subscribed=1")),
-        ("cancel_url", format!("{console}/pricing")),
+        ("success_url", success.to_string()),
+        ("cancel_url", cancel.to_string()),
     ];
     if let Some(start) = first_period_starts(membership, Utc::now()) {
         params.push((
@@ -302,12 +256,20 @@ pub async fn checkout_url(
         &params,
     )
     .await?;
-    Ok(session["url"].as_str().unwrap_or_default().to_string())
+    session["url"]
+        .as_str()
+        .map(str::to_string)
+        .context("Stripe made a checkout without an address")
 }
 
-/// Where the user manages their card and cancels, or `None` before they
-/// have subscribed.
-pub async fn portal_url(app: &App, stripe: &Stripe, user_id: &Uuid) -> Result<Option<String>> {
+/// Where the user manages their card and cancels, coming back to `back`,
+/// or `None` before they have subscribed.
+pub async fn portal_url(
+    app: &App,
+    stripe: &Stripe,
+    user_id: &Uuid,
+    back: &str,
+) -> Result<Option<String>> {
     let Some(customer) = app.store.stripe_customer(user_id).await? else {
         return Ok(None);
     };
@@ -316,27 +278,15 @@ pub async fn portal_url(app: &App, stripe: &Stripe, user_id: &Uuid) -> Result<Op
         stripe,
         reqwest::Method::POST,
         "/billing_portal/sessions",
-        &[
-            ("customer", customer),
-            (
-                "return_url",
-                format!("{}/account", app.settings.console_url),
-            ),
-        ],
+        &[("customer", customer), ("return_url", back.to_string())],
     )
     .await?;
     Ok(session["url"].as_str().map(str::to_string))
 }
 
 /// Whether `header` (Stripe-Signature) signs `payload` with `secret`,
-/// within `tolerance` seconds of `now`.
-pub fn verify_signature(
-    payload: &[u8],
-    header: &str,
-    secret: &str,
-    now: i64,
-    tolerance: i64,
-) -> bool {
+/// within the tolerance of `now`.
+pub fn verify_signature(payload: &[u8], header: &str, secret: &str, now: i64) -> bool {
     let parts: Vec<(&str, &str)> = header
         .split(',')
         .filter_map(|p| p.trim().split_once('='))
@@ -348,7 +298,7 @@ pub fn verify_signature(
     else {
         return false;
     };
-    if (now - t).abs() > tolerance {
+    if (now - t).abs() > TOLERANCE_SECONDS {
         return false;
     }
     let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(secret.as_bytes()) else {
@@ -370,7 +320,7 @@ fn hex(s: &str) -> Option<Vec<u8>> {
     }
     (0..s.len())
         .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
         .collect()
 }
 
@@ -443,10 +393,10 @@ pub async fn handle_event(app: &App, stripe: &Stripe, event: &Event) -> Result<(
             &state,
         )
         .await?;
-    if let Some(until) = state.paid_until() {
-        app.store
-            .extend_membership(&user_id, until, GRANTED_BY)
-            .await?;
+    if let Some(until) = state.paid_until()
+        && iam::extend_role(&app.store.pool, &user_id, iam::MEMBER, until, GRANTED_BY).await?
+    {
+        tracing::info!(user = %user_id, %until, "membership paid through Stripe");
     }
     Ok(())
 }
@@ -455,7 +405,7 @@ pub async fn handle_event(app: &App, stripe: &Stripe, event: &Event) -> Result<(
 mod tests {
     use super::*;
 
-    fn sign(payload: &[u8], secret: &str, t: i64) -> String {
+    pub fn sign(payload: &[u8], secret: &str, t: i64) -> String {
         let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
         mac.update(format!("{t}.").as_bytes());
         mac.update(payload);
@@ -472,11 +422,12 @@ mod tests {
     fn a_signature_is_checked() {
         let payload = br#"{"id":"evt_1"}"#;
         let header = sign(payload, "whsec_x", 1000);
-        assert!(verify_signature(payload, &header, "whsec_x", 1100, 300));
-        assert!(!verify_signature(payload, &header, "whsec_y", 1100, 300));
-        assert!(!verify_signature(b"{}", &header, "whsec_x", 1100, 300));
-        assert!(!verify_signature(payload, &header, "whsec_x", 2000, 300));
-        assert!(!verify_signature(payload, "v1=00", "whsec_x", 1000, 300));
+        assert!(verify_signature(payload, &header, "whsec_x", 1100));
+        assert!(!verify_signature(payload, &header, "whsec_y", 1100));
+        assert!(!verify_signature(b"{}", &header, "whsec_x", 1100));
+        assert!(!verify_signature(payload, &header, "whsec_x", 2000));
+        assert!(!verify_signature(payload, "v1=00", "whsec_x", 1000));
+        assert!(!verify_signature(payload, "t=1000,v1=é0", "whsec_x", 1000));
     }
 
     #[test]

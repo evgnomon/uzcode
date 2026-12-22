@@ -8,13 +8,12 @@
 //!
 //! - [`PUBLIC`]: anyone, logged in or not: the health check, the install
 //!   script, signing up and logging in, OpenID Connect's discovery, keys,
-//!   token and userinfo, Stripe's webhook; the routes a host calls with its
-//!   own secret (register, heartbeat, the relay socket), so a customer's
+//!   token and userinfo, the routes a host calls with its own secret (register, heartbeat, the relay socket), so a customer's
 //!   hosts keep running whatever their owner holds; and the ones that take
 //!   a signed ticket for one thing, whose permission was checked when the
 //!   ticket was made.
 //! - [`SIGNED_IN`]: any account, with no grant at all: seeing it, picking a
-//!   username, logging out and paying. A new account can do these and
+//!   username and logging out (paying is IAM's). A new account can do these and
 //!   nothing else.
 //!
 //! A missing permission is a 403 that names it
@@ -79,7 +78,6 @@ pub const PUBLIC: &[(&str, &str)] = &[
     // What the clusters check an admin shell's tokens with.
     ("GET", "/.well-known/openid-configuration"),
     ("GET", "/oauth/jwks"),
-    ("POST", "/stripe/webhook"),
     // A host, with its enrollment token or its own secret.
     ("POST", "/hosts/register"),
     ("POST", "/hosts/heartbeat"),
@@ -94,8 +92,6 @@ pub const SIGNED_IN: &[(&str, &str)] = &[
     ("GET", "/account"),
     ("GET", "/auth/me"),
     ("POST", "/auth/logout"),
-    ("POST", "/billing/checkout"),
-    ("POST", "/billing/portal"),
 ];
 
 /// A route and what it needs.

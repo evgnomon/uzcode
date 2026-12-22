@@ -13,15 +13,17 @@ all your nodes, edge or Kubernetes, however many you add.
 The pages are a [Vite](https://vite.dev) + React app styled with
 [Tailwind CSS](https://tailwindcss.com) and [shadcn/ui](https://ui.shadcn.com)
 (in `src/`), served by a small [Hono](https://hono.dev) server (in
-`server/`). The server keeps no data: everything with state, accounts,
-sessions, billing and nodes, is the uzcode API's (`lib/api`, in Rust), and
+`server/`). The server keeps no data: everything with state, sessions and
+nodes, is the uzcode API's (`lib/api`, in Rust), and
 the pages call it straight from the browser, at `https://api.uzcode.ai`.
 The server is there for the pages: it sends them prerendered where it can,
 tells them where the API is, and asks the API who's logged in so `/account`
 and `/login` send you to the right one before anything loads.
 
-Payments go through Stripe Checkout, and the customer portal handles card
-changes and cancelling, both through the API.
+Accounts and paying for membership are at clusterlean.com's IAM
+(https://iam.clusterlean.com, `lib/iam`): "Upgrade" and "Your membership"
+go to its membership page and come back. Stripe Checkout takes the payment
+there, and its customer portal handles card changes and cancelling.
 
 ## Try it
 
@@ -43,7 +45,8 @@ make test
 | `API_INTERNAL_URL` | Where this server reaches it, e.g. `http://api:8000`; default `API_URL` |
 | `PORT`             | Default `8080`                                                 |
 
-Mail, Stripe and the database are the API's settings; see `lib/api/README.md`.
+The database is the API's setting (see `lib/api/README.md`); mail and
+Stripe are IAM's (`lib/iam`, kept by the `iam` kube role).
 
 Signing up and logging in both take the password and then a six digit code
 mailed to the address, good for 10 minutes and five guesses. The account is
@@ -52,12 +55,6 @@ only made once the code is right. A forgotten password is reset at
 only takes once the code is right, and it logs the account out everywhere
 else. An address without an account gets the same answers and no mail, so
 the page doesn't tell who has one.
-
-In Stripe, point a webhook endpoint at `https://api.uzcode.ai/stripe/webhook`
-with `checkout.session.completed` and `customer.subscription.created`,
-`.updated` and `.deleted`, and switch the customer portal on. The old
-address, `https://uzcode.ai/stripe/webhook`, is handed on to the API
-until you've moved it.
 
 ## Ship it
 

@@ -3,7 +3,6 @@
 
 //! uz-agent-api: the HTTP backend for uzcode agent.
 
-mod billing;
 mod config;
 mod crypto;
 mod db;

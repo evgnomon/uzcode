@@ -8,10 +8,11 @@
 //! IAM's pages) or an access token IAM made (`Authorization: Bearer`). A
 //! new identity holds nothing; what it may see and do here without a
 //! grant is the short list in ADR-0003: log in and out, reset its
-//! password, pick a username, see its account. The management API needs
-//! `iam.manage`.
+//! password, pick a username, see its account, pay for membership. The
+//! management API needs `iam.manage`.
 
 mod account;
+mod billing;
 mod manage;
 mod oidc;
 mod pages;
@@ -43,6 +44,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/health", get(health))
         .merge(pages::routes())
         .merge(account::routes())
+        .merge(billing::routes())
         .merge(oidc::routes())
         .merge(manage::routes())
         .fallback(|| async { AppError::not_found("Not Found") })

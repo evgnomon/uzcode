@@ -58,25 +58,37 @@ async fn account(
     State(app): State<Arc<App>>,
     MaybeCaller(caller): MaybeCaller,
 ) -> AppResult<Response> {
+    // Whether paying works here; without it the membership page says how
+    // to ask for a membership instead.
+    let billing = app.settings.stripe.is_some();
     let body = match caller {
-        // `billing`: whether paying works here; it comes with billing in
-        // IAM (#174), and until then the membership page says how to ask
-        // for access instead.
-        None => json!({"user": null, "membership": null, "permissions": [], "billing": false}),
+        None => json!({
+            "user": null, "membership": null, "permissions": [], "billing": billing,
+            "subscription": null, "subscribed": false,
+        }),
         Some(caller) => {
             let who = caller.0;
             let grants = iam::grants(&app.store.pool, &who.id).await?;
             let now = Utc::now();
             let membership = grants.membership(now);
             let permissions: Vec<String> = grants.permissions(now).into_keys().collect();
+            let sub = app.store.subscription(&who.id).await?;
             json!({
                 "user": {"id": who.id, "email": who.email, "username": who.username},
+                // trial|paid|waived|none, and when it ends (or ended).
                 "membership": {
                     "state": membership.state,
                     "until": membership.until.map(|t| t.to_rfc3339()),
                 },
                 "permissions": permissions,
-                "billing": false,
+                "billing": billing,
+                // As Stripe last told us about it.
+                "subscription": sub.as_ref().map(|s| json!({
+                    "status": s.status,
+                    "currentPeriodEnd": s.current_period_end.map(|t| t.to_rfc3339()),
+                    "cancelAtPeriodEnd": s.cancel_at_period_end,
+                })),
+                "subscribed": membership.state == iam::MembershipState::Paid,
             })
         }
     };

@@ -43,6 +43,16 @@
 //! iam/iam-secret; the key is never replaced, as a new one makes every
 //! token out there worthless.
 //!
+//! Paying for membership is on once a run has Stripe's secret key:
+//! `STRIPE_SECRET_KEY` in its environment, else `stripe.secret_key` in the
+//! default `uz secret` store (`sk_test_...` for Stripe's sandbox). The role
+//! finds or makes the membership's price (€10 a month, found again by its
+//! lookup key) and the webhook endpoint at `https://<iam_host>/stripe/webhook`,
+//! and keeps the key, the price and what the endpoint signs with in
+//! iam/iam-stripe; a change to them restarts IAM. `STRIPE_PRICE_ID` and
+//! `STRIPE_WEBHOOK_SECRET` in the environment take the place of what the
+//! role would find or make. Runs without a key leave the secret as it is.
+//!
 //! The sites that log in with IAM are the keys of iam/oidc-clients, one per
 //! client, mounted into IAM, which reads them on each login; each site's
 //! role adds its own (#171). The issuer is `https://<iam_host>`.
@@ -57,6 +67,7 @@ use crate::kube::roles::envoy_gateway::{self, ISSUER, Site};
 use crate::kube::roles::forgejo::{check_resolves, dns};
 use crate::kube::roles::ha::{self, HOST_KEY, REGION_KEY};
 use crate::kube::roles::hcloud_csi::{ANY_CLASS, GENERIC_CLASS, PROVIDER, PROVIDER_KEY};
+use crate::kube::stripe::{self, Stripe, Webhook};
 use crate::kube::{apply, kubectl, restricted_container, restricted_pod, unset, var};
 use crate::password::{self, Charset};
 use anyhow::{Result, bail};
@@ -95,6 +106,17 @@ const CONSOLE_NAMESPACE: &str = "console";
 const CONSOLE_SMTP_SECRET: &str = "console-smtp";
 /// The annotation on the pods that says which mail password they have.
 const SMTP_FINGERPRINT: &str = "uzcode.ai/smtp-fingerprint";
+/// Paying for membership: Stripe's key, the price and the webhook's secret.
+const STRIPE_SECRET: &str = "iam-stripe";
+const STRIPE_KEY: &str = "STRIPE_SECRET_KEY";
+const STRIPE_PRICE: &str = "STRIPE_PRICE_ID";
+const STRIPE_WEBHOOK_SECRET: &str = "STRIPE_WEBHOOK_SECRET";
+/// The webhook endpoint the role made, so the next run knows it's ours.
+const STRIPE_WEBHOOK_ID: &str = "STRIPE_WEBHOOK_ID";
+/// What IAM reads, as `UZ_IAM_<key>`.
+const STRIPE_ENV: [&str; 3] = [STRIPE_KEY, STRIPE_PRICE, STRIPE_WEBHOOK_SECRET];
+/// The annotation on the pods that says which Stripe keys they have.
+const STRIPE_FINGERPRINT: &str = "uzcode.ai/stripe-fingerprint";
 const PULL_SECRET: &str = "registry";
 const TLS_SECRET: &str = "iam-tls";
 const OIDC_CLIENTS: &str = "oidc-clients";
@@ -131,6 +153,12 @@ pub struct Settings {
     pub smtp_user: String,
     /// `SMTP_PASSWORD` from this run's environment.
     pub smtp_password: Option<String>,
+    /// Stripe's secret key, from this run's environment or the default
+    /// store, and `STRIPE_PRICE_ID` and `STRIPE_WEBHOOK_SECRET` from the
+    /// environment.
+    pub stripe_key: Option<String>,
+    pub stripe_price: Option<String>,
+    pub stripe_webhook_secret: Option<String>,
 }
 
 impl Settings {
@@ -185,6 +213,9 @@ impl Settings {
             smtp_password: std::env::var(SMTP_PASSWORD)
                 .ok()
                 .filter(|p| !p.trim().is_empty()),
+            stripe_key: Stripe::from_env()?.map(|s| s.key().to_string()),
+            stripe_price: env(STRIPE_PRICE),
+            stripe_webhook_secret: env(STRIPE_WEBHOOK_SECRET),
         })
     }
 
@@ -213,9 +244,15 @@ impl Settings {
         }
     }
 
-    /// Everything IAM is, as one kubectl `List`; `smtp` is the fingerprint
-    /// of iam/iam-smtp's password, so a new one restarts IAM.
-    pub fn manifest(&self, smtp: Option<&str>) -> Value {
+    /// Where Stripe sends its events.
+    fn webhook_url(&self) -> String {
+        format!("https://{}/stripe/webhook", self.host())
+    }
+
+    /// Everything IAM is, as one kubectl `List`; `smtp` and `stripe` are
+    /// the fingerprints of iam/iam-smtp's password and iam/iam-stripe's
+    /// keys, so new ones restart IAM.
+    pub fn manifest(&self, smtp: Option<&str>, stripe: Option<&str>) -> Value {
         let meta = |name: &str| json!({"name": name, "namespace": NAMESPACE});
         let db_operator = json!({
             "apiVersion": "networking.k8s.io/v1",
@@ -233,7 +270,7 @@ impl Settings {
                 }],
             },
         });
-        let mut iam = self.statefulset(smtp);
+        let mut iam = self.statefulset(smtp, stripe);
         if self.pull_registry().is_some() {
             iam["spec"]["template"]["spec"]["imagePullSecrets"] = json!([{"name": PULL_SECRET}]);
         }
@@ -315,9 +352,9 @@ impl Settings {
         })
     }
 
-    fn statefulset(&self, smtp: Option<&str>) -> Value {
+    fn statefulset(&self, smtp: Option<&str>, stripe: Option<&str>) -> Value {
         let secret = |name: &str, key: &str, optional: bool| json!({"secretKeyRef": {"name": name, "key": key, "optional": optional}});
-        let env = vec![
+        let mut env = vec![
             json!({"name": "DB_PASSWORD", "valueFrom": secret(DB_SECRET, "password", false)}),
             json!({"name": "UZ_IAM_DATABASE_URL",
                    "value": format!("postgres://{DB_USER}:$(DB_PASSWORD)@{DB_HOST}:{DB_PORT}/{NAME}")}),
@@ -331,6 +368,10 @@ impl Settings {
             json!({"name": "UZ_IAM_SMTP_USER", "value": self.smtp_user}),
             json!({"name": "UZ_IAM_SMTP_PASSWORD", "valueFrom": secret(SMTP_SECRET, SMTP_PASSWORD, true)}),
         ];
+        // Optional: paying is off until a run has Stripe's key.
+        env.extend(STRIPE_ENV.map(|key| {
+            json!({"name": format!("UZ_IAM_{key}"), "valueFrom": secret(STRIPE_SECRET, key, true)})
+        }));
         let mut sc = restricted_container();
         sc["readOnlyRootFilesystem"] = json!(true);
         json!({
@@ -345,7 +386,10 @@ impl Settings {
                 "template": {
                     "metadata": {
                         "labels": {"app": NAME},
-                        "annotations": {SMTP_FINGERPRINT: smtp.unwrap_or("none")},
+                        "annotations": {
+                            SMTP_FINGERPRINT: smtp.unwrap_or("none"),
+                            STRIPE_FINGERPRINT: stripe.unwrap_or("none"),
+                        },
                     },
                     "spec": {
                         "affinity": {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {
@@ -385,6 +429,14 @@ impl Settings {
             },
         })
     }
+}
+
+/// A variable of this run's environment, when it's set.
+fn env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 fn meta_db() -> Value {
@@ -462,6 +514,22 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()>
     let (c, s) = (cluster.clone(), settings.clone());
     plan.add(
         Task::new(
+            "iam/stripe",
+            "Keep Stripe's key, the membership's price and the webhook's secret in iam/iam-stripe",
+        )
+        .tags(&["iam", "stripe"])
+        .after(["iam/namespace", "iam/report"])
+        .when(
+            settings.stripe_key.is_some(),
+            "no Stripe key in this run (STRIPE_SECRET_KEY, or stripe.secret_key in the default \
+             store); iam-stripe stays as it is",
+        )
+        .run(move |ctx| async move { stripe(&ctx, &c, &s).await }),
+    );
+
+    let (c, s) = (cluster.clone(), settings.clone());
+    plan.add(
+        Task::new(
             "iam/pull-secret",
             "Keep the login to the cluster's registry in iam/registry",
         )
@@ -505,6 +573,7 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()>
             "iam/db-secret",
             "iam/secret",
             "iam/smtp",
+            "iam/stripe",
             "iam/pull-secret",
             // cert-manager asks Let's Encrypt as soon as the Gateway is
             // there, so the name has to resolve by then.
@@ -705,11 +774,83 @@ async fn smtp(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
     .await
 }
 
+/// Stripe's key, the membership's price and the webhook endpoint's secret
+/// in iam/iam-stripe: the price and the endpoint found at Stripe, or made
+/// there, unless the run names them. Nothing is made under `--check`.
+async fn stripe(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
+    let Some(key) = &s.stripe_key else {
+        return Ok(Outcome::Ok);
+    };
+    let have = |field: &'static str| secret_field(cluster, NAMESPACE, STRIPE_SECRET, field);
+    let same_key = have(STRIPE_KEY).await.as_deref() == Some(key.as_str());
+    let api = Stripe::new(key);
+    ctx.note(if api.test_mode() {
+        "paying through Stripe's sandbox (a test key): nobody is charged"
+    } else {
+        "paying through Stripe, live"
+    });
+    if ctx.check() {
+        return Ok(if same_key {
+            Outcome::Ok
+        } else {
+            Outcome::Changed
+        });
+    }
+    let price = match &s.stripe_price {
+        Some(price) => price.clone(),
+        None => api.price().await?,
+    };
+    let webhook = match &s.stripe_webhook_secret {
+        Some(secret) => Webhook {
+            id: String::new(),
+            secret: secret.clone(),
+        },
+        None => {
+            let known = match (same_key, have(STRIPE_WEBHOOK_ID).await) {
+                (true, Some(id)) => have(STRIPE_WEBHOOK_SECRET)
+                    .await
+                    .map(|secret| Webhook { id, secret }),
+                _ => None,
+            };
+            let url = s.webhook_url();
+            let (webhook, new) = api.webhook(&url, known.as_ref()).await?;
+            if new {
+                ctx.log(&format!("Stripe sends its events to {url} now"));
+            }
+            webhook
+        }
+    };
+    let mut data = vec![
+        (STRIPE_KEY, key.as_str()),
+        (STRIPE_PRICE, price.as_str()),
+        (STRIPE_WEBHOOK_SECRET, webhook.secret.as_str()),
+    ];
+    if !webhook.id.is_empty() {
+        data.push((STRIPE_WEBHOOK_ID, webhook.id.as_str()));
+    }
+    keep(ctx, cluster, STRIPE_SECRET, None, &data).await
+}
+
+/// The fingerprint of iam/iam-stripe's keys, when it has all IAM reads.
+async fn stripe_fingerprint(cluster: &Cluster) -> Option<String> {
+    let mut all = String::new();
+    for key in STRIPE_ENV {
+        all.push_str(&secret_field(cluster, NAMESPACE, STRIPE_SECRET, key).await?);
+        all.push('\0');
+    }
+    Some(fingerprint(&all))
+}
+
 async fn install(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
     let smtp = secret_field(cluster, NAMESPACE, SMTP_SECRET, SMTP_PASSWORD)
         .await
         .map(|p| fingerprint(&p));
-    let manifest = envoy_gateway::with_traefik(s.manifest(smtp.as_deref()), cluster, &[s.site()]);
+    let stripe = stripe_fingerprint(cluster).await;
+    let manifest = envoy_gateway::with_traefik(
+        s.manifest(smtp.as_deref(), stripe.as_deref()),
+        cluster,
+        &[s.site()],
+    );
     let manifest = envoy_gateway::guarded(manifest, cluster, NAMESPACE, &[]);
     let outcome = apply(ctx, cluster, &manifest.to_string()).await?;
     if ctx.check() || outcome == Outcome::Ok {
@@ -805,6 +946,9 @@ async fn verify(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
              SMTP_PASSWORD set to the password of {}",
             s.smtp_user
         ));
+    }
+    if stripe_fingerprint(cluster).await.is_none() {
+        ctx.note(&format!("paying for membership is off: {}", stripe::HINT));
     }
     Ok(Outcome::Ok)
 }
@@ -943,12 +1087,15 @@ mod tests {
             smtp_port: 465,
             smtp_user: "no-reply@example.com".into(),
             smtp_password: None,
+            stripe_key: None,
+            stripe_price: None,
+            stripe_webhook_secret: None,
         }
     }
 
     #[test]
     fn the_manifest_has_iam_its_database_and_its_site() {
-        let manifest = settings().manifest(Some("abc"));
+        let manifest = settings().manifest(Some("abc"), Some("def"));
         let items = manifest["items"].as_array().unwrap();
         let kinds: Vec<&str> = items.iter().map(|i| i["kind"].as_str().unwrap()).collect();
         for kind in ["Cluster", "StatefulSet", "Service", "Gateway", "HTTPRoute"] {
@@ -972,6 +1119,21 @@ mod tests {
         assert_eq!(
             sts["spec"]["template"]["metadata"]["annotations"][SMTP_FINGERPRINT],
             "abc"
+        );
+        // Paying is on once iam/iam-stripe has the keys; a change restarts IAM.
+        assert_eq!(
+            sts["spec"]["template"]["metadata"]["annotations"][STRIPE_FINGERPRINT],
+            "def"
+        );
+        let stripe = env
+            .iter()
+            .find(|e| e["name"] == "UZ_IAM_STRIPE_WEBHOOK_SECRET")
+            .unwrap();
+        assert_eq!(stripe["valueFrom"]["secretKeyRef"]["name"], STRIPE_SECRET);
+        assert_eq!(stripe["valueFrom"]["secretKeyRef"]["optional"], true);
+        assert_eq!(
+            settings().webhook_url(),
+            "https://iam.example.com/stripe/webhook"
         );
         let db = items.iter().find(|i| i["kind"] == "Cluster").unwrap();
         assert_eq!(db["spec"]["bootstrap"]["initdb"]["database"], "iam");

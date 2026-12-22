@@ -11,7 +11,8 @@
 //! #171 makes IAM the one place, the API is where accounts change, so
 //! running it again brings IAM up to date: an account it has already moves
 //! to the API's email, username and password, and its roles and groups
-//! become the API's. Sessions stay behind (they're the API's cookies, on
+//! become the API's; a subscription it has already stays as it is, as
+//! billing is IAM's (#174). Sessions stay behind (they're the API's cookies, on
 //! another domain), and so do the short-lived codes. An IAM identity
 //! that has an API account's email or username under another id is left
 //! alone and named.
@@ -184,13 +185,7 @@ pub async fn import(store: &Store, source: &PgPool) -> Result<Imported> {
                      (user_id, stripe_customer_id, stripe_subscription_id, status,
                       current_period_end, cancel_at_period_end, updated_at)
                  VALUES ($1, $2, $3, $4, $5, $6, $7)
-                 ON CONFLICT (user_id) DO UPDATE
-                    SET stripe_customer_id = EXCLUDED.stripe_customer_id,
-                        stripe_subscription_id = EXCLUDED.stripe_subscription_id,
-                        status = EXCLUDED.status,
-                        current_period_end = EXCLUDED.current_period_end,
-                        cancel_at_period_end = EXCLUDED.cancel_at_period_end,
-                        updated_at = EXCLUDED.updated_at",
+                 ON CONFLICT (user_id) DO NOTHING",
             )
             .bind(id)
             .bind(customer)

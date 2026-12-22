@@ -20,6 +20,7 @@ pub mod probe;
 pub mod remote;
 pub mod roles;
 pub mod snapshot;
+pub mod stripe;
 pub mod volume;
 
 use crate::configure::ctx::Ctx;

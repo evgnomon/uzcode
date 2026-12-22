@@ -187,7 +187,7 @@ md-5 = "0.11"
 minijinja.workspace = true
 minijinja-contrib = { version = "2", features = ["pycompat"] }
 roxmltree = "0.20"
-reqwest = { workspace = true, features = ["json", "query", "stream", "rustls-no-provider"] }
+reqwest = { workspace = true, features = ["json", "query", "form", "stream", "rustls-no-provider"] }
 rustls-graviola = "0.4"
 pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
 rpassword.workspace = true

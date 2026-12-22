@@ -2,7 +2,7 @@
 // Copyright (C) The uzcode Authors (see AUTHORS)
 
 // The pages as the server sends them, with the API answered by a fake.
-// Signing up, logging in and billing are the API's and tested there
+// Signing up, logging in and billing are IAM's and tested there
 // (lib/api, `make -C lib/api test`).
 
 import { after, before, test } from "node:test";
@@ -31,15 +31,14 @@ const fakeApi: Fetch = async (url, init) => {
   if (url === "http://api.internal/account") {
     // good: in the trial; over: the trial is over; waived: staff, as Hamed.
     const state = cookie.match(/uz_session=(good|over|waived)\b/)?.[1];
-    if (!state) return json({ user: null, billing: false, membership: null, subscription: null, subscribed: false });
+    if (!state) return json({ user: null, membership: null, subscribed: false });
     const membership = {
       good: { state: "trial", until: "2099-01-01T00:00:00Z" },
       over: { state: "none", until: "2000-01-01T00:00:00Z" },
       waived: { state: "waived", until: null },
     }[state];
-    return json({ user: { email: "ada@example.com" }, billing: false, membership, subscription: null, subscribed: false });
+    return json({ user: { email: "ada@example.com" }, membership, subscribed: false });
   }
-  if (url === "http://api.internal/stripe/webhook") return json({ received: true });
   return json({ detail: "Not Found" }, 404);
 };
 
@@ -177,17 +176,7 @@ test("when the API is down, nobody is sent anywhere", async () => {
   }
 });
 
-test("Stripe's webhook is handed to the API as it came", async () => {
-  calls.length = 0;
-  const res = await app.request("/stripe/webhook", {
-    method: "POST",
-    headers: { "content-type": "application/json", "stripe-signature": "t=1,v1=ab" },
-    body: '{"id":"evt_1"}',
-  });
-  assert.equal(res.status, 200);
-  assert.deepEqual(await res.json(), { received: true });
-  const call = calls[0]!;
-  assert.equal(call.url, "http://api.internal/stripe/webhook");
-  assert.equal(new Headers(call.init?.headers).get("stripe-signature"), "t=1,v1=ab");
-  assert.equal(call.init?.body, '{"id":"evt_1"}');
+test("Stripe's webhook isn't here: paying is IAM's", async () => {
+  const res = await app.request("/stripe/webhook", { method: "POST", body: "{}" });
+  assert.notEqual(res.status, 200);
 });

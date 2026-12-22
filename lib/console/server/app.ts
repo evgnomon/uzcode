@@ -84,21 +84,6 @@ export function createApp(config: Config, clientDir: string, fetchApi: Fetch = f
 
   app.get("/healthz", (c) => c.text("ok"));
 
-  // Stripe's webhook used to come here; the API takes it now, at
-  // https://api.<host>/stripe/webhook. Until Stripe is pointed there, this
-  // hands it on, raw body and signature as they are.
-  app.post("/stripe/webhook", async (c) => {
-    const res = await fetchApi(`${config.apiInternalUrl}/stripe/webhook`, {
-      method: "POST",
-      headers: {
-        "content-type": c.req.header("content-type") ?? "application/json",
-        "stripe-signature": c.req.header("stripe-signature") ?? "",
-      },
-      body: await c.req.text(),
-    });
-    return c.body(await res.text(), res.status as 200, { "content-type": "application/json" });
-  });
-
   // The shell's terminal (restty) runs WebAssembly and puts <style>s of
   // its own in the page, so that page, and only it, allows both. It is
   // only ever loaded afresh, never reached from another page in place.

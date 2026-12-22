@@ -32,8 +32,7 @@ pub struct Settings {
 
     // -- The console -------------------------------------------------------
     // Where the console's pages are, e.g. https://uzcode.ai. Its pages call
-    // this API straight from the browser, so it is always an allowed origin;
-    // Stripe sends people back to it.
+    // this API straight from the browser, so it is always an allowed origin.
     pub console_url: String,
     // The domain the session cookie is set for, e.g. `uzcode.ai`, so the
     // console's own server sees it too; unset, it stays with this host.
@@ -57,9 +56,6 @@ pub struct Settings {
     // How long what IAM says an identity holds is kept before it's asked
     // again: how long a grant taken away may still count.
     pub iam_cache_seconds: u64,
-    // Billing is on once all three Stripe settings are there.
-    pub stripe: Option<Stripe>,
-    pub stripe_api_base: String,
 
     // -- Databases ---------------------------------------------------------
     // Connection string for the **main/first** PostgreSQL instance — the one
@@ -83,14 +79,6 @@ pub struct Settings {
     // Change this in production and keep it stable, rotating it invalidates
     // every stored secret.
     pub secret_key: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct Stripe {
-    pub secret_key: String,
-    // The Team plan's monthly price.
-    pub price_id: String,
-    pub webhook_secret: String,
 }
 
 impl Settings {
@@ -143,19 +131,6 @@ impl Settings {
         // without one.
         let node_name = var("NODE_NAME").unwrap_or_default().trim().to_string();
 
-        let stripe = match (
-            non_empty("STRIPE_SECRET_KEY"),
-            non_empty("STRIPE_PRICE_ID"),
-            non_empty("STRIPE_WEBHOOK_SECRET"),
-        ) {
-            (Some(secret_key), Some(price_id), Some(webhook_secret)) => Some(Stripe {
-                secret_key,
-                price_id,
-                webhook_secret,
-            }),
-            _ => None,
-        };
-
         let console_url = non_empty("CONSOLE_URL")
             .unwrap_or_else(|| "http://localhost:8080".to_string())
             .trim_end_matches('/')
@@ -186,9 +161,6 @@ impl Settings {
                 .and_then(|s| s.trim().parse().ok())
                 .unwrap_or(60),
             cookie_domain: non_empty("COOKIE_DOMAIN"),
-            stripe,
-            stripe_api_base: non_empty("STRIPE_API_BASE")
-                .unwrap_or_else(|| "https://api.stripe.com/v1".to_string()),
             node_name,
             bind: non_empty("BIND").unwrap_or_else(|| "0.0.0.0:8000".to_string()),
             internal_url: non_empty("INTERNAL_URL").map(|u| u.trim_end_matches('/').to_string()),

@@ -5,8 +5,8 @@
 //! in (`lib/console`), and the uzcode API behind it (`lib/api`), with their
 //! Postgres.
 //!
-//! The API holds everything with state: accounts, sessions, billing and
-//! nodes. It runs as the StatefulSet `api` (so each instance keeps its name,
+//! The API holds everything with state: sessions, hosts and the rest of
+//! what uzcode.ai keeps (identities and billing are IAM's). It runs as the StatefulSet `api` (so each instance keeps its name,
 //! `api-0`, `api-1`, ..., which its tasks are filed under) on
 //! `https://api.<console_host>`, with its own `api` database on the same
 //! Postgres, which it makes and migrates itself. The console's pages call
@@ -71,18 +71,15 @@
 //! * `console_dns_target`, `console_dns_zone`: as `forgejo_dns_target` and
 //!   `forgejo_dns_zone` in [`forgejo`](super::forgejo).
 //!
-//! Billing is on once `STRIPE_SECRET_KEY`, `STRIPE_PRICE_ID` and
-//! `STRIPE_WEBHOOK_SECRET` are in the environment of a run: the role keeps
-//! them in console/console-stripe, and restarts the API when they change.
-//! Runs without them leave the secret as it is. Stripe's webhook endpoint is
-//! `https://api.<console_host>/stripe/webhook`.
+//! Paying for membership is IAM's (the [`iam`](super::iam) role keeps the
+//! Stripe keys); uzcode.ai sends people to its membership page.
 //!
 //! Sign ups and logins are finished with a code mailed from
 //! `console_smtp_user` (default `no-reply@<console_dns_zone>`) through
 //! `console_smtp_host` (default `mail_host`, else `mail.clusterlean.net`) on
 //! `console_smtp_port` (default 465). The account's password comes from
-//! `SMTP_PASSWORD` in the environment of a run, kept like the Stripe keys,
-//! in console/console-smtp. Until it is there nobody can sign up or log in.
+//! `SMTP_PASSWORD` in the environment of a run, kept in
+//! console/console-smtp. Until it is there nobody can sign up or log in.
 //!
 //! The database password is made once, at random, and kept in
 //! console/console-db: the secret is the source of truth, and
@@ -152,7 +149,6 @@ const DB_USER: &str = "console";
 /// The Deployment's claim, kept after the move.
 const CLAIM: &str = "console-db-data";
 const DB_SECRET: &str = "console-db";
-const STRIPE_SECRET: &str = "console-stripe";
 const SMTP_SECRET: &str = "console-smtp";
 /// The environment variable with the mail account's password.
 const SMTP_PASSWORD: &str = "SMTP_PASSWORD";
@@ -160,8 +156,6 @@ const SMTP_PASSWORD: &str = "SMTP_PASSWORD";
 const SMTP_FINGERPRINT: &str = "uzcode.ai/smtp-fingerprint";
 /// The login to `registry_host` the pods pull the console's image with.
 const PULL_SECRET: &str = "registry";
-/// The annotation on console-stripe and the pods that says which keys they have.
-const FINGERPRINT: &str = "uzcode.ai/stripe-fingerprint";
 const TLS_SECRET: &str = "console-tls";
 /// The API: its StatefulSet, Service and Gateway, its database on console-db.
 const API: &str = "api";
@@ -174,12 +168,6 @@ const IAM_CLIENT: &str = "uzcode-console";
 const IAM_CLIENT_SECRET: &str = "iam-client";
 const PORT: u16 = 8080;
 const DB_PORT: u16 = 5432;
-/// The environment variables that switch billing on, as the console reads them.
-const STRIPE_ENV: [&str; 3] = [
-    "STRIPE_SECRET_KEY",
-    "STRIPE_PRICE_ID",
-    "STRIPE_WEBHOOK_SECRET",
-];
 
 /// The zone a console name is in, when the user didn't say: uzcode.ai is a
 /// zone of its own; www.uzcode.ai is in it.
@@ -215,8 +203,6 @@ pub struct Settings {
     /// The CNAME target for `host`, when the role manages its record.
     pub dns_target: Option<String>,
     pub dns_zone: String,
-    /// The Stripe settings from this run's environment, when all are there.
-    pub stripe: Option<Vec<(String, String)>>,
     /// Where the login codes are mailed from.
     pub smtp_host: String,
     pub smtp_port: u16,
@@ -285,7 +271,6 @@ impl Settings {
             db_image: var(vars, "console_db_image")?.unwrap_or_else(|| DB_IMAGE.into()),
             dns_target,
             dns_zone,
-            stripe: stripe_env(|k| std::env::var(k).ok()),
             smtp_host: name(var(vars, "console_smtp_host")?)
                 .or(name(var(vars, "mail_host")?))
                 .unwrap_or_else(|| "mail.clusterlean.net".into()),
@@ -329,11 +314,6 @@ impl Settings {
         names
     }
 
-    /// The fingerprint of the Stripe settings, when this run has them.
-    pub fn fingerprint(&self) -> Option<String> {
-        fingerprint(self.stripe.as_ref()?)
-    }
-
     /// The SMTP password as console/console-smtp keeps it, when this run has it.
     pub fn smtp(&self) -> Option<Vec<(String, String)>> {
         let password = self.smtp_password.clone()?;
@@ -347,13 +327,11 @@ impl Settings {
 
     /// Everything the console is, as one kubectl `List`, with each
     /// database instance's volume at `size` and the Cluster's `bootstrap`
-    /// (see [`Bootstrap`]). `fingerprint` and `smtp_fingerprint` are those
-    /// of console/console-stripe and console/console-smtp, so a change to
-    /// them restarts the console.
+    /// (see [`Bootstrap`]). `smtp_fingerprint` is that of
+    /// console/console-smtp, so a change to it restarts the console.
     pub fn manifest(
         &self,
         size: &str,
-        fingerprint: Option<&str>,
         smtp_fingerprint: Option<&str>,
         bootstrap: &Bootstrap,
     ) -> Value {
@@ -391,11 +369,6 @@ impl Settings {
             },
         });
 
-        let stripe_env = STRIPE_ENV.map(|key| {
-            json!({"name": key, "valueFrom": {"secretKeyRef": {
-                "name": STRIPE_SECRET, "key": key, "optional": true,
-            }}})
-        });
         let api_host = self.api_host();
         let mut env = vec![
             json!({"name": "PUBLIC_URL", "value": format!("https://{host}")}),
@@ -409,7 +382,6 @@ impl Settings {
             json!({"name": "PGDATABASE", "value": DB_USER}),
             json!({"name": "PGPASSWORD", "valueFrom": db_password}),
         ];
-        env.extend(stripe_env);
         env.extend([
             json!({"name": "SMTP_HOST", "value": self.smtp_host}),
             json!({"name": "SMTP_PORT", "value": self.smtp_port.to_string()}),
@@ -429,7 +401,6 @@ impl Settings {
                     "metadata": {
                         "labels": {"app": NAME},
                         "annotations": {
-                            FINGERPRINT: fingerprint.unwrap_or("none"),
                             SMTP_FINGERPRINT: smtp_fingerprint.unwrap_or("none"),
                         },
                     },
@@ -473,7 +444,7 @@ impl Settings {
                 "ports": [{"name": "http", "port": PORT, "targetPort": PORT}],
             },
         });
-        let mut api = self.api_manifest(fingerprint, smtp_fingerprint);
+        let mut api = self.api_manifest(smtp_fingerprint);
         if self.pull_registry().is_some() {
             console["spec"]["template"]["spec"]["imagePullSecrets"] =
                 json!([{"name": PULL_SECRET}]);
@@ -535,11 +506,11 @@ impl Settings {
     }
 
     /// The API's StatefulSet: named instances, on the `api` database of
-    /// console-db, with the Stripe and mail settings.
-    fn api_manifest(&self, fingerprint: Option<&str>, smtp_fingerprint: Option<&str>) -> Value {
+    /// console-db.
+    fn api_manifest(&self, smtp_fingerprint: Option<&str>) -> Value {
         let host = self.host.as_deref().unwrap_or_default();
         let secret = |name: &str, key: &str, optional: bool| json!({"secretKeyRef": {"name": name, "key": key, "optional": optional}});
-        let mut env = vec![
+        let env = vec![
             json!({"name": "DB_PASSWORD", "valueFrom": secret(DB_SECRET, "password", false)}),
             json!({"name": "UZCODE_AGENT_NODE_NAME", "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}}}),
             json!({"name": "UZCODE_AGENT_DATABASE_URL",
@@ -555,9 +526,6 @@ impl Settings {
             // Only the console's pages call it from a browser.
             json!({"name": "UZCODE_AGENT_CORS_ORIGINS", "value": "[]"}),
         ];
-        env.extend(STRIPE_ENV.map(|key| {
-            json!({"name": format!("UZCODE_AGENT_{key}"), "valueFrom": secret(STRIPE_SECRET, key, true)})
-        }));
         let probe = json!({"httpGet": {"path": "/health", "port": API_PORT}});
         json!({
             "apiVersion": "apps/v1",
@@ -572,7 +540,6 @@ impl Settings {
                     "metadata": {
                         "labels": {"app": API},
                         "annotations": {
-                            FINGERPRINT: fingerprint.unwrap_or("none"),
                             SMTP_FINGERPRINT: smtp_fingerprint.unwrap_or("none"),
                         },
                     },
@@ -766,19 +733,6 @@ fn fingerprint(keys: &[(String, String)]) -> Option<String> {
     )
 }
 
-/// The Stripe settings, when `get` has all of them.
-fn stripe_env(get: impl Fn(&str) -> Option<String>) -> Option<Vec<(String, String)>> {
-    STRIPE_ENV
-        .iter()
-        .map(|k| {
-            get(k)
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
-                .map(|v| (k.to_string(), v))
-        })
-        .collect()
-}
-
 pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()> {
     let settings = Arc::new(Settings::load(vars)?);
     let start = plan.tasks().len();
@@ -787,7 +741,7 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()>
     plan.add(
         Task::new(
             "console/report",
-            "Plan the console: its name, image, database volume and billing",
+            "Plan the console: its name, image and database volume",
         )
         .tags(&["console"])
         .run(move |ctx| async move { report(&ctx, &c, &s).await }),
@@ -827,22 +781,6 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()>
         .tags(&["console"])
         .after(["console/namespace"])
         .run(move |ctx| async move { api_secret(&ctx, &c).await }),
-    );
-
-    let (c, s) = (cluster.clone(), settings.clone());
-    plan.add(
-        Task::new(
-            "console/stripe",
-            "Keep the Stripe keys in console/console-stripe",
-        )
-        .tags(&["console"])
-        .after(["console/namespace"])
-        .when(
-            settings.stripe.is_some(),
-            "STRIPE_SECRET_KEY, STRIPE_PRICE_ID and STRIPE_WEBHOOK_SECRET are not all set; \
-             billing stays as it is",
-        )
-        .run(move |ctx| async move { stripe(&ctx, &c, &s).await }),
     );
 
     let (c, s) = (cluster.clone(), settings.clone());
@@ -945,7 +883,6 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()>
         .after([
             "console/db-secret",
             "console/api-secret",
-            "console/stripe",
             "console/smtp",
             "console/iam-client",
             "console/pull-secret",
@@ -1032,11 +969,6 @@ async fn report(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
             "; no SMTP_PASSWORD in this run's environment, console-smtp stays as it is"
         }
     ));
-    ctx.note(if s.stripe.is_some() {
-        "billing: Stripe keys from this run's environment"
-    } else {
-        "billing: no Stripe keys in this run's environment; console-stripe stays as it is"
-    });
 
     let mut problems = Vec::new();
     let class_known = cluster.storage_classes.iter().any(|c| c.name == s.class);
@@ -1321,11 +1253,6 @@ pub(super) async fn secret_field(
     String::from_utf8(value).ok().filter(|v| !v.is_empty())
 }
 
-/// The fingerprint console/console-stripe was written with, if it exists.
-async fn stripe_fingerprint(ctx: &Ctx, cluster: &Cluster) -> Result<Option<String>> {
-    secret_fingerprint(ctx, cluster, STRIPE_SECRET, FINGERPRINT).await
-}
-
 /// The fingerprint console/console-smtp was written with, if it exists.
 async fn smtp_fingerprint(ctx: &Ctx, cluster: &Cluster) -> Result<Option<String>> {
     secret_fingerprint(ctx, cluster, SMTP_SECRET, SMTP_FINGERPRINT).await
@@ -1357,13 +1284,6 @@ async fn secret_fingerprint(
         .await?;
     let fp = out.stdout.trim();
     Ok((!fp.is_empty()).then(|| fp.to_string()))
-}
-
-async fn stripe(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
-    let (Some(keys), Some(want)) = (&s.stripe, s.fingerprint()) else {
-        return Ok(Outcome::Ok);
-    };
-    keep_secret(ctx, cluster, STRIPE_SECRET, FINGERPRINT, keys, &want).await
 }
 
 /// Writes `keys` to the secret `name`, with `want`, their fingerprint, in
@@ -1412,11 +1332,7 @@ async fn install(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> 
     let mut existing = db_spec(ctx, cluster).await?;
     let deployment = has_deployment(ctx, cluster).await?;
     let size = db_size(ctx, cluster, s, existing.as_ref()).await?;
-    // This run's keys, else the ones the cluster already has.
-    let fingerprint = match s.fingerprint() {
-        Some(fp) => Some(fp),
-        None => stripe_fingerprint(ctx, cluster).await?,
-    };
+    // This run's password, else the one the cluster already has.
     let smtp = match s.smtp_fingerprint() {
         Some(fp) => Some(fp),
         None => smtp_fingerprint(ctx, cluster).await?,
@@ -1424,7 +1340,7 @@ async fn install(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> 
     let api_host = s.api_host();
     let manifest = |bootstrap: &Bootstrap| {
         let manifest = envoy_gateway::with_traefik(
-            s.manifest(&size, fingerprint.as_deref(), smtp.as_deref(), bootstrap),
+            s.manifest(&size, smtp.as_deref(), bootstrap),
             cluster,
             &s.sites(&api_host),
         );
@@ -2071,13 +1987,6 @@ async fn verify(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
             s.smtp_user
         ));
     }
-    if stripe_fingerprint(ctx, cluster).await?.is_none() {
-        ctx.note(&format!(
-            "billing is off: run again with STRIPE_SECRET_KEY, STRIPE_PRICE_ID and \
-             STRIPE_WEBHOOK_SECRET set; Stripe's webhook goes to https://{}/stripe/webhook",
-            s.api_host()
-        ));
-    }
     Ok(Outcome::Ok)
 }
 
@@ -2101,7 +2010,6 @@ mod tests {
             db_image: DB_IMAGE.into(),
             dns_target: None,
             dns_zone: "uzcode.ai".into(),
-            stripe: None,
             smtp_host: "mail.clusterlean.net".into(),
             smtp_port: 465,
             smtp_user: "no-reply@uzcode.ai".into(),
@@ -2122,7 +2030,7 @@ mod tests {
     #[test]
     fn runs_under_restricted_pod_security() {
         let s = settings();
-        let m = s.manifest(&s.size, None, None, &Bootstrap::Fresh);
+        let m = s.manifest(&s.size, None, &Bootstrap::Fresh);
         let pods = crate::kube::pod_specs(&m);
         // The console and the API; the operator makes console-db's.
         assert_eq!(pods.len(), 2);
@@ -2138,7 +2046,7 @@ mod tests {
     #[test]
     fn two_copies_on_two_nodes_with_budgets() {
         let s = settings();
-        let m = s.manifest(&s.size, None, None, &Bootstrap::Fresh);
+        let m = s.manifest(&s.size, None, &Bootstrap::Fresh);
         let found = ha::findings(&m, &m);
         assert!(found.problems.is_empty(), "{:?}", found.problems);
         assert_eq!(found.ok, 2);
@@ -2148,7 +2056,7 @@ mod tests {
     #[test]
     fn holds_no_kubernetes_api_token() {
         let s = settings();
-        let m = s.manifest(&s.size, None, None, &Bootstrap::Fresh);
+        let m = s.manifest(&s.size, None, &Bootstrap::Fresh);
         for (name, pod) in crate::kube::pod_specs(&m) {
             assert_eq!(pod["automountServiceAccountToken"], false, "{name}");
         }
@@ -2157,7 +2065,7 @@ mod tests {
     #[test]
     fn two_database_instances_in_two_locations() {
         let s = settings();
-        let m = s.manifest(&s.size, None, None, &Bootstrap::Fresh);
+        let m = s.manifest(&s.size, None, &Bootstrap::Fresh);
         let db = item(&m, "Cluster", DB);
         assert_eq!(db["apiVersion"], DB_API);
         let spec = &db["spec"];
@@ -2231,7 +2139,7 @@ mod tests {
         assert_eq!(source["password"]["name"], DB_SECRET);
         // Only the Cluster and its policy are applied for the move.
         let s = settings();
-        let db = only_db(&s.manifest(&s.size, None, None, &Bootstrap::Import));
+        let db = only_db(&s.manifest(&s.size, None, &Bootstrap::Import));
         let kinds: Vec<_> = db["items"]
             .as_array()
             .unwrap()
@@ -2249,7 +2157,7 @@ mod tests {
             "externalClusters": [{"name": "deployment"}],
         });
         let s = settings();
-        let m = s.manifest(&s.size, None, None, &Bootstrap::Kept(spec.clone()));
+        let m = s.manifest(&s.size, None, &Bootstrap::Kept(spec.clone()));
         let db = item(&m, "Cluster", DB);
         assert_eq!(db["spec"]["bootstrap"], spec["bootstrap"]);
         assert_eq!(db["spec"]["externalClusters"], spec["externalClusters"]);
@@ -2259,11 +2167,10 @@ mod tests {
 
     #[test]
     fn the_console_finds_its_database_and_its_keys() {
-        let m = settings().manifest("10Gi", Some("abc"), Some("def"), &Bootstrap::Fresh);
+        let m = settings().manifest("10Gi", Some("def"), &Bootstrap::Fresh);
         let console = item(&m, "Deployment", NAME);
         assert_eq!(console["spec"]["replicas"], 2);
         let pod = &console["spec"]["template"];
-        assert_eq!(pod["metadata"]["annotations"][FINGERPRINT], "abc");
         assert_eq!(pod["metadata"]["annotations"][SMTP_FINGERPRINT], "def");
         let container = &pod["spec"]["containers"][0];
         assert_eq!(container["imagePullPolicy"], "IfNotPresent");
@@ -2275,10 +2182,7 @@ mod tests {
             get("PGPASSWORD")["valueFrom"]["secretKeyRef"]["name"],
             DB_SECRET
         );
-        assert_eq!(
-            get("STRIPE_SECRET_KEY")["valueFrom"]["secretKeyRef"]["optional"],
-            true
-        );
+        assert!(!env.iter().any(|e| e["name"] == "STRIPE_SECRET_KEY"));
         assert_eq!(get("SMTP_HOST")["value"], "mail.clusterlean.net");
         assert_eq!(get("SMTP_PORT")["value"], "465");
         assert_eq!(get("SMTP_USER")["value"], "no-reply@uzcode.ai");
@@ -2294,7 +2198,7 @@ mod tests {
             image: "ghcr.io/evgnomon/uzcode-console:latest".into(),
             ..settings()
         };
-        let m = s.manifest("10Gi", None, None, &Bootstrap::Fresh);
+        let m = s.manifest("10Gi", None, &Bootstrap::Fresh);
         let c = &item(&m, "Deployment", NAME)["spec"]["template"]["spec"]["containers"][0];
         assert_eq!(c["imagePullPolicy"], "Always");
     }
@@ -2302,7 +2206,7 @@ mod tests {
     #[test]
     fn pulls_from_the_cluster_registry_with_its_login() {
         let pull_secrets = |s: &Settings| {
-            let m = s.manifest("10Gi", None, None, &Bootstrap::Fresh);
+            let m = s.manifest("10Gi", None, &Bootstrap::Fresh);
             item(&m, "Deployment", NAME)["spec"]["template"]["spec"]["imagePullSecrets"].clone()
         };
         let ours = Settings {
@@ -2312,7 +2216,7 @@ mod tests {
         };
         assert_eq!(ours.pull_registry(), Some("registry.example.com"));
         assert_eq!(pull_secrets(&ours), json!([{"name": PULL_SECRET}]));
-        let m = ours.manifest("10Gi", None, None, &Bootstrap::Fresh);
+        let m = ours.manifest("10Gi", None, &Bootstrap::Fresh);
         assert_eq!(
             item(&m, "StatefulSet", API)["spec"]["template"]["spec"]["imagePullSecrets"],
             json!([{"name": PULL_SECRET}])
@@ -2327,12 +2231,12 @@ mod tests {
 
     #[test]
     fn the_api_runs_named_on_its_own_database() {
-        let m = settings().manifest("10Gi", Some("abc"), Some("def"), &Bootstrap::Fresh);
+        let m = settings().manifest("10Gi", Some("def"), &Bootstrap::Fresh);
         let api = item(&m, "StatefulSet", API);
         assert_eq!(api["spec"]["replicas"], 2);
         assert_eq!(
-            api["spec"]["template"]["metadata"]["annotations"][FINGERPRINT],
-            "abc"
+            api["spec"]["template"]["metadata"]["annotations"][SMTP_FINGERPRINT],
+            "def"
         );
         let container = &api["spec"]["template"]["spec"]["containers"][0];
         assert_eq!(container["image"], "ghcr.io/evgnomon/uzcode-api:abc123");
@@ -2372,9 +2276,10 @@ mod tests {
             !env.iter()
                 .any(|e| e["name"] == "UZCODE_AGENT_SMTP_PASSWORD")
         );
-        assert_eq!(
-            get("UZCODE_AGENT_STRIPE_SECRET_KEY")["valueFrom"]["secretKeyRef"]["key"],
-            "STRIPE_SECRET_KEY"
+        // Paying is IAM's.
+        assert!(
+            !env.iter()
+                .any(|e| e["name"] == "UZCODE_AGENT_STRIPE_SECRET_KEY")
         );
         assert_eq!(
             get("UZCODE_AGENT_SECRET_KEY")["valueFrom"]["secretKeyRef"]["name"],
@@ -2401,7 +2306,7 @@ mod tests {
 
     #[test]
     fn serves_https_on_the_host() {
-        let m = settings().manifest("10Gi", None, None, &Bootstrap::Fresh);
+        let m = settings().manifest("10Gi", None, &Bootstrap::Fresh);
         let gateway = item(&m, "Gateway", NAME);
         assert_eq!(gateway["spec"]["listeners"][0]["hostname"], "uzcode.ai");
         assert_eq!(
@@ -2421,7 +2326,7 @@ mod tests {
             old_api_hosts: vec!["api.old.example".into()],
             ..settings()
         };
-        let m = s.manifest("10Gi", None, None, &Bootstrap::Fresh);
+        let m = s.manifest("10Gi", None, &Bootstrap::Fresh);
         let moved = item(&m, "HTTPRoute", "console-moved");
         assert_eq!(moved["spec"]["hostnames"], json!(["old.example"]));
         assert_eq!(
@@ -2450,25 +2355,7 @@ mod tests {
     }
 
     #[test]
-    fn billing_needs_all_three_keys() {
-        let all = |k: &str| Some(format!("{k}-value"));
-        assert_eq!(stripe_env(all).unwrap().len(), 3);
-        let some = |k: &str| (k != "STRIPE_PRICE_ID").then(|| "x".to_string());
-        assert_eq!(stripe_env(some), None);
-        let blank = |_: &str| Some("  ".to_string());
-        assert_eq!(stripe_env(blank), None);
-    }
-
-    #[test]
-    fn the_fingerprint_follows_the_keys() {
-        let with = |key: &str| Settings {
-            stripe: stripe_env(|k| Some(format!("{k}={key}"))),
-            ..settings()
-        };
-        assert_eq!(settings().fingerprint(), None);
-        assert_eq!(with("a").fingerprint(), with("a").fingerprint());
-        assert_ne!(with("a").fingerprint(), with("b").fingerprint());
-        assert_eq!(with("a").fingerprint().unwrap().len(), 32);
+    fn the_fingerprint_follows_the_password() {
         let smtp = |p: &str| Settings {
             smtp_password: Some(p.into()),
             ..settings()

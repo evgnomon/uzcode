@@ -101,8 +101,7 @@ Settings are read from `UZCODE_AGENT_*` environment variables, and from a
 The console (uzcode.ai) and its accounts:
 
 - `UZCODE_AGENT_CONSOLE_URL` — where the console's pages are, default `http://localhost:8080`.
-  They call the API straight from the browser, so it is always an allowed origin, and Stripe
-  sends people back there. Cookies are `Secure` once it is `https://`.
+  They call the API straight from the browser, so it is always an allowed origin. Cookies are `Secure` once it is `https://`.
 - `UZCODE_AGENT_COOKIE_DOMAIN` — the domain the session cookie is set for, e.g. `uzcode.ai`,
   so the console's own server sees it too.
 - `UZCODE_AGENT_PUBLIC_URL` — where the API is for the world, e.g. `https://api.uzcode.ai`:
@@ -115,8 +114,6 @@ The console (uzcode.ai) and its accounts:
   an identity holds) and the callback in `redirect_uris`. The console's kube role keeps both.
 - `UZCODE_AGENT_IAM_CACHE_SECONDS` — how long what IAM says an identity holds is kept, default
   60: how long a grant taken away may still count here.
-- `UZCODE_AGENT_STRIPE_SECRET_KEY`, `_STRIPE_PRICE_ID`, `_STRIPE_WEBHOOK_SECRET` — billing is
-  on once all three are set; Stripe's webhook goes to `/stripe/webhook`.
 
 A missing database is made on start, so a new deployment needs nothing done by hand.
 
@@ -150,9 +147,9 @@ points at.
   goes on to `next` on the console.
 - `POST /auth/logout` — ends the session; `{next}` is where the browser ends IAM's too.
 - `GET /account` — who's looking (`user` is null for nobody), their membership
-  (`{state: trial|paid|waived|none, until}`, IAM's word) and their billing.
-- `POST /billing/checkout`, `/billing/portal` — `{url}` to send the browser to.
-- `POST /stripe/webhook` — Stripe's events, signed.
+  (`{state: trial|paid|waived|none, until}`, IAM's word) and what they may do.
+- `GET /auth/membership?next=/account` — off to IAM's membership page, where people pay, and
+  back to `next` on the console.
 
 `X-API-Key` works everywhere the cookie does, and so does an access token IAM made out to
 `uzcode-console` (`Authorization: Bearer`), which may do what it carries. An unsafe request
@@ -172,9 +169,8 @@ than what was chosen for it.
 Every route names the permission it needs, next to its handler (`Api` in
 `src/routes/access.rs`), and is checked before the handler runs. A route naming none has to
 be on one of two short lists there, or the router won't build: `PUBLIC` (the health check,
-logging in at IAM and back, the keys the clusters check admin shells' tokens with, Stripe's
-webhook, and what a host calls with its own secret, so hosts keep running whatever their
-owner holds) and `SIGNED_IN` (what any account may do: see it, log out, pay). A test walks the route table to keep it that way. Permissions are always over your own
+logging in at IAM and back, the keys the clusters check admin shells' tokens with, and what a host calls with its own secret, so hosts keep running whatever their
+owner holds) and `SIGNED_IN` (what any account may do: see it, log out). A test walks the route table to keep it that way. Permissions are always over your own
 things: `hosts.delete` deletes your hosts. `POST /servers/sync` writes the catalog everyone
 shares, so it needs `catalog.sync`, which `member` hasn't got.
 
@@ -184,14 +180,11 @@ Membership is role `member`, held for a while:
 
 - **Trial:** 7 days from signing up at IAM, given by IAM at the identity's first login to
   uzcode.ai (`starts_trial`), once.
-- **Paid:** each Stripe event for a subscription that's `active` or `trialing` moves `until` to
-  the end of the period it paid for (given by `billing:stripe`); it never moves back. Paying
-  during the trial starts the first period when the trial ends. Cancelling, or a renewal that
-  doesn't pay, moves nothing, so it runs out where the last paid period ended.
+- **Paid:** at IAM (https://iam.clusterlean.com/membership, `lib/iam`): each period paid moves
+  `until` to its end (given by `billing:stripe`); it never moves back. Paying during the trial
+  starts the first period when the trial ends. Cancelling, or a renewal that doesn't pay,
+  moves nothing, so it runs out where the last paid period ended.
 - **Waived:** `membership.waived` (role `staff`, so group `staff`) holds `member` with no end.
-
-Billing stays here until #174 moves it to IAM: until then a Stripe event moves `member` in the
-API's own tables, which grant nothing any more, so billing stays off.
 
 When it runs out nothing is deleted and hosts keep calling home on their own secret; only the
 routes behind `member`'s permissions answer 403, naming what's missing. To try that out on an

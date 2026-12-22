@@ -31,7 +31,7 @@ async def cors(request, handler):
 
 async def account(_):
     return web.json_response(
-        {"user": {"email": "t@example.com", "username": "t"}, "billing": False, "subscription": None, "subscribed": False,
+        {"user": {"email": "t@example.com", "username": "t"}, "subscribed": False,
          "membership": {"state": "waived", "until": None}}
     )
 

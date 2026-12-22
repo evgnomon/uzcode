@@ -7,7 +7,7 @@
 export const REPO_URL = "https://git.clusterlean.com/uzcode/uzcode";
 export const CONTACT = "mailto:hg@evgnomon.org";
 
-// What the Team plan costs; the Stripe price behind it is STRIPE_PRICE_ID.
+// What the Team plan costs; the Stripe price behind it is IAM's (iam/iam-stripe).
 export const TEAM_PRICE = {
   amount: "€10",
   period: "per user a month",

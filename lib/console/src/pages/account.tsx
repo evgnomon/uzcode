@@ -1,7 +1,7 @@
 // License-Identifier: HGL
 // Copyright (C) The uzcode Authors (see AUTHORS)
 
-import { useEffect, useState } from "react";
+import { useEffect } from "react";
 import { Lock } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -9,7 +9,7 @@ import { Pill } from "@/components/console";
 import { KeyLegend } from "@/components/kbd";
 import { Notice, Section } from "@/components/layout";
 import { TEAM_PRICE } from "@/content";
-import { apiUrl, isMember, post, useMe, type Me } from "@/lib/api";
+import { apiUrl, isMember, useMe, type Me } from "@/lib/api";
 import { membershipUrl } from "@/lib/login";
 import { daysLeft, locked, plural } from "@/lib/membership";
 import { ApiKeys } from "@/pages/api-keys";
@@ -36,7 +36,6 @@ function Upgrade({ focus }: { focus: boolean }) {
  */
 function Plan({ me, upgrade }: { me: Me; upgrade: boolean }) {
   const m = me.membership;
-  const sub = me.subscription;
   if (m?.state === "trial") {
     return (
       <>
@@ -75,28 +74,15 @@ function Plan({ me, upgrade }: { me: Me; upgrade: boolean }) {
       </>
     );
   }
-  if (!sub) {
-    return (
-      <p className="flex flex-wrap items-center gap-2">
-        <Pill state="settled">Member</Pill>
-        {m?.until ? `Paid to ${date(m.until)}` : null}
-      </p>
-    );
-  }
-  const pastDue = sub.status === "past_due";
   return (
     <>
       <p className="mb-3 flex flex-wrap items-center gap-2">
-        <Pill state={pastDue ? "drift" : "settled"}>Member</Pill>
-        {TEAM_PRICE.amount} a month
-        <span className="text-muted-foreground capitalize">({sub.status.replace("_", " ")})</span>
+        <Pill state="settled">Member</Pill>
+        {TEAM_PRICE.amount} a month{m?.until ? `, paid to ${date(m.until)}` : null}
       </p>
-      {pastDue ? <Notice>Your last payment didn't go through. Update your card to keep your membership on.</Notice> : null}
-      {sub.currentPeriodEnd ? (
-        <p className="mb-3 text-muted-foreground">
-          {sub.cancelAtPeriodEnd ? "Ends on" : "Renews on"} {date(sub.currentPeriodEnd)}
-        </p>
-      ) : null}
+      <p className="mb-3 text-muted-foreground">
+        Your card, your invoices and cancelling are on your membership page at clusterlean.com.
+      </p>
       <Button asChild variant="outline">
         <a href={membershipUrl(apiUrl(), "/account")}>Your membership at clusterlean.com</a>
       </Button>
@@ -119,9 +105,8 @@ function Locked({ me }: { me: Me }) {
 }
 
 export function Account() {
-  const { me, refresh } = useMe();
+  const { me } = useMe();
   const { query } = useLocation();
-  const justSubscribed = query.get("subscribed") === "1";
   // Sent here by a page that needs a membership (UPGRADE).
   const upgrade = query.get("upgrade") === "1";
   const out = locked(me?.membership);
@@ -129,14 +114,6 @@ export function Account() {
   useEffect(() => {
     if (me && !me.user) navigate("/login?next=/account", { replace: true });
   }, [me]);
-  // Back from Stripe, the webhook may land a moment after us: look again
-  // every two seconds, for a minute.
-  const [checks, setChecks] = useState(0);
-  useEffect(() => {
-    if (!justSubscribed || me?.subscribed || checks >= 30) return;
-    const t = setTimeout(() => void refresh().then(() => setChecks((n) => n + 1)), 2000);
-    return () => clearTimeout(t);
-  }, [justSubscribed, me, refresh, checks]);
 
   if (!me?.user) return null;
   return (
@@ -153,9 +130,6 @@ export function Account() {
             me.user.email
           )}
         </p>
-        {justSubscribed && !me.subscribed ? (
-          <Notice>Thanks! Your payment is being confirmed; this page catches up in a moment.</Notice>
-        ) : null}
         {upgrade && out ? <Locked me={me} /> : null}
         <Card className="mb-8 gap-0 rounded-lg py-5 shadow-none" aria-label="Membership" data-membership={me.membership?.state}>
           <CardContent className="px-5">
