@@ -734,12 +734,16 @@ What that sets up:
 - Calls through the edge are mTLS (Amendment 4, #10): `uz kube sync`
   keeps the CA (`mesh/ca`: cert-manager's ClusterIssuer `uzcode-mesh`)
   and the Envoys' certificate, which the EnvoyProxy presents to the
-  backends. clusterlean.com's `web`, the console, its API and IAM take
-  them through their gates only (#190): each Service's port for the edge
-  is the gate's (15443), a `BackendTLSPolicy` has the Envoys check the
-  gate's certificate, and the namespace's `from-the-edge` lets the Envoys
-  in on that port alone. The API's Service keeps its own port 8000 for
-  the console beside it, which only the namespace's own pods reach. A pod with no
+  backends. clusterlean.com's `web`, the console, its API and IAM (#190)
+  and Forgejo's web (#192) take them through their gates only: each
+  Service's port for the edge is the gate's (15443), a `BackendTLSPolicy`
+  has the Envoys check the gate's certificate, and the namespace's
+  `from-the-edge` lets the Envoys in on that port alone (and on Forgejo
+  SSH's, until #193 gates it). The API's Service keeps its own port 8000
+  for the console beside it, and `forgejo-http` its 3000, which only the
+  namespace's own pods reach. Forgejo's chart takes no init containers of
+  ours, so its gate is a plain container beside Forgejo rather than a
+  native sidecar. A pod with no
   certificate, or a valid one for another service, fails the handshake.
   `mesh/check` checks the CA, the Envoys' certificate and every gate's
   policy, and names each backend the Envoys still reach by address alone.
@@ -921,10 +925,9 @@ Not done by uzcode (yet), and left to the managed services or to you:
   bastions, ahead of Envoy's own check (#187, Amendment 3). Staff tokens
   are behind a passkey touch at IAM (#186).
 - gVisor.
-- The gates for the other backends: Forgejo, RustFS and Stalwart's admin
-  (#192); the calls between worker
-  services, clusterlean's contact form to Stalwart and obs to RustFS
-  (#191); the edge's TCP routes and the registry's passthrough (#193).
+- The gates for the other backends: RustFS and Stalwart's admin, once a
+  gate has several doors (#195); the edge's TCP routes, Forgejo SSH and
+  the registry's passthrough (#193).
   A probe that proves a gate refuses the wrong caller, like
   `netpol/probe` (#194).
 - Image builds and registry pushes from CI jobs (#63), and the internal

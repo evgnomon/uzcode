@@ -310,18 +310,46 @@ impl Gate<'_> {
         json!({"name": PORT_NAME, "port": PORT, "targetPort": PORT_NAME})
     }
 
-    /// Puts the gate into `deployment`'s pods: a native sidecar (it starts
-    /// before the app and stops after it), its volumes, and the hash of its
-    /// files on the template.
-    pub fn add_to(&self, deployment: &mut Value) {
+    /// The annotation that rolls the pods on a new config, and its value.
+    pub fn annotation(&self) -> (&'static str, String) {
+        (CONFIG_ANNOTATION, self.config_hash())
+    }
+
+    /// The gate as a native sidecar: it starts before the app and stops
+    /// after it, and the pod is ready once it listens.
+    pub fn sidecar(&self) -> Value {
         let mut sidecar = sidecar("mesh-gate", "mesh");
         sidecar["ports"] = json!([{"name": PORT_NAME, "containerPort": PORT}]);
         sidecar["readinessProbe"] = json!({"tcpSocket": {"port": PORT_NAME}, "periodSeconds": 5});
+        sidecar
+    }
+
+    /// The gate as a container beside the app, for a chart that takes no
+    /// init containers of ours (Forgejo's): it starts with the app rather
+    /// than before it, and the pod is ready once both are.
+    pub fn container(&self) -> Value {
+        let mut container = self.sidecar();
+        if let Some(c) = container.as_object_mut() {
+            c.remove("restartPolicy");
+        }
+        container
+    }
+
+    /// The gate's volumes.
+    pub fn volumes(&self) -> [Value; 2] {
+        volumes("mesh", &self.object_name())
+    }
+
+    /// Puts the gate into `deployment`'s pods: a native sidecar
+    /// ([`Gate::sidecar`]), its volumes, and the hash of its files on the
+    /// template.
+    pub fn add_to(&self, deployment: &mut Value) {
         let template = &mut deployment["spec"]["template"];
-        template["metadata"]["annotations"][CONFIG_ANNOTATION] = json!(self.config_hash());
+        let (key, value) = self.annotation();
+        template["metadata"]["annotations"][key] = json!(value);
         let spec = &mut template["spec"];
-        push(&mut spec["initContainers"], sidecar);
-        for volume in volumes("mesh", &self.object_name()) {
+        push(&mut spec["initContainers"], self.sidecar());
+        for volume in self.volumes() {
             push(&mut spec["volumes"], volume);
         }
     }
@@ -980,8 +1008,8 @@ mod tests {
         let routes = json!({"items": [
             {"metadata": {"namespace": "clusterlean"}, "spec": {"rules": [
                 {"backendRefs": [{"name": "web", "port": PORT}]}]}},
-            {"metadata": {"namespace": "forgejo"}, "spec": {"rules": [
-                {"backendRefs": [{"name": "forgejo-http", "port": 3000}]}]}},
+            {"metadata": {"namespace": "registry"}, "spec": {"rules": [
+                {"backendRefs": [{"name": "registry", "port": 5000}]}]}},
             {"metadata": {"namespace": "evgnomon"}, "spec": {"rules": [
                 {"backendRefs": [{"name": "web", "port": 80}]}]}},
         ]});
@@ -995,7 +1023,7 @@ mod tests {
         let (problems, notes) = findings(&routes, &policies);
         assert!(problems.is_empty(), "{problems:?}");
         assert_eq!(notes.len(), 1);
-        assert!(notes[0].starts_with("forgejo/forgejo-http"));
+        assert!(notes[0].starts_with("registry/registry"));
 
         let broken = json!({"items": [{
             "metadata": {"namespace": "clusterlean", "name": "web"},

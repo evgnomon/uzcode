@@ -14,7 +14,9 @@
 //!
 //! The web UI is on `https://<forgejo_host>` through the edge
 //! ([`envoy_gateway`](super::envoy_gateway)), with a Let's Encrypt
-//! certificate from its `letsencrypt` ClusterIssuer. With `forgejo_dns_target` the role
+//! certificate from its `letsencrypt` ClusterIssuer. The Envoys reach it
+//! through its gate only, by their certificate ([`mesh`](super::mesh), #10).
+//! With `forgejo_dns_target` the role
 //! keeps the name a CNAME to it on Cloudflare, with `cf`; otherwise point it
 //! at the workers yourself (`lib/infra/dns.sh <forgejo_host>`).
 //!
@@ -172,6 +174,8 @@ use crate::kube::roles::hcloud_csi::{
     DRIVER, GENERIC_CLASS, LOCATION_LABEL, PROVIDER, PROVIDER_KEY, TOPOLOGY_KEY,
 };
 use crate::kube::roles::iam::keep_client;
+use crate::kube::roles::mesh;
+use crate::kube::roles::netpol;
 use crate::kube::{
     apply, files_dir, get_json, helm, kubectl, restricted_container, restricted_pod, unset, var,
 };
@@ -630,6 +634,24 @@ impl Settings {
         })
     }
 
+    /// The web UI's gate: the Envoys, by their certificate, and no one else.
+    pub fn gate(&self) -> mesh::Gate<'static> {
+        mesh::Gate::behind_the_edge(NAMESPACE, HTTP_SERVICE, HTTP_PORT)
+    }
+
+    /// The namespace's policies: nothing comes in but the Envoys, on the
+    /// gate's port and, with git over SSH on the edge, on SSH's (#193 puts
+    /// that behind a gate too), and the namespace's own pods.
+    fn policies(&self) -> Vec<Value> {
+        let mut edge = envoy_gateway::edge_only_gated(NAMESPACE, &[]);
+        if self.ssh_port.is_some()
+            && let Some(ports) = edge["spec"]["ingress"][0]["ports"].as_array_mut()
+        {
+            ports.push(json!({"port": SSH_LISTEN_PORT, "protocol": "TCP"}));
+        }
+        vec![netpol::deny(NAMESPACE), edge]
+    }
+
     /// Where the web UI answers on the edge.
     pub fn site(&self) -> Site<'_> {
         Site {
@@ -638,7 +660,7 @@ impl Settings {
             host: self.host.as_deref().unwrap_or_default(),
             tls_secret: TLS_SECRET,
             service: HTTP_SERVICE,
-            port: HTTP_PORT,
+            port: mesh::PORT,
             also: &[],
             moved: &self.old_hosts,
             staff: envoy_gateway::Staff::default(),
@@ -772,13 +794,21 @@ impl Settings {
             None => server["DISABLE_SSH"] = json!(true),
         }
         let header = header(&self.brand);
-        let mut extra = [self.edge(), vec![brand(&self.brand), theme(&header)]].concat();
+        let gate = self.gate();
+        let mut extra = [
+            self.edge(),
+            gate.objects(),
+            vec![brand(&self.brand), theme(&header)],
+        ]
+        .concat();
         if !self.traefik {
             if let Some(port) = self.ssh_port {
                 extra.extend(ssh_objects(port));
             }
-            extra.extend(envoy_gateway::edge_policies(NAMESPACE, &[]));
+            extra.extend(self.policies());
         }
+        let (gate_key, gate_hash) = gate.annotation();
+        let [gate_config, gate_tls] = gate.volumes();
         let mut values = json!({
             "persistence": {
                 "enabled": true,
@@ -799,7 +829,10 @@ impl Settings {
                 ]}]
             }}},
             "gitea": {
-                "podAnnotations": {"uzcode.ai/theme": theme_version(&header)},
+                "podAnnotations": {
+                    "uzcode.ai/theme": theme_version(&header),
+                    gate_key: gate_hash,
+                },
                 "admin": {
                     "existingSecret": ADMIN_SECRET,
                     "email": self.admin_email,
@@ -822,7 +855,16 @@ impl Settings {
             "extraVolumes": [
                 {"name": "brand", "configMap": {"name": BRAND}},
                 {"name": "theme", "configMap": {"name": THEME}},
+                gate_config,
+                gate_tls,
             ],
+            // The gate, beside Forgejo: the chart takes no init containers
+            // of ours for a native sidecar.
+            "extraContainers": [gate.container()],
+            // The edge comes in through the gate. The chart's own port
+            // (3000) stays for the namespace's own pods and port-forwards,
+            // which the Envoys don't reach (`policies`).
+            "service": {"http": {"extraPorts": [gate.service_port()]}},
             "extraContainerVolumeMounts": [
                 {"name": "brand", "mountPath": BRAND_DIR, "readOnly": true},
                 {"name": "theme", "mountPath": THEME_DIR, "readOnly": true},
@@ -865,7 +907,7 @@ impl Settings {
             } else {
                 "ClusterIP"
             };
-            values["service"] = json!({"ssh": {"type": kind, "port": port}});
+            values["service"]["ssh"] = json!({"type": kind, "port": port});
         }
         if self.mail_from.is_some() {
             // The password from forgejo-smtp, into app.ini without being in
@@ -1107,6 +1149,8 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()>
                 "hcloud_csi/storage-classes",
                 // Its Gateway needs the class.
                 envoy_gateway::READY,
+                // The gate's certificate comes from the mesh's CA.
+                "mesh/ca",
             ])
             .run(move |ctx| async move { install(&ctx, &c, &s, &vf).await }),
     );
@@ -3010,7 +3054,7 @@ mod tests {
     fn ssh_only_when_asked() {
         let off = settings(None).values();
         assert_eq!(off["gitea"]["config"]["server"]["DISABLE_SSH"], true);
-        assert!(off.get("service").is_none());
+        assert!(off["service"].get("ssh").is_none());
         // On the edge, once Traefik is off.
         let on = settings(Some(2222)).values();
         assert_eq!(on["gitea"]["config"]["server"]["SSH_PORT"], 2222);
@@ -3044,8 +3088,58 @@ mod tests {
         for ssh in [None, Some(2222)] {
             let extra = json!({"items": settings(ssh).values()["extraDeploy"]});
             assert_eq!(netpol::problems(&extra, &[NAMESPACE]), Vec::<String>::new());
-            assert!(netpol::find(&extra, NAMESPACE, envoy_gateway::EDGE_ONLY).is_some());
+            let edge = netpol::find(&extra, NAMESPACE, envoy_gateway::EDGE_ONLY).unwrap();
+            // The Envoys on the gate's port, and SSH's while it has no gate.
+            let mut ports = vec![json!({"port": mesh::PORT, "protocol": "TCP"})];
+            if ssh.is_some() {
+                ports.push(json!({"port": SSH_LISTEN_PORT, "protocol": "TCP"}));
+            }
+            assert_eq!(edge["spec"]["ingress"][0]["ports"], json!(ports));
         }
+    }
+
+    #[test]
+    fn the_edge_reaches_the_web_ui_through_its_gate() {
+        let v = settings(Some(2222)).values();
+        let extra = v["extraDeploy"].as_array().unwrap();
+        // Every route of the site goes to the gate's port (#10).
+        let routes: Vec<&Value> = extra.iter().filter(|o| o["kind"] == "HTTPRoute").collect();
+        assert!(routes.len() >= 3);
+        for route in routes {
+            for rule in route["spec"]["rules"].as_array().unwrap() {
+                for b in rule["backendRefs"].as_array().into_iter().flatten() {
+                    assert_eq!(b["name"], HTTP_SERVICE);
+                    assert_eq!(b["port"], mesh::PORT, "{}", route["metadata"]["name"]);
+                }
+            }
+        }
+        let policy = extra
+            .iter()
+            .find(|o| o["kind"] == "BackendTLSPolicy")
+            .unwrap();
+        assert_eq!(policy["spec"]["targetRefs"][0]["name"], HTTP_SERVICE);
+        assert!(extra.iter().any(|o| o["kind"] == "Certificate"));
+        // The chart's Service gets the gate's port beside its own, and
+        // keeps the SSH settings.
+        assert_eq!(
+            v["service"]["http"]["extraPorts"],
+            json!([{"name": mesh::PORT_NAME, "port": mesh::PORT, "targetPort": mesh::PORT_NAME}])
+        );
+        assert_eq!(v["service"]["ssh"]["port"], 2222);
+        // The gate runs beside Forgejo, a plain container, with its files.
+        let gate = &v["extraContainers"][0];
+        assert_eq!(gate["name"], "mesh-gate");
+        assert!(gate.get("restartPolicy").is_none());
+        assert_eq!(gate["ports"][0]["containerPort"], mesh::PORT);
+        assert_eq!(gate["securityContext"]["allowPrivilegeEscalation"], false);
+        let volumes: Vec<&str> = v["extraVolumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["name"].as_str())
+            .collect();
+        assert!(volumes.contains(&"mesh-config") && volumes.contains(&"mesh-tls"));
+        assert!(v["gitea"]["podAnnotations"]["uzcode.ai/mesh-config"].is_string());
     }
 
     #[test]
