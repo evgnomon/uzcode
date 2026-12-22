@@ -25,6 +25,11 @@
 //! A fourth, [`STAFF_CHAIN`], on the edge only, keeps the `staff` zone's
 //! port to the bastions ([`staff_rules`], #187).
 //!
+//! A fifth, [`METRICS_CHAIN`], keeps the node metrics a host serves itself
+//! (the metrics module, #26) to the cluster's VictoriaMetrics
+//! ([`metrics_rules`]). Like the pod guard it goes with what it guards,
+//! not with the inbound policy, and stays when the daemon stops.
+//!
 //! The settings are an ordinary file on the host, [`SETTINGS_PATH`],
 //! written by `uz net firewall` and read here. No file is not an error: it
 //! means the default policy, which is exactly the default-deny inbound the
@@ -763,6 +768,59 @@ pub fn staff_rules(
     rules
 }
 
+/// The chain in the `mangle` table, hooked first into `PREROUTING` in
+/// each family, that keeps the host's own node metrics to the cluster's
+/// VictoriaMetrics ([`metrics_rules`], #26).
+pub const METRICS_CHAIN: &str = "UZ_METRICS";
+
+/// What keeps the node metrics a host serves itself (on `port`, at its
+/// address on the pod network) to the scrapers `from`, VictoriaMetrics'
+/// pods, as rules for [`METRICS_CHAIN`]. `mangle PREROUTING` sees every
+/// interface, the pods' too, which [`CHAIN`] lets in whole: so here
+/// nothing goes on to the port but loopback and `from`, not the other
+/// pods, nor the nodes, nor the mesh. A new connection to it from anywhere
+/// else is dropped. With no scraper (VictoriaMetrics has no pod), nobody
+/// gets in.
+pub fn metrics_rules(family: Family, port: u16, from: &[String]) -> Vec<Vec<String>> {
+    let port = port.to_string();
+    let mut rules = vec![rule(&["-i", "lo", "-j", "RETURN"])];
+    for source in from.iter().filter(|s| source_family(s) == Some(family)) {
+        rules.push(rule(&[
+            "-s", source, "-p", "tcp", "--dport", &port, "-j", "RETURN",
+        ]));
+    }
+    rules.push(rule(&[
+        "-p",
+        "tcp",
+        "--dport",
+        &port,
+        "-m",
+        "addrtype",
+        "--dst-type",
+        "LOCAL",
+        "-m",
+        "conntrack",
+        "--ctstate",
+        "NEW",
+        "-j",
+        "DROP",
+    ]));
+    rules
+}
+
+/// Bring [`METRICS_CHAIN`] to `guard` (the port and the scrapers'
+/// addresses) in both families, or take it away when there is nothing to
+/// guard (`None`).
+pub fn guard_metrics(guard: Option<(u16, &[String])>) -> Result<()> {
+    for family in FAMILIES {
+        let rules = guard
+            .map(|(port, from)| metrics_rules(family, port, from))
+            .unwrap_or_default();
+        fill_mangle(family, METRICS_CHAIN, &rules)?;
+    }
+    Ok(())
+}
+
 /// The ports [`Settings::limits`] covers, as (`tcp`|`udp`, iptables port),
 /// each once: [`EDGE_PORTS`], the `allow` entries open to anyone, the
 /// ports the cluster publishes (`published`, as `"tcp:2222"`) and the
@@ -1092,8 +1150,8 @@ fn unguard(family: Family, chain: &str, hook: &str) {
     }
 }
 
-/// [`CHAIN`] (and [`LIMIT_CHAIN`], [`STAFF_CHAIN`]) as text for both
-/// families, for `uz net firewall status`.
+/// [`CHAIN`] (and [`LIMIT_CHAIN`], [`STAFF_CHAIN`], [`METRICS_CHAIN`]) as
+/// text for both families, for `uz net firewall status`.
 pub fn ruleset() -> Result<String> {
     let mut out = String::new();
     for family in FAMILIES {
@@ -1104,7 +1162,7 @@ pub fn ruleset() -> Result<String> {
             out.push_str(&String::from_utf8_lossy(&o.stdout));
             out.push('\n');
         }
-        for chain in [LIMIT_CHAIN, STAFF_CHAIN] {
+        for chain in [LIMIT_CHAIN, STAFF_CHAIN, METRICS_CHAIN] {
             if let Ok(o) = Command::new(family.command())
                 .args(["-t", "mangle", "-S", chain])
                 .output()
@@ -1675,6 +1733,32 @@ mod tests {
         ] {
             assert!(Settings::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_hosts_metrics_take_victoria_metrics_only() {
+        let from = vec!["10.42.3.17".to_string(), "fd00:42::17".to_string()];
+        let v4 = joined(&metrics_rules(Family::V4, 9110, &from));
+        assert_eq!(
+            v4,
+            [
+                "-i lo -j RETURN",
+                "-s 10.42.3.17 -p tcp --dport 9110 -j RETURN",
+                "-p tcp --dport 9110 -m addrtype --dst-type LOCAL \
+                 -m conntrack --ctstate NEW -j DROP",
+            ]
+        );
+        // Not the pods as such: VictoriaMetrics' alone.
+        assert!(
+            !v4.iter()
+                .any(|r| r.contains("cni0") || r.contains("flannel"))
+        );
+        let v6 = joined(&metrics_rules(Family::V6, 9110, &from));
+        assert_eq!(v6[1], "-s fd00:42::17 -p tcp --dport 9110 -j RETURN");
+        // No scraper yet: nobody.
+        let none = joined(&metrics_rules(Family::V4, 9110, &[]));
+        assert_eq!(none.len(), 2);
+        assert!(none[1].ends_with("-j DROP"));
     }
 
     #[test]

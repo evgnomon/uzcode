@@ -7,6 +7,7 @@
 //!
 //! ```text
 //! node-exporter      ─┐
+//! the edge's nodes   ─┤  (node_exporter on the host, run by uzcoded)
 //! kube-state-metrics ─┼─► VictoriaMetrics ◄── vmalert ──► your webhook
 //! your apps /metrics ─┘   (scrapes + stores)
 //!
@@ -23,15 +24,19 @@
 //! Hetzner Cloud workers (`hcloud-volumes-<location>`). Each store can move
 //! to any Hetzner worker in its location and keep its data. They run on
 //! worker nodes only; the two collectors run on every node but those of
-//! the workspace and ci zones, where untrusted code runs. Removing a
+//! the ingress zone, whose daemons do their work from the host, and of the
+//! workspace and ci zones, where untrusted code runs. Removing a
 //! release leaves its volume; only deleting the claim deletes it.
 //!
 //! Everything in `obs` runs under restricted Pod Security, as numbered
 //! users with no capabilities. The collectors can't: they read the host's
 //! `/proc`, `/sys` and `/var/log`, so `obs-agents` is labelled
-//! `privileged`, and `uzcode.ai/zone=ingress` so node-exporter may run on
-//! the ingress nodes too (ADR-0001: agents on every trusted VM). A cluster
-//! from before has them in `obs`; the role moves them.
+//! `privileged`, and kept off the ingress nodes, where the internet lands:
+//! no pod there runs but under `restricted` (#26). A cluster from before
+//! has them in `obs`; the role moves them. One from before #25 and #26 has
+//! `obs-agents` labelled `uzcode.ai/zone=ingress` with both collectors on
+//! the ingress nodes: each leaves them once the daemons there do its work
+//! (below), and then the label goes, never to come back.
 //!
 //! The ingress nodes, where the internet lands, ship their logs without
 //! vl-collector, a privileged pod with a token that reads every pod spec
@@ -42,6 +47,17 @@
 //! and `collector: uzcoded`. vl-collector leaves the ingress nodes once
 //! every one of them is seen shipping, so there is no gap: until then it
 //! stays, and a sync says which nodes it waits for.
+//!
+//! Their node metrics come from the host too (#26): the daemon there
+//! (`uzcoded`'s metrics module) runs Debian's node_exporter, the same
+//! program as the pod with the chart's filters, so the metrics have the
+//! same names. It listens on the node's own address on the pod network at
+//! [`HOST_METRICS_PORT`], and the host firewall lets VictoriaMetrics' pods
+//! in there and nobody else. VictoriaMetrics' Service names the zone that
+//! does so ([`HOST_METRICS_ANNOTATION`]), and VictoriaMetrics scrapes those
+//! addresses as the `node-exporter-hosts` job, with each one's `node`
+//! label. node-exporter leaves the ingress nodes once every one of them is
+//! scraped, so there is no gap either.
 //!
 //! Neither namespace takes a connection but what its pods need (#24,
 //! [`netpol`]): VictoriaLogs takes vl-collector's writes and the ingress
@@ -134,6 +150,16 @@ const COLLECTOR: &str = "vl-collector";
 /// the host, read by the daemon's logs module there
 /// (`uz_daemon::daemon::logs::ANNOTATION`, #25).
 pub const HOST_LOGS_ANNOTATION: &str = "uzcode.ai/host-logs";
+const NODE_EXPORTER: &str = "node-exporter";
+/// On VictoriaMetrics' Service: the zones whose nodes serve their node
+/// metrics from the host, read by the daemon's metrics module there
+/// (`uz_daemon::daemon::metrics::ANNOTATION`, #26).
+pub const HOST_METRICS_ANNOTATION: &str = "uzcode.ai/host-metrics";
+/// Where they serve them, on their own pod-network address
+/// (`uz_daemon::daemon::metrics::PORT`).
+pub const HOST_METRICS_PORT: u16 = 9110;
+/// The scrape job that reads them.
+const HOST_METRICS_JOB: &str = "node-exporter-hosts";
 /// The daemon's lines say so in their `collector` field.
 const HOST_COLLECTOR: &str = "uzcoded";
 const ALERTS_PORT: u16 = 8880;
@@ -165,11 +191,11 @@ pub struct Release {
 
 pub const RELEASES: &[Release] = &[
     Release {
-        name: "node-exporter",
+        name: NODE_EXPORTER,
         chart: "prometheus-community/prometheus-node-exporter",
         version: "4.59.0",
         step: "node-exporter",
-        title: "Run node-exporter on every node",
+        title: "Run node-exporter on every node off the edge",
         daemon: true,
     },
     Release {
@@ -247,6 +273,12 @@ pub struct Settings {
     /// vl-collector still runs on the ingress nodes: not all of them ship
     /// their logs from the host yet (#25).
     pub collector_on_edge: bool,
+    /// node-exporter still runs on the ingress nodes: not all of them are
+    /// scraped from the host yet (#26).
+    pub node_exporter_on_edge: bool,
+    /// The ingress nodes and where VictoriaMetrics scrapes their host's
+    /// metrics (`<pod-network address>:9110`, [`edge_targets`]).
+    pub edge_hosts: Vec<(String, String)>,
 }
 
 /// Where each store keeps its volume, from the hcloud_csi [`Layout`].
@@ -373,6 +405,8 @@ impl Settings {
                 None => files.join("dashboards"),
             },
             collector_on_edge: false,
+            node_exporter_on_edge: false,
+            edge_hosts: Vec::new(),
         })
     }
 
@@ -423,11 +457,13 @@ impl Settings {
         let pod_sc = restricted(restricted_pod(UID));
         let container_sc = restricted(restricted_container());
         match release.name {
-            "node-exporter" => json!({
+            NODE_EXPORTER => json!({
                 "fullnameOverride": release.name,
                 // It reads the host, never the API.
                 "serviceAccount": {"automountServiceAccountToken": false},
-                "tolerations": collector_tolerations(true),
+                // Off the edge, whose daemons serve its metrics (#26), once
+                // they do.
+                "tolerations": collector_tolerations(self.node_exporter_on_edge),
                 "service": {"annotations": port(9100)},
             }),
             "kube-state-metrics" => json!({
@@ -451,7 +487,14 @@ impl Settings {
                     "mode": "deployment",
                     "retentionPeriod": self.metrics_retention,
                     "persistentVolume": {"enabled": true, "existingClaim": METRICS_CLAIM},
-                    "scrape": {"enabled": true},
+                    "scrape": {"enabled": true, "extraScrapeConfigs": self.host_scrapes()},
+                    // The ingress nodes' daemons serve their metrics to it
+                    // (#26).
+                    "service": {"annotations": {HOST_METRICS_ANNOTATION: ZONE_INGRESS}},
+                    // Helm merges these into the chart's own extraArgs. It
+                    // reads its scrape config again when the ConfigMap
+                    // changes, an ingress node coming or going (#26).
+                    "extraArgs": {"promscrape.configCheckInterval": "1m"},
                     // Its scraping finds the targets with Kubernetes service
                     // discovery: it keeps its token (tokens::MAY_MOUNT).
                     "serviceAccount": {"automountToken": true},
@@ -465,7 +508,7 @@ impl Settings {
                 });
                 if self.rustfs {
                     // Helm merges these into the chart's own extraArgs.
-                    server["extraArgs"] = json!({"vmui.customDashboardsPath": DASHBOARDS_PATH});
+                    server["extraArgs"]["vmui.customDashboardsPath"] = json!(DASHBOARDS_PATH);
                     server["extraVolumes"] = json!([{"name": "dashboards", "emptyDir": {}}]);
                     server["extraVolumeMounts"] = json!([
                         {"name": "dashboards", "mountPath": DASHBOARDS_PATH, "readOnly": true},
@@ -539,6 +582,24 @@ impl Settings {
             }),
             other => unreachable!("no values for {other}"),
         }
+    }
+
+    /// The ingress nodes' own node metrics, served from the host (#26), as
+    /// VictoriaMetrics' scrape configs: one static job with each node's
+    /// address on the pod network, labelled with its `node` and `service`
+    /// as node-exporter's pods are. None without an ingress node.
+    fn host_scrapes(&self) -> Value {
+        if self.edge_hosts.is_empty() {
+            return json!([]);
+        }
+        let targets: Vec<Value> = self
+            .edge_hosts
+            .iter()
+            .map(|(node, target)| {
+                json!({"targets": [target], "labels": {"node": node, "service": NODE_EXPORTER}})
+            })
+            .collect();
+        json!([{"job_name": HOST_METRICS_JOB, "static_configs": targets}])
     }
 
     /// The built-in `cluster` group, then `obs_alert_groups`.
@@ -630,12 +691,14 @@ fn dashboards_sidecar() -> Value {
 
 pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars, layout: &Layout) -> Result<()> {
     let dir = files_dir(vars, cluster);
-    let settings = Arc::new(Settings::load(vars, layout, &dir)?);
+    let mut settings = Settings::load(vars, layout, &dir)?;
+    settings.edge_hosts = edge_targets(&cluster.nodes);
+    let settings = Arc::new(settings);
     let start = plan.tasks().len();
     let mut files: Vec<(PathBuf, String)> = Vec::new();
-    // vl-collector's is written when it's installed: whether it stays on
-    // the edge is only known then.
-    for r in RELEASES.iter().filter(|r| r.name != COLLECTOR) {
+    // The collectors' are written when they're installed: whether they
+    // stay on the edge is only known then.
+    for r in RELEASES.iter().filter(|r| !r.daemon) {
         files.push((values_file(&dir, r), values_text(cluster, &settings, r)?));
     }
 
@@ -650,7 +713,6 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars, layout: &Layo
     );
 
     let c = cluster.clone();
-    let namespace = namespaces(&cluster.nodes).to_string();
     plan.add(
         Task::new(
             "obs/namespace",
@@ -658,7 +720,10 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars, layout: &Layo
         )
         .tags(&["obs"])
         .after(["obs/report"])
-        .run(move |ctx| async move { apply(&ctx, &c, &namespace).await }),
+        .run(move |ctx| async move {
+            let edge = agents_stay_on_edge(&ctx, &c).await?;
+            apply(&ctx, &c, &namespaces(&c.nodes, edge).to_string()).await
+        }),
     );
 
     plan.add(
@@ -786,7 +851,10 @@ pub fn metrics_labels() -> Value {
 /// there and nowhere else; and the API server's proxy, which is how
 /// everything here is read with kubectl, reaches the stores and vmalert
 /// from the controllers (`nodes`). `obs-agents` takes nothing:
-/// node-exporter is on the host's network, where no policy applies.
+/// node-exporter is on the host's network, where no policy applies. Nor
+/// does one to the ingress nodes' own node metrics (#26), which
+/// VictoriaMetrics reaches at their hosts: the host firewall there keeps
+/// them to it.
 fn policies(nodes: &[Node]) -> Vec<Value> {
     vec![
         netpol::deny(NAMESPACE),
@@ -826,11 +894,12 @@ fn policies(nodes: &[Node]) -> Vec<Value> {
 }
 
 /// Where the collectors (node-exporter, vl-collector) run: the
-/// controllers, the ingress zone (`edge`) and every node without a zone's
-/// taint, but not the workspace and ci zones, which run code nobody
-/// vouched for next to them (ADR-0001). The cluster's admission policy
-/// refuses a pod that tolerates every taint, or a zone not its
-/// namespace's.
+/// controllers and every node without a zone's taint, but not the
+/// workspace and ci zones, which run code nobody vouched for next to them
+/// (ADR-0001), and not the ingress zone, whose daemons do their work from
+/// the host (#25, #26), but while they don't yet (`edge`). The cluster's
+/// admission policy refuses a pod that tolerates every taint, or a zone
+/// not its namespace's.
 fn collector_tolerations(edge: bool) -> Value {
     let mut tolerations = json!([
         // Whatever keeps new pods off without evicting them: control
@@ -850,11 +919,19 @@ fn collector_tolerations(edge: bool) -> Value {
 }
 
 /// `obs`, restricted like every namespace of a hardened cluster, and
-/// `obs-agents`, where the collectors may use the host and run on the
-/// ingress nodes. Both are let onto the controllers (#151): the
+/// `obs-agents`, where the collectors may use the host; on the ingress
+/// nodes only while a collector still has to run there (`edge`,
+/// [`agents_stay_on_edge`]). Both are let onto the controllers (#151): the
 /// collectors, kube-state-metrics and vmalert run there too. With their
 /// [`policies`].
-fn namespaces(nodes: &[Node]) -> Value {
+fn namespaces(nodes: &[Node], edge: bool) -> Value {
+    let mut labels = json!({
+        "pod-security.kubernetes.io/enforce": "privileged",
+        controllers::NAMESPACE_LABEL: "true",
+    });
+    if edge {
+        labels[ZONE_TAINT_KEY] = json!(ZONE_INGRESS);
+    }
     let mut list = json!({
         "apiVersion": "v1",
         "kind": "List",
@@ -867,14 +944,7 @@ fn namespaces(nodes: &[Node]) -> Value {
             {
                 "apiVersion": "v1",
                 "kind": "Namespace",
-                "metadata": {
-                    "name": AGENTS_NAMESPACE,
-                    "labels": {
-                        "pod-security.kubernetes.io/enforce": "privileged",
-                        ZONE_TAINT_KEY: ZONE_INGRESS,
-                        controllers::NAMESPACE_LABEL: "true",
-                    },
-                },
+                "metadata": {"name": AGENTS_NAMESPACE, "labels": labels},
             },
             super::tokens::no_token_account(NAMESPACE),
             super::tokens::no_token_account(AGENTS_NAMESPACE),
@@ -1257,15 +1327,28 @@ async fn install(
 ) -> Result<Outcome> {
     let mut outcome = Outcome::Ok;
     let mut s = s.clone();
-    if release.name == COLLECTOR {
-        let waiting = edge_not_shipping(ctx, cluster).await?;
-        if !waiting.is_empty() {
+    if release.daemon {
+        // Never back onto the edge once off it: only while obs-agents
+        // still may run there.
+        let open = agents_on_edge(ctx, cluster).await?;
+        let waiting = match release.name {
+            NODE_EXPORTER => edge_not_scraped(ctx, cluster).await?,
+            _ => edge_not_shipping(ctx, cluster).await?,
+        };
+        if open && !waiting.is_empty() {
+            let what = match release.name {
+                NODE_EXPORTER => "is seen serving their metrics to VictoriaMetrics",
+                _ => "is seen sending their logs (in the last 15 minutes)",
+            };
             ctx.note(&format!(
-                "vl-collector stays on {} until the daemon there is seen sending their logs \
-                 (in the last 15 minutes): the next sync takes it off",
+                "{} stays on {} until the daemon there {what}: the next sync takes it off",
+                release.name,
                 waiting.join(", ")
             ));
-            s.collector_on_edge = true;
+            match release.name {
+                NODE_EXPORTER => s.node_exporter_on_edge = true,
+                _ => s.collector_on_edge = true,
+            }
         }
         let text = values_text(cluster, &s, release)?;
         outcome = copy::content(ctx, &text, values_file, Some(0o644), false).await?;
@@ -1355,6 +1438,103 @@ fn shipping_hosts(answer: &str) -> std::collections::BTreeSet<String> {
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .filter_map(|v| v["host"].as_str().map(str::to_string))
         .collect()
+}
+
+/// The ingress nodes and where VictoriaMetrics scrapes their host's node
+/// metrics (#26): the first address of each one's pod range, flannel's
+/// own, which only the cluster routes to, at [`HOST_METRICS_PORT`]. An
+/// ingress node added since is in from the next sync on.
+fn edge_targets(nodes: &[Node]) -> Vec<(String, String)> {
+    nodes
+        .iter()
+        .filter(|n| n.ingress())
+        .filter_map(|n| {
+            let ip: std::net::IpAddr = n.pod_cidrs.first()?.split('/').next()?.parse().ok()?;
+            let target = match ip {
+                std::net::IpAddr::V4(ip) => format!("{ip}:{HOST_METRICS_PORT}"),
+                std::net::IpAddr::V6(ip) => format!("[{ip}]:{HOST_METRICS_PORT}"),
+            };
+            Some((n.name.clone(), target))
+        })
+        .collect()
+}
+
+/// What finds the ingress nodes VictoriaMetrics scrapes from the host.
+const SCRAPED_QUERY: &str =
+    "/api/v1/query?query=up%7Bjob%3D%22node-exporter-hosts%22%7D%20%3D%3D%201";
+
+/// The ingress nodes whose host's node metrics VictoriaMetrics doesn't
+/// scrape now (#26): every one of them when it can't be asked.
+async fn edge_not_scraped(ctx: &Ctx, cluster: &Cluster) -> Result<Vec<String>> {
+    let edge: Vec<String> = cluster
+        .nodes
+        .iter()
+        .filter(|n| n.ingress())
+        .map(|n| n.name.clone())
+        .collect();
+    if edge.is_empty() {
+        return Ok(edge);
+    }
+    let out = kubectl(ctx, cluster)
+        .args(["get", "--raw", &proxy(METRICS, METRICS_PORT, SCRAPED_QUERY)])
+        .any_code()
+        .read_only()
+        .output()
+        .await?;
+    let scraped = if out.success() {
+        scraped_nodes(&out.stdout)
+    } else {
+        Default::default()
+    };
+    Ok(edge.into_iter().filter(|n| !scraped.contains(n)).collect())
+}
+
+/// The nodes in the answer to [`SCRAPED_QUERY`].
+fn scraped_nodes(answer: &str) -> std::collections::BTreeSet<String> {
+    debug_assert!(SCRAPED_QUERY.contains(HOST_METRICS_JOB));
+    serde_json::from_str::<Value>(answer)
+        .ok()
+        .and_then(|v| v["data"]["result"].as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|r| r["metric"]["node"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// Whether `obs-agents` may run on the ingress nodes now: labelled for
+/// their zone, as a cluster from before #25 and #26 has it. A new one, or
+/// one that left them, may not, and doesn't go back.
+async fn agents_on_edge(ctx: &Ctx, cluster: &Cluster) -> Result<bool> {
+    let out = kubectl(ctx, cluster)
+        .args(["get", "namespace", AGENTS_NAMESPACE, "-o", "json"])
+        .any_code()
+        .read_only()
+        .output()
+        .await?;
+    if !out.success() {
+        return Ok(false);
+    }
+    let ns: Value = serde_json::from_str(&out.stdout)?;
+    Ok(ns["metadata"]["labels"][ZONE_TAINT_KEY] == ZONE_INGRESS)
+}
+
+/// Whether `obs-agents` stays labelled for the ingress zone: while it is,
+/// and a collector still runs there because some ingress node's daemon
+/// doesn't do its work yet. Once both are done the label goes, and the
+/// collectors leave the edge for good.
+async fn agents_stay_on_edge(ctx: &Ctx, cluster: &Cluster) -> Result<bool> {
+    if !agents_on_edge(ctx, cluster).await? {
+        return Ok(false);
+    }
+    let scraped = edge_not_scraped(ctx, cluster).await?;
+    let shipping = edge_not_shipping(ctx, cluster).await?;
+    if scraped.is_empty() && shipping.is_empty() {
+        ctx.log(&format!(
+            "{AGENTS_NAMESPACE} leaves the ingress zone: its nodes serve their own metrics and logs"
+        ));
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 /// Takes `release` out of `obs`, where a cluster from before has it,
@@ -1552,6 +1732,19 @@ async fn verify(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
         ctx.log("container logs are coming in");
     }
 
+    let unscraped = edge_not_scraped(ctx, cluster).await?;
+    if unscraped.is_empty() {
+        if cluster.nodes.iter().any(|n| n.ingress()) {
+            ctx.log("the ingress nodes serve their own node metrics (uzcoded)");
+        }
+    } else {
+        ctx.note(&format!(
+            "VictoriaMetrics doesn't scrape the host of {} ({HOST_METRICS_JOB}): \
+             `journalctl -u uzcode` there says why (its metrics module)",
+            unscraped.join(", ")
+        ));
+    }
+
     let waiting = edge_not_shipping(ctx, cluster).await?;
     if waiting.is_empty() {
         if cluster.nodes.iter().any(|n| n.ingress()) {
@@ -1621,6 +1814,8 @@ mod tests {
             rustfs: false,
             dashboards_dir: PathBuf::from("/nonexistent"),
             collector_on_edge: false,
+            node_exporter_on_edge: false,
+            edge_hosts: Vec::new(),
         }
     }
 
@@ -1763,12 +1958,16 @@ mod tests {
         for r in RELEASES {
             assert_eq!(r.namespace() == AGENTS_NAMESPACE, r.daemon, "{}", r.name);
         }
-        let agents = &namespaces(&[])["items"][1]["metadata"];
+        let agents = &namespaces(&[], false)["items"][1]["metadata"];
         assert_eq!(agents["name"], AGENTS_NAMESPACE);
         assert_eq!(
             agents["labels"]["pod-security.kubernetes.io/enforce"],
             "privileged"
         );
+        // Not on the edge (#26), but while a collector waits there.
+        assert!(agents["labels"][ZONE_TAINT_KEY].is_null());
+        let waiting = &namespaces(&[], true)["items"][1]["metadata"];
+        assert_eq!(waiting["labels"][ZONE_TAINT_KEY], ZONE_INGRESS);
     }
 
     #[test]
@@ -1781,14 +1980,17 @@ mod tests {
                 .iter()
                 .any(|t| t["value"] == ZONE_INGRESS)
         };
-        // The edge ships its own logs (#25), once it does.
-        assert!(on_edge(&s.values(release("node-exporter"))));
+        // The edge ships its own logs (#25) and serves its own metrics
+        // (#26), once it does.
+        assert!(!on_edge(&s.values(release(NODE_EXPORTER))));
         assert!(!on_edge(&s.values(release(COLLECTOR))));
         let waiting = Settings {
             collector_on_edge: true,
+            node_exporter_on_edge: true,
             ..settings(None)
         };
         assert!(on_edge(&waiting.values(release(COLLECTOR))));
+        assert!(on_edge(&waiting.values(release(NODE_EXPORTER))));
         for r in RELEASES.iter().filter(|r| r.daemon) {
             let tolerations = waiting.values(r)["tolerations"].clone();
             assert_eq!(tolerations, collector_tolerations(true), "{}", r.name);
@@ -1820,6 +2022,66 @@ mod tests {
     }
 
     #[test]
+    fn victoria_metrics_scrapes_the_edges_hosts() {
+        let edge = |name: &str, cidr: &str| Node {
+            name: name.into(),
+            labels: [(
+                crate::kube::cluster::ZONE_LABEL.to_string(),
+                ZONE_INGRESS.to_string(),
+            )]
+            .into(),
+            pod_cidrs: vec![cidr.into()],
+            ..Node::default()
+        };
+        let worker = Node {
+            name: "w1".into(),
+            pod_cidrs: vec!["10.42.2.0/24".into()],
+            ..Node::default()
+        };
+        let nodes = [
+            edge("ingress-1", "10.42.7.0/24"),
+            worker,
+            edge("ingress-2", "10.42.8.0/24"),
+        ];
+        let s = Settings {
+            edge_hosts: edge_targets(&nodes),
+            ..settings(None)
+        };
+        assert_eq!(
+            s.edge_hosts,
+            [
+                ("ingress-1".to_string(), "10.42.7.0:9110".to_string()),
+                ("ingress-2".to_string(), "10.42.8.0:9110".to_string()),
+            ]
+        );
+        let server = &s.values(release(METRICS))["server"];
+        assert_eq!(
+            server["service"]["annotations"][HOST_METRICS_ANNOTATION],
+            ZONE_INGRESS
+        );
+        let jobs = server["scrape"]["extraScrapeConfigs"].as_array().unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0]["job_name"], HOST_METRICS_JOB);
+        assert_eq!(
+            jobs[0]["static_configs"][1],
+            json!({"targets": ["10.42.8.0:9110"], "labels": {"node": "ingress-2", "service": "node-exporter"}})
+        );
+        assert_eq!(server["scrape"]["enabled"], true);
+        assert_eq!(server["extraArgs"]["promscrape.configCheckInterval"], "1m");
+        // No ingress node, no job.
+        let none = settings(None).values(release(METRICS));
+        assert_eq!(none["server"]["scrape"]["extraScrapeConfigs"], json!([]));
+
+        let answer = r#"{"status":"success","data":{"resultType":"vector","result":[
+            {"metric":{"__name__":"up","job":"node-exporter-hosts","node":"ingress-2"},"value":[1,"1"]}]}}"#;
+        assert_eq!(
+            scraped_nodes(answer).into_iter().collect::<Vec<_>>(),
+            ["ingress-2"]
+        );
+        assert!(scraped_nodes("not json").is_empty());
+    }
+
+    #[test]
     fn kube_state_metrics_reads_no_secret() {
         let ksm = settings(None).values(release("kube-state-metrics"));
         assert_eq!(ksm["collectorsExclude"], json!(["secrets"]));
@@ -1829,7 +2091,7 @@ mod tests {
             alerts["server"]["tolerations"],
             json!([controllers::toleration()])
         );
-        let items = namespaces(&[])["items"].as_array().unwrap().clone();
+        let items = namespaces(&[], true)["items"].as_array().unwrap().clone();
         for ns in items.iter().filter(|o| o["kind"] == "Namespace") {
             assert_eq!(
                 ns["metadata"]["labels"][controllers::NAMESPACE_LABEL],
@@ -1971,7 +2233,7 @@ mod tests {
             pod_cidrs: vec!["10.42.7.0/24".into()],
             ..Node::default()
         };
-        let m = namespaces(&[cp, edge]);
+        let m = namespaces(&[cp, edge], false);
         assert_eq!(
             netpol::problems(&m, &[NAMESPACE, AGENTS_NAMESPACE]),
             Vec::<String>::new()

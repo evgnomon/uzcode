@@ -55,9 +55,19 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 /// The cluster's own ports nobody outside reaches on any node: etcd, k3s's
-/// embedded registry, the API server behind k3s's, node-exporter, the
-/// kubelet and kube-proxy's health port.
-const NODE_PORTS: [u16; 7] = [2379, 2380, 5001, 6444, 9100, 10250, 10256];
+/// embedded registry, the API server behind k3s's, node-exporter (the
+/// pod's, and an ingress node's own, #26), the kubelet and kube-proxy's
+/// health port.
+const NODE_PORTS: [u16; 8] = [
+    2379,
+    2380,
+    5001,
+    6444,
+    9100,
+    super::obs::HOST_METRICS_PORT,
+    10250,
+    10256,
+];
 
 /// What the edge serves the internet besides the web: mail and DNS. Open
 /// on the edge's nodes only.

@@ -222,6 +222,19 @@ It remembers how far it got in `/var/lib/uzcode/logs.json`, and only once
 VictoriaLogs took the lines, so a restart or a rotated file loses nothing
 and sends nothing twice.
 
+### The edge's metrics
+
+Same idea for node metrics: no privileged node-exporter pod with the
+host's `/proc` and `/sys` on the ingress nodes. The daemon there installs
+Debian's `prometheus-node-exporter` and has it listen on the node's own
+address on the pod network (port 9110), which only the cluster can reach,
+and the host firewall lets in VictoriaMetrics' pods there and nobody else,
+not even the other pods. It's the same node_exporter with the same
+filters, so your dashboards and alerts don't notice the move.
+VictoriaMetrics scrapes it as `node-exporter-hosts`, with each node's
+`node` label. Turn on `obs` in `uz kube sync` and it just happens; turn
+it off and the daemon stops node_exporter again.
+
 ### Calling home
 
 Got a handful of hosts and want to see them all in one place? Have them

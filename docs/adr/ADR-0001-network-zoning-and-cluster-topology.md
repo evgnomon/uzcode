@@ -602,13 +602,20 @@ What that sets up:
   group the first time it starts so (`fsGroupChangePolicy: OnRootMismatch`).
   obs's two collectors read the host (`/proc`, `/sys`, `/var/log`), which
   no standard but `privileged` allows, so they run in a namespace of their
-  own, `obs-agents`, labelled `privileged` and `uzcode.ai/zone=ingress`
-  (agents on every VM, the ingress nodes too). The ingress nodes ship their
-  logs without vl-collector (#25): the daemon there tails the containers'
-  logs and the journal and writes them to VictoriaLogs, whose Service
-  names the zone (`uzcode.ai/host-logs: ingress`); vl-collector leaves
-  them once each is seen shipping. The roles that keep data
-  on a volume (and Stalwart's sending address) stay off the ingress nodes.
+  own, `obs-agents`, labelled `privileged`, on every VM but the ingress
+  nodes, where every pod runs under `restricted`. The ingress nodes do the
+  collectors' work from the host instead. Logs (#25): the daemon there
+  tails the containers' logs and the journal and writes them to
+  VictoriaLogs, whose Service names the zone (`uzcode.ai/host-logs:
+  ingress`). Node metrics (#26): the daemon runs Debian's node_exporter
+  (the same program, the same metric names) on the node's own pod-network
+  address at port 9110, which the host firewall keeps to VictoriaMetrics'
+  pods; its Service names the zone (`uzcode.ai/host-metrics: ingress`),
+  and it scrapes them as the `node-exporter-hosts` job. Each collector
+  left the ingress nodes once every one was seen doing its work, and then
+  `obs-agents` lost its `uzcode.ai/zone=ingress` label for good. The
+  roles that keep data on a volume (and Stalwart's sending address) stay
+  off the ingress nodes.
 - Every role's namespace denies by default (`deny-by-default`, #24) and
   lets in only what its pods use. Each backend's (console, iam,
   clusterlean, forgejo, registry, rustfs, mail, dns) takes the Envoys and
@@ -618,7 +625,9 @@ What that sets up:
   takes its own pods, vl-collector's writes, the ingress nodes' hosts'
   writes to VictoriaLogs (from their pod-network addresses) and the API
   server's proxy from the controllers' pod-network addresses;
-  `obs-agents` nothing. The
+  `obs-agents` nothing. The ingress nodes' own node metrics are on their
+  hosts, where the host firewall, not a NetworkPolicy, lets VictoriaMetrics
+  alone in. The
   Envoys take anyone, their controller the Envoys and VictoriaMetrics;
   cert-manager, cnpg-system and uz-autoscaler their metrics, scraped by
   VictoriaMetrics. The webhooks (cert-manager, CloudNativePG, Envoy

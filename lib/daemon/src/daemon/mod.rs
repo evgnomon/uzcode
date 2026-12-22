@@ -6,7 +6,7 @@
 //!
 //! What it does is the sum of its [`Module`]s. Each module owns one
 //! thing the host can do - the WireGuard mesh, the firewall, Kubernetes,
-//! the edge's logs, calling home, the relay for shells - and knows both what that thing needs and how to get the host there.
+//! the edge's logs and metrics, calling home, the relay for shells - and knows both what that thing needs and how to get the host there.
 //! The daemon only drives them: it reconciles every module when it
 //! starts, again on SIGHUP (`systemctl reload uzcode`) or a `reload` on
 //! its control socket ([`control`], `uzcoded reload`, which also says
@@ -30,6 +30,7 @@ pub mod kube;
 pub mod legacy;
 pub mod logs;
 pub mod mesh;
+pub mod metrics;
 pub mod quorum;
 pub mod relay;
 pub mod shell;
@@ -80,6 +81,8 @@ fn modules() -> Vec<Box<dyn Module>> {
         Box::new(egress::Egress::default()),
         // After kube too: it asks the cluster where its logs go.
         Box::new(logs::Logs::default()),
+        // After kube too: it asks the cluster who scrapes its metrics.
+        Box::new(metrics::Metrics::default()),
         // Before the relay, which carries its shells on a bastion.
         Box::new(shell::Shell::default()),
         Box::new(relay::Relay::default()),
