@@ -192,10 +192,13 @@ resource with a person or a group is a later decision.
   `login.forgejo`). Without it, `/oauth/authorize` shows the "you need
   access" page and hands out no code (#167).
 - Once IAM is its own service (#170), its tokens carry the permissions
-  (or a short-lived permissions claim), so a service checks a request
-  without calling IAM each time. They are short-lived, so taking a grant
-  away lands within minutes; until then, in `uz-agent-api`, permissions
-  are read at every request and land at once.
+  (a `permissions` claim in the ID and the access token), so a service
+  checks a request without calling IAM each time. They live ten minutes;
+  a site gets new ones with its refresh token (30 days unused, replaced
+  at each use), and each refresh reads the permissions again and gives
+  nothing to someone who no longer holds what the site needs. So taking
+  a grant away lands within ten minutes; until #171, in `uz-agent-api`,
+  permissions are read at every request and land at once.
 
 ### The endpoint, not the systems
 
@@ -264,7 +267,6 @@ it (#171).
 
 - Whether Forgejo is part of membership (`login.forgejo` in `member`); for
   now it's staff only (#167).
-- How long IAM's tokens live and how they're refreshed (#170).
 - A queue for access requests, and sharing a resource with a group.
 
 ## Revisit when

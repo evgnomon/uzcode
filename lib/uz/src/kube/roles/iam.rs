@@ -774,6 +774,8 @@ async fn verify(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
         return Ok(Outcome::Ok);
     }
     let url = format!("https://{}/.well-known/openid-configuration", s.host());
+    // graviola is pure Rust, see `kube::cloudflare::client`.
+    let _ = rustls_graviola::default_provider().install_default();
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .build()?;
