@@ -235,6 +235,24 @@ VictoriaMetrics scrapes it as `node-exporter-hosts`, with each node's
 `node` label. Turn on `obs` in `uz kube sync` and it just happens; turn
 it off and the daemon stops node_exporter again.
 
+### Runtime detection
+
+Every node of your cluster watches itself with Falco, on the host, so a
+shell someone `kubectl exec`ed into a pod, a binary that wasn't in the
+image or a write under `/etc` gets seen, on the edge too, without a
+privileged pod there. The daemon installs Falco's package (a pinned
+version, checked against its SHA-256), runs it with the modern eBPF probe
+(no kernel module), uzcode's configuration and rules, and keeps it
+running. It needs no API token: pod and namespace come from containerd.
+
+With `obs` on, each node's daemon sends Falco's events to VictoriaLogs,
+and `vmalert-logs` turns them into a `RuntimeDetection` alert, to the same
+webhook as the others. To see them:
+
+```sh
+uz kube logs --since 1h 'journal.identifier:=falco' 'falco.rule:*'
+```
+
 ### Calling home
 
 Got a handful of hosts and want to see them all in one place? Have them

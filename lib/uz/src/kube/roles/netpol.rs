@@ -16,8 +16,8 @@
 //! * `obs`: its own pods, vl-collector writing to VictoriaLogs, and the
 //!   API server's proxy on the stores' and vmalert's ports, from the
 //!   controllers' addresses on the pod network ([`control_plane`]), and
-//!   the ingress nodes' hosts writing their own logs to VictoriaLogs
-//!   ([`edge_hosts`], #25);
+//!   the nodes' hosts writing to VictoriaLogs ([`hosts`]): the edge's own
+//!   logs (#25) and every node's Falco events (#31);
 //!   `obs-agents` takes nothing (node-exporter is on the host's network,
 //!   which no NetworkPolicy covers);
 //! * `envoy-gateway-system`: the Envoys from anyone (they are the edge),
@@ -257,12 +257,13 @@ pub fn control_plane(nodes: &[Node]) -> Vec<Value> {
     pod_network_addresses(nodes.iter().filter(|n| n.control_plane))
 }
 
-/// The ingress nodes' own addresses on the pod network, where their
-/// hosts' connections to a pod come from: the daemon there ships the
-/// edge's logs (#25). An ingress node added since
-/// is in from the next sync on; until then its daemon holds its place.
-pub fn edge_hosts(nodes: &[Node]) -> Vec<Value> {
-    pod_network_addresses(nodes.iter().filter(|n| n.ingress()))
+/// Every node's own address on the pod network, where its host's
+/// connections to a pod on another node come from (kube-router lets a
+/// pod's own node in anyway): the daemon ships the edge's logs (#25) and
+/// every node's Falco events (#31) from there. A node added since is in
+/// from the next sync on; until then its daemon holds its place.
+pub fn hosts(nodes: &[Node]) -> Vec<Value> {
+    pod_network_addresses(nodes.iter())
 }
 
 /// The first address of each node's pod range, flannel's own.

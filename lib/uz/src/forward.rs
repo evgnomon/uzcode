@@ -78,6 +78,13 @@ const HINTS: &[Hint] = &[
     },
     Hint {
         namespace: "obs",
+        service: "vmalert-logs",
+        port: 8880,
+        what: "alerts on Falco's events",
+        path: "/",
+    },
+    Hint {
+        namespace: "obs",
         service: "kube-state-metrics",
         port: 8080,
         what: "kube-state-metrics",

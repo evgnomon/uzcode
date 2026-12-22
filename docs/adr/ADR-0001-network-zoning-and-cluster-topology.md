@@ -124,7 +124,7 @@ Total: **11 VMs**. VMs are named after their role. If `system` later moves to it
 - `automountServiceAccountToken: false` unless needed; RBAC namespaced and minimal, especially for DaemonSets, CI/CD and GitOps.
 - Default-deny NetworkPolicies; mesh mTLS with per-service authorization.
 - gVisor for pods that handle untrusted input.
-- Runtime detection (Falco or Tetragon) on all nodes.
+- Runtime detection (Falco or Tetragon) on all nodes. Falco it is, on each node's host (#31, see below).
 
 **Audit logs**
 
@@ -641,6 +641,32 @@ What that sets up:
   kube-router has no FQDN rules, so what goes out (ACME, mail, webhooks)
   could only be "anywhere but the cluster", which the ingress side
   already closes.
+- Runtime detection (#31): Falco, not Tetragon, on the host of every
+  node, ingress nodes too, installed and kept running by the daemon (its
+  `runtime` module): a host service, not a privileged pod, so the edge
+  keeps running none. Falco's modern eBPF probe is in its binary (no
+  kernel module, no headers, no driver download; the nodes' kernels have
+  BTF), it takes an event's pod, namespace and image from k3s's
+  containerd with no API token (Tetragon names pods by watching the
+  API), and its stable rules are a tuned set ready to use, where
+  Tetragon's policies would all have to be written. On a busy 2-CPU
+  worker it takes about 120 MB and 1-4% of one CPU, without dropping
+  events. The package is Falco's own, pinned by version and SHA-256 in
+  the daemon (no apt source of theirs on the nodes, so a new Falco
+  comes with a new daemon); falcoctl's rule updates and Falco's web
+  server are off. The rules are Falco's stable ones and uzcode's own:
+  `Shell exec'd into a container` sees `kubectl exec` with a shell,
+  terminal or not (the stable `Terminal shell in container` only with
+  one), but the roles' probes that run one. Falco writes its events as
+  JSON to the journal; the daemon's logs module sends them to
+  VictoriaLogs from every node (its Service says
+  `uzcode.ai/runtime-events: *`, and its NetworkPolicy lets every
+  node's pod-network address in), taken apart into fields
+  (`falco.rule`, `falco.k8s.pod.name`, ...). `vmalert-logs`, a second
+  vmalert that asks VictoriaLogs, fires `RuntimeDetection` for each
+  node, rule and pod with events in the last minute, to the same
+  webhook. `obs/verify` names any node Falco's heartbeat (every 15
+  minutes) hasn't come from.
 - The `staff` zone (Amendment 3, #185): what only staff do, IAM's
   management API (`/iam/*`, `iam.manage`) and the API's
   `POST /servers/sync` (`catalog.sync`), isn't on the internet. On the
@@ -758,7 +784,7 @@ Not done by uzcode (yet), and left to the managed services or to you:
 - The staff port closed in the ingress nodes' firewall to all but the
   bastions, ahead of Envoy's own check (#187, Amendment 3). Staff tokens
   are behind a passkey touch at IAM (#186).
-- gVisor, Falco/Tetragon and the mesh.
+- gVisor and the mesh.
 - Image builds and registry pushes from CI jobs (#63), and the internal
   edge that takes the registry off the internet (#64).
 - Default-deny network policies for your own namespaces, and default-deny

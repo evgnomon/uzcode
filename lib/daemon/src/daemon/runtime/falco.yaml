@@ -1,0 +1,89 @@
+# Written by uzcoded's runtime module (#31): Falco's whole configuration,
+# in place of the package's /etc/falco/falco.yaml. Rewritten as needed.
+
+# The modern eBPF probe is in the binary: no kernel module, no headers, no
+# driver to download. It needs a kernel with BTF (5.8 and later).
+engine:
+  kind: modern_ebpf
+  modern_ebpf:
+    cpus_for_each_buffer: 2
+    buf_size_preset: 4
+    drop_failed_exit: false
+
+# The package's stable rules, then uzcode's own and its tuning.
+rules_files:
+  - /etc/falco/falco_rules.yaml
+  - /etc/uzcode/falco/rules.yaml
+watch_config_files: false
+
+# Pod, namespace and image of each event from k3s's containerd: no API
+# token, no Kubernetes client.
+load_plugins: [container]
+plugins:
+  - name: container
+    library_path: libcontainer.so
+    init_config:
+      label_max_len: 100
+      with_size: false
+      engines:
+        docker: {enabled: false}
+        podman: {enabled: false}
+        containerd: {enabled: false}
+        cri: {enabled: true, sockets: [/run/k3s/containerd/containerd.sock]}
+        lxc: {enabled: false}
+        libvirt_lxc: {enabled: false}
+        bpm: {enabled: false}
+append_output:
+  - suggested_output: true
+
+# One JSON object a line on stdout, which systemd puts in the journal
+# (identifier `falco`); uzcoded's logs module sends them to VictoriaLogs.
+priority: notice
+rule_matching: first
+json_output: true
+json_include_output_property: true
+json_include_message_property: true
+json_include_output_fields_property: true
+json_include_tags_property: true
+buffered_outputs: false
+time_format_iso_8601: true
+stdout_output:
+  enabled: true
+syslog_output:
+  enabled: false
+file_output:
+  enabled: false
+http_output:
+  enabled: false
+log_stderr: true
+log_syslog: false
+log_level: info
+libs_logger:
+  enabled: false
+
+# Nothing listens: the package's default is a web server on every address.
+webserver:
+  enabled: false
+
+syscall_event_drops:
+  threshold: .1
+  actions: [log, alert]
+  rate: .03333
+  max_burst: 1
+
+# A "Falco internal: metrics snapshot" event at start and every 15 minutes:
+# how `uz kube sync -t obs` sees every node's Falco is alive, and what it
+# costs there (CPU, memory, dropped events).
+metrics:
+  enabled: true
+  interval: 15m
+  output_rule: true
+  rules_counters_enabled: true
+  resource_utilization_enabled: true
+  state_counters_enabled: false
+  kernel_event_counters_enabled: true
+  kernel_event_counters_per_cpu_enabled: false
+  libbpf_stats_enabled: false
+  plugins_metrics_enabled: false
+  convert_memory_to_mb: true
+  include_empty_values: false

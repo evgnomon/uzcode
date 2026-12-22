@@ -26,6 +26,15 @@
 //! is how the role sees the edge's logs are in before it takes
 //! vl-collector off the ingress nodes.
 //!
+//! Every other node sends its runtime detector's events alone (#31): when
+//! VictoriaLogs' Service also says [`RUNTIME_ANNOTATION`] (`*`, every
+//! node), the journal entries of Falco ([`RUNTIME_IDENTIFIER`], run by the
+//! runtime module) go there from every node, the ingress nodes' with the
+//! rest of their journal. Falco's JSON is taken apart: its message is the
+//! line, and its rule, priority, tags and output fields are fields
+//! (`falco.rule`, `falco.k8s.pod.name`, ...), which `vmalert-logs` alerts
+//! on.
+//!
 //! What was sent is kept in [`STATE_PATH`] (each file's inode and offset,
 //! the journal's cursor) only once VictoriaLogs took it, so a restart, of
 //! the daemon or the host, carries on where it was. A file the kubelet
@@ -34,10 +43,10 @@
 //! start takes the files from their end (vl-collector had them up to
 //! then) and the journal's last [`FIRST_JOURNAL`] entries.
 //!
-//! The way in is VictoriaLogs' NetworkPolicy, which lets the ingress
-//! nodes' own address on the pod network (where a host's connections into
-//! it come from, as the API server's proxy's do) at its port, and nothing
-//! else in `obs`. The host firewall has nothing to open: it holds what comes in,
+//! The way in is VictoriaLogs' NetworkPolicy, which lets every node's own
+//! address on the pod network (where a host's connections into it come
+//! from, as the API server's proxy's do) at its port, and nothing else in
+//! `obs`; its own node's always get in. The host firewall has nothing to open: it holds what comes in,
 //! not what a node sends to the pod network.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -63,6 +72,15 @@ use crate::kube;
 /// from the host, comma separated. The same name as
 /// `uz::kube::roles::obs::HOST_LOGS_ANNOTATION`.
 pub const ANNOTATION: &str = "uzcode.ai/host-logs";
+
+/// On the same Service: the zones whose nodes send it their runtime
+/// detector's events, `*` for every node. The same name as
+/// `uz::kube::roles::obs::RUNTIME_ANNOTATION`.
+pub const RUNTIME_ANNOTATION: &str = "uzcode.ai/runtime-events";
+
+/// The journal identifier of the runtime detector's events (Falco, run by
+/// the runtime module).
+pub const RUNTIME_IDENTIFIER: &str = "falco";
 
 /// Where the kubelet keeps the containers' logs.
 pub const PODS_DIR: &str = "/var/log/pods";
@@ -94,6 +112,17 @@ struct Target {
     url: String,
     /// This node's name.
     node: String,
+    scope: Scope,
+}
+
+/// What a node sends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    /// The containers' logs and the whole journal: a zone named by
+    /// [`ANNOTATION`].
+    All,
+    /// The runtime detector's journal entries alone ([`RUNTIME_ANNOTATION`]).
+    Runtime,
 }
 
 #[derive(Default)]
@@ -138,7 +167,10 @@ impl Module for Logs {
         };
         if target != self.sending {
             match &target {
-                Some(t) => eprintln!("logs: sending this node's logs and journal to {}", t.url),
+                Some(t) if t.scope == Scope::All => {
+                    eprintln!("logs: sending this node's logs and journal to {}", t.url)
+                }
+                Some(t) => eprintln!("logs: sending this node's Falco events to {}", t.url),
                 None if self.sending.is_some() => eprintln!("logs: no longer sending logs"),
                 None => {}
             }
@@ -172,26 +204,25 @@ impl Module for Logs {
 }
 
 /// Where this node sends its logs: the Service with [`ANNOTATION`] naming
-/// its zone, if there is one.
+/// its zone, else one with [`RUNTIME_ANNOTATION`] naming it, if there is
+/// one.
 fn find_target(me: &str) -> Result<Option<Target>> {
     let node: Value = serde_json::from_str(&kubectl(
         KUBEPROXY_KUBECONFIG,
         &["get", "node", me, "-o", "json"],
     )?)
     .ctx("read this node")?;
+    // The controllers have none: only `*` names them.
     let zone = node["metadata"]["labels"][kube::ZONE_LABEL]
         .as_str()
         .unwrap_or_default();
-    if zone.is_empty() {
-        return Ok(None);
-    }
     // kube-proxy may list the Services, not get one.
     let services: Value = serde_json::from_str(&kubectl(
         KUBEPROXY_KUBECONFIG,
         &["get", "services", "-A", "-o", "json"],
     )?)
     .ctx("read the Services")?;
-    let Some(service) = pick(&services, zone) else {
+    let Some((service, scope)) = pick(&services, zone) else {
         return Ok(None);
     };
     let (ip, port) = match &service.cluster_ip {
@@ -229,6 +260,7 @@ fn find_target(me: &str) -> Result<Option<Target>> {
     Ok(Some(Target {
         url,
         node: me.to_string(),
+        scope,
     }))
 }
 
@@ -245,28 +277,49 @@ struct Service {
 }
 
 /// The first Service in `services` (a List) whose [`ANNOTATION`] names
-/// `zone`.
-fn pick(services: &Value, zone: &str) -> Option<Service> {
-    services["items"].as_array()?.iter().find_map(|s| {
-        let zones = s["metadata"]["annotations"][ANNOTATION].as_str()?;
-        if !zones.split(',').any(|z| z.trim() == zone) {
-            return None;
-        }
-        let ports = s["spec"]["ports"].as_array()?;
-        let port = ports
-            .iter()
-            .find(|p| p["name"] == "http")
-            .or_else(|| ports.first())?;
-        Some(Service {
-            namespace: s["metadata"]["namespace"].as_str()?.to_string(),
-            name: s["metadata"]["name"].as_str()?.to_string(),
-            cluster_ip: s["spec"]["clusterIP"]
-                .as_str()
-                .filter(|ip| !ip.is_empty() && *ip != "None")
-                .map(str::to_string),
-            port: port["port"].as_u64()?,
-            port_name: port["name"].as_str().map(str::to_string),
+/// `zone`, to send it everything; else the first whose
+/// [`RUNTIME_ANNOTATION`] names it or says `*`, to send it the runtime
+/// detector's events.
+fn pick(services: &Value, zone: &str) -> Option<(Service, Scope)> {
+    let names = |s: &Value, annotation: &str, any: bool| {
+        s["metadata"]["annotations"][annotation]
+            .as_str()
+            .is_some_and(|zones| {
+                zones
+                    .split(',')
+                    .map(str::trim)
+                    .any(|z| (!zone.is_empty() && z == zone) || (any && z == "*"))
+            })
+    };
+    let items = services["items"].as_array()?;
+    items
+        .iter()
+        .find(|s| names(s, ANNOTATION, false))
+        .and_then(|s| service(s).map(|svc| (svc, Scope::All)))
+        .or_else(|| {
+            items
+                .iter()
+                .find(|s| names(s, RUNTIME_ANNOTATION, true))
+                .and_then(|s| service(s).map(|svc| (svc, Scope::Runtime)))
         })
+}
+
+/// A Service's name, address and port, as [`pick`] gives it.
+fn service(s: &Value) -> Option<Service> {
+    let ports = s["spec"]["ports"].as_array()?;
+    let port = ports
+        .iter()
+        .find(|p| p["name"] == "http")
+        .or_else(|| ports.first())?;
+    Some(Service {
+        namespace: s["metadata"]["namespace"].as_str()?.to_string(),
+        name: s["metadata"]["name"].as_str()?.to_string(),
+        cluster_ip: s["spec"]["clusterIP"]
+            .as_str()
+            .filter(|ip| !ip.is_empty() && *ip != "None")
+            .map(str::to_string),
+        port: port["port"].as_u64()?,
+        port_name: port["name"].as_str().map(str::to_string),
     })
 }
 
@@ -304,7 +357,10 @@ fn ship_loop(shared: &Shared) {
         }
     };
     let state = State::load(STATE_PATH);
-    let mut pods = Pods::new(PODS_DIR, state.as_ref().map(|s| s.files.as_slice()));
+    // Made when the node first sends its containers' logs, from where it
+    // left off; again from their end when it starts again later.
+    let mut saved = state.as_ref().and_then(|s| s.files.clone());
+    let mut pods: Option<Pods> = None;
     let mut journal = Journal::new(state.and_then(|s| s.cursor));
     let mut said: Option<String> = None;
     let mut backoff = Duration::from_secs(1);
@@ -315,8 +371,18 @@ fn ship_loop(shared: &Shared) {
             continue;
         };
         let mut batch = Batch::new(&target.node);
-        let mut problem = pods.scan().err();
-        pods.read(&mut batch);
+        let mut problem = None;
+        if target.scope == Scope::All {
+            let pods = pods.get_or_insert_with(|| Pods::new(PODS_DIR, saved.take().as_deref()));
+            problem = pods.scan().err();
+            pods.read(&mut batch);
+        } else {
+            pods = None;
+        }
+        journal.only(match target.scope {
+            Scope::All => None,
+            Scope::Runtime => Some(RUNTIME_IDENTIFIER),
+        });
         if let Err(e) = journal.read(&mut batch) {
             problem.get_or_insert(e);
         }
@@ -328,16 +394,23 @@ fn ship_loop(shared: &Shared) {
         let failed = sent.is_err();
         match sent {
             Ok(()) => {
-                pods.commit();
+                if let Some(pods) = &mut pods {
+                    pods.commit();
+                }
                 journal.commit();
                 backoff = Duration::from_secs(1);
-                if pods.dirty || journal.dirty {
+                if pods.as_ref().is_some_and(|p| p.dirty) || journal.dirty {
                     let state = State {
-                        files: pods.positions(),
+                        files: pods.as_ref().map(Pods::positions),
                         cursor: journal.cursor.clone(),
                     };
                     match state.save(STATE_PATH) {
-                        Ok(()) => (pods.dirty, journal.dirty) = (false, false),
+                        Ok(()) => {
+                            if let Some(pods) = &mut pods {
+                                pods.dirty = false;
+                            }
+                            journal.dirty = false;
+                        }
                         Err(e) => {
                             problem.get_or_insert(e);
                         }
@@ -345,7 +418,9 @@ fn ship_loop(shared: &Shared) {
                 }
             }
             Err(e) => {
-                pods.rollback();
+                if let Some(pods) = &mut pods {
+                    pods.rollback();
+                }
                 journal.rollback();
                 problem = Some(e);
             }
@@ -439,8 +514,9 @@ impl Batch {
 /// What [`STATE_PATH`] keeps.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct State {
-    #[serde(default)]
-    files: Vec<Position>,
+    /// None while the node sends no containers' logs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    files: Option<Vec<Position>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cursor: Option<String>,
 }
@@ -798,6 +874,8 @@ struct Journal {
     in_flight: usize,
     follower: Option<(Child, Receiver<String>)>,
     dirty: bool,
+    /// Only this identifier's entries, or all of them.
+    only: Option<&'static str>,
 }
 
 impl Journal {
@@ -809,16 +887,36 @@ impl Journal {
             in_flight: 0,
             follower: None,
             dirty: false,
+            only: None,
+        }
+    }
+
+    /// Follow only `identifier`'s entries from now on, or all of them.
+    fn only(&mut self, identifier: Option<&'static str>) {
+        if self.only != identifier {
+            self.pause();
+            self.only = identifier;
         }
     }
 
     fn follow(&mut self) -> Result<()> {
         let mut cmd = Command::new("journalctl");
-        cmd.args(["--follow", "--output=json", "--no-pager", "--quiet"]);
+        // --all: without it, a field over 4096 bytes comes as null, and
+        // Falco's events and heartbeats are often longer.
+        cmd.args([
+            "--follow",
+            "--output=json",
+            "--all",
+            "--no-pager",
+            "--quiet",
+        ]);
         match &self.read_cursor {
             Some(c) => cmd.arg(format!("--after-cursor={c}")),
             None => cmd.arg(format!("--lines={FIRST_JOURNAL}")),
         };
+        if let Some(id) = self.only {
+            cmd.arg(format!("SYSLOG_IDENTIFIER={id}"));
+        }
         let mut child = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -951,7 +1049,65 @@ fn journal_record(entry: &Value) -> Option<(String, Map<String, Value>)> {
     if let Some(level) = level {
         r.insert("level".into(), json!(level));
     }
+    if entry["SYSLOG_IDENTIFIER"] == RUNTIME_IDENTIFIER {
+        falco_fields(&message, &mut r);
+    }
     Some((cursor, r))
+}
+
+/// A Falco event (one JSON object, [`RUNTIME_IDENTIFIER`]'s line) taken
+/// apart into `r`: its message without the time and priority is the line,
+/// and its rule, priority, tags, time and output fields are fields under
+/// `falco.`. It has no `_time`, so VictoriaLogs stamps it when it takes it:
+/// one sent late (VictoriaLogs was away) still lands in the window
+/// `vmalert-logs` looks at next, and alerts. Falco's own log lines stay as
+/// they are.
+fn falco_fields(message: &str, r: &mut Map<String, Value>) {
+    let Ok(Value::Object(event)) = serde_json::from_str::<Value>(message) else {
+        return;
+    };
+    let Some(rule) = event.get("rule").and_then(Value::as_str) else {
+        return;
+    };
+    r.insert("falco.rule".into(), json!(rule));
+    if let Some(text) = event
+        .get("message")
+        .or_else(|| event.get("output"))
+        .and_then(Value::as_str)
+    {
+        r.insert("_msg".into(), json!(text));
+    }
+    r.remove("_time");
+    if let Some(time) = event.get("time").and_then(Value::as_str) {
+        r.insert("falco.time".into(), json!(time));
+    }
+    if let Some(priority) = event.get("priority").and_then(Value::as_str) {
+        r.insert("falco.priority".into(), json!(priority));
+        let level = match priority {
+            "Emergency" | "Alert" | "Critical" | "Error" => "error",
+            "Warning" => "warning",
+            _ => "info",
+        };
+        r.insert("level".into(), json!(level));
+    }
+    if let Some(tags) = event.get("tags").and_then(Value::as_array) {
+        let tags: Vec<&str> = tags.iter().filter_map(Value::as_str).collect();
+        r.insert("falco.tags".into(), json!(tags.join(",")));
+    }
+    if let Some(Value::Object(fields)) = event.get("output_fields") {
+        for (name, value) in fields {
+            if value.is_null() || name == "evt.time" {
+                continue;
+            }
+            // Falco's own (its heartbeat's) are under falco. already.
+            let field = if name.starts_with("falco.") {
+                name.clone()
+            } else {
+                format!("falco.{name}")
+            };
+            r.insert(field, value.clone());
+        }
+    }
 }
 
 fn rfc3339_now() -> String {
@@ -1000,7 +1156,8 @@ mod tests {
                 ]},
             },
         ]});
-        let service = pick(&services, "ingress").unwrap();
+        let (service, scope) = pick(&services, "ingress").unwrap();
+        assert_eq!(scope, Scope::All);
         assert_eq!(
             service,
             Service {
@@ -1185,11 +1342,11 @@ mod tests {
         let dir = temp_dir("state");
         let path = dir.join("logs.json");
         let state = State {
-            files: vec![Position {
+            files: Some(vec![Position {
                 path: "/var/log/pods/a_b_c/d/0.log".into(),
                 inode: 7,
                 offset: 42,
-            }],
+            }]),
             cursor: Some("s=abc".into()),
         };
         state.save(path.to_str().unwrap()).unwrap();
@@ -1221,6 +1378,84 @@ mod tests {
         let (_, r) = journal_record(&binary).unwrap();
         assert_eq!(r["_msg"], "hi");
         assert_eq!(r["_time"], "1970-01-01T00:00:00.000000Z");
+    }
+
+    #[test]
+    fn a_falco_event_becomes_fields() {
+        let event = json!({
+            "hostname": "workers-1",
+            "message": "Warning A shell was exec'd into a container | command=sh",
+            "output": "2026-12-22T17:53:41.072169486+0000: Warning A shell was exec'd into a container | command=sh",
+            "output_fields": {
+                "evt.time": 1,
+                "k8s.ns.name": "default",
+                "k8s.pod.name": "nginx-1",
+                "proc.cmdline": "sh",
+                "user.loginuid": null,
+                "falco.memory_rss_mb": 120.5,
+            },
+            "priority": "Warning",
+            "rule": "Shell exec'd into a container",
+            "source": "syscall",
+            "tags": ["container", "shell"],
+            "time": "2026-12-22T17:53:41.072169486Z",
+        });
+        let entry = json!({
+            "__CURSOR": "c",
+            "__REALTIME_TIMESTAMP": "1767225600123456",
+            "MESSAGE": event.to_string(),
+            "SYSLOG_IDENTIFIER": "falco",
+            "PRIORITY": "6",
+        });
+        let (_, r) = journal_record(&entry).unwrap();
+        assert_eq!(
+            r["_msg"],
+            "Warning A shell was exec'd into a container | command=sh"
+        );
+        assert_eq!(r["falco.time"], "2026-12-22T17:53:41.072169486Z");
+        assert!(!r.contains_key("_time"));
+        assert_eq!(r["falco.rule"], "Shell exec'd into a container");
+        assert_eq!(r["falco.priority"], "Warning");
+        assert_eq!(r["falco.tags"], "container,shell");
+        assert_eq!(r["falco.k8s.ns.name"], "default");
+        assert_eq!(r["falco.k8s.pod.name"], "nginx-1");
+        assert_eq!(r["level"], "warning");
+        assert!(!r.contains_key("falco.user.loginuid"));
+        assert!(!r.contains_key("falco.evt.time"));
+        assert_eq!(r["falco.memory_rss_mb"], 120.5);
+        // Falco's own lines, and anyone else's JSON, stay as they are.
+        let own = json!({"__CURSOR": "c", "__REALTIME_TIMESTAMP": "0",
+            "MESSAGE": "Opening 'syscall' source", "SYSLOG_IDENTIFIER": "falco"});
+        let (_, r) = journal_record(&own).unwrap();
+        assert_eq!(r["_msg"], "Opening 'syscall' source");
+        assert!(!r.contains_key("falco.rule"));
+        let other = json!({"__CURSOR": "c", "__REALTIME_TIMESTAMP": "0",
+            "MESSAGE": event.to_string(), "SYSLOG_IDENTIFIER": "k3s"});
+        assert!(!journal_record(&other).unwrap().1.contains_key("falco.rule"));
+    }
+
+    #[test]
+    fn the_other_nodes_send_their_falco_events() {
+        let services = json!({"items": [{
+            "metadata": {"name": "vlsingle", "namespace": "obs", "annotations": {
+                ANNOTATION: "ingress", RUNTIME_ANNOTATION: "*",
+            }},
+            "spec": {"clusterIP": "None", "ports": [{"name": "http", "port": 9428}]},
+        }]});
+        assert_eq!(pick(&services, "ingress").unwrap().1, Scope::All);
+        assert_eq!(pick(&services, "worker").unwrap().1, Scope::Runtime);
+        // A controller has no zone.
+        assert_eq!(pick(&services, "").unwrap().1, Scope::Runtime);
+        // Without the runtime annotation, only the zone sends.
+        let mut edge_only = services.clone();
+        edge_only["items"][0]["metadata"]["annotations"] = json!({ANNOTATION: "ingress"});
+        assert_eq!(pick(&edge_only, "worker"), None);
+        assert_eq!(pick(&edge_only, ""), None);
+        // Named zones only.
+        let mut named = services.clone();
+        named["items"][0]["metadata"]["annotations"][RUNTIME_ANNOTATION] = json!("worker");
+        assert_eq!(pick(&named, "worker").unwrap().1, Scope::Runtime);
+        assert_eq!(pick(&named, ""), None);
     }
 
     #[test]

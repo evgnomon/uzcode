@@ -11,11 +11,12 @@
 //! kube-state-metrics ─┼─► VictoriaMetrics ◄── vmalert ──► your webhook
 //! your apps /metrics ─┘   (scrapes + stores)
 //!
-//! container logs ──► victoria-logs-collector ──► VictoriaLogs
-//! the edge's logs ──► uzcoded (on the host) ────────┘
+//! container logs ──► victoria-logs-collector ──► VictoriaLogs ◄── vmalert-logs ──► your webhook
+//! the edge's logs ──► uzcoded (on the host) ────────┤
+//! Falco's events ───► uzcoded (every node) ─────────┘
 //! ```
 //!
-//! Six helm releases from the `vm` and `prometheus-community` chart
+//! Seven helm releases from the `vm` and `prometheus-community` chart
 //! repositories: the two collectors in `obs-agents`, the rest in `obs`.
 //! VictoriaMetrics and VictoriaLogs keep their data on Hetzner Cloud Volumes from
 //! [`hcloud_csi`](super::hcloud_csi), in two different locations, so losing
@@ -59,10 +60,21 @@
 //! label. node-exporter leaves the ingress nodes once every one of them is
 //! scraped, so there is no gap either.
 //!
+//! Every node watches itself with Falco, on the host (#31, `uzcoded`'s
+//! runtime module), and sends its events to VictoriaLogs too: the Service
+//! says so to every node ([`RUNTIME_ANNOTATION`]). Each is a line with
+//! `journal.identifier: falco` and its rule, priority and output fields
+//! (`falco.rule`, `falco.k8s.pod.name`, `falco.proc.cmdline`, ...), and a
+//! second vmalert, `vmalert-logs`, which asks VictoriaLogs, fires
+//! `RuntimeDetection` for every rule that matched in the last minute, with
+//! the node, rule, priority, namespace and pod as labels. Falco's own
+//! heartbeat ("Falco internal: metrics snapshot", every 15 minutes) is how
+//! `obs/verify` sees every node is watched.
+//!
 //! Neither namespace takes a connection but what its pods need (#24,
-//! [`netpol`]): VictoriaLogs takes vl-collector's writes and the ingress
-//! nodes' hosts' ([`netpol::edge_hosts`]), the stores and vmalert take the
-//! API server's proxy, and `obs-agents` takes nothing.
+//! [`netpol`]): VictoriaLogs takes vl-collector's writes and every node's
+//! host's ([`netpol::hosts`]), the stores and both vmalerts take the API
+//! server's proxy, and `obs-agents` takes nothing.
 //!
 //! VictoriaMetrics scrapes the apiserver, the kubelets (cAdvisor too), and
 //! every Service or Pod with the `prometheus.io/scrape: "true"` and
@@ -86,7 +98,8 @@
 //!   `<url>/api/v2/alerts`. Without it, alerts are only evaluated, and kept
 //!   in VictoriaMetrics as the `ALERTS` series.
 //! * `obs_alert_groups`: more vmalert rule groups, in the Prometheus rules
-//!   format, next to the built-in `cluster` group.
+//!   format, next to the built-in `cluster` group. `vmalert-logs` sends
+//!   its alerts to the same webhook.
 //! * `obs_dashboards_dir`: where your vmui dashboards are, one `.json` file
 //!   each (default: `dashboards` next to the chart values, in
 //!   `~/.config/uzcode/kube/<context>`).
@@ -150,6 +163,14 @@ const COLLECTOR: &str = "vl-collector";
 /// the host, read by the daemon's logs module there
 /// (`uz_daemon::daemon::logs::ANNOTATION`, #25).
 pub const HOST_LOGS_ANNOTATION: &str = "uzcode.ai/host-logs";
+/// On the same Service: the zones whose nodes send it their Falco events,
+/// `*` for every node, read by the daemon's logs module
+/// (`uz_daemon::daemon::logs::RUNTIME_ANNOTATION`, #31).
+pub const RUNTIME_ANNOTATION: &str = "uzcode.ai/runtime-events";
+/// The vmalert that asks VictoriaLogs.
+const LOG_ALERTS: &str = "vmalert-logs";
+/// Falco's heartbeat rule: not something it detected.
+const FALCO_HEARTBEAT: &str = "Falco internal: metrics snapshot";
 const NODE_EXPORTER: &str = "node-exporter";
 /// On VictoriaMetrics' Service: the zones whose nodes serve their node
 /// metrics from the host, read by the daemon's metrics module there
@@ -220,6 +241,14 @@ pub const RELEASES: &[Release] = &[
         version: "0.50.0",
         step: "alerts",
         title: "Run vmalert against VictoriaMetrics",
+        daemon: false,
+    },
+    Release {
+        name: LOG_ALERTS,
+        chart: "vm/victoria-metrics-alert",
+        version: "0.50.0",
+        step: "log-alerts",
+        title: "Run vmalert against VictoriaLogs: alerts on Falco's events",
         daemon: false,
     },
     Release {
@@ -544,6 +573,30 @@ impl Settings {
                 // It asks VictoriaMetrics, never the API.
                 json!({"server": server, "serviceAccount": {"automountToken": false}})
             }
+            LOG_ALERTS => {
+                let mut server = json!({
+                    "fullnameOverride": release.name,
+                    "datasource": {"url": format!("http://{LOGS}:{LOGS_PORT}")},
+                    "remoteWrite": {"url": metrics_url},
+                    "remoteRead": {"url": metrics_url},
+                    "extraArgs": {"rule.defaultRuleType": "vlogs"},
+                    "service": {"annotations": scrape(ALERTS_PORT)},
+                    "config": {"alerts": {"groups": [runtime_rules()]}},
+                    // On the workers, with VictoriaLogs: not the controllers.
+                    "podSecurityContext": pod_sc,
+                    "securityContext": container_sc,
+                    "resources": {
+                        "requests": {"cpu": "20m", "memory": "64Mi"},
+                        "limits": {"memory": "256Mi"},
+                    },
+                });
+                match &self.webhook {
+                    Some(url) => server["notifier"] = json!({"url": url}),
+                    None => server["extraArgs"]["notifier.blackhole"] = json!(true),
+                }
+                // It asks VictoriaLogs, never the API.
+                json!({"server": server, "serviceAccount": {"automountToken": false}})
+            }
             LOGS => json!({
                 // It stores what it's sent and asks the API nothing: the
                 // namespace's default account, mounting no token.
@@ -561,8 +614,10 @@ impl Settings {
                     "service": {"annotations": {
                         "prometheus.io/scrape": "true",
                         "prometheus.io/port": LOGS_PORT.to_string(),
-                        // The ingress nodes' daemons write here (#25).
+                        // The ingress nodes' daemons write here (#25),
+                        // and every node's its Falco events (#31).
                         HOST_LOGS_ANNOTATION: ZONE_INGRESS,
+                        RUNTIME_ANNOTATION: "*",
                     }},
                     "resources": {
                         "requests": {"cpu": "50m", "memory": "128Mi"},
@@ -657,6 +712,38 @@ impl Settings {
     }
 }
 
+/// `vmalert-logs`' group: `RuntimeDetection` for every Falco rule that
+/// matched on a node in the last minute (its heartbeat aside), one alert
+/// per node, rule, priority, namespace and pod, which are its labels. It
+/// fires on the next evaluation after the event and goes once a minute
+/// passes without another.
+pub fn runtime_rules() -> Value {
+    let expr = format!(
+        "journal.identifier:=falco falco.rule:* -falco.rule:=\"{FALCO_HEARTBEAT}\" \
+         | stats by (host, falco.rule, falco.priority, falco.k8s.ns.name, falco.k8s.pod.name) \
+         count() as events \
+         | rename falco.rule as rule, falco.priority as priority, \
+         falco.k8s.ns.name as namespace, falco.k8s.pod.name as pod"
+    );
+    json!({
+        "name": "runtime",
+        "type": "vlogs",
+        "interval": "1m",
+        "rules": [{
+            "alert": "RuntimeDetection",
+            "expr": expr,
+            "labels": {"severity": "warning"},
+            "annotations": {
+                "summary": "Falco on {{ $labels.host }}: {{ $labels.rule }}\
+                    {{ if $labels.pod }} in {{ $labels.namespace }}/{{ $labels.pod }}{{ end }} \
+                    ({{ $value }} times in a minute)",
+                "description": "uz kube logs --since 15m 'journal.identifier:=falco' \
+                    'falco.rule:=\"{{ $labels.rule }}\"' --json shows what ran",
+            },
+        }],
+    })
+}
+
 /// rclone copying the dashboards bucket to where vmui reads them, every
 /// minute. vmui reads the folder on every request, so no restart is needed.
 /// A shell as PID 1 ignores SIGTERM, so it says how to stop, and waits for
@@ -722,7 +809,8 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars, layout: &Layo
         .after(["obs/report"])
         .run(move |ctx| async move {
             let edge = agents_stay_on_edge(&ctx, &c).await?;
-            apply(&ctx, &c, &namespaces(&c.nodes, edge).to_string()).await
+            let outcome = apply(&ctx, &c, &namespaces(&c.nodes, edge).to_string()).await?;
+            Ok(outcome.and(retire_old_policy(&ctx, &c).await?))
         }),
     );
 
@@ -800,6 +888,7 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars, layout: &Layo
             LOGS => after.push("obs/volumes"),
             // Its datasource has to answer before it starts evaluating.
             "vmalert" => after.push("obs/metrics"),
+            LOG_ALERTS => after.extend(["obs/logs", "obs/metrics"]),
             // Nowhere to send logs before VictoriaLogs is there.
             COLLECTOR => after.push("obs/logs"),
             _ => {}
@@ -846,9 +935,10 @@ pub fn metrics_labels() -> Value {
 
 /// The NetworkPolicies of both namespaces (#24): nothing comes in but
 /// what each pod takes. The `obs` pods reach each other (vmalert queries
-/// and writes to VictoriaMetrics, which scrapes them all); vl-collector
-/// writes to VictoriaLogs, and so do the ingress nodes' hosts (#25),
-/// there and nowhere else; and the API server's proxy, which is how
+/// and writes to VictoriaMetrics, which scrapes them all, and
+/// vmalert-logs queries VictoriaLogs); vl-collector writes to
+/// VictoriaLogs, and so do the nodes' hosts (the edge's logs, #25, and
+/// every node's Falco events, #31), there and nowhere else; and the API server's proxy, which is how
 /// everything here is read with kubectl, reaches the stores and vmalert
 /// from the controllers (`nodes`). `obs-agents` takes nothing:
 /// node-exporter is on the host's network, where no policy applies. Nor
@@ -877,9 +967,9 @@ fn policies(nodes: &[Node]) -> Vec<Value> {
         ),
         netpol::allow(
             NAMESPACE,
-            "from-the-edge-hosts",
+            HOSTS_POLICY,
             release_labels(LOGS),
-            Peers::Only(netpol::edge_hosts(nodes)),
+            Peers::Only(netpol::hosts(nodes)),
             &[LOGS_PORT],
         ),
         netpol::allow(
@@ -892,6 +982,11 @@ fn policies(nodes: &[Node]) -> Vec<Value> {
         netpol::deny(AGENTS_NAMESPACE),
     ]
 }
+
+/// The policy letting the nodes' hosts write to VictoriaLogs, and the one
+/// it replaced, which let the ingress nodes' alone (#25).
+const HOSTS_POLICY: &str = "from-the-hosts";
+const OLD_HOSTS_POLICY: &str = "from-the-edge-hosts";
 
 /// Where the collectors (node-exporter, vl-collector) run: the
 /// controllers and every node without a zone's taint, but not the
@@ -954,6 +1049,26 @@ fn namespaces(nodes: &[Node], edge: bool) -> Value {
         items.extend(policies(nodes));
     }
     list
+}
+
+/// Delete [`OLD_HOSTS_POLICY`], once [`HOSTS_POLICY`] lets every node in.
+async fn retire_old_policy(ctx: &Ctx, cluster: &Cluster) -> Result<Outcome> {
+    let found = kubectl(ctx, cluster)
+        .args(["-n", NAMESPACE, "get", "networkpolicy", OLD_HOSTS_POLICY])
+        .args(["--ignore-not-found", "-o", "name"])
+        .read_only()
+        .output()
+        .await?;
+    if found.stdout.trim().is_empty() {
+        return Ok(Outcome::Ok);
+    }
+    if ctx.check() {
+        return Ok(Outcome::Changed);
+    }
+    kubectl(ctx, cluster)
+        .args(["-n", NAMESPACE, "delete", "networkpolicy", OLD_HOSTS_POLICY])
+        .run_step()
+        .await
 }
 
 /// The values file of `release`, as written.
@@ -1440,6 +1555,32 @@ fn shipping_hosts(answer: &str) -> std::collections::BTreeSet<String> {
         .collect()
 }
 
+/// What finds the nodes whose Falco is alive: the hosts its heartbeat came
+/// from in the last 30 minutes (it beats every 15, and when it starts).
+const WATCHED_QUERY: &str = "/select/logsql/query?query=_time%3A30m%20journal.identifier%3A%3Dfalco%20falco.rule%3A%3D%22Falco%20internal%3A%20metrics%20snapshot%22%20%7C%20uniq%20by%20(host)";
+
+/// The nodes no heartbeat of Falco came from lately (#31): every one of
+/// them when VictoriaLogs can't be asked.
+async fn not_watched(ctx: &Ctx, cluster: &Cluster) -> Result<Vec<String>> {
+    let out = kubectl(ctx, cluster)
+        .args(["get", "--raw", &proxy(LOGS, LOGS_PORT, WATCHED_QUERY)])
+        .any_code()
+        .read_only()
+        .output()
+        .await?;
+    let watched = if out.success() {
+        shipping_hosts(&out.stdout)
+    } else {
+        Default::default()
+    };
+    Ok(cluster
+        .nodes
+        .iter()
+        .map(|n| n.name.clone())
+        .filter(|n| !watched.contains(n))
+        .collect())
+}
+
 /// The ingress nodes and where VictoriaMetrics scrapes their host's node
 /// metrics (#26): the first address of each one's pod range, flannel's
 /// own, which only the cluster routes to, at [`HOST_METRICS_PORT`]. An
@@ -1758,6 +1899,18 @@ async fn verify(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
         ));
     }
 
+    let unwatched = not_watched(ctx, cluster).await?;
+    if unwatched.is_empty() {
+        ctx.log("Falco watches every node (uzcoded's runtime module), its events alert through vmalert-logs");
+    } else {
+        ctx.note(&format!(
+            "no heartbeat from Falco on {} in the last 30 minutes: `journalctl -u uzcode` there \
+             says why (its runtime and logs modules), `journalctl -u {}` what Falco says",
+            unwatched.join(", "),
+            "falco-modern-bpf"
+        ));
+    }
+
     if s.rustfs {
         let shown = raw(proxy(METRICS, METRICS_PORT, "/vmui/custom-dashboards")).await?;
         let count = serde_json::from_str::<Value>(&shown.stdout)
@@ -1932,7 +2085,7 @@ mod tests {
             rustfs: true,
             ..settings(None)
         };
-        for name in [METRICS, "vmalert", LOGS] {
+        for name in [METRICS, "vmalert", LOG_ALERTS, LOGS] {
             let server = &s.values(release(name))["server"];
             assert_eq!(server["podSecurityContext"]["enabled"], true, "{name}");
             let mut containers =
@@ -2111,6 +2264,40 @@ mod tests {
     }
 
     #[test]
+    fn falcos_events_alert_through_victoria_logs() {
+        let s = settings(Some("http://agent:8080"));
+        let v = s.values(release(LOG_ALERTS));
+        let server = &v["server"];
+        assert_eq!(server["datasource"]["url"], "http://vlsingle:9428");
+        assert_eq!(server["notifier"]["url"], "http://agent:8080");
+        assert_eq!(server["extraArgs"]["rule.defaultRuleType"], "vlogs");
+        let off = settings(None).values(release(LOG_ALERTS));
+        assert_eq!(off["server"]["extraArgs"]["notifier.blackhole"], true);
+        let group = &server["config"]["alerts"]["groups"][0];
+        assert_eq!(group["type"], "vlogs");
+        let rule = &group["rules"][0];
+        assert_eq!(rule["alert"], "RuntimeDetection");
+        let expr = rule["expr"].as_str().unwrap();
+        assert!(
+            expr.starts_with("journal.identifier:=falco falco.rule:* "),
+            "{expr}"
+        );
+        assert!(
+            expr.contains(&format!("-falco.rule:=\"{FALCO_HEARTBEAT}\"")),
+            "{expr}"
+        );
+        assert!(expr.contains("| stats by (host, falco.rule, "), "{expr}");
+        assert!(expr.contains("falco.k8s.pod.name as pod"), "{expr}");
+        // Every node sends its events to VictoriaLogs.
+        let logs = s.values(release(LOGS));
+        assert_eq!(
+            logs["server"]["service"]["annotations"][RUNTIME_ANNOTATION],
+            "*"
+        );
+        assert!(WATCHED_QUERY.contains("metrics%20snapshot"));
+    }
+
+    #[test]
     fn extra_rule_groups_follow_the_built_in_one() {
         let mut s = settings(None);
         s.alert_groups = vec![json!({"name": "mine", "rules": []})];
@@ -2202,7 +2389,7 @@ mod tests {
                 "node-exporter" => &v["serviceAccount"]["automountServiceAccountToken"],
                 "kube-state-metrics" => &v["automountServiceAccountToken"],
                 METRICS => &v["server"]["serviceAccount"]["automountToken"],
-                "vmalert" | LOGS => &v["serviceAccount"]["automountToken"],
+                "vmalert" | LOG_ALERTS | LOGS => &v["serviceAccount"]["automountToken"],
                 "vl-collector" => &v["serviceAccount"]["automount"],
                 other => panic!("no token setting for {other}"),
             };
@@ -2244,16 +2431,20 @@ mod tests {
             from("from-the-collector")["from"][0]["podSelector"]["matchLabels"],
             json!({"app.kubernetes.io/instance": "vl-collector"})
         );
-        // The edge's hosts reach VictoriaLogs' port, nothing else.
-        let hosts = netpol::find(&m, NAMESPACE, "from-the-edge-hosts").unwrap();
+        // Every node's host reaches VictoriaLogs' port, nothing else.
+        let hosts = netpol::find(&m, NAMESPACE, HOSTS_POLICY).unwrap();
         assert_eq!(
             hosts["spec"]["podSelector"]["matchLabels"],
             release_labels(LOGS)
         );
         assert_eq!(
             hosts["spec"]["ingress"][0]["from"],
-            json!([{"ipBlock": {"cidr": "10.42.7.0/32"}}])
+            json!([
+                {"ipBlock": {"cidr": "10.42.4.0/32"}},
+                {"ipBlock": {"cidr": "10.42.7.0/32"}},
+            ])
         );
+        assert!(netpol::find(&m, NAMESPACE, OLD_HOSTS_POLICY).is_none());
         assert_eq!(
             hosts["spec"]["ingress"][0]["ports"],
             json!([{"port": LOGS_PORT, "protocol": "TCP"}])

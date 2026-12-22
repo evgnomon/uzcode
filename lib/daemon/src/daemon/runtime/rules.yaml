@@ -1,0 +1,78 @@
+# Written by uzcoded's runtime module (#31): uzcode's own Falco rules and
+# its tuning of the stable ones (/etc/falco/falco_rules.yaml, loaded
+# first). Rewritten as needed.
+
+# A process the container runtime started in a running container:
+# `kubectl exec` (or an exec probe), not the container's entrypoint, which
+# is PID 1 of its own PID namespace.
+- macro: uzcode_runtime_exec
+  condition: (container_entrypoint and proc.vpid != 1)
+
+# The stable "Terminal shell in container" only sees a shell with a
+# terminal (`kubectl exec -it`); this one sees `kubectl exec -i ... sh`
+# and `kubectl exec ... -- sh -c '...'` too. Only shells: the exec probes
+# and `uz`'s own execs (forgejo, psql, cat) run programs, not shells. The
+# exceptions are the roles' probes that do run a shell, and uz's test pods.
+- rule: Shell exec'd into a container
+  desc: >
+    A shell the container runtime started in a running container, with or
+    without a terminal: someone ran `kubectl exec` into the pod.
+  condition: >
+    spawned_process
+    and container
+    and shell_procs
+    and uzcode_runtime_exec
+  output: A shell was exec'd into a container | user=%user.name user_uid=%user.uid process=%proc.name proc_exepath=%proc.exepath parent=%proc.pname command=%proc.cmdline terminal=%proc.tty
+  priority: WARNING
+  tags: [container, shell, mitre_execution, T1059, uzcode]
+  exceptions:
+    - name: probes
+      fields: [k8s.ns.name, proc.cmdline]
+      comps: [=, startswith]
+      values:
+        # The registry's liveness probe (registry role).
+        - [registry, "sh -c test ! /certs/tls.crt -nt "]
+    - name: test_pods
+      fields: [k8s.ns.name]
+      values:
+        # hcloud_csi's volume test pod.
+        - [csi-test]
+
+# What the stable rules flag on core that is how things work here.
+
+# The workspaces' sshd (`uz ws`) hands each session's socket to the
+# session as its stdin and stdout.
+- rule: Redirect STDOUT/STDIN to Network Connection in Container
+  exceptions:
+    - name: workspace_sshd
+      fields: [k8s.ns.name, proc.name]
+      comps: [=, in]
+      values:
+        - [workspace, [sshd, sshd-session, sshd-auth]]
+  override:
+    exceptions: append
+
+# CloudNativePG's Postgres archives and restores each WAL segment with its
+# instance manager, through a shell.
+- rule: Run shell untrusted
+  exceptions:
+    - name: cnpg_wal
+      fields: [proc.pname, proc.cmdline]
+      comps: [=, startswith]
+      values:
+        - [postgres, "sh -c -- /controller/manager wal-"]
+  override:
+    exceptions: append
+
+# CI jobs (`ci`) and workspaces (`workspace`) build code and run what they
+# built: a binary that wasn't in the image is what they are for. The
+# escapes out of them (release_agent, kernel modules, ...) still alert.
+- rule: Drop and execute new binary in container
+  exceptions:
+    - name: untrusted_zones
+      fields: [k8s.ns.name]
+      values:
+        - [ci]
+        - [workspace]
+  override:
+    exceptions: append
