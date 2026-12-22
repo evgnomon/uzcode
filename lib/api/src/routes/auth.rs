@@ -6,27 +6,27 @@
 
 use std::sync::Arc;
 
+use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
-use axum::{Json, Router};
 
 use crate::App;
 use crate::error::{AppError, AppResult};
 use crate::extract::{Client, JsonBody, SESSION_COOKIE, credential};
 use crate::models::{ApiKeyCreateIn, ApiKeyCreateOut, ApiKeyListOut, ApiKeyOut, MeOut};
+use crate::routes::access::{Api, Need};
 use crate::routes::account::set_cookie;
 
-pub fn router() -> Router<Arc<App>> {
-    Router::new()
-        .route("/auth/me", get(me))
-        .route("/auth/logout", post(logout))
-        .route("/auth/api-keys", post(create_api_key).get(list_api_keys))
-        .route("/auth/api-keys/{key_id}", delete(revoke_api_key))
+pub fn routes(api: Api) -> Api {
+    api.get("/auth/me", Need::SignedIn, me)
+        .post("/auth/logout", Need::SignedIn, logout)
+        .post("/auth/api-keys", "api_keys.manage", create_api_key)
+        .get("/auth/api-keys", "api_keys.manage", list_api_keys)
+        .delete("/auth/api-keys/{key_id}", "api_keys.manage", revoke_api_key)
 }
 
-async fn me(Client(client): Client) -> Json<MeOut> {
+async fn me(Client(client, _): Client) -> Json<MeOut> {
     Json(MeOut {
         email: client.email,
         username: client.username,
@@ -46,7 +46,7 @@ async fn logout(State(app): State<Arc<App>>, headers: HeaderMap) -> AppResult<Re
 
 async fn create_api_key(
     State(app): State<Arc<App>>,
-    Client(client): Client,
+    Client(client, _): Client,
     JsonBody(payload): JsonBody<ApiKeyCreateIn>,
 ) -> AppResult<Json<ApiKeyCreateOut>> {
     let api_key = app
@@ -68,7 +68,7 @@ async fn create_api_key(
 
 async fn list_api_keys(
     State(app): State<Arc<App>>,
-    Client(client): Client,
+    Client(client, _): Client,
 ) -> AppResult<Json<ApiKeyListOut>> {
     let keys = app.store.list_api_keys(&client.user_id).await?;
     Ok(Json(ApiKeyListOut {
@@ -86,7 +86,7 @@ async fn list_api_keys(
 
 async fn revoke_api_key(
     State(app): State<Arc<App>>,
-    Client(client): Client,
+    Client(client, _): Client,
     Path(key_id): Path<String>,
 ) -> AppResult<StatusCode> {
     // The id of an API key is its hash — what routes to the instance holding

@@ -3,7 +3,9 @@
 
 //! HTTP errors. Every error body is `{"detail": ...}`: a message string for
 //! a handled failure, or a list of `{type, loc, msg}` entries for a request
-//! that failed validation (422) — the shape API clients already parse.
+//! that failed validation (422) — the shape API clients already parse. A
+//! 403 for want of a permission also names it: `{"detail": ..., "missing":
+//! "hosts.enroll"}`.
 
 use axum::Json;
 use axum::http::StatusCode;
@@ -14,6 +16,9 @@ use serde_json::{Value, json};
 pub struct AppError {
     pub status: StatusCode,
     pub detail: Value,
+    /// For a 403 for want of a permission, the permission: the body says
+    /// it as `missing`, so the console can say what's needed.
+    pub missing: Option<&'static str>,
 }
 
 pub type AppResult<T> = Result<T, AppError>;
@@ -23,6 +28,22 @@ impl AppError {
         Self {
             status,
             detail: Value::String(detail.into()),
+            missing: None,
+        }
+    }
+
+    /// A 403 for want of `permission`.
+    pub fn missing(permission: &'static str) -> Self {
+        let opens = iam::permission(permission).map_or(permission, |p| p.opens);
+        Self {
+            missing: Some(permission),
+            ..Self::new(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "This needs the permission {permission} ({opens}), which your account \
+                     hasn't got. A membership gives it, or ask us for it."
+                ),
+            )
         }
     }
 
@@ -47,13 +68,18 @@ impl AppError {
         Self {
             status: StatusCode::UNPROCESSABLE_ENTITY,
             detail: json!([{"type": "value_error", "loc": loc, "msg": msg.into()}]),
+            missing: None,
         }
     }
 }
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        (self.status, Json(json!({"detail": self.detail}))).into_response()
+        let body = match self.missing {
+            Some(missing) => json!({"detail": self.detail, "missing": missing}),
+            None => json!({"detail": self.detail}),
+        };
+        (self.status, Json(body)).into_response()
     }
 }
 

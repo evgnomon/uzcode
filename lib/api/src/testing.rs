@@ -209,6 +209,28 @@ pub async fn user(store: &Store, email: &str) -> uuid::Uuid {
     }
 }
 
+/// A new account holding role `member`, as a paying user does
+/// (ADR-0003); its user id.
+pub async fn member(store: &Store, email: &str) -> uuid::Uuid {
+    let id = user(store, email).await;
+    grant(store, &id, "member").await;
+    id
+}
+
+/// Give `user_id` role `role`, until it's taken away.
+pub async fn grant(store: &Store, user_id: &uuid::Uuid, role: &str) {
+    let pool = store.pool_for_user(user_id).await.unwrap();
+    iam::grant_role(&pool, user_id, role, None, "test")
+        .await
+        .unwrap();
+}
+
+/// Take role `role` away from `user_id`.
+pub async fn revoke(store: &Store, user_id: &uuid::Uuid, role: &str) {
+    let pool = store.pool_for_user(user_id).await.unwrap();
+    assert!(iam::revoke_role(&pool, user_id, role).await.unwrap());
+}
+
 /// A new account with neither an email nor a username; its user id.
 pub async fn bare_user(store: &Store) -> uuid::Uuid {
     let id = uuid::Uuid::new_v4();

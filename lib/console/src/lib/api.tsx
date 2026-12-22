@@ -19,6 +19,8 @@ export class ApiError extends Error {
   constructor(
     message: string,
     readonly status: number,
+    /** For a 403, the permission the account hasn't got (e.g. `hosts.enroll`). */
+    readonly missing?: string,
   ) {
     super(message);
   }
@@ -48,7 +50,12 @@ async function call<T>(method: string, path: string, body?: unknown, signal?: Ab
     throw new ApiError("We can't reach uzcode.ai just now. Check your connection and try again.", 0);
   }
   const json = res.status === 204 ? {} : await res.json().catch(() => ({}));
-  if (!res.ok) throw new ApiError(typeof json.detail === "string" ? json.detail : ON_OUR_SIDE, res.status);
+  if (!res.ok)
+    throw new ApiError(
+      typeof json.detail === "string" ? json.detail : ON_OUR_SIDE,
+      res.status,
+      typeof json.missing === "string" ? json.missing : undefined,
+    );
   return json as T;
 }
 

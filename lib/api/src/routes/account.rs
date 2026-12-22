@@ -12,12 +12,11 @@
 
 use std::sync::Arc;
 
+use axum::Json;
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{AppendHeaders, IntoResponse, Response};
-use axum::routing::{get, post};
-use axum::{Json, Router};
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -32,22 +31,22 @@ use crate::billing;
 use crate::config::Settings;
 use crate::error::{AppError, AppResult};
 use crate::extract::{JsonBody, MaybeClient, SESSION_COOKIE, cookie};
+use crate::routes::access::{Api, Need};
 
 /// The cookie holding the token of the code waiting to be typed in.
 pub const OTP_COOKIE: &str = "uz_otp";
 const VERIFY_PATH: &str = "/auth/email/verify";
 
-pub fn router() -> Router<Arc<App>> {
-    Router::new()
-        .route("/account", get(account))
-        .route("/account/username", post(pick_username))
-        .route("/auth/email/signup", post(signup))
-        .route("/auth/email/login", post(login))
-        .route("/auth/email/reset", post(reset))
-        .route(VERIFY_PATH, post(verify))
-        .route("/billing/checkout", post(checkout))
-        .route("/billing/portal", post(portal))
-        .route("/stripe/webhook", post(webhook))
+pub fn routes(api: Api) -> Api {
+    api.get("/account", Need::SignedIn, account)
+        .post("/account/username", Need::SignedIn, pick_username)
+        .post("/auth/email/signup", Need::Public, signup)
+        .post("/auth/email/login", Need::Public, login)
+        .post("/auth/email/reset", Need::Public, reset)
+        .post(VERIFY_PATH, Need::Public, verify)
+        .post("/billing/checkout", Need::SignedIn, checkout)
+        .post("/billing/portal", Need::SignedIn, portal)
+        .post("/stripe/webhook", Need::Public, webhook)
 }
 
 /// A `Set-Cookie` value. `shared` ones go to the console's domain too.
@@ -785,7 +784,9 @@ mod tests {
 
     /// Stripe, as much of it as billing uses.
     async fn fake_stripe() -> String {
+        use axum::Router;
         use axum::extract::Path;
+        use axum::routing::{get, post};
         let app = Router::new()
             .route(
                 "/customers",

@@ -6,10 +6,9 @@
 
 use std::sync::Arc;
 
+use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::routing::{get, post};
-use axum::{Json, Router};
 use chrono::{DateTime, Timelike, Utc};
 use futures::future::try_join_all;
 use serde::Deserialize;
@@ -28,22 +27,22 @@ use crate::models::{
     normalize_server_status,
 };
 use crate::providers::{Provider, ProviderError};
+use crate::routes::access::Api;
 use crate::server_tasks::{
     CREATE_SERVER, CreateRequested, DELETE_SERVER, DeletePayload, REQUESTED,
 };
 use crate::store::{NewServer, ServerRow};
 use crate::tasks::{advance_briefly, create_task};
 
-pub fn router() -> Router<Arc<App>> {
-    Router::new()
-        .route("/servers", post(create_server).get(list_servers))
-        .route("/servers/types", get(list_server_types))
-        .route("/servers/catalog", get(list_catalog))
-        .route("/servers/sync", post(sync_servers))
-        .route(
-            "/servers/{server_id}",
-            get(get_server).delete(delete_server),
-        )
+pub fn routes(api: Api) -> Api {
+    api.post("/servers", "servers.create", create_server)
+        .get("/servers", "servers.list", list_servers)
+        .get("/servers/types", "servers.list", list_server_types)
+        .get("/servers/catalog", "servers.list", list_catalog)
+        // The catalog is every user's: writing it isn't a member's.
+        .post("/servers/sync", "catalog.sync", sync_servers)
+        .get("/servers/{server_id}", "servers.list", get_server)
+        .delete("/servers/{server_id}", "servers.delete", delete_server)
 }
 
 /// An OpenSSH ed25519 public key whose private half is thrown away.
@@ -157,7 +156,7 @@ async fn configured_providers(
 /// GET /servers to find the new server.
 async fn create_server(
     State(app): State<Arc<App>>,
-    Client(client): Client,
+    Client(client, _): Client,
     JsonBody(payload): JsonBody<ServerCreateIn>,
 ) -> AppResult<(StatusCode, Json<TaskOut>)> {
     let (provider, provider_server_type, location) = resolve_type(&app, &payload.r#type).await?;
@@ -230,7 +229,7 @@ async fn create_server(
 
 async fn list_servers(
     State(app): State<Arc<App>>,
-    Client(client): Client,
+    Client(client, _): Client,
 ) -> AppResult<Json<ServerListOut>> {
     let servers = app
         .store
@@ -282,7 +281,7 @@ fn text_field(value: &Value, key: &str) -> String {
 /// to POST /servers afterwards.
 async fn list_server_types(
     State(app): State<Arc<App>>,
-    Client(client): Client,
+    Client(client, _): Client,
 ) -> AppResult<Json<ServerTypeListOut>> {
     let providers = configured_providers(&app, &client).await?;
     let fetches = providers.iter().map(|&provider| {
@@ -376,7 +375,7 @@ async fn list_catalog(
 
 async fn get_server(
     State(app): State<Arc<App>>,
-    Client(client): Client,
+    Client(client, _): Client,
     Path(server_id): Path<String>,
 ) -> AppResult<Json<ServerOut>> {
     app.store
@@ -392,7 +391,7 @@ async fn get_server(
 /// the task completes) to see it finish.
 async fn delete_server(
     State(app): State<Arc<App>>,
-    Client(client): Client,
+    Client(client, _): Client,
     Path(server_id): Path<String>,
 ) -> AppResult<(StatusCode, Json<TaskOut>)> {
     let server = app
@@ -509,7 +508,7 @@ impl From<SyncError> for AppError {
 /// GET /servers/catalog to inspect what was stored.
 async fn sync_servers(
     State(app): State<Arc<App>>,
-    Client(client): Client,
+    Client(client, _): Client,
 ) -> AppResult<Json<ServerSyncOut>> {
     let providers = configured_providers(&app, &client).await?;
     let fetches = providers.iter().map(|&provider| {

@@ -4,6 +4,7 @@
 //! The HTTP surface: the JSON API routers and the health check. `/` sends a
 //! browser to the console; the API has no pages of its own.
 
+pub(crate) mod access;
 pub(crate) mod account;
 mod auth;
 pub(crate) mod groups;
@@ -20,7 +21,6 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::get;
 use axum::{Json, Router};
 use serde_json::{Value, json};
 use tower_http::cors::{AllowHeaders, AllowMethods, CorsLayer};
@@ -29,6 +29,7 @@ use crate::App;
 use crate::config::Settings;
 use crate::error::AppError;
 use crate::models::TaskOut;
+use crate::routes::access::{Api, Need};
 use crate::store::TaskRecord;
 
 pub fn router(app: Arc<App>) -> Router {
@@ -42,18 +43,8 @@ pub fn router(app: Arc<App>) -> Router {
         .allow_methods(AllowMethods::mirror_request())
         .allow_headers(AllowHeaders::mirror_request());
 
-    Router::new()
-        .route("/", get(home))
-        .route("/health", get(health))
-        .merge(account::router())
-        .merge(auth::router())
-        .merge(groups::router())
-        .merge(hosts::router())
-        .merge(oidc::router())
-        .merge(providers::router())
-        .merge(servers::router())
-        .merge(tasks::router())
-        .merge(workspaces::router())
+    api()
+        .into_router(&app)
         .fallback(|| async { AppError::not_found("Not Found") })
         .method_not_allowed_fallback(|| async {
             AppError::new(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed")
@@ -61,6 +52,22 @@ pub fn router(app: Arc<App>) -> Router {
         .layer(middleware::from_fn_with_state(app.clone(), same_site_only))
         .layer(cors)
         .with_state(app)
+}
+
+/// Every route, with what it needs (see [`access`]).
+pub fn api() -> Api {
+    let api = Api::new()
+        .get("/", Need::Public, home)
+        .get("/health", Need::Public, health);
+    let api = account::routes(api);
+    let api = auth::routes(api);
+    let api = groups::routes(api);
+    let api = hosts::routes(api);
+    let api = oidc::routes(api);
+    let api = providers::routes(api);
+    let api = servers::routes(api);
+    let api = tasks::routes(api);
+    workspaces::routes(api)
 }
 
 /// The origins whose pages may call the API with the browser's cookies:

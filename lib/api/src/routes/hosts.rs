@@ -21,11 +21,10 @@
 
 use std::sync::Arc;
 
+use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
-use axum::routing::{delete, get, post};
-use axum::{Json, Router};
 use chrono::{Duration, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -37,6 +36,7 @@ use crate::models::{
     HeartbeatIn, HeartbeatOut, HostCountsOut, HostEnrollmentIn, HostEnrollmentOut, HostListOut,
     HostOut, HostRegisterIn, HostRegisterOut, ServerOut,
 };
+use crate::routes::access::{Api, Need};
 #[cfg(test)]
 use crate::store::NewServer;
 use crate::store::{Heartbeat, HostQuery, HostRow, HostSort, HostState, NewHost, ts};
@@ -62,14 +62,17 @@ pub(crate) fn online_window() -> Duration {
     Duration::seconds((HEARTBEAT_SECONDS * MISSED_BEATS) as i64)
 }
 
-pub fn router() -> Router<Arc<App>> {
-    Router::new()
-        .route("/hosts", get(list_hosts))
-        .route("/hosts/install", get(install_script))
-        .route("/hosts/enrollments", post(create_enrollment))
-        .route("/hosts/register", post(register))
-        .route("/hosts/heartbeat", post(heartbeat))
-        .route("/hosts/{host_id}", delete(delete_host))
+pub fn routes(api: Api) -> Api {
+    api.get("/hosts", "hosts.list", list_hosts)
+        .get("/hosts/install", Need::Public, install_script)
+        .post(
+            "/hosts/enrollments",
+            Need::PermissionOrHost("hosts.enroll"),
+            create_enrollment,
+        )
+        .post("/hosts/register", Need::Public, register)
+        .post("/hosts/heartbeat", Need::Public, heartbeat)
+        .delete("/hosts/{host_id}", "hosts.delete", delete_host)
 }
 
 /// The script that puts uzcoded on a host and leaves it the token it is
@@ -302,7 +305,7 @@ struct ListQuery {
 
 async fn list_hosts(
     State(app): State<Arc<App>>,
-    Client(client): Client,
+    Client(client, _): Client,
     Query(query): Query<ListQuery>,
 ) -> AppResult<Json<HostListOut>> {
     let state = match query.state.as_deref().unwrap_or("all") {
@@ -386,7 +389,7 @@ async fn list_hosts(
 
 async fn delete_host(
     State(app): State<Arc<App>>,
-    Client(client): Client,
+    Client(client, _): Client,
     Path(host_id): Path<String>,
 ) -> AppResult<StatusCode> {
     if !app
@@ -505,13 +508,66 @@ mod tests {
         })
     }
 
+    /// A host keeps running on its own secret whatever its owner holds:
+    /// registering with a token made earlier, calling home and enrolling
+    /// its cluster's next node need no user permission.
+    #[tokio::test]
+    async fn a_hosts_routes_need_no_user_permission() {
+        let Some(t) = testing::app(|_| {}).await else {
+            return;
+        };
+        let app = &t.app;
+        let user = testing::member(&app.store, "lapsed@example.com").await;
+        let key = app.store.issue_api_key(&user, "test").await.unwrap();
+        let as_user = ("x-api-key", key.as_str());
+        let enrolled = call(app, "POST", "/hosts/enrollments", as_user, None).await;
+        assert_eq!(enrolled.status, StatusCode::OK, "{}", enrolled.body);
+        let token = enrolled.body["token"].as_str().unwrap().to_string();
+
+        testing::revoke(&app.store, &user, "member").await;
+        let refused = call(app, "POST", "/hosts/enrollments", as_user, None).await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN);
+        assert_eq!(refused.body["missing"], "hosts.enroll");
+        let refused = call(app, "GET", "/hosts", as_user, None).await;
+        assert_eq!(refused.body["missing"], "hosts.list");
+
+        let registered = call(
+            app,
+            "POST",
+            "/hosts/register",
+            ("x-real-ip", "203.0.113.7"),
+            Some(register_body(&token, "m1")),
+        )
+        .await;
+        assert_eq!(registered.status, StatusCode::OK, "{}", registered.body);
+        let bearer = format!("Bearer {}", registered.body["secret"].as_str().unwrap());
+        let beat = call(
+            app,
+            "POST",
+            "/hosts/heartbeat",
+            ("authorization", &bearer),
+            Some(json!({"version": "0.1.1"})),
+        )
+        .await;
+        assert_eq!(beat.status, StatusCode::OK, "{}", beat.body);
+        let more = call(
+            app,
+            "POST",
+            "/hosts/enrollments",
+            ("authorization", &bearer),
+            None,
+        )
+        .await;
+        assert_eq!(more.status, StatusCode::OK, "{}", more.body);
+    }
+
     #[tokio::test]
     async fn a_host_registers_calls_home_and_is_forgotten() {
         let Some(t) = testing::app(|_| {}).await else {
             return;
         };
         let app = &t.app;
-        let user = testing::user(&app.store, "u14155552671@example.com").await;
+        let user = testing::member(&app.store, "u14155552671@example.com").await;
         let key = app.store.issue_api_key(&user, "test").await.unwrap();
         let as_user = ("x-api-key", key.as_str());
 
@@ -665,7 +721,7 @@ mod tests {
             return;
         };
         let app = &t.app;
-        let user = testing::user(&app.store, "u14155552672@example.com").await;
+        let user = testing::member(&app.store, "u14155552672@example.com").await;
         let key = app.store.issue_api_key(&user, "test").await.unwrap();
         let as_user = ("x-api-key", key.as_str());
 
@@ -774,7 +830,7 @@ mod tests {
             return;
         };
         let app = &t.app;
-        let user = testing::user(&app.store, "u14155552673@example.com").await;
+        let user = testing::member(&app.store, "u14155552673@example.com").await;
         let key = app.store.issue_api_key(&user, "test").await.unwrap();
         let as_user = ("x-api-key", key.as_str());
         let partition = app.store.db().partition_for_user(&user).await.unwrap();
@@ -859,7 +915,7 @@ mod tests {
             return;
         };
         let app = &t.app;
-        let user = testing::user(&app.store, "u14155552674@example.com").await;
+        let user = testing::member(&app.store, "u14155552674@example.com").await;
         let key = app.store.issue_api_key(&user, "test").await.unwrap();
         let as_user = ("x-api-key", key.as_str());
 

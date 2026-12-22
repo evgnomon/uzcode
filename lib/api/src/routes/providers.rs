@@ -6,10 +6,9 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::routing::{get, put};
-use axum::{Json, Router};
 use serde_json::Value;
 
 use crate::App;
@@ -19,16 +18,18 @@ use crate::models::{
     ProviderCredentialsIn, ProviderCredentialsListOut, ProviderCredentialsStatusOut,
 };
 use crate::providers::{PROVIDERS, Provider, ProviderError};
+use crate::routes::access::Api;
 
-pub fn router() -> Router<Arc<App>> {
-    Router::new()
-        .route("/providers/credentials", get(list_credentials_status))
-        .route(
+pub fn routes(api: Api) -> Api {
+    const P: &str = "providers.credentials";
+    api.get("/providers/credentials", P, list_credentials_status)
+        .put("/providers/{provider}/credentials", P, set_credentials)
+        .get(
             "/providers/{provider}/credentials",
-            put(set_credentials)
-                .get(get_credentials_status)
-                .delete(delete_credentials),
+            P,
+            get_credentials_status,
         )
+        .delete("/providers/{provider}/credentials", P, delete_credentials)
 }
 
 /// A known provider, or the 404 every provider-scoped endpoint answers with.
@@ -47,7 +48,7 @@ pub fn provider_error(err: ProviderError) -> AppError {
 
 async fn set_credentials(
     State(app): State<Arc<App>>,
-    Client(client): Client,
+    Client(client, _): Client,
     Path(provider): Path<String>,
     JsonBody(payload): JsonBody<ProviderCredentialsIn>,
 ) -> AppResult<Json<ProviderCredentialsStatusOut>> {
@@ -74,7 +75,7 @@ async fn set_credentials(
 
 async fn get_credentials_status(
     State(app): State<Arc<App>>,
-    Client(client): Client,
+    Client(client, _): Client,
     Path(provider): Path<String>,
 ) -> AppResult<Json<ProviderCredentialsStatusOut>> {
     let provider = known_provider(&provider)?;
@@ -90,7 +91,7 @@ async fn get_credentials_status(
 
 async fn delete_credentials(
     State(app): State<Arc<App>>,
-    Client(client): Client,
+    Client(client, _): Client,
     Path(provider): Path<String>,
 ) -> AppResult<StatusCode> {
     let provider = known_provider(&provider)?;
@@ -102,7 +103,7 @@ async fn delete_credentials(
 
 async fn list_credentials_status(
     State(app): State<Arc<App>>,
-    Client(client): Client,
+    Client(client, _): Client,
 ) -> AppResult<Json<ProviderCredentialsListOut>> {
     let configured: HashSet<String> = app
         .store

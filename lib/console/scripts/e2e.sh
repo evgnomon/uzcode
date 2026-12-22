@@ -72,6 +72,12 @@ journey() {
 
     # Only these settings: none of the shell's UZCODE_AGENT_* (Stripe,
     # SMTP) and no .env, so codes go to the log and billing is off.
+    local secret="e2e-$RANDOM$RANDOM$RANDOM"
+    # `$tmp/iam ARGS...` is `uz-agent-api iam ARGS...` on this API's
+    # database: the journey gives its new account what it needs with it.
+    printf '#!/bin/sh\ncd %q && exec env -i PATH="$PATH" NO_COLOR=1 UZCODE_AGENT_NODE_NAME=e2e-iam UZCODE_AGENT_DATABASE_URL=%q UZCODE_AGENT_SECRET_KEY=%q %q iam "$@"\n' \
+        "$tmp" "postgres://postgres:test@127.0.0.1:$port/api" "$secret" "$api_bin" >"$tmp/iam"
+    chmod +x "$tmp/iam"
     (cd "$tmp" && exec env -i PATH="$PATH" HOME="$HOME" RUST_LOG=info NO_COLOR=1 \
         UZCODE_AGENT_NODE_NAME=e2e \
         UZCODE_AGENT_BIND=127.0.0.1:8001 \
@@ -79,7 +85,7 @@ journey() {
         UZCODE_AGENT_PUBLIC_URL=http://localhost:8001 \
         UZCODE_AGENT_CONSOLE_URL=http://localhost:8081 \
         UZCODE_AGENT_DATABASE_URL="postgres://postgres:test@127.0.0.1:$port/api" \
-        UZCODE_AGENT_SECRET_KEY="e2e-$RANDOM$RANDOM$RANDOM" \
+        UZCODE_AGENT_SECRET_KEY="$secret" \
         UZCODE_AGENT_HETZNER_API_BASE=http://127.0.0.1:8002 \
         "$api_bin" >"$tmp/api.log" 2>&1) &
     pids+=($!)
@@ -87,7 +93,7 @@ journey() {
     pids+=($!)
     wait_for http://localhost:8001/health http://localhost:8081/ || { tail -n 30 "$tmp/api.log" >&2; return 1; }
 
-    CONSOLE=http://localhost:8081 API=http://localhost:8001 API_LOG="$tmp/api.log" python3 test/e2e/journey.py ||
+    CONSOLE=http://localhost:8081 API=http://localhost:8001 API_LOG="$tmp/api.log" IAM="$tmp/iam" python3 test/e2e/journey.py ||
         { echo "e2e: the API's log ends:" >&2; tail -n 30 "$tmp/api.log" >&2; return 1; }
 }
 

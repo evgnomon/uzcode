@@ -443,6 +443,16 @@ impl Store {
         self.db.pool(&partition).await
     }
 
+    /// What a user may do (lib/iam): one query on their own instance.
+    pub async fn permissions(
+        &self,
+        partition: &Partition,
+        user_id: &Uuid,
+    ) -> Result<iam::Permissions> {
+        let pool = self.db.pool(partition).await?;
+        iam::permissions(&pool, user_id).await
+    }
+
     pub(crate) async fn pool_for_table(&self, table: &str) -> Result<sqlx::PgPool> {
         let partition = self.db.partition_for_table(table).await?;
         self.db.pool(&partition).await

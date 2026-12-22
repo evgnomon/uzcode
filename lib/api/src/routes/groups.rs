@@ -22,11 +22,10 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::routing::{get, post};
-use axum::{Json, Router};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -36,6 +35,7 @@ use crate::App;
 use crate::error::{AppError, AppResult};
 use crate::extract::Client;
 use crate::relay::{Act, Ticket};
+use crate::routes::access::Api;
 use crate::routes::hosts::online_window;
 use crate::routes::workspaces::{act_on, connected};
 use crate::store::{GroupsRow, ts};
@@ -43,10 +43,12 @@ use crate::store::{GroupsRow, ts};
 /// The most a host's status may weigh, as JSON.
 const MAX_STATUS: usize = 512 * 1024;
 
-pub fn router() -> Router<Arc<App>> {
-    Router::new()
-        .route("/groups", get(list))
-        .route("/groups/{host_id}/{group}/rotate", post(rotate))
+pub fn routes(api: Api) -> Api {
+    api.get("/groups", "groups.list", list).post(
+        "/groups/{host_id}/{group}/rotate",
+        "groups.rotate",
+        rotate,
+    )
 }
 
 /// What a host reported, as it's kept: an object with a `groups` list,
@@ -107,7 +109,7 @@ fn clusters(rows: Vec<GroupsRow>, now: chrono::DateTime<Utc>) -> Vec<GroupCluste
 
 async fn list(
     State(app): State<Arc<App>>,
-    Client(client): Client,
+    Client(client, _): Client,
 ) -> AppResult<Json<GroupListOut>> {
     let rows = app
         .store
@@ -152,7 +154,7 @@ fn refuse(status: &Value, group: &str, node: Option<&str>) -> Option<String> {
 /// `GET /groups` follows it.
 async fn rotate(
     State(app): State<Arc<App>>,
-    Client(client): Client,
+    Client(client, _): Client,
     Path((host_id, group)): Path<(String, String)>,
     body: Bytes,
 ) -> AppResult<StatusCode> {
@@ -285,7 +287,7 @@ mod tests {
             let service = crate::routes::router(app);
             tokio::spawn(async move { axum::serve(listener, service).await });
         }
-        let user = testing::user(&b.store, "u14155552674@example.com").await;
+        let user = testing::member(&b.store, "u14155552674@example.com").await;
         let key = b.store.issue_api_key(&user, "test").await.unwrap();
         let token = b
             .store

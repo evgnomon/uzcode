@@ -18,7 +18,8 @@ and logged in to (see "The console's account API" below).
   caller's API keys
 
 Errors are `{"detail": "..."}`; a request that fails validation is a 422 whose
-`detail` is a list of `{type, loc, msg}`.
+`detail` is a list of `{type, loc, msg}`, and one the caller hasn't the permission for is a
+403 that names it: `{"detail": "...", "missing": "hosts.enroll"}`.
 
 ## Providers, servers and tasks
 
@@ -151,6 +152,16 @@ uz-agent-api iam grant EMAIL group staff
 uz-agent-api iam grant EMAIL role member --until 2027-01-31
 uz-agent-api iam revoke EMAIL role|group NAME
 ```
+
+Every route names the permission it needs, next to its handler (`Api` in
+`src/routes/access.rs`), and is checked before the handler runs. A route naming none has to
+be on one of two short lists there, or the router won't build: `PUBLIC` (the health check,
+signing up and logging in, OpenID Connect's discovery, keys, token and userinfo, Stripe's
+webhook, and what a host calls with its own secret, so hosts keep running whatever their
+owner holds) and `SIGNED_IN` (what any account may do: see it, pick a username, log out,
+pay). A test walks the route table to keep it that way. Permissions are always over your own
+things: `hosts.delete` deletes your hosts. `POST /servers/sync` writes the catalog everyone
+shares, so it needs `catalog.sync`, which `member` hasn't got.
 
 ## Ship it
 

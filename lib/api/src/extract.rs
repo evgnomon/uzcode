@@ -14,7 +14,7 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 
 use crate::App;
-use crate::error::AppError;
+use crate::error::{AppError, AppResult};
 use crate::store::ApiKeyRecord;
 
 /// The cookie a browser's session is in. It is an API key that runs out,
@@ -22,20 +22,56 @@ use crate::store::ApiKeyRecord;
 pub const SESSION_COOKIE: &str = "uz_session";
 
 /// The caller, authenticated by the `X-API-Key` header or, from a browser,
-/// the session cookie.
-pub struct Client(pub ApiKeyRecord);
+/// the session cookie, and what it may do: its user's permissions from
+/// lib/iam, read at each request so a grant taken away lands at once.
+/// (An API key will carry fewer than its user, #166.)
+#[derive(Debug, Clone)]
+pub struct Client(pub ApiKeyRecord, pub iam::Permissions);
+
+impl Client {
+    /// The caller with the credential `api_key`, if it's a live one.
+    pub async fn authenticate(app: &App, api_key: &str) -> AppResult<Option<Client>> {
+        let Some(key) = app.store.get_api_key(api_key).await? else {
+            return Ok(None);
+        };
+        let permissions = app.store.permissions(&key.partition, &key.user_id).await?;
+        Ok(Some(Client(key, permissions)))
+    }
+
+    /// The caller of a request, or the 401 for one without a live
+    /// credential.
+    pub async fn of(app: &App, headers: &HeaderMap) -> AppResult<Client> {
+        let api_key = credential(headers)
+            .ok_or_else(|| AppError::unauthorized("Missing X-API-Key header"))?;
+        Self::authenticate(app, &api_key)
+            .await?
+            .ok_or_else(|| AppError::unauthorized("Invalid or expired API key"))
+    }
+
+    /// Whether the caller holds `permission`.
+    pub fn may(&self, permission: &str) -> bool {
+        self.1.contains(permission)
+    }
+
+    /// The 403 naming `permission` unless the caller holds it.
+    pub fn require(&self, permission: &'static str) -> AppResult<()> {
+        if self.may(permission) {
+            Ok(())
+        } else {
+            Err(AppError::missing(permission))
+        }
+    }
+}
 
 impl FromRequestParts<Arc<App>> for Client {
     type Rejection = AppError;
 
     async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> Result<Self, AppError> {
-        let api_key = credential(&parts.headers)
-            .ok_or_else(|| AppError::unauthorized("Missing X-API-Key header"))?;
-        app.store
-            .get_api_key(&api_key)
-            .await?
-            .map(Client)
-            .ok_or_else(|| AppError::unauthorized("Invalid or expired API key"))
+        // The route's permission check found it already.
+        if let Some(client) = parts.extensions.get::<Client>() {
+            return Ok(client.clone());
+        }
+        Client::of(app, &parts.headers).await
     }
 }
 
@@ -47,6 +83,9 @@ impl FromRequestParts<Arc<App>> for MaybeClient {
     type Rejection = AppError;
 
     async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> Result<Self, AppError> {
+        if let Some(Client(key, _)) = parts.extensions.get::<Client>() {
+            return Ok(MaybeClient(Some(key.clone())));
+        }
         Ok(MaybeClient(match credential(&parts.headers) {
             Some(api_key) => app.store.get_api_key(&api_key).await?,
             None => None,
@@ -105,6 +144,7 @@ impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for JsonBody<T> {
             AppError {
                 status: StatusCode::UNPROCESSABLE_ENTITY,
                 detail: json!([{"type": kind, "loc": ["body"], "msg": err.to_string()}]),
+                missing: None,
             }
         })
     }

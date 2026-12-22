@@ -3,9 +3,10 @@
 """
 A new user's whole journey in the console, on a fresh browser profile,
 against the real API built from this checkout (scripts/e2e.sh starts it
-with its database, and the console, and says where with CONSOLE, API and
-API_LOG): sign up and log in with the mailed codes (read from the API's
-log), get a host by its one command (fake_host.FakeHost runs it), which
+with its database, and the console, and says where with CONSOLE, API,
+API_LOG and IAM): sign up and log in with the mailed codes (read from the
+API's log), find the hosts page closed to an account holding nothing,
+become a member, get a host by its one command (fake_host.FakeHost runs it), which
 runs workspaces as the page asks by default and says so while its
 Kubernetes comes up, make a host at their cloud provider with their own
 token (fake_cloud.FakeCloud is Hetzner) and close it again, see the empty
@@ -18,6 +19,7 @@ groups, their cost and what the autoscaler did, and rotate a node. No page may t
 import asyncio
 import os
 import re
+import subprocess
 import sys
 
 from browser import browser, check, failures
@@ -27,6 +29,7 @@ from fake_host import FakeHost
 CONSOLE = os.environ.get("CONSOLE", "http://localhost:8081")
 API = os.environ.get("API", "http://localhost:8001")
 API_LOG = os.environ["API_LOG"]
+IAM = os.environ["IAM"]
 CTRL, SHIFT = 2, 8
 TAG = os.urandom(3).hex()
 USER, EMAIL, PASSWORD = f"e2e-{TAG}", f"e2e-{TAG}@example.com", f"a long password {TAG}"
@@ -40,6 +43,11 @@ async def soon(fn, timeout=15):
             return got
         await asyncio.sleep(0.1)
     return got
+
+
+def iam(*args):
+    """`uz-agent-api iam ARGS...` on the API's database: what the account holds."""
+    subprocess.run([IAM, *args], check=True, stdout=subprocess.DEVNULL)
 
 
 async def mailed(n):
@@ -111,6 +119,12 @@ async def main():
         await button("Log in")
         check("the code logs in", await soon(lambda: cdp.js("location.pathname === '/account'")), await page())
 
+        # A new account holds nothing: the hosts page says what it's missing.
+        await goto("/hosts")
+        check("a new account is told what it's missing", await soon(has("hosts.list")), await cdp.js("document.body.innerText.slice(0, 400)"))
+        # Membership opens it (the trial will give it, #165).
+        iam("grant", EMAIL, "role", "member")
+
         # Get a host: the hosts page gives one command, and the host it's run on shows up.
         await goto("/hosts")
         found = await soon(lambda: cdp.js(r"(document.body.innerText.match(/curl -fsSL (\S+)\/hosts\/install \| sh -s ([A-Za-z0-9._-]+)/) || []).slice(1)"))
@@ -126,6 +140,10 @@ async def main():
         check("and says its Kubernetes is coming up", await soon(lambda: cdp.js("!!document.querySelector('[data-kube=coming]')"), 20))
 
         # A host made at their cloud provider, with their own token, then closed.
+        # The sizes and cities are a catalog everyone shares, empty on this new
+        # deployment, and filling it is staff's (catalog.sync): they're staff
+        # for this part, as Hamed is.
+        iam("grant", EMAIL, "group", "staff")
         cloud = FakeCloud(API)
         await cloud.start()
         try:
@@ -157,6 +175,7 @@ async def main():
             check("and it's gone from the page", await soon(lambda: cdp.js(f"!{row} && !document.body.innerText.includes({box!r})"), 40))
         finally:
             await cloud.stop()
+            iam("revoke", EMAIL, "group", "staff")
 
         # The workspaces page waits for its cluster, and offers a workspace once it's there.
         await goto("/workspaces")

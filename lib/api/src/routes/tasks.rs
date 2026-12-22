@@ -5,21 +5,21 @@
 
 use std::sync::Arc;
 
+use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::routing::get;
-use axum::{Json, Router};
 
 use super::task_out;
 use crate::App;
 use crate::error::{AppError, AppResult};
 use crate::extract::Client;
 use crate::models::{TaskListOut, TaskOut};
+use crate::routes::access::Api;
 
-pub fn router() -> Router<Arc<App>> {
-    Router::new()
-        .route("/tasks", get(list_tasks))
-        .route("/tasks/{task_id}", get(get_task).delete(cancel_task))
+pub fn routes(api: Api) -> Api {
+    api.get("/tasks", "tasks.list", list_tasks)
+        .get("/tasks/{task_id}", "tasks.list", get_task)
+        .delete("/tasks/{task_id}", "tasks.cancel", cancel_task)
 }
 
 /// The caller's in-flight background tasks (e.g. the create_server /
@@ -27,7 +27,7 @@ pub fn router() -> Router<Arc<App>> {
 /// finished yet — a task disappears once done.
 async fn list_tasks(
     State(app): State<Arc<App>>,
-    Client(client): Client,
+    Client(client, _): Client,
 ) -> AppResult<Json<TaskListOut>> {
     let tasks = app.store.list_user_tasks(&client.user_id).await?;
     Ok(Json(TaskListOut {
@@ -37,7 +37,7 @@ async fn list_tasks(
 
 async fn get_task(
     State(app): State<Arc<App>>,
-    Client(client): Client,
+    Client(client, _): Client,
     Path(task_id): Path<String>,
 ) -> AppResult<Json<TaskOut>> {
     // By id alone a task addresses nothing — `tasks` is partitioned on the
@@ -54,7 +54,7 @@ async fn get_task(
 /// task that hasn't made its server yet.
 async fn cancel_task(
     State(app): State<Arc<App>>,
-    Client(client): Client,
+    Client(client, _): Client,
     Path(task_id): Path<String>,
 ) -> AppResult<StatusCode> {
     let task = app

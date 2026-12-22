@@ -30,13 +30,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Json;
-use axum::Router;
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
 use chrono::{DateTime, Utc};
 use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
@@ -53,6 +51,7 @@ use crate::models::{
     BastionOut, ShellTicketOut, WorkspaceClusterOut, WorkspaceIn, WorkspaceListOut, WorkspaceOut,
 };
 use crate::relay::{ACT_SECONDS, ADMIN_SHELL, Act, Down, HostLink, Ticket};
+use crate::routes::access::{Api, Need};
 use crate::routes::hosts::{bearer, clip, online_window, takes_admin_shells};
 use crate::store::{HostRow, ts};
 
@@ -73,17 +72,22 @@ const FIRST_SIZE: Duration = Duration::from_secs(3);
 /// Set on a shell one instance hands to another, so it is handed on once.
 const RELAYED: &str = "x-uz-relayed";
 
-pub fn router() -> Router<Arc<App>> {
-    Router::new()
-        .route("/workspaces", get(list))
-        .route("/workspaces/shell", get(shell))
-        .route("/workspaces/{host_id}/{name}/shell", post(ticket))
-        .route("/workspaces/{host_id}/{name}", post(make).delete(close))
-        .route("/workspaces/{host_id}/{name}/stop", post(stop))
-        .route("/workspaces/{host_id}/{name}/start", post(start))
-        .route("/workspaces/act", post(act_relayed))
-        .route("/hosts/connect", get(connect))
-        .route("/hosts/{host_id}/shell", post(admin_ticket))
+pub fn routes(api: Api) -> Api {
+    const MANAGE: &str = "workspaces.manage";
+    api.get("/workspaces", "workspaces.list", list)
+        .get("/workspaces/shell", Need::Public, shell)
+        .post(
+            "/workspaces/{host_id}/{name}/shell",
+            "workspaces.shell",
+            ticket,
+        )
+        .post("/workspaces/{host_id}/{name}", MANAGE, make)
+        .delete("/workspaces/{host_id}/{name}", MANAGE, close)
+        .post("/workspaces/{host_id}/{name}/stop", MANAGE, stop)
+        .post("/workspaces/{host_id}/{name}/start", MANAGE, start)
+        .post("/workspaces/act", Need::Public, act_relayed)
+        .get("/hosts/connect", Need::Public, connect)
+        .post("/hosts/{host_id}/shell", "shell.admin", admin_ticket)
 }
 
 /// A workspace name `uz ws` takes: a DNS label once `ws-` is in front.
@@ -130,7 +134,7 @@ fn online(row: &HostRow, now: DateTime<Utc>) -> bool {
 
 async fn list(
     State(app): State<Arc<App>>,
-    Client(client): Client,
+    Client(client, _): Client,
 ) -> AppResult<Json<WorkspaceListOut>> {
     let rows = app
         .store
@@ -263,7 +267,7 @@ pub(crate) fn connected(host: &HostRow) -> AppResult<()> {
 
 async fn ticket(
     State(app): State<Arc<App>>,
-    Client(client): Client,
+    Client(client, _): Client,
     Path((host_id, name)): Path<(String, String)>,
 ) -> AppResult<Json<ShellTicketOut>> {
     let (host, workspace) = host_and_workspace(&app, &client.user_id, &host_id, &name).await?;
@@ -284,7 +288,7 @@ async fn ticket(
 /// A ticket for an admin shell on your bastion `host_id`.
 async fn admin_ticket(
     State(app): State<Arc<App>>,
-    Client(client): Client,
+    Client(client, _): Client,
     Path(host_id): Path<String>,
 ) -> AppResult<Json<ShellTicketOut>> {
     let not_found = || AppError::not_found("No such host.");
@@ -327,7 +331,7 @@ struct CloseQuery {
 /// and says so before this answers.
 async fn close(
     State(app): State<Arc<App>>,
-    Client(client): Client,
+    Client(client, _): Client,
     Path((host_id, name)): Path<(String, String)>,
     Query(query): Query<CloseQuery>,
 ) -> AppResult<StatusCode> {
@@ -351,7 +355,7 @@ async fn close(
 /// Stop a workspace, as `uz ws stop` would: its home stays.
 async fn stop(
     State(app): State<Arc<App>>,
-    Client(client): Client,
+    Client(client, _): Client,
     Path((host_id, name)): Path<(String, String)>,
 ) -> AppResult<StatusCode> {
     power(&app, &client.user_id, &host_id, &name, Act::Stop).await
@@ -361,7 +365,7 @@ async fn stop(
 /// host scaled it up; the list says `starting` until it takes shells.
 async fn start(
     State(app): State<Arc<App>>,
-    Client(client): Client,
+    Client(client, _): Client,
     Path((host_id, name)): Path<(String, String)>,
 ) -> AppResult<StatusCode> {
     power(&app, &client.user_id, &host_id, &name, Act::Start).await
@@ -393,7 +397,7 @@ struct MakeIn {
 /// says `starting` until it takes shells.
 async fn make(
     State(app): State<Arc<App>>,
-    Client(client): Client,
+    Client(client, _): Client,
     Path((host_id, name)): Path<(String, String)>,
     JsonBody(body): JsonBody<MakeIn>,
 ) -> AppResult<StatusCode> {
@@ -493,6 +497,7 @@ pub(crate) async fn act_on(app: &App, host: &HostRow, ticket: Ticket, act: &Act)
             Value::Null => Value::String(format!("{} didn't do it.", host.name)),
             detail => detail.clone(),
         },
+        missing: None,
     })
 }
 
@@ -1081,7 +1086,7 @@ mod tests {
             tokio::spawn(async move { axum::serve(listener, service).await });
         }
 
-        let user = testing::user(&b.store, "u14155552673@example.com").await;
+        let user = testing::member(&b.store, "u14155552673@example.com").await;
         let key = b.store.issue_api_key(&user, "test").await.unwrap();
         let token = b
             .store
@@ -1123,7 +1128,9 @@ mod tests {
         let early: Answer = call("POST", ticket_path.clone()).await;
         assert_eq!(early.status, StatusCode::CONFLICT, "{}", early.body);
 
-        // The daemon connects to a.
+        // The daemon connects to a, on its own secret: its owner holding
+        // nothing doesn't keep it off.
+        testing::revoke(&b.store, &user, "member").await;
         let mut request = format!("ws://{a_addr}/hosts/connect")
             .into_client_request()
             .unwrap();
@@ -1139,6 +1146,9 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        let row = b.store.get_host(&user, &host.id).await.unwrap().unwrap();
+        assert!(row.relay_url.is_some(), "the relay socket didn't take");
+        testing::grant(&b.store, &user, "member").await;
 
         let listed = call("GET", "/workspaces".into()).await;
         assert_eq!(listed.body["workspaces"][0]["name"], "dev");
@@ -1342,6 +1352,7 @@ mod tests {
         }
 
         let user = testing::bare_user(&b.store).await;
+        testing::grant(&b.store, &user, "member").await;
         let key = b.store.issue_api_key(&user, "test").await.unwrap();
         let register = |name: &'static str, machine: &'static str, modules: Value| {
             let b = b.clone();

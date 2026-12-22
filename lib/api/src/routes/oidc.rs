@@ -21,8 +21,7 @@ use std::sync::Arc;
 use axum::extract::{Query, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::get;
-use axum::{Form, Json, Router};
+use axum::{Form, Json};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use chrono::Utc;
@@ -34,14 +33,15 @@ use crate::App;
 use crate::error::{AppError, AppResult};
 use crate::extract::MaybeClient;
 use crate::oidc::{self, Grant, Keys, TOKEN_SECONDS};
+use crate::routes::access::{Api, Need};
 
-pub fn router() -> Router<Arc<App>> {
-    Router::new()
-        .route("/.well-known/openid-configuration", get(discovery))
-        .route("/oauth/jwks", get(jwks))
-        .route("/oauth/authorize", get(authorize))
-        .route("/oauth/token", axum::routing::post(token))
-        .route("/oauth/userinfo", get(userinfo).post(userinfo))
+pub fn routes(api: Api) -> Api {
+    api.get("/.well-known/openid-configuration", Need::Public, discovery)
+        .get("/oauth/jwks", Need::Public, jwks)
+        .get("/oauth/authorize", Need::SignedIn, authorize)
+        .post("/oauth/token", Need::Public, token)
+        .get("/oauth/userinfo", Need::Public, userinfo)
+        .post("/oauth/userinfo", Need::Public, userinfo)
 }
 
 fn keys(app: &App) -> Keys {

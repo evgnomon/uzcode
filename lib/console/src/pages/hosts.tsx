@@ -656,8 +656,9 @@ type Step = "loading" | "token" | "checking" | "form";
 /**
  * Makes a cloud server to be a host, with the user's own provider token:
  * it asks for one the first time (PUT /providers/{name}/credentials),
- * checks it and fills the catalog (POST /servers/sync), offers the sizes
- * and cities (GET /servers/types), and makes the server (POST /servers
+ * fills the catalog everyone shares when the account may (POST /servers/sync,
+ * `catalog.sync`), checks the token and offers the sizes and cities (GET
+ * /servers/types, which asks the provider with it), and makes the server (POST /servers
  * with `host`, and `cluster` when it runs workspaces: on by default while
  * you have no cluster). The provider bills the user's own account for it.
  */
@@ -705,7 +706,10 @@ function NewHost({
     setStep("checking");
     setError("");
     try {
-      await post("/servers/sync");
+      // Only staff write the shared catalog; a member reads what's there.
+      await post("/servers/sync").catch((err: unknown) => {
+        if (!(err instanceof ApiError && err.missing === "catalog.sync")) throw err;
+      });
       const { types: all } = await get<{ types: ServerType[] }>("/servers/types");
       setTypes(all);
       setConfigured(on);
