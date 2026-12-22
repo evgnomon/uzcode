@@ -26,7 +26,11 @@
 //! nodes), while
 //! Stalwart sends from the worker it runs on, which keeps the reverse DNS
 //! and SPF. NetworkPolicies keep the namespace to the Envoys, and to
-//! clusterlean's contact form on the submission ports (#24). Web
+//! clusterlean's contact form (#24), which comes through Stalwart's gate
+//! ([`mesh`], #191): by its certificate, onto submissions (465) and nothing
+//! else, from its own pods' loopback. The gate hands Stalwart the
+//! connection from 127.0.0.1, outside the PROXY protocol's networks, and
+//! the form's own TLS to Stalwart rides inside the gate's. Web
 //! requests reach Stalwart from the Envoys themselves, so it takes the
 //! client's address from `X-Forwarded-For` (`useXForwarded`), which the
 //! edge writes itself and never takes from the client
@@ -89,7 +93,7 @@ use crate::kube::roles::envoy_gateway::{
 };
 use crate::kube::roles::forgejo::{bytes, volume_workers};
 use crate::kube::roles::hcloud_csi::{DRIVER, GENERIC_CLASS, PROVIDER, PROVIDER_KEY};
-use crate::kube::roles::netpol;
+use crate::kube::roles::{clusterlean, mesh, netpol};
 use crate::kube::{apply, get_json, kubectl, restricted_pod, unset, var};
 use crate::mail::stalwart::Stalwart;
 use crate::password::{self, Charset};
@@ -131,20 +135,40 @@ pub const MAIL_PORTS: [(&str, u16); 5] = [
     ("imaps", 993),
     ("pop3s", 995),
 ];
-/// The namespaces that send through Stalwart inside the cluster, not
-/// through the edge: clusterlean's contact form
-/// (`mail.mail.svc.cluster.local`, see `clusterlean_smtp_host`).
-const SENDERS: [&str; 1] = ["clusterlean"];
+/// Implicit TLS submission, which the senders inside the cluster use.
+pub const SUBMISSIONS_PORT: u16 = 465;
 
-/// The policy that lets [`SENDERS`] submit mail to Stalwart, on the
-/// submission ports only (#24).
-fn senders() -> Value {
+/// Who sends through Stalwart inside the cluster, not through the edge:
+/// clusterlean's contact form (see `clusterlean_smtp_host`).
+fn senders() -> Vec<mesh::Caller<'static>> {
+    vec![clusterlean::caller()]
+}
+
+/// Stalwart's gate: the senders, by their certificate, onto submissions
+/// and nothing else (#191).
+pub fn gate() -> mesh::Gate<'static> {
+    mesh::Gate {
+        namespace: NAMESPACE,
+        name: NAME,
+        app_port: SUBMISSIONS_PORT,
+        callers: senders().iter().map(mesh::Caller::identity).collect(),
+    }
+}
+
+/// The policy that lets the senders' namespaces in on the gate's port
+/// only (#24, #191).
+fn senders_policy() -> Value {
     netpol::allow(
         NAMESPACE,
         "from-the-senders",
         json!({"app": NAME}),
-        netpol::Peers::Only(SENDERS.iter().map(|ns| netpol::namespace(ns)).collect()),
-        &[465, 587],
+        netpol::Peers::Only(
+            senders()
+                .iter()
+                .map(|c| netpol::namespace(c.namespace))
+                .collect(),
+        ),
+        &[mesh::PORT],
     )
 }
 
@@ -339,7 +363,7 @@ impl Settings {
                 "resources": {"requests": {"storage": size}},
             },
         });
-        let deployment = json!({
+        let mut deployment = json!({
             "apiVersion": "apps/v1",
             "kind": "Deployment",
             "metadata": {"name": NAME, "namespace": NAMESPACE, "labels": {"app": NAME}},
@@ -424,13 +448,18 @@ impl Settings {
                 },
             },
         });
+        let gate = gate();
+        gate.add_to(&mut deployment);
         let web = json!({
             "apiVersion": "v1",
             "kind": "Service",
             "metadata": meta(NAME),
             "spec": {
                 "selector": {"app": NAME},
-                "ports": [{"name": "http", "port": HTTP_PORT, "targetPort": HTTP_PORT}],
+                "ports": [
+                    {"name": "http", "port": HTTP_PORT, "targetPort": HTTP_PORT},
+                    gate.service_port(),
+                ],
             },
         });
         let mut mail = json!({
@@ -451,11 +480,12 @@ impl Settings {
             "data": {"unbound.conf": RESOLVER_CONF},
         });
         let mut items = vec![claim, resolver, deployment, web];
+        items.extend(gate.objects());
         if self.edge {
             items.push(mail);
             items.extend(self.passthrough().objects());
             items.extend(envoy_gateway::edge_policies(NAMESPACE, &[]));
-            items.push(senders());
+            items.push(senders_policy());
             // Stalwart goes by X-Forwarded-For, so only the edge writes it.
             items.push(envoy_gateway::client_address(NAMESPACE, NAME));
         } else {
@@ -815,6 +845,8 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()>
                 "hcloud_csi/storage-classes",
                 // Its Gateway needs the class.
                 envoy_gateway::READY,
+                // Its gate's certificate comes from the mesh's CA.
+                "mesh/ca",
             ])
             .run(move |ctx| async move { install(&ctx, &c, &s).await }),
     );
@@ -1697,7 +1729,7 @@ mod tests {
         assert_eq!(policy["spec"]["proxyProtocol"]["version"], "V2");
         assert_eq!(policy["spec"]["targetRefs"].as_array().unwrap().len(), 5);
         // Nothing comes in but the edge, and clusterlean's contact form
-        // on the submission ports (#24).
+        // on the gate's port (#24, #191).
         assert_eq!(netpol::problems(&m, &[NAMESPACE]), Vec::<String>::new());
         assert!(netpol::find(&m, NAMESPACE, envoy_gateway::EDGE_ONLY).is_some());
         let senders = netpol::find(&m, NAMESPACE, "from-the-senders").unwrap();
@@ -1711,8 +1743,24 @@ mod tests {
         );
         assert_eq!(
             senders["spec"]["ingress"][0]["ports"],
-            json!([{"port": 465, "protocol": "TCP"}, {"port": 587, "protocol": "TCP"}])
+            json!([{"port": mesh::PORT, "protocol": "TCP"}])
         );
+        // The gate lets the form in by its certificate, onto submissions
+        // only, and the edge doesn't reach it.
+        let gate = gate();
+        assert_eq!(gate.app_port, 465);
+        assert_eq!(
+            gate.callers,
+            ["spiffe://cluster.local/ns/clusterlean/svc/web"]
+        );
+        assert!(items(&m, "BackendTLSPolicy").is_empty());
+        let web = items(&m, "Service")
+            .into_iter()
+            .find(|svc| svc["metadata"]["name"] == NAME)
+            .unwrap();
+        assert_eq!(web["spec"]["ports"][1]["port"], mesh::PORT);
+        let spec = &item(&m, "Deployment")["spec"]["template"]["spec"];
+        assert_eq!(spec["initContainers"][1]["name"], "mesh-gate");
         let named = |m: &Value, name: &str| {
             items(m, "ClientTrafficPolicy")
                 .into_iter()

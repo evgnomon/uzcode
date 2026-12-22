@@ -37,10 +37,15 @@
 //!   (default: `hello@<clusterlean_host>`).
 //! * `clusterlean_smtp_host`, `clusterlean_smtp_port`,
 //!   `clusterlean_smtp_user`: the mail account the form sends from
-//!   (defaults: the mail server's in-cluster Service, its certificate
-//!   checked for `mail_host`, else `mail.clusterlean.net`; 465;
+//!   (defaults: the cluster's own mail server, its certificate checked for
+//!   `mail_host`, else `mail.clusterlean.net`; 465;
 //!   `no-reply@<the mail host's zone>`). Its password is the `password` of
 //!   clusterlean/smtp, which the site's `make smtp` makes with the account.
+//!   The cluster's own mail server is reached through the mesh (#191): the
+//!   form sends to 127.0.0.1:465 in its own pod, where the site's caller
+//!   gate ([`mesh::Caller`]) takes it to Stalwart's gate by the site's
+//!   certificate. `clusterlean_smtp_port` then can only be 465, and the
+//!   form's own TLS to Stalwart still checks Stalwart's name.
 
 use crate::configure::ctx::Ctx;
 use crate::configure::engine::{Outcome, Plan, Task};
@@ -87,10 +92,28 @@ pub struct Settings {
     pub smtp_tls_name: String,
     pub smtp_port: u16,
     pub smtp_user: String,
+    /// The form sends through the site's caller gate to the cluster's own
+    /// Stalwart ([`caller`]), not to `smtp_host` itself.
+    pub smtp_gated: bool,
 }
 
 fn labels() -> Value {
     json!({"app.kubernetes.io/name": NAME})
+}
+
+/// The site's caller gate: the contact form reaches Stalwart's
+/// submissions on its own pod's 127.0.0.1:465, by the site's certificate
+/// (#191).
+pub fn caller() -> mesh::Caller<'static> {
+    mesh::Caller {
+        namespace: NAMESPACE,
+        name: NAME,
+        callees: vec![mesh::Callee {
+            namespace: mail::NAMESPACE,
+            name: mail::NAME,
+            local_port: mail::SUBMISSIONS_PORT,
+        }],
+    }
 }
 
 impl Settings {
@@ -123,6 +146,16 @@ impl Settings {
             .map_or(mail_host.as_str(), |(_, zone)| zone)
             .to_string();
         let host_or = host.clone().unwrap_or_else(|| "clusterlean.com".into());
+        let smtp_host = name(var(vars, "clusterlean_smtp_host")?);
+        let smtp_gated = smtp_host.is_none();
+        let smtp_port = var(vars, "clusterlean_smtp_port")?;
+        if smtp_gated && smtp_port.is_some_and(|p: u16| p != mail::SUBMISSIONS_PORT) {
+            bail!(
+                "clusterlean_smtp_port goes with clusterlean_smtp_host: the cluster's own mail \
+                 server takes the form on {} through its gate",
+                mail::SUBMISSIONS_PORT
+            );
+        }
         Ok(Settings {
             image,
             registry,
@@ -131,15 +164,11 @@ impl Settings {
             dns: var(vars, "clusterlean_dns")?.unwrap_or(false),
             contact_to: name(var(vars, "clusterlean_contact_to")?)
                 .unwrap_or_else(|| format!("hello@{host_or}")),
-            smtp_host: name(var(vars, "clusterlean_smtp_host")?).unwrap_or_else(|| {
-                format!(
-                    "{}.{}.svc.cluster.local",
-                    mail::MAIL_SERVICE,
-                    mail::NAMESPACE
-                )
-            }),
+            // The caller gate's end, in the site's own pod.
+            smtp_host: smtp_host.unwrap_or_else(|| "127.0.0.1".into()),
             smtp_tls_name: mail_host,
-            smtp_port: var(vars, "clusterlean_smtp_port")?.unwrap_or(465),
+            smtp_port: smtp_port.unwrap_or(mail::SUBMISSIONS_PORT),
+            smtp_gated,
             smtp_user: name(var(vars, "clusterlean_smtp_user")?)
                 .unwrap_or_else(|| format!("no-reply@{mail_zone}")),
             host,
@@ -186,6 +215,10 @@ impl Settings {
         }
         let gate = self.gate();
         gate.add_to(&mut web);
+        let caller = self.smtp_gated.then(caller);
+        if let Some(caller) = &caller {
+            caller.add_to(&mut web);
+        }
         let service = json!({
             "apiVersion": "v1",
             "kind": "Service",
@@ -200,6 +233,7 @@ impl Settings {
         let items = [
             vec![web, service, ha::pdb(NAME, NAMESPACE, &labels())],
             gate.objects(),
+            caller.map(|c| c.objects()).unwrap_or_default(),
             self.site().objects(),
         ]
         .concat();
@@ -395,9 +429,17 @@ async fn report(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
             format!(", {} sent there", s.moved.join(", "))
         }
     ));
+    let through = if s.smtp_gated {
+        format!(
+            "the cluster's Stalwart ({}), through its gate by the site's certificate",
+            s.smtp_tls_name
+        )
+    } else {
+        format!("{}:{}", s.smtp_host, s.smtp_port)
+    };
     ctx.note(&format!(
-        "the contact form mails {} from {} through {}:{}",
-        s.contact_to, s.smtp_user, s.smtp_host, s.smtp_port
+        "the contact form mails {} from {} through {through}",
+        s.contact_to, s.smtp_user
     ));
     if !s.dns {
         for host in s.names() {
@@ -647,11 +689,64 @@ mod tests {
             moved: vec!["www.clusterlean.example".into()],
             dns: true,
             contact_to: "hello@clusterlean.example".into(),
-            smtp_host: "mail.mail.svc.cluster.local".into(),
+            smtp_host: "127.0.0.1".into(),
             smtp_tls_name: "mail.example.net".into(),
             smtp_port: 465,
             smtp_user: "no-reply@example.net".into(),
+            smtp_gated: true,
         }
+    }
+
+    #[test]
+    fn the_form_sends_through_its_caller_gate_to_stalwarts() {
+        let manifest = settings().manifest("web:abc");
+        let items = manifest["items"].as_array().unwrap();
+        let web = items.iter().find(|i| i["kind"] == "Deployment").unwrap();
+        let spec = &web["spec"]["template"]["spec"];
+        let env = &spec["containers"][0]["env"];
+        let value = |name: &str| {
+            env.as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["name"] == name)
+                .map(|e| e["value"].clone())
+                .unwrap()
+        };
+        assert_eq!(value("SMTP_HOST"), "127.0.0.1");
+        assert_eq!(value("SMTP_PORT"), "465");
+        assert_eq!(value("SMTP_TLS_SERVERNAME"), "mail.example.net");
+        assert_eq!(spec["initContainers"][1]["name"], "mesh-caller");
+        assert!(
+            items
+                .iter()
+                .any(|i| i["kind"] == "Certificate" && i["metadata"]["name"] == "mesh-caller-web")
+        );
+        // Stalwart's gate lets this identity in.
+        assert_eq!(mail::gate().callers, [identity_of_the_site()]);
+
+        let own = Settings {
+            smtp_host: "smtp.example.net".into(),
+            smtp_gated: false,
+            ..settings()
+        };
+        let manifest = own.manifest("web:abc");
+        let web = manifest["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["kind"] == "Deployment")
+            .unwrap();
+        assert_eq!(
+            web["spec"]["template"]["spec"]["initContainers"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    fn identity_of_the_site() -> String {
+        mesh::identity(NAMESPACE, NAME)
     }
 
     #[test]

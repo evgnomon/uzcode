@@ -10,8 +10,9 @@
 //! pods do take, each as a policy of its own ([`allow`]):
 //!
 //! * the backends ([`BEHIND_THE_EDGE`]): the Envoys, their own namespace,
-//!   and the namespaces each names (RustFS: obs, `rustfs_clients`; mail:
-//!   clusterlean's contact form, on the submission ports); the databases
+//!   and the namespaces each names (RustFS: `rustfs_clients`, and obs's
+//!   VictoriaMetrics on its gate's port; mail: clusterlean's contact form,
+//!   on its gate's port, [`mesh`](super::mesh)); the databases
 //!   the CloudNativePG operator ([`envoy_gateway::edge_policies`]);
 //! * `obs`: its own pods, vl-collector writing to VictoriaLogs, and the
 //!   API server's proxy on the stores' and vmalert's ports, from the

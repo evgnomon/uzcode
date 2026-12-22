@@ -29,7 +29,9 @@
 //!   `forgejo_dns_zone` in [`forgejo`](super::forgejo).
 //! * `rustfs_clients`: more namespaces whose pods may reach RustFS inside
 //!   the cluster, e.g. `[evgnomon]` for a proxy in front of a public
-//!   bucket. Besides those, only the edge and `obs` do.
+//!   bucket, by their address. Besides those, only the edge and `obs` do,
+//!   and `obs` by its certificate: VictoriaMetrics' dashboards sidecar
+//!   comes through RustFS's gate ([`mesh`], #191), on the gate's port only.
 //!
 //! The root access and secret keys are made once, at random, and kept in
 //! rustfs/rustfs-root: the secret is the source of truth, so changing them
@@ -42,7 +44,7 @@ use crate::kube::cluster::{CONTROL_PLANE, Cluster};
 use crate::kube::roles::envoy_gateway::{self, ISSUER, Leftovers, Site, forget_traefik};
 use crate::kube::roles::forgejo::{bytes, check_resolves, dns, volume_workers};
 use crate::kube::roles::hcloud_csi::{DRIVER, GENERIC_CLASS, PROVIDER, PROVIDER_KEY};
-use crate::kube::roles::obs;
+use crate::kube::roles::{mesh, netpol, obs};
 use crate::kube::{apply, get_json, kubectl, restricted_container, restricted_pod, unset, var};
 use crate::password::{self, Charset};
 use anyhow::{Result, bail};
@@ -120,6 +122,16 @@ impl Settings {
         }
     }
 
+    /// RustFS's gate: obs, by its certificate, onto the S3 API (#191).
+    pub fn gate(&self) -> mesh::Gate<'static> {
+        mesh::Gate {
+            namespace: NAMESPACE,
+            name: NAME,
+            app_port: PORT,
+            callers: vec![obs::dashboards_caller().identity()],
+        }
+    }
+
     /// Everything RustFS is, as one kubectl `List`, with the claim at
     /// `size`.
     pub fn manifest(&self, size: &str) -> Value {
@@ -136,7 +148,7 @@ impl Settings {
             },
         });
         let health = |path: &str| json!({"httpGet": {"path": path, "port": PORT}});
-        let deployment = json!({
+        let mut deployment = json!({
             "apiVersion": "apps/v1",
             "kind": "Deployment",
             "metadata": {"name": NAME, "namespace": NAMESPACE, "labels": {"app": NAME}},
@@ -194,6 +206,8 @@ impl Settings {
                 },
             },
         });
+        let gate = self.gate();
+        gate.add_to(&mut deployment);
         let service = json!({
             "apiVersion": "v1",
             "kind": "Service",
@@ -203,10 +217,16 @@ impl Settings {
                 "ports": [
                     {"name": "s3", "port": PORT, "targetPort": PORT},
                     {"name": "console", "port": CONSOLE_PORT, "targetPort": CONSOLE_PORT},
+                    gate.service_port(),
                 ],
             },
         });
-        let items = [vec![claim, deployment, service], self.site().objects()].concat();
+        let items = [
+            vec![claim, deployment, service],
+            gate.objects(),
+            self.site().objects(),
+        ]
+        .concat();
         json!({"apiVersion": "v1", "kind": "List", "items": items})
     }
 }
@@ -273,6 +293,8 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()>
                 "hcloud_csi/storage-classes",
                 // Its Gateway needs the class.
                 envoy_gateway::READY,
+                // Its gate's certificate comes from the mesh's CA.
+                "mesh/ca",
             ])
             .run(move |ctx| async move { install(&ctx, &c, &s).await }),
     );
@@ -411,13 +433,25 @@ async fn auth(ctx: &Ctx, cluster: &Cluster) -> Result<Outcome> {
 }
 
 /// What `install` applies on `cluster`: RustFS, and the namespace kept to
-/// the edge, obs (it keeps its dashboards here) and `rustfs_clients` once
-/// the edge is Envoy's.
+/// the edge, `rustfs_clients` and, on the gate's port only, obs's
+/// VictoriaMetrics (it keeps its dashboards here) once the edge is
+/// Envoy's.
 fn applied(s: &Settings, cluster: &Cluster, size: &str) -> Value {
     let manifest = envoy_gateway::with_traefik(s.manifest(size), cluster, &[s.site()]);
-    let mut also = vec![obs::NAMESPACE];
-    also.extend(s.clients.iter().map(String::as_str));
-    envoy_gateway::guarded(manifest, cluster, NAMESPACE, &also)
+    let also: Vec<&str> = s.clients.iter().map(String::as_str).collect();
+    let mut manifest = envoy_gateway::guarded(manifest, cluster, NAMESPACE, &also);
+    if !cluster.traefik()
+        && let Some(items) = manifest["items"].as_array_mut()
+    {
+        items.push(netpol::allow(
+            NAMESPACE,
+            "from-the-callers",
+            json!({"app": NAME}),
+            netpol::Peers::Only(vec![netpol::pods_in(obs::NAMESPACE, obs::metrics_labels())]),
+            &[mesh::PORT],
+        ));
+    }
+    manifest
 }
 
 async fn install(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
@@ -688,6 +722,23 @@ mod tests {
                 f["namespaceSelector"]["matchLabels"].get("kubernetes.io/metadata.name")
             })
             .collect();
-        assert_eq!(from, [envoy_gateway::NAMESPACE, obs::NAMESPACE, "evgnomon"]);
+        assert_eq!(from, [envoy_gateway::NAMESPACE, "evgnomon"]);
+        // VictoriaMetrics on the gate's port only, and the gate lets it in
+        // by its certificate (#191).
+        let callers = netpol::find(&m, NAMESPACE, "from-the-callers").unwrap();
+        assert_eq!(
+            callers["spec"]["ingress"][0]["ports"],
+            json!([{"port": mesh::PORT, "protocol": "TCP"}])
+        );
+        assert_eq!(
+            callers["spec"]["ingress"][0]["from"][0]["podSelector"]["matchLabels"],
+            obs::metrics_labels()
+        );
+        assert_eq!(
+            s.gate().callers,
+            ["spiffe://cluster.local/ns/obs/svc/vmsingle"]
+        );
+        let items = m["items"].as_array().unwrap();
+        assert!(items.iter().all(|i| i["kind"] != "BackendTLSPolicy"));
     }
 }

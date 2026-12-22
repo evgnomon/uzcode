@@ -502,7 +502,15 @@ and a gate in each backend's pods.**
   from the Envoys' pods *and* only with their certificate.
 - **Between `worker` services** the callee's gate lists the caller's
   identity, and the caller gets a gate of its own on 127.0.0.1 that opens
-  the mTLS connection with its certificate (#191).
+  the mTLS connection with its certificate, and goes on only when the
+  callee's certificate names the callee (#191). The app only changes
+  where it connects: its own loopback. The callee's NetworkPolicy lets
+  the caller in on the gate's port only. clusterlean's contact form
+  reaches Stalwart's submission (465) this way, its own TLS to Stalwart
+  inside, and VictoriaMetrics' dashboards sidecar reaches RustFS's S3 API.
+  The namespaces in `rustfs_clients` run pods uz doesn't make, so they
+  still reach RustFS by address.
+- **The databases** keep CloudNativePG's own TLS, inside each namespace.
 
 The mesh control plane in `system` and the sidecars' xDS port are gone
 from the zones: the gates' config is static, written by `uz kube sync`.

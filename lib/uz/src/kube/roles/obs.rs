@@ -118,7 +118,10 @@
 //! next to a built-in `cluster.json` (a file of yours by that name replaces
 //! it), and a sidecar of VictoriaMetrics copies the bucket to
 //! `-vmui.customDashboardsPath` every minute with a read-only key of its
-//! own, kept in obs/vmui-dashboards-s3. The role never deletes from the
+//! own, kept in obs/vmui-dashboards-s3. It reaches RustFS through a caller
+//! gate in its pod ([`mesh::Caller`], #191) on 127.0.0.1:9000, by
+//! VictoriaMetrics' certificate, and RustFS takes obs on its gate's port
+//! only. The role never deletes from the
 //! bucket, so `uz fs cp` works too, and `uz fs rm` takes one away.
 //! The format: <https://github.com/VictoriaMetrics/VictoriaMetrics/tree/master/app/vmui/packages/vmui/public/dashboards>.
 
@@ -135,7 +138,7 @@ use crate::kube::roles::hcloud_csi::{
     self, DRIVER, GENERIC_CLASS, Layout, PROVIDER, PROVIDER_KEY, TOPOLOGY_KEY,
 };
 use crate::kube::roles::netpol::{self, Peers};
-use crate::kube::roles::rustfs;
+use crate::kube::roles::{mesh, rustfs};
 use crate::kube::{
     apply, files_dir, get_json, helm, helm_repo, kubectl, restricted_container, restricted_pod,
     unset, var,
@@ -551,11 +554,17 @@ impl Settings {
                 if self.rustfs {
                     // Helm merges these into the chart's own extraArgs.
                     server["extraArgs"]["vmui.customDashboardsPath"] = json!(DASHBOARDS_PATH);
-                    server["extraVolumes"] = json!([{"name": "dashboards", "emptyDir": {}}]);
+                    let caller = dashboards_caller();
+                    let mut volumes = vec![json!({"name": "dashboards", "emptyDir": {}})];
+                    volumes.extend(caller.volumes());
+                    server["extraVolumes"] = json!(volumes);
                     server["extraVolumeMounts"] = json!([
                         {"name": "dashboards", "mountPath": DASHBOARDS_PATH, "readOnly": true},
                     ]);
                     server["extraContainers"] = json!([dashboards_sidecar()]);
+                    server["initContainers"] = json!([caller.sidecar()]);
+                    let (key, value) = caller.annotation();
+                    server["podAnnotations"] = json!({key: value});
                 }
                 json!({"server": server})
             }
@@ -789,6 +798,20 @@ pub fn bench_rules() -> Value {
     })
 }
 
+/// VictoriaMetrics' caller gate: its dashboards sidecar reaches RustFS's
+/// S3 API on 127.0.0.1:9000, by VictoriaMetrics' certificate (#191).
+pub fn dashboards_caller() -> mesh::Caller<'static> {
+    mesh::Caller {
+        namespace: NAMESPACE,
+        name: METRICS,
+        callees: vec![mesh::Callee {
+            namespace: rustfs::NAMESPACE,
+            name: rustfs::NAME,
+            local_port: rustfs::PORT,
+        }],
+    }
+}
+
 /// rclone copying the dashboards bucket to where vmui reads them, every
 /// minute. vmui reads the folder on every request, so no restart is needed.
 /// A shell as PID 1 ignores SIGTERM, so it says how to stop, and waits for
@@ -806,9 +829,8 @@ fn dashboards_sidecar() -> Value {
         "env": [
             env("TYPE", "s3".into()),
             env("PROVIDER", "Other".into()),
-            env("ENDPOINT", format!(
-                "http://{}.{}.svc:{}", rustfs::NAME, rustfs::NAMESPACE, rustfs::PORT
-            )),
+            // The caller gate's end, which takes it to RustFS's gate.
+            env("ENDPOINT", format!("http://127.0.0.1:{}", rustfs::PORT)),
             {"name": "RCLONE_CONFIG_RUSTFS_ACCESS_KEY_ID", "valueFrom": key("access-key")},
             {"name": "RCLONE_CONFIG_RUSTFS_SECRET_ACCESS_KEY", "valueFrom": key("secret-key")},
         ],
@@ -916,7 +938,8 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars, layout: &Layo
             "Upload the vmui dashboards to RustFS, with a read-only key for VictoriaMetrics",
         )
         .tags(&["obs"])
-        .after(["obs/namespace", "rustfs/verify"])
+        // The caller gate's certificate comes from the mesh's CA.
+        .after(["obs/namespace", "rustfs/verify", "mesh/ca"])
         .when(
             settings.rustfs,
             "rustfs_host is not set, so vmui has no dashboards of yours",
@@ -1333,7 +1356,14 @@ async fn dashboards(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcom
     if ctx.check() && ctx.deps_changed() {
         return Ok(Outcome::Skipped("checked once RustFS is installed".into()));
     }
-    let mut changed = false;
+    // The caller gate's certificate and files, before VictoriaMetrics'
+    // pod mounts them.
+    let objects = json!({
+        "apiVersion": "v1",
+        "kind": "List",
+        "items": dashboards_caller().objects(),
+    });
+    let mut changed = apply(ctx, cluster, &objects.to_string()).await? == Outcome::Changed;
 
     // The key VictoriaMetrics reads with, made once: the secret is the
     // source of truth. Read without the run's log, which would show it.
@@ -2182,6 +2212,7 @@ mod tests {
             let pod = json!({
                 "securityContext": server["podSecurityContext"],
                 "volumes": server["extraVolumes"],
+                "initContainers": server["initContainers"],
                 "containers": containers,
             });
             assert_eq!(
@@ -2449,6 +2480,16 @@ mod tests {
         );
         // VictoriaMetrics only reads what the sidecar writes.
         assert_eq!(server["extraVolumeMounts"][0]["readOnly"], true);
+        // It reaches RustFS through its caller gate, by its certificate
+        // (#191).
+        assert_eq!(sidecar["env"][2]["value"], "http://127.0.0.1:9000");
+        assert_eq!(server["initContainers"][0]["name"], "mesh-caller");
+        assert_eq!(server["extraVolumes"].as_array().unwrap().len(), 3);
+        assert!(server["podAnnotations"]["uzcode.ai/mesh-caller-config"].is_string());
+        assert_eq!(
+            dashboards_caller().identity(),
+            "spiffe://cluster.local/ns/obs/svc/vmsingle"
+        );
     }
 
     #[test]

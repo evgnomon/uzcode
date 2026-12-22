@@ -30,6 +30,14 @@
 //!   the handshake. It reloads its certificate when cert-manager renews it.
 //!   The namespace's `from-the-edge` NetworkPolicy then lets the Envoys in
 //!   on the gate's port only.
+//! * Between `worker` services (#191): the callee's gate lists the
+//!   caller's identity, and the caller gets a [`Caller`], an Envoy in its
+//!   own pods that takes plain bytes on 127.0.0.1 and opens mTLS to the
+//!   callee's gate with the caller's certificate, checking the callee's
+//!   identity. The app only changes where it connects: its own loopback.
+//!   The callee's NetworkPolicy lets the caller in on the gate's port
+//!   only. clusterlean's contact form reaches Stalwart's submission (465)
+//!   this way, and VictoriaMetrics' dashboards sidecar RustFS (S3).
 //!
 //! Tasks:
 //!
@@ -75,6 +83,8 @@ pub const ENVOY_IMAGE: &str = "docker.io/envoyproxy/envoy:distroless-v1.40.2@sha
 /// On a gated pod's template: a hash of the gate's config, so a change
 /// to it rolls the pods (Envoy reads its bootstrap once).
 const CONFIG_ANNOTATION: &str = "uzcode.ai/mesh-config";
+/// The same for a [`Caller`].
+const CALLER_CONFIG_ANNOTATION: &str = "uzcode.ai/mesh-caller-config";
 /// Where the gate finds its config and its certificate.
 const CONFIG_DIR: &str = "/etc/mesh/config";
 const TLS_DIR: &str = "/etc/mesh/tls";
@@ -199,26 +209,10 @@ impl Gate<'_> {
     /// as bytes to the app. The certificate and the CA come over SDS from
     /// files in the Secret's directory, so a renewal is picked up.
     fn envoy_config(&self) -> Value {
-        let sds = |file: &str| {
-            json!({"path_config_source": {
-                "path": format!("{CONFIG_DIR}/{file}"),
-                "watched_directory": {"path": TLS_DIR},
-            }})
-        };
-        let callers: Vec<Value> = self
-            .callers
-            .iter()
-            .map(|c| json!({"san_type": "URI", "matcher": {"exact": c}}))
-            .collect();
+        let callers: Vec<Value> = self.callers.iter().map(|c| uri(c)).collect();
         json!({
             "node": {"id": self.name, "cluster": self.namespace},
-            "overload_manager": {"resource_monitors": [{
-                "name": "envoy.resource_monitors.global_downstream_max_connections",
-                "typed_config": {
-                    "@type": "type.googleapis.com/envoy.extensions.resource_monitors.downstream_connections.v3.DownstreamConnectionsConfig",
-                    "max_active_downstream_connections": 4096,
-                },
-            }]},
+            "overload_manager": overload_manager(),
             "static_resources": {
                 "listeners": [{
                     "name": "gate",
@@ -269,48 +263,30 @@ impl Gate<'_> {
         })
     }
 
-    /// The gate's files: the bootstrap and one SDS file per secret (Envoy
-    /// takes one resource per file).
+    /// The gate's files.
     fn config_data(&self) -> Value {
-        let secret = |name: &str, body: Value| {
-            let mut resource = json!({
-                "@type": "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret",
-                "name": name,
-            });
-            if let (Some(r), Some(b)) = (resource.as_object_mut(), body.as_object()) {
-                r.extend(b.clone());
-            }
-            json!({"resources": [resource]}).to_string()
-        };
-        json!({
-            "envoy.yaml": self.envoy_config().to_string(),
-            "cert.yaml": secret("cert", json!({"tls_certificate": {
-                "certificate_chain": {"filename": format!("{TLS_DIR}/tls.crt")},
-                "private_key": {"filename": format!("{TLS_DIR}/tls.key")},
-            }})),
-            "ca.yaml": secret("ca", json!({"validation_context": {
-                "trusted_ca": {"filename": format!("{TLS_DIR}/ca.crt")},
-            }})),
-        })
+        files(&self.envoy_config())
     }
 
     /// A short hash of the gate's files.
     fn config_hash(&self) -> String {
-        let digest = Sha256::digest(self.config_data().to_string().as_bytes());
-        digest[..6].iter().map(|b| format!("{b:02x}")).collect()
+        hash(&self.config_data())
     }
 
-    /// The certificate, the gate's files and the `BackendTLSPolicy` that
-    /// has the Envoys check the gate's certificate.
+    /// The certificate, the gate's files and, when the Envoys are among
+    /// its callers, the `BackendTLSPolicy` that has them check the gate's
+    /// certificate. A caller of the cluster's own checks it itself
+    /// ([`Caller`]).
     pub fn objects(&self) -> Vec<Value> {
         let name = self.object_name();
-        let config = json!({
-            "apiVersion": "v1",
-            "kind": "ConfigMap",
-            "metadata": {"name": name, "namespace": self.namespace},
-            "data": self.config_data(),
-        });
-        let policy = json!({
+        let mut objects = vec![
+            certificate(self.namespace, self.name, &name, &self.dns_names()),
+            config_map(self.namespace, &name, self.config_data()),
+        ];
+        if !self.callers.contains(&edge_identity()) {
+            return objects;
+        }
+        objects.push(json!({
             "apiVersion": "gateway.networking.k8s.io/v1",
             "kind": "BackendTLSPolicy",
             "metadata": {"name": self.name, "namespace": self.namespace},
@@ -325,12 +301,8 @@ impl Gate<'_> {
                     "subjectAltNames": [{"type": "URI", "uri": identity(self.namespace, self.name)}],
                 },
             },
-        });
-        vec![
-            certificate(self.namespace, self.name, &name, &self.dns_names()),
-            config,
-            policy,
-        ]
+        }));
+        objects
     }
 
     /// The Service's port to the gate.
@@ -342,43 +314,278 @@ impl Gate<'_> {
     /// before the app and stops after it), its volumes, and the hash of its
     /// files on the template.
     pub fn add_to(&self, deployment: &mut Value) {
-        let name = self.object_name();
-        let mut sc = restricted_container();
-        sc["readOnlyRootFilesystem"] = json!(true);
-        let sidecar = json!({
-            "name": "mesh-gate",
-            "image": ENVOY_IMAGE,
-            "restartPolicy": "Always",
-            "command": ["/usr/local/bin/envoy"],
-            "args": [
-                "-c", format!("{CONFIG_DIR}/envoy.yaml"),
-                "--disable-hot-restart", "--concurrency", "1", "-l", "warning",
-            ],
-            "ports": [{"name": PORT_NAME, "containerPort": PORT}],
-            "readinessProbe": {"tcpSocket": {"port": PORT_NAME}, "periodSeconds": 5},
-            "resources": {
-                "requests": {"cpu": "5m", "memory": "24Mi"},
-                "limits": {"memory": "96Mi"},
-            },
-            "securityContext": sc,
-            "volumeMounts": [
-                {"name": "mesh-config", "mountPath": CONFIG_DIR, "readOnly": true},
-                {"name": "mesh-tls", "mountPath": TLS_DIR, "readOnly": true},
-            ],
-        });
+        let mut sidecar = sidecar("mesh-gate", "mesh");
+        sidecar["ports"] = json!([{"name": PORT_NAME, "containerPort": PORT}]);
+        sidecar["readinessProbe"] = json!({"tcpSocket": {"port": PORT_NAME}, "periodSeconds": 5});
         let template = &mut deployment["spec"]["template"];
         template["metadata"]["annotations"][CONFIG_ANNOTATION] = json!(self.config_hash());
         let spec = &mut template["spec"];
         push(&mut spec["initContainers"], sidecar);
-        push(
-            &mut spec["volumes"],
-            json!({"name": "mesh-config", "configMap": {"name": name}}),
-        );
-        push(
-            &mut spec["volumes"],
-            json!({"name": "mesh-tls", "secret": {"secretName": name}}),
-        );
+        for volume in volumes("mesh", &self.object_name()) {
+            push(&mut spec["volumes"], volume);
+        }
     }
+}
+
+/// A service a [`Caller`] reaches through its gate: the caller's app
+/// connects to 127.0.0.1:`local_port`.
+#[derive(Debug, Clone)]
+pub struct Callee<'a> {
+    pub namespace: &'a str,
+    /// The callee's Service, and its name in its identity.
+    pub name: &'a str,
+    pub local_port: u16,
+}
+
+impl Callee<'_> {
+    /// The callee's Service's name in the cluster.
+    fn host(&self) -> String {
+        format!("{}.{}.svc.{TRUST_DOMAIN}", self.name, self.namespace)
+    }
+
+    /// Its cluster's name in the caller's Envoy.
+    fn cluster(&self) -> String {
+        format!("{}.{}", self.name, self.namespace)
+    }
+}
+
+/// A caller's gate: an Envoy in the caller's pods that takes the app's
+/// plain bytes on 127.0.0.1, one port per callee, and opens TLS 1.3 to the
+/// callee's gate with the caller's own certificate, going on only when the
+/// callee's certificate names the callee. The app keeps its own TLS inside,
+/// if it has one (the form's to Stalwart does).
+#[derive(Debug, Clone)]
+pub struct Caller<'a> {
+    pub namespace: &'a str,
+    /// The caller's name in its identity: its Service's, when it has one.
+    pub name: &'a str,
+    pub callees: Vec<Callee<'a>>,
+}
+
+impl Caller<'_> {
+    /// The caller's identity, which its callees' gates let in.
+    pub fn identity(&self) -> String {
+        identity(self.namespace, self.name)
+    }
+
+    /// The Secret with its certificate, and its ConfigMap.
+    fn object_name(&self) -> String {
+        format!("mesh-caller-{}", self.name)
+    }
+
+    /// The Envoy bootstrap: a listener on 127.0.0.1 for each callee, passed
+    /// on to the callee's gate over mTLS. The certificate and the CA come
+    /// over SDS, as the gate's do.
+    fn envoy_config(&self) -> Value {
+        let listeners: Vec<Value> = self
+            .callees
+            .iter()
+            .map(|c| {
+                json!({
+                    "name": c.cluster(),
+                    "address": {"socket_address": {"address": "127.0.0.1", "port_value": c.local_port}},
+                    "filter_chains": [{"filters": [{
+                        "name": "envoy.filters.network.tcp_proxy",
+                        "typed_config": {
+                            "@type": "type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy",
+                            "stat_prefix": c.cluster(),
+                            "cluster": c.cluster(),
+                        },
+                    }]}],
+                })
+            })
+            .collect();
+        let clusters: Vec<Value> = self
+            .callees
+            .iter()
+            .map(|c| {
+                json!({
+                    "name": c.cluster(),
+                    "type": "STRICT_DNS",
+                    "dns_lookup_family": "V4_PREFERRED",
+                    "connect_timeout": "5s",
+                    "load_assignment": {"cluster_name": c.cluster(), "endpoints": [{"lb_endpoints": [{
+                        "endpoint": {"address": {"socket_address": {
+                            "address": c.host(), "port_value": PORT,
+                        }}},
+                    }]}]},
+                    "transport_socket": {
+                        "name": "envoy.transport_sockets.tls",
+                        "typed_config": {
+                            "@type": "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext",
+                            "sni": c.host(),
+                            "common_tls_context": {
+                                "tls_params": {
+                                    "tls_minimum_protocol_version": "TLSv1_3",
+                                    "tls_maximum_protocol_version": "TLSv1_3",
+                                },
+                                "tls_certificate_sds_secret_configs": [
+                                    {"name": "cert", "sds_config": sds("cert.yaml")},
+                                ],
+                                "combined_validation_context": {
+                                    "default_validation_context": {
+                                        "match_typed_subject_alt_names": [uri(&identity(c.namespace, c.name))],
+                                    },
+                                    "validation_context_sds_secret_config": {
+                                        "name": "ca", "sds_config": sds("ca.yaml"),
+                                    },
+                                },
+                            },
+                        },
+                    },
+                })
+            })
+            .collect();
+        json!({
+            "node": {"id": self.name, "cluster": self.namespace},
+            "overload_manager": overload_manager(),
+            "static_resources": {"listeners": listeners, "clusters": clusters},
+        })
+    }
+
+    /// The caller's gate's files.
+    fn config_data(&self) -> Value {
+        files(&self.envoy_config())
+    }
+
+    /// The certificate and the caller's gate's files.
+    pub fn objects(&self) -> Vec<Value> {
+        let name = self.object_name();
+        vec![
+            certificate(self.namespace, self.name, &name, &[]),
+            config_map(self.namespace, &name, self.config_data()),
+        ]
+    }
+
+    /// The annotation that rolls the pods on a new config, and its value.
+    pub fn annotation(&self) -> (&'static str, String) {
+        (CALLER_CONFIG_ANNOTATION, hash(&self.config_data()))
+    }
+
+    /// The caller's gate as a native sidecar: it starts before the app and
+    /// stops after it. It listens on the pod's loopback only, which the
+    /// kubelet's probes don't reach, so it has none.
+    pub fn sidecar(&self) -> Value {
+        sidecar("mesh-caller", "mesh-caller")
+    }
+
+    /// The sidecar's volumes.
+    pub fn volumes(&self) -> [Value; 2] {
+        volumes("mesh-caller", &self.object_name())
+    }
+
+    /// Puts the caller's gate into `deployment`'s pods, with its volumes
+    /// and the hash of its files on the template.
+    pub fn add_to(&self, deployment: &mut Value) {
+        let template = &mut deployment["spec"]["template"];
+        let (key, value) = self.annotation();
+        template["metadata"]["annotations"][key] = json!(value);
+        let spec = &mut template["spec"];
+        push(&mut spec["initContainers"], self.sidecar());
+        for volume in self.volumes() {
+            push(&mut spec["volumes"], volume);
+        }
+    }
+}
+
+/// A SAN matcher for the identity `id`.
+fn uri(id: &str) -> Value {
+    json!({"san_type": "URI", "matcher": {"exact": id}})
+}
+
+/// Where an Envoy finds a secret: the SDS file `file`, read again when the
+/// Secret's directory changes (a renewal).
+fn sds(file: &str) -> Value {
+    json!({"path_config_source": {
+        "path": format!("{CONFIG_DIR}/{file}"),
+        "watched_directory": {"path": TLS_DIR},
+    }})
+}
+
+/// A cap on an Envoy's connections, so a flood can't take its memory.
+fn overload_manager() -> Value {
+    json!({"resource_monitors": [{
+        "name": "envoy.resource_monitors.global_downstream_max_connections",
+        "typed_config": {
+            "@type": "type.googleapis.com/envoy.extensions.resource_monitors.downstream_connections.v3.DownstreamConnectionsConfig",
+            "max_active_downstream_connections": 4096,
+        },
+    }]})
+}
+
+/// An Envoy's files: the bootstrap `envoy` and one SDS file per secret
+/// (Envoy takes one resource per file).
+fn files(envoy: &Value) -> Value {
+    let secret = |name: &str, body: Value| {
+        let mut resource = json!({
+            "@type": "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret",
+            "name": name,
+        });
+        if let (Some(r), Some(b)) = (resource.as_object_mut(), body.as_object()) {
+            r.extend(b.clone());
+        }
+        json!({"resources": [resource]}).to_string()
+    };
+    json!({
+        "envoy.yaml": envoy.to_string(),
+        "cert.yaml": secret("cert", json!({"tls_certificate": {
+            "certificate_chain": {"filename": format!("{TLS_DIR}/tls.crt")},
+            "private_key": {"filename": format!("{TLS_DIR}/tls.key")},
+        }})),
+        "ca.yaml": secret("ca", json!({"validation_context": {
+            "trusted_ca": {"filename": format!("{TLS_DIR}/ca.crt")},
+        }})),
+    })
+}
+
+/// A short hash of an Envoy's files.
+fn hash(files: &Value) -> String {
+    let digest = Sha256::digest(files.to_string().as_bytes());
+    digest[..6].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn config_map(namespace: &str, name: &str, data: Value) -> Value {
+    json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {"name": name, "namespace": namespace},
+        "data": data,
+    })
+}
+
+/// An Envoy as a native sidecar, its files in the volumes `<volume>-config`
+/// and `<volume>-tls` ([`volumes`]).
+fn sidecar(name: &str, volume: &str) -> Value {
+    let mut sc = restricted_container();
+    sc["readOnlyRootFilesystem"] = json!(true);
+    json!({
+        "name": name,
+        "image": ENVOY_IMAGE,
+        "restartPolicy": "Always",
+        "command": ["/usr/local/bin/envoy"],
+        "args": [
+            "-c", format!("{CONFIG_DIR}/envoy.yaml"),
+            "--disable-hot-restart", "--concurrency", "1", "-l", "warning",
+        ],
+        "resources": {
+            "requests": {"cpu": "5m", "memory": "24Mi"},
+            "limits": {"memory": "96Mi"},
+        },
+        "securityContext": sc,
+        "volumeMounts": [
+            {"name": format!("{volume}-config"), "mountPath": CONFIG_DIR, "readOnly": true},
+            {"name": format!("{volume}-tls"), "mountPath": TLS_DIR, "readOnly": true},
+        ],
+    })
+}
+
+/// A sidecar's volumes: the ConfigMap and the certificate's Secret, both
+/// `object`.
+fn volumes(volume: &str, object: &str) -> [Value; 2] {
+    [
+        json!({"name": format!("{volume}-config"), "configMap": {"name": object}}),
+        json!({"name": format!("{volume}-tls"), "secret": {"secretName": object}}),
+    ]
 }
 
 /// Appends `item` to the array at `list`, making it if it isn't one.
@@ -674,6 +881,98 @@ mod tests {
             before,
             d2["spec"]["template"]["metadata"]["annotations"][CONFIG_ANNOTATION]
         );
+    }
+
+    fn caller() -> Caller<'static> {
+        Caller {
+            namespace: "clusterlean",
+            name: "web",
+            callees: vec![Callee {
+                namespace: "mail",
+                name: "stalwart",
+                local_port: 465,
+            }],
+        }
+    }
+
+    #[test]
+    fn a_caller_opens_mtls_to_the_callees_gate_and_checks_who_answers() {
+        let config = caller().envoy_config();
+        let listener = &config["static_resources"]["listeners"][0];
+        assert_eq!(
+            listener["address"]["socket_address"],
+            json!({"address": "127.0.0.1", "port_value": 465})
+        );
+        let cluster = &config["static_resources"]["clusters"][0];
+        let gate = &cluster["load_assignment"]["endpoints"][0]["lb_endpoints"][0]["endpoint"]["address"]
+            ["socket_address"];
+        assert_eq!(gate["address"], "stalwart.mail.svc.cluster.local");
+        assert_eq!(gate["port_value"], PORT);
+        let tls = &cluster["transport_socket"]["typed_config"];
+        assert_eq!(tls["sni"], "stalwart.mail.svc.cluster.local");
+        let ctx = &tls["common_tls_context"];
+        assert_eq!(ctx["tls_params"]["tls_minimum_protocol_version"], "TLSv1_3");
+        assert_eq!(
+            ctx["combined_validation_context"]["default_validation_context"]["match_typed_subject_alt_names"],
+            json!([{"san_type": "URI", "matcher": {
+                "exact": "spiffe://cluster.local/ns/mail/svc/stalwart",
+            }}])
+        );
+        assert_eq!(ctx["tls_certificate_sds_secret_configs"][0]["name"], "cert");
+        let objects = caller().objects();
+        let cert = objects.iter().find(|o| o["kind"] == "Certificate").unwrap();
+        assert_eq!(cert["spec"]["uris"][0], caller().identity());
+        assert!(
+            cert["spec"]["usages"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("client auth"))
+        );
+    }
+
+    #[test]
+    fn a_gate_of_the_clusters_own_callers_has_no_policy_for_the_edge() {
+        let gate = Gate {
+            namespace: "mail",
+            name: "stalwart",
+            app_port: 465,
+            callers: vec![caller().identity()],
+        };
+        assert!(
+            gate.objects()
+                .iter()
+                .all(|o| o["kind"] != "BackendTLSPolicy")
+        );
+    }
+
+    #[test]
+    fn a_gate_and_a_caller_share_a_pod_and_it_stays_restricted() {
+        let mut d = json!({"spec": {"template": {"metadata": {}, "spec": {
+            "securityContext": crate::kube::restricted_pod(1000),
+            "containers": [{"name": "app", "image": "x",
+                "securityContext": restricted_container()}],
+        }}}});
+        gate().add_to(&mut d);
+        caller().add_to(&mut d);
+        let spec = &d["spec"]["template"]["spec"];
+        assert!(
+            restricted_violations(spec).is_empty(),
+            "{:?}",
+            restricted_violations(spec)
+        );
+        let names: BTreeSet<&str> = spec["volumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names.len(), 4);
+        let sidecar = &spec["initContainers"][1];
+        assert_eq!(sidecar["name"], "mesh-caller");
+        assert!(sidecar.get("ports").is_none());
+        let annotations = &d["spec"]["template"]["metadata"]["annotations"];
+        assert!(annotations[CALLER_CONFIG_ANNOTATION].is_string());
+        assert!(annotations[CONFIG_ANNOTATION].is_string());
     }
 
     #[test]
