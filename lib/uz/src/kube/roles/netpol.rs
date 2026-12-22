@@ -15,7 +15,9 @@
 //!   the CloudNativePG operator ([`envoy_gateway::edge_policies`]);
 //! * `obs`: its own pods, vl-collector writing to VictoriaLogs, and the
 //!   API server's proxy on the stores' and vmalert's ports, from the
-//!   controllers' addresses on the pod network ([`control_plane`]);
+//!   controllers' addresses on the pod network ([`control_plane`]), and
+//!   the ingress nodes' hosts writing their own logs to VictoriaLogs
+//!   ([`edge_hosts`], #25);
 //!   `obs-agents` takes nothing (node-exporter is on the host's network,
 //!   which no NetworkPolicy covers);
 //! * `envoy-gateway-system`: the Envoys from anyone (they are the edge),
@@ -252,9 +254,20 @@ pub fn scraped(namespace: &str, ports: &[u16]) -> Value {
 /// one's pod range, flannel's), which the API server's proxy to a pod
 /// comes from. A controller added since is in from the next sync on.
 pub fn control_plane(nodes: &[Node]) -> Vec<Value> {
+    pod_network_addresses(nodes.iter().filter(|n| n.control_plane))
+}
+
+/// The ingress nodes' own addresses on the pod network, which their
+/// hosts' connections to a Service are masqueraded as by kube-proxy: the
+/// daemon there ships the edge's logs (#25). An ingress node added since
+/// is in from the next sync on; until then its daemon holds its place.
+pub fn edge_hosts(nodes: &[Node]) -> Vec<Value> {
+    pod_network_addresses(nodes.iter().filter(|n| n.ingress()))
+}
+
+/// The first address of each node's pod range, flannel's own.
+fn pod_network_addresses<'a>(nodes: impl Iterator<Item = &'a Node>) -> Vec<Value> {
     let mut found: Vec<String> = nodes
-        .iter()
-        .filter(|n| n.control_plane)
         .flat_map(|n| n.pod_cidrs.iter())
         .filter_map(|c| {
             let ip: IpAddr = c.split('/').next()?.parse().ok()?;

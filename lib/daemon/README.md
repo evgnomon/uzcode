@@ -205,6 +205,23 @@ opens the API (6443), lets pods reach their host, and lets the other
 nodes in - nothing else. k3s runs as its own `k3s.service`, so
 restarting or upgrading the daemon never takes your cluster down.
 
+### The edge's logs
+
+The ingress nodes are where the internet knocks first, so nothing there
+should hold more than it needs. Instead of a privileged log collector pod
+with an API token, the daemon on an ingress node ships the node's logs
+itself: every container's log from `/var/log/pods` (namespace, pod and
+container read from the path) and the host's journal (k3s, the kernel,
+the daemon, sshd), to the cluster's VictoriaLogs. Turn on `obs` in
+`uz kube sync` and it just happens: the role marks VictoriaLogs' Service
+with the zones that ship this way, and the daemon finds it with
+kube-proxy's read-only credentials. `uz kube logs --node ingress-1` shows
+them next to everything else.
+
+It remembers how far it got in `/var/lib/uzcode/logs.json`, and only once
+VictoriaLogs took the lines, so a restart or a rotated file loses nothing
+and sends nothing twice.
+
 ### Calling home
 
 Got a handful of hosts and want to see them all in one place? Have them

@@ -603,7 +603,11 @@ What that sets up:
   obs's two collectors read the host (`/proc`, `/sys`, `/var/log`), which
   no standard but `privileged` allows, so they run in a namespace of their
   own, `obs-agents`, labelled `privileged` and `uzcode.ai/zone=ingress`
-  (agents on every VM, the ingress nodes too). The roles that keep data
+  (agents on every VM, the ingress nodes too). The ingress nodes ship their
+  logs without vl-collector (#25): the daemon there tails the containers'
+  logs and the journal and writes them to VictoriaLogs, whose Service
+  names the zone (`uzcode.ai/host-logs: ingress`); vl-collector leaves
+  them once each is seen shipping. The roles that keep data
   on a volume (and Stalwart's sending address) stay off the ingress nodes.
 - Every role's namespace denies by default (`deny-by-default`, #24) and
   lets in only what its pods use. Each backend's (console, iam,
@@ -611,8 +615,10 @@ What that sets up:
   its own pods (`from-the-edge`; and `obs` for rustfs, where it keeps its
   dashboards; clusterlean's contact form on mail's submission ports; the
   CloudNativePG operator at the databases), once Traefik is off. `obs`
-  takes its own pods, vl-collector's writes and the API server's proxy
-  from the controllers' pod-network addresses; `obs-agents` nothing. The
+  takes its own pods, vl-collector's writes, the ingress nodes' hosts'
+  writes to VictoriaLogs (from their pod-network addresses) and the API
+  server's proxy from the controllers' pod-network addresses;
+  `obs-agents` nothing. The
   Envoys take anyone, their controller the Envoys and VictoriaMetrics;
   cert-manager, cnpg-system and uz-autoscaler their metrics, scraped by
   VictoriaMetrics. The webhooks (cert-manager, CloudNativePG, Envoy
