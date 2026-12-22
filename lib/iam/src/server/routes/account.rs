@@ -59,7 +59,10 @@ async fn account(
     MaybeCaller(caller): MaybeCaller,
 ) -> AppResult<Response> {
     let body = match caller {
-        None => json!({"user": null, "membership": null, "permissions": []}),
+        // `billing`: whether paying works here; it comes with billing in
+        // IAM (#174), and until then the membership page says how to ask
+        // for access instead.
+        None => json!({"user": null, "membership": null, "permissions": [], "billing": false}),
         Some(caller) => {
             let who = caller.0;
             let grants = iam::grants(&app.store.pool, &who.id).await?;
@@ -73,6 +76,7 @@ async fn account(
                     "until": membership.until.map(|t| t.to_rfc3339()),
                 },
                 "permissions": permissions,
+                "billing": false,
             })
         }
     };

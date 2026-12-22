@@ -77,12 +77,6 @@ export const put = <T = unknown,>(path: string, body: unknown) => call<T>("PUT",
 /** DELETEs on the API. */
 export const del = (path: string) => call<unknown>("DELETE", path);
 
-/** Sends the browser to Stripe (or back to the account) with the URL an endpoint answers. */
-export async function goTo(path: "/billing/checkout" | "/billing/portal") {
-  const { url } = await post<{ url: string }>(path);
-  window.location.assign(url);
-}
-
 const MeContext = createContext<{ me: Me | null; refresh: () => Promise<void> }>({
   me: null,
   refresh: async () => {},

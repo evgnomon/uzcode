@@ -137,7 +137,14 @@ const API_AUDIENCES: [&str; 2] = ["https://kubernetes.default.svc.cluster.local"
 pub const READY: &str = "envoy_gateway/edge";
 /// The roles whose Gateways the WAF waits for, so a Gateway made in this
 /// run gets its policy in this run too.
-const SITE_ROLES: [&str; 5] = ["forgejo/*", "rustfs/*", "console/*", "iam/*", "mail/*"];
+const SITE_ROLES: [&str; 6] = [
+    "forgejo/*",
+    "rustfs/*",
+    "console/*",
+    "iam/*",
+    "clusterlean/*",
+    "mail/*",
+];
 /// Where coraza-proxy-wasm is published, and its repository.
 const CORAZA_SOURCE: &str = "ghcr.io";
 const CORAZA_REPO: &str = "corazawaf/coraza-proxy-wasm";

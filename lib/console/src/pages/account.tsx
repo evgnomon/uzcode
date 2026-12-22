@@ -1,15 +1,16 @@
 // License-Identifier: HGL
 // Copyright (C) The uzcode Authors (see AUTHORS)
 
-import { useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useState } from "react";
 import { Lock } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Pill } from "@/components/console";
 import { KeyLegend } from "@/components/kbd";
-import { ErrorNote, Notice, problem, Section } from "@/components/layout";
+import { Notice, Section } from "@/components/layout";
 import { TEAM_PRICE } from "@/content";
-import { apiUrl, goTo, isMember, post, useMe, type Me } from "@/lib/api";
+import { apiUrl, isMember, post, useMe, type Me } from "@/lib/api";
+import { membershipUrl } from "@/lib/login";
 import { daysLeft, locked, plural } from "@/lib/membership";
 import { ApiKeys } from "@/pages/api-keys";
 import { Link, navigate, useLocation } from "@/lib/router";
@@ -17,28 +18,15 @@ import { Link, navigate, useLocation } from "@/lib/router";
 const date = (iso: string) =>
   new Date(iso).toLocaleDateString("en-US", { year: "numeric", month: "long", day: "numeric", timeZone: "UTC" });
 
-/** Paying for a membership: to checkout, or word that it opens soon. */
-function Upgrade({ me, focus }: { me: Me; focus: boolean }) {
-  const [error, setError] = useState<ReactNode>("");
-  const [busy, setBusy] = useState(false);
-  const upgrade = async () => {
-    setBusy(true);
-    setError("");
-    try {
-      await goTo("/billing/checkout");
-    } catch (err) {
-      setError(problem(err));
-      setBusy(false);
-    }
-  };
-  if (!me.billing) return <Notice>Payments open very soon. We'll let you know by email.</Notice>;
+/**
+ * Paying for a membership: off to the membership page at clusterlean.com
+ * (IAM's), where people pay, and back here.
+ */
+function Upgrade({ focus }: { focus: boolean }) {
   return (
-    <>
-      {error ? <ErrorNote>{error}</ErrorNote> : null}
-      <Button autoFocus={focus} disabled={busy} onClick={() => void upgrade()} data-testid="upgrade">
-        Upgrade for {TEAM_PRICE.amount} a month
-      </Button>
-    </>
+    <Button asChild autoFocus={focus} data-testid="upgrade">
+      <a href={membershipUrl(apiUrl(), "/account")}>Become a member for {TEAM_PRICE.amount} a month</a>
+    </Button>
   );
 }
 
@@ -47,7 +35,6 @@ function Upgrade({ me, focus }: { me: Me; focus: boolean }) {
  * and the way to pay for it (ADR-0003). `upgrade`: sent here to upgrade.
  */
 function Plan({ me, upgrade }: { me: Me; upgrade: boolean }) {
-  const [error, setError] = useState<ReactNode>("");
   const m = me.membership;
   const sub = me.subscription;
   if (m?.state === "trial") {
@@ -61,7 +48,7 @@ function Plan({ me, upgrade }: { me: Me; upgrade: boolean }) {
           Hosts, groups and workspaces are yours for the trial, and stop when it does; your hosts keep running. Upgrade
           now and nothing stops: paying starts when the trial ends, so you lose none of it.
         </p>
-        <Upgrade me={me} focus={upgrade} />
+        <Upgrade focus={upgrade} />
       </>
     );
   }
@@ -84,7 +71,7 @@ function Plan({ me, upgrade }: { me: Me; upgrade: boolean }) {
           Hosts, groups and workspaces come with a membership, {TEAM_PRICE.amount} a month. Your account and your hosts stay
           as they are in the meantime.
         </p>
-        <Upgrade me={me} focus={upgrade} />
+        <Upgrade focus={upgrade} />
       </>
     );
   }
@@ -97,7 +84,6 @@ function Plan({ me, upgrade }: { me: Me; upgrade: boolean }) {
     );
   }
   const pastDue = sub.status === "past_due";
-  const manage = () => goTo("/billing/portal").catch((err: Error) => setError(problem(err)));
   return (
     <>
       <p className="mb-3 flex flex-wrap items-center gap-2">
@@ -111,12 +97,9 @@ function Plan({ me, upgrade }: { me: Me; upgrade: boolean }) {
           {sub.cancelAtPeriodEnd ? "Ends on" : "Renews on"} {date(sub.currentPeriodEnd)}
         </p>
       ) : null}
-      {error ? <ErrorNote>{error}</ErrorNote> : null}
-      {me.billing ? (
-        <Button variant="outline" onClick={manage}>
-          Manage billing
-        </Button>
-      ) : null}
+      <Button asChild variant="outline">
+        <a href={membershipUrl(apiUrl(), "/account")}>Your membership at clusterlean.com</a>
+      </Button>
     </>
   );
 }

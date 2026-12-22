@@ -74,6 +74,8 @@ pub const PUBLIC: &[(&str, &str)] = &[
     // Logging in at IAM, and back.
     ("GET", "/auth/login"),
     ("GET", "/auth/callback"),
+    // Off to the membership page at IAM, and back.
+    ("GET", "/auth/membership"),
     // What the clusters check an admin shell's tokens with.
     ("GET", "/.well-known/openid-configuration"),
     ("GET", "/oauth/jwks"),

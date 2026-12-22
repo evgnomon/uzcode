@@ -9,7 +9,7 @@ export const CONTACT = "mailto:hg@evgnomon.org";
 
 // What the Team plan costs; the Stripe price behind it is STRIPE_PRICE_ID.
 export const TEAM_PRICE = {
-  amount: "$10",
+  amount: "€10",
   period: "per user a month",
 };
 

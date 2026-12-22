@@ -141,6 +141,50 @@ pub fn client(settings: &Settings, id: &str) -> Result<Option<Client>> {
     }
 }
 
+/// The origin of an address (`https://uzcode.ai` of
+/// `https://uzcode.ai/account`), for http and https only.
+fn origin(address: &str) -> Option<String> {
+    let url = url::Url::parse(address).ok()?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return None;
+    }
+    Some(url.origin().ascii_serialization())
+}
+
+/// Where IAM's pages may send a browser on to: the sites of its clients
+/// (the origins of the addresses each may be sent back to, after a login
+/// and after a logout) and the brand's own site.
+pub fn origins(settings: &Settings) -> Vec<String> {
+    let mut origins: Vec<String> = origin(&settings.home_url).into_iter().collect();
+    let entries = std::fs::read_dir(&settings.oidc_clients_dir)
+        .into_iter()
+        .flatten()
+        .flatten();
+    for entry in entries {
+        let Some(id) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let Ok(Some(client)) = client(settings, &id) else {
+            continue;
+        };
+        let addresses = client
+            .redirect_uris
+            .iter()
+            .chain(&client.post_logout_redirect_uris);
+        origins.extend(addresses.filter_map(|a| origin(a)));
+    }
+    origins.sort();
+    origins.dedup();
+    origins
+}
+
+/// `to`, when it's an address on one of [`origins`]; never anywhere else,
+/// so a link to IAM can't send someone on to a site of an attacker's.
+pub fn back_to(settings: &Settings, to: &str) -> Option<String> {
+    let at = origin(to)?;
+    origins(settings).contains(&at).then(|| to.to_string())
+}
+
 /// The key tokens are signed with.
 pub struct Keys {
     signing: SigningKey,
@@ -431,6 +475,51 @@ mod tests {
         assert!(console.needs().admits(&iam::Permissions::new()));
         for id in ["", "nobody", "..data", "../forgejo", "a/b"] {
             assert!(client(&settings, id).unwrap().is_none(), "{id}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_pages_send_browsers_on_only_to_the_clients_sites_and_home() {
+        let dir = std::env::temp_dir().join(format!("iam-oidc-origins-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("console"),
+            r#"{"secret": "s3cret", "redirect_uris": ["https://api.example.com/auth/callback"],
+                "post_logout_redirect_uris": ["https://example.com/"], "anyone": true}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("broken"), "not json").unwrap();
+        let mut settings = Settings::from_env().unwrap();
+        settings.oidc_clients_dir = dir.display().to_string();
+        settings.home_url = "https://clusterlean.example".into();
+        assert_eq!(
+            origins(&settings),
+            [
+                "https://api.example.com",
+                "https://clusterlean.example",
+                "https://example.com"
+            ]
+        );
+        for fine in [
+            "https://example.com/account",
+            "https://example.com/account?upgrade=1",
+            "https://api.example.com/auth/login?next=/hosts",
+            "https://clusterlean.example/uzcode",
+        ] {
+            assert_eq!(back_to(&settings, fine).as_deref(), Some(fine), "{fine}");
+        }
+        for not in [
+            "https://evil.example/account",
+            "https://example.com.evil.example/",
+            "http://example.com/",
+            "https://example.com:8443/",
+            "javascript:alert(1)",
+            "//example.com/",
+            "/account",
+            "",
+        ] {
+            assert_eq!(back_to(&settings, not), None, "{not}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

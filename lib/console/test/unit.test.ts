@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { withApi } from "../server/app.js";
 import { load } from "../server/config.js";
 import { safeNext } from "../src/lib/safe-next.js";
-import { loginUrl } from "../src/lib/login.js";
+import { loginUrl, membershipUrl } from "../src/lib/login.js";
 import { accessAsk, accessNeeded } from "../src/lib/access.js";
 import {
   ago,
@@ -105,6 +105,8 @@ test("a login only sends you somewhere on this site", () => {
   assert.equal(loginUrl("https://api.uzcode.ai", "/hosts?x=1"), "https://api.uzcode.ai/auth/login?next=%2Fhosts%3Fx%3D1");
   assert.equal(loginUrl("https://api.uzcode.ai", null, true), "https://api.uzcode.ai/auth/login?next=%2Faccount&signup=1");
   assert.equal(loginUrl("https://api.uzcode.ai", "https://evil.example"), "https://api.uzcode.ai/auth/login?next=%2Faccount");
+  assert.equal(membershipUrl("https://api.uzcode.ai", "/pricing"), "https://api.uzcode.ai/auth/membership?next=%2Fpricing");
+  assert.equal(membershipUrl("https://api.uzcode.ai", "//evil.example"), "https://api.uzcode.ai/auth/membership?next=%2Faccount");
 });
 
 test("the API is where the settings say, inside the cluster too", () => {

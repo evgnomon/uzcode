@@ -50,6 +50,7 @@ pub const SESSION_DAYS: i64 = 30;
 pub fn routes(api: Api) -> Api {
     api.get("/auth/login", Need::Public, login)
         .get(CALLBACK_PATH, Need::Public, callback)
+        .get("/auth/membership", Need::Public, membership)
         .get("/auth/me", Need::SignedIn, me)
         .post("/auth/logout", Need::SignedIn, logout)
         .post("/auth/api-keys", "api_keys.manage", create_api_key)
@@ -103,6 +104,23 @@ async fn login(State(app): State<Arc<App>>, Query(q): Query<LoginIn>) -> Respons
         q.signup.is_some(),
     );
     ([(header::SET_COOKIE, started)], Redirect::to(&to)).into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct MembershipIn {
+    next: Option<String>,
+}
+
+/// The console's "Upgrade" and its pricing page: off to the membership
+/// page at IAM (clusterlean.com's, where people pay), and back to `next`,
+/// a path on the console.
+async fn membership(State(app): State<Arc<App>>, Query(q): Query<MembershipIn>) -> Response {
+    let back = format!(
+        "{}{}",
+        app.settings.console_url,
+        safe_next(q.next.as_deref())
+    );
+    Redirect::to(&app.identity.membership_url(&back)).into_response()
 }
 
 #[derive(Deserialize, Default)]
@@ -420,6 +438,25 @@ mod tests {
              &post_logout_redirect_uri=http%3A%2F%2Flocalhost%3A8080%2F"
         );
         assert_eq!(browser.get("/account").await.body["user"], Value::Null);
+
+        // "Upgrade" goes to the membership page at IAM, and back to a page
+        // of the console only.
+        for (next, back) in [
+            ("/account", "http%3A%2F%2Flocalhost%3A8080%2Faccount"),
+            (
+                "https://evil.example/",
+                "http%3A%2F%2Flocalhost%3A8080%2Faccount",
+            ),
+            ("/pricing", "http%3A%2F%2Flocalhost%3A8080%2Fpricing"),
+        ] {
+            let next: String = url::form_urlencoded::byte_serialize(next.as_bytes()).collect();
+            let off = browser.get(&format!("/auth/membership?next={next}")).await;
+            assert!(off.status.is_redirection(), "{}", off.status);
+            assert_eq!(
+                off.headers[header::LOCATION],
+                format!("http://iam.test/membership?next={back}").as_str()
+            );
+        }
     }
 
     /// An access token IAM made out to us does what it carries, and no

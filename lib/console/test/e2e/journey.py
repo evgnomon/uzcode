@@ -360,6 +360,21 @@ async def main():
             check(f"{path} sends to the account too",
                   await soon(lambda: cdp.js("location.pathname + location.search === '/account?upgrade=1' && document.readyState === 'complete'")),
                   await page())
+        # Upgrading is at clusterlean.com, IAM's membership page (#172): it
+        # says where the account stands and how to pay or ask, and goes back.
+        check("the upgrade goes to the membership page at IAM",
+              await soon(lambda: cdp.js("!!document.querySelector('[data-testid=upgrade]')")), await page())
+        await cdp.js("document.querySelector('[data-testid=upgrade]').click()")
+        check("which says the account isn't a member, and how to become one",
+              await soon(lambda: cdp.js(f"location.origin === {IAM_URL!r} && !document.querySelector('#membership')?.hidden"
+                                        " && /not a member yet/.test(document.querySelector('#membership').innerText)"
+                                        " && (!document.querySelector('#pay').hidden"
+                                        " || !document.querySelector('#membership [data-field=\"pay-soon\"]').hidden)")),
+              await cdp.js("location.href + ' ' + document.body.innerText.slice(0, 400)"))
+        await cdp.js("document.querySelector('#membership [data-field=\"back\"]').click()")
+        check("and back to the account on the console",
+              await soon(lambda: cdp.js(f"location.origin === {CONSOLE!r} && location.pathname === '/account'")),
+              await cdp.js("location.href"))
         try:
             await host.heartbeat(host.http)
             beat = "ok"

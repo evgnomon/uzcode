@@ -1,22 +1,33 @@
 // License-Identifier: HGL
 // Copyright (C) The uzcode Authors (see AUTHORS)
 
-//! IAM's pages: sign up, log in, a forgotten password, the account, and
-//! "you need access". One small page, built into the binary, that calls
-//! the account's JSON API; which view it shows goes by the path.
+//! IAM's pages: sign up, log in, a forgotten password, the account, the
+//! membership and "you need access". One small page, built into the
+//! binary, that calls the account's JSON API; which view it shows goes by
+//! the path. It wears the brand's look (clusterlean.com's), and its logo
+//! goes back to the brand's site.
+//!
+//! A page may be given `next`, where to go once done: a path here, or an
+//! address on a client's site (uzcode.ai's "Upgrade" sends people to
+//! `/membership?next=https://uzcode.ai/account`). An address goes through
+//! `/back`, which only follows it to the sites IAM knows.
 
 use std::sync::Arc;
 
 use axum::Router;
+use axum::extract::{Query, State};
 use axum::http::header;
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
+use serde::Deserialize;
 
 use crate::server::App;
+use crate::server::oidc;
 
 const PAGE: &str = include_str!("../pages/index.html");
 const SCRIPT: &str = include_str!("../pages/app.js");
 const STYLE: &str = include_str!("../pages/app.css");
+const LOGO: &[u8] = include_bytes!("../pages/logo.jpeg");
 
 /// Only what IAM serves itself, and never in a frame.
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; \
@@ -29,8 +40,12 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/signup", get(page))
         .route("/reset", get(page))
         .route("/access", get(page))
+        .route("/membership", get(page))
+        .route("/home", get(home))
+        .route("/back", get(back))
         .route("/app.js", get(script))
         .route("/app.css", get(style))
+        .route("/logo.jpeg", get(logo))
 }
 
 async fn page() -> impl IntoResponse {
@@ -44,6 +59,26 @@ async fn page() -> impl IntoResponse {
         ],
         PAGE,
     )
+}
+
+/// The brand's own site.
+async fn home(State(app): State<Arc<App>>) -> Response {
+    Redirect::to(&format!("{}/", app.settings.home_url)).into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct BackIn {
+    to: Option<String>,
+}
+
+/// On to `to` when it's on a site IAM knows (a client's, or the brand's),
+/// else to the account here.
+async fn back(State(app): State<Arc<App>>, Query(q): Query<BackIn>) -> Response {
+    let to =
+        q.to.as_deref()
+            .and_then(|to| oidc::back_to(&app.settings, to))
+            .unwrap_or_else(|| "/".to_string());
+    Redirect::to(&to).into_response()
 }
 
 async fn script() -> impl IntoResponse {
@@ -63,5 +98,15 @@ async fn style() -> impl IntoResponse {
             (header::CACHE_CONTROL, "no-cache"),
         ],
         STYLE,
+    )
+}
+
+async fn logo() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "image/jpeg"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        LOGO,
     )
 }

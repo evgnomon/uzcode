@@ -320,6 +320,37 @@ async fn discovery_and_keys() {
 }
 
 #[tokio::test]
+async fn the_membership_page_sends_people_back_only_to_known_sites() {
+    let Some(t) = app().await else {
+        return;
+    };
+    let mut anyone = Browser::new(&t);
+    assert_eq!(anyone.get("/membership").await.status, StatusCode::OK);
+    let logo = anyone.get("/logo.jpeg").await;
+    assert_eq!(logo.headers[header::CONTENT_TYPE], "image/jpeg");
+    let home = anyone.get("/home").await;
+    assert!(home.status.is_redirection());
+    assert_eq!(home.location(), format!("{}/", t.app.settings.home_url));
+    // The console's front page is a client's site: uzcode.ai's "Upgrade"
+    // comes back there.
+    let back = anyone
+        .get("/back?to=https%3A%2F%2Fexample.com%2Faccount%3Fupgrade%3D1")
+        .await;
+    assert!(back.status.is_redirection());
+    assert_eq!(back.location(), "https://example.com/account?upgrade=1");
+    for elsewhere in ["https%3A%2F%2Fevil.example%2F", "%2F%2Fevil.example", ""] {
+        let back = anyone.get(&format!("/back?to={elsewhere}")).await;
+        assert_eq!(back.location(), "/", "{elsewhere}");
+    }
+    assert_eq!(anyone.get("/back").await.location(), "/");
+    // Paying isn't here yet (#174): the page says how to ask instead.
+    sign_up(&t, &mut anyone, "mia", "mia@example.com").await;
+    let account = anyone.get("/account").await;
+    assert_eq!(account.body["billing"], false);
+    assert_eq!(account.body["membership"]["state"], "none");
+}
+
+#[tokio::test]
 async fn a_site_gets_a_login_only_with_its_permission_and_tokens_carry_them() {
     let Some(t) = app().await else {
         return;

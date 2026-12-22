@@ -31,6 +31,9 @@
 //! * `iam_smtp_host`, `iam_smtp_port`, `iam_smtp_user`: where the codes are
 //!   mailed from (defaults: `mail_host`, else `mail.clusterlean.net`; 465;
 //!   `no-reply@<iam_dns_zone>`).
+//! * `iam_home`: the brand's own site, where the pages' logo goes and a
+//!   place they may send a browser back to (default: `https://<iam_dns_zone>`,
+//!   clusterlean.com, from the [`clusterlean`](super::clusterlean) role).
 //!
 //! The mail account's password comes from `SMTP_PASSWORD` in the
 //! environment of a run, kept in iam/iam-smtp; without it, the role copies
@@ -122,6 +125,7 @@ pub struct Settings {
     pub db_image: String,
     pub dns_target: Option<String>,
     pub dns_zone: String,
+    pub home: String,
     pub smtp_host: String,
     pub smtp_port: u16,
     pub smtp_user: String,
@@ -157,6 +161,10 @@ impl Settings {
         });
         let smtp_user =
             name(var(vars, "iam_smtp_user")?).unwrap_or_else(|| format!("no-reply@{dns_zone}"));
+        let home = var::<String>(vars, "iam_home")?
+            .map(|h| h.trim().trim_end_matches('/').to_string())
+            .filter(|h| !h.is_empty())
+            .unwrap_or_else(|| format!("https://{dns_zone}"));
         Ok(Settings {
             host,
             image,
@@ -168,6 +176,7 @@ impl Settings {
             db_image: var(vars, "iam_db_image")?.unwrap_or_else(|| DB_IMAGE.into()),
             dns_target,
             dns_zone,
+            home,
             smtp_host: name(var(vars, "iam_smtp_host")?)
                 .or(name(var(vars, "mail_host")?))
                 .unwrap_or_else(|| "mail.clusterlean.net".into()),
@@ -315,6 +324,7 @@ impl Settings {
             json!({"name": "UZ_IAM_SECRET_KEY", "valueFrom": secret(KEY_SECRET, "secret_key", false)}),
             json!({"name": "UZ_IAM_PUBLIC_URL", "value": format!("https://{}", self.host())}),
             json!({"name": "UZ_IAM_BIND", "value": format!("0.0.0.0:{PORT}")}),
+            json!({"name": "UZ_IAM_HOME_URL", "value": self.home}),
             json!({"name": "UZ_IAM_OIDC_CLIENTS_DIR", "value": OIDC_CLIENTS_DIR}),
             json!({"name": "UZ_IAM_SMTP_HOST", "value": self.smtp_host}),
             json!({"name": "UZ_IAM_SMTP_PORT", "value": self.smtp_port.to_string()}),
@@ -928,6 +938,7 @@ mod tests {
             db_image: DB_IMAGE.into(),
             dns_target: None,
             dns_zone: "example.com".into(),
+            home: "https://example.com".into(),
             smtp_host: "mail.example.com".into(),
             smtp_port: 465,
             smtp_user: "no-reply@example.com".into(),

@@ -28,6 +28,9 @@ pub struct Settings {
     pub smtp: Option<Smtp>,
     /// The name the mail and the pages go by, e.g. `Clusterlean`.
     pub brand: String,
+    /// The brand's own site, e.g. https://clusterlean.com: where the pages'
+    /// logo goes (`/home`), and a place IAM may send a browser back to.
+    pub home_url: String,
     pub database_url: String,
     /// What the token signing key is made from. Keep it stable: a new one
     /// makes every token out there worthless.
@@ -85,6 +88,11 @@ impl Settings {
                 .unwrap_or_else(|| "/etc/uz-iam/oidc-clients".to_string()),
             smtp,
             brand,
+            home_url: var("HOME_URL")
+                .unwrap_or_else(|| "https://clusterlean.com".to_string())
+                .trim()
+                .trim_end_matches('/')
+                .to_string(),
             database_url: var("DATABASE_URL")
                 .unwrap_or_else(|| "postgres://iam:iam@localhost:5432/iam".to_string()),
             secret_key: var("SECRET_KEY").unwrap_or_else(|| DEV_SECRET.to_string()),

@@ -14,3 +14,12 @@ export function loginUrl(api: string, next: string | null | undefined, signup = 
   if (signup) query.set("signup", "1");
   return `${api}/auth/login?${query}`;
 }
+
+/**
+ * The membership page, at clusterlean.com's IAM (iam.clusterlean.com),
+ * where people pay: through the API's `/auth/membership`, which knows
+ * where IAM is, and back to `next`, a path here.
+ */
+export function membershipUrl(api: string, next: string | null | undefined): string {
+  return `${api}/auth/membership?${new URLSearchParams({ next: safeNext(next) })}`;
+}

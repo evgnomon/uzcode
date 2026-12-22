@@ -8,80 +8,120 @@ Copyright (C) The uzcode Authors (see AUTHORS)
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Clusterlean account</title>
+  <link rel="icon" href="/logo.jpeg" type="image/jpeg">
   <link rel="stylesheet" href="/app.css">
   <script src="/app.js" defer></script>
 </head>
 <body>
-  <main>
-    <h1>Clusterlean</h1>
+  <header class="top">
+    <div class="wrap bar">
+      <a class="brand" href="/home" aria-label="Clusterlean home">
+        <img src="/logo.jpeg" alt="" width="32" height="32">
+        <span>Clusterlean</span>
+      </a>
+      <nav aria-label="Account">
+        <a data-keep href="/membership">Membership</a>
+        <a href="/">Your account</a>
+      </nav>
+    </div>
+  </header>
 
-    <section id="login" hidden>
-      <h2>Log in</h2>
+  <main class="wrap">
+    <section id="login" class="card" hidden>
+      <h1>Log in</h1>
+      <p class="sub">One account for everything Clusterlean makes.</p>
       <form data-post="/auth/email/login">
         <label>Email <input name="email" type="email" autocomplete="email" required></label>
         <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
-        <button>Log in</button>
+        <button class="button">Log in</button>
       </form>
       <p class="links"><a data-keep href="/signup">Make an account</a> · <a data-keep href="/reset">Forgot your password?</a></p>
     </section>
 
-    <section id="signup" hidden>
-      <h2>Make an account</h2>
-      <p>One account for everything Clusterlean makes. We mail you a code to finish.</p>
+    <section id="signup" class="card" hidden>
+      <h1>Make an account</h1>
+      <p class="sub">One account for everything Clusterlean makes. We mail you a code to finish.</p>
       <form data-post="/auth/email/signup">
         <label>Username <input name="username" autocomplete="username" required minlength="2" maxlength="39"></label>
         <label>Email <input name="email" type="email" autocomplete="email" required></label>
         <label>Password <input name="password" type="password" autocomplete="new-password" required minlength="10"></label>
-        <button>Sign up</button>
+        <button class="button">Sign up</button>
       </form>
       <p class="links">Have an account? <a data-keep href="/login">Log in</a></p>
     </section>
 
-    <section id="reset" hidden>
-      <h2>A new password</h2>
-      <p>Give your email and the password you'd like; we mail you a code to set it.</p>
+    <section id="reset" class="card" hidden>
+      <h1>A new password</h1>
+      <p class="sub">Give your email and the password you'd like; we mail you a code to set it.</p>
       <form data-post="/auth/email/reset">
         <label>Email <input name="email" type="email" autocomplete="email" required></label>
         <label>New password <input name="password" type="password" autocomplete="new-password" required minlength="10"></label>
-        <button>Send the code</button>
+        <button class="button">Send the code</button>
       </form>
       <p class="links"><a data-keep href="/login">Back to log in</a></p>
     </section>
 
-    <section id="code" hidden>
-      <h2>Check your mail</h2>
-      <p>We sent a code to <strong data-field="email"></strong>.</p>
+    <section id="code" class="card" hidden>
+      <h1>Check your mail</h1>
+      <p class="sub">We sent a code to <strong data-field="email"></strong>.</p>
       <form data-post="/auth/email/verify">
         <label>Code <input name="code" inputmode="numeric" autocomplete="one-time-code" required></label>
-        <button>Go on</button>
+        <button class="button">Go on</button>
       </form>
     </section>
 
-    <section id="account" hidden>
-      <h2>Your account</h2>
+    <section id="account" class="card" hidden>
+      <h1>Your account</h1>
       <dl>
         <dt>Email</dt><dd data-field="email"></dd>
         <dt>Username</dt><dd data-field="username"></dd>
-        <dt>Membership</dt><dd data-field="membership"></dd>
+        <dt>Membership</dt><dd><span data-field="membership"></span> · <a data-keep href="/membership">see it</a></dd>
       </dl>
       <form id="username" data-post="/account/username" hidden>
         <label>Pick a username; it stays as it is <input name="username" required minlength="2" maxlength="39"></label>
-        <button>Keep it</button>
+        <button class="button">Keep it</button>
       </form>
-      <h3>What you may do</h3>
+      <h2>What you may do</h2>
       <ul data-field="permissions"></ul>
-      <p data-field="nothing" hidden>Nothing yet. A new account starts with no access at all: a membership gives it, or ask us for what you need.</p>
-      <p><button id="logout" class="quiet">Log out</button></p>
+      <p data-field="nothing" hidden>
+        Nothing yet. A new account starts with no access at all: a membership gives it, or ask us for what you need.
+        Each of <a href="/home">our products</a> comes with a free trial too.
+      </p>
+      <p><button id="logout" class="button ghost small">Log out</button></p>
     </section>
 
-    <section id="access" hidden>
-      <h2>You need access</h2>
+    <section id="membership" class="card" hidden>
+      <h1>Membership</h1>
+      <p class="price"><strong>€10</strong> a month, per person</p>
+      <p class="sub">
+        Everything Clusterlean makes, for one person, starting with uzcode: your hosts, groups and workspaces,
+        and the API. Cancel any time; it runs to the end of the month you paid for. Your systems keep running
+        either way.
+      </p>
+      <p class="state" data-field="state"></p>
+      <p data-field="pay-soon" hidden>
+        Paying online opens very soon. Until then, <a href="/home#contact">write to us</a> and we'll open your
+        membership by hand.
+      </p>
+      <p><button id="pay" class="button" hidden>Become a member</button></p>
+      <p class="links" data-field="back-link" hidden><a data-field="back" href="/">Back</a></p>
+    </section>
+
+    <section id="access" class="card" hidden>
+      <h1>You need access</h1>
       <p>Your account hasn't got <code data-field="missing"></code>, which logging in to <strong data-field="site"></strong> takes.</p>
-      <p>Ask the people running it for access; once it's given, log in there again.</p>
+      <p>A <a href="/membership">membership</a> may give it; else ask the people running it for access. Once you have it, log in there again.</p>
       <p class="links"><a href="/">Your account</a></p>
     </section>
 
     <p id="message" role="alert" hidden></p>
   </main>
+
+  <footer class="foot">
+    <div class="wrap bar">
+      <span>Clusterlean AB · Sweden</span>
+      <a href="/home#contact">Contact us</a>
+    </div>
+  </footer>
 </body>
 </html>

@@ -164,6 +164,15 @@ impl Identity {
         format!("{}/oauth/logout?{query}", self.issuer)
     }
 
+    /// IAM's membership page (at clusterlean.com, where people pay), coming
+    /// back to `back`, an address on one of IAM's clients' sites.
+    pub fn membership_url(&self, back: &str) -> String {
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("next", back)
+            .finish();
+        format!("{}/membership?{query}", self.issuer)
+    }
+
     /// Who the code IAM sent the browser back with logs in, once IAM has
     /// swapped it and its ID token checks out; `None` for a code IAM
     /// won't swap, or a token that doesn't hold.

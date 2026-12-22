@@ -1,14 +1,15 @@
 // License-Identifier: HGL
 // Copyright (C) The uzcode Authors (see AUTHORS)
 
-import { useState, type ReactNode } from "react";
+import { type ReactNode } from "react";
 import { Check } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { KeyLegend } from "@/components/kbd";
-import { ErrorNote, Notice, PageHead, problem, Section } from "@/components/layout";
+import { PageHead, Section } from "@/components/layout";
 import { CONTACT, PLANS, PROMISE, REPO_URL, TEAM_PRICE, WHO_PAYS } from "@/content";
-import { goTo, useMe } from "@/lib/api";
+import { apiUrl, useMe } from "@/lib/api";
+import { membershipUrl } from "@/lib/login";
 import { Link } from "@/lib/router";
 import { Faqs } from "./home";
 
@@ -59,43 +60,26 @@ function IndividualAction() {
 
 function TeamAction() {
   const { me } = useMe();
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<ReactNode>("");
-  const subscribe = async () => {
-    setBusy(true);
-    setError("");
-    try {
-      await goTo("/billing/checkout");
-    } catch (err) {
-      setError(problem(err));
-      setBusy(false);
-    }
-  };
-  return (
-    <>
-      {error ? <ErrorNote>{error}</ErrorNote> : null}
-      {!me ? null : me.subscribed ? (
-        <Button asChild variant="outline" className="w-full" aria-keyshortcuts="a">
-          <Link href="/account">
-            You're on Team, see your account
-            <KeyLegend k="a" />
-          </Link>
-        </Button>
-      ) : !me.user ? (
-        <Button asChild className="w-full" aria-keyshortcuts="s">
-          <Link href="/signup?next=/pricing">
-            Get started
-            <KeyLegend k="s" />
-          </Link>
-        </Button>
-      ) : me.billing ? (
-        <Button className="w-full" disabled={busy} onClick={subscribe}>
-          Start Team for {TEAM_PRICE.amount}/user a month
-        </Button>
-      ) : (
-        <Notice>Team opens very soon. We'll let you know by email.</Notice>
-      )}
-    </>
+  return !me ? null : me.subscribed ? (
+    <Button asChild variant="outline" className="w-full" aria-keyshortcuts="a">
+      <Link href="/account">
+        You're on Team, see your account
+        <KeyLegend k="a" />
+      </Link>
+    </Button>
+  ) : !me.user ? (
+    <Button asChild className="w-full" aria-keyshortcuts="s">
+      <Link href="/signup?next=/pricing">
+        Get started
+        <KeyLegend k="s" />
+      </Link>
+    </Button>
+  ) : (
+    // Paying is at clusterlean.com, where every Clusterlean product's
+    // membership is.
+    <Button asChild className="w-full" data-testid="membership">
+      <a href={membershipUrl(apiUrl(), "/pricing")}>Become a member at clusterlean.com</a>
+    </Button>
   );
 }
 

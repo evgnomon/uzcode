@@ -7,6 +7,7 @@
 
 pub mod autoscaler;
 pub mod ci;
+pub mod clusterlean;
 pub mod cnpg;
 pub mod console;
 pub mod control_plane;
