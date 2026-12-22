@@ -100,7 +100,7 @@ function Cta() {
 }
 
 /**
- * The first screen, a screen tall everywhere: the icon over the words
+ * The first screen, a screen tall everywhere: the cheetah over the words
  * across the middle 80% of the page, centred, and the
  * buttons in its bottom eighth.
  */
@@ -110,11 +110,11 @@ function Hero() {
     <section data-screen className="flex min-h-[calc(100svh-2.25rem)] flex-col">
       <div className="mx-auto flex w-[80%] flex-1 flex-col justify-center py-12 text-center">
         <img
-          src="/icon.svg"
+          src="/cheetah.svg"
           alt="uzcode"
-          width={160}
-          height={160}
-          className="mx-auto mb-[clamp(16px,2.5vw,48px)] size-[clamp(72px,9vw,200px)]"
+          width={2152}
+          height={1888}
+          className="mx-auto mb-[clamp(16px,2.5vw,48px)] h-[clamp(140px,30svh,440px)] w-auto"
         />
         <h1 className="text-[clamp(26px,3.8vw,108px)] leading-[1.1] font-semibold tracking-[-0.02em]">
           {hero.title} <span className="block text-primary">{hero.owned}</span>
