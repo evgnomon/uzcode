@@ -81,6 +81,15 @@ Copyright (C) The uzcode Authors (see AUTHORS)
         <label>Pick a username; it stays as it is <input name="username" required minlength="2" maxlength="39"></label>
         <button class="button">Keep it</button>
       </form>
+      <h2>Passkeys</h2>
+      <p class="sub">A security key or a passkey of your phone or computer. Staff powers need a touch of one.</p>
+      <ul data-field="passkeys"></ul>
+      <p data-field="no-passkeys" hidden>None yet.</p>
+      <p data-field="touch" hidden></p>
+      <p>
+        <button id="add-passkey" class="button ghost small">Add a passkey</button>
+        <button id="touch-passkey" class="button ghost small" hidden>Touch your passkey</button>
+      </p>
       <h2>What you may do</h2>
       <ul data-field="permissions"></ul>
       <p data-field="nothing" hidden>
@@ -108,6 +117,14 @@ Copyright (C) The uzcode Authors (see AUTHORS)
       <p><button id="pay" class="button" hidden>Become a member</button></p>
       <p><button id="portal" class="button ghost small" hidden>Manage your membership</button></p>
       <p class="links" data-field="back-link" hidden><a data-field="back" href="/">Back</a></p>
+    </section>
+
+    <section id="passkey" class="card" hidden>
+      <h1>Touch your passkey</h1>
+      <p class="sub">What you're going on to needs a touch of your passkey: plug in your security key, press the button, then touch it.</p>
+      <p data-field="none" hidden>Your account has no passkey yet. Add one first; then touch it once more.</p>
+      <p><button id="passkey-go" class="button">Touch it</button></p>
+      <p class="links"><a href="/">Your account</a></p>
     </section>
 
     <section id="access" class="card" hidden>

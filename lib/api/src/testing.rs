@@ -228,7 +228,17 @@ pub async fn log_in(browser: &mut Browser, user_id: &uuid::Uuid) {
 /// an `X-API-Key`.
 pub async fn session(store: &Store, user_id: &uuid::Uuid) -> String {
     let expires = chrono::Utc::now() + chrono::Duration::days(1);
-    store.issue_session(user_id, expires).await.unwrap()
+    store.issue_session(user_id, expires, None).await.unwrap()
+}
+
+/// A browser session for `user_id` whose login had a passkey touched just
+/// now: it carries the staff permissions too (#186).
+pub async fn touched_session(store: &Store, user_id: &uuid::Uuid) -> String {
+    let now = chrono::Utc::now();
+    store
+        .issue_session(user_id, now + chrono::Duration::days(1), Some(now))
+        .await
+        .unwrap()
 }
 
 /// An API key for `user_id` carrying `permissions` only.

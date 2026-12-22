@@ -1,8 +1,8 @@
 // License-Identifier: HGL
 // Copyright (C) The uzcode Authors (see AUTHORS)
 
-//! IAM's pages: sign up, log in, a forgotten password, the account, the
-//! membership and "you need access". One small page, built into the
+//! IAM's pages: sign up, log in, a forgotten password, the account and its
+//! passkeys, a passkey touch, the membership and "you need access". One small page, built into the
 //! binary, that calls the account's JSON API; which view it shows goes by
 //! the path. It wears the brand's look (clusterlean.com's), and its logo
 //! goes back to the brand's site.
@@ -41,6 +41,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/reset", get(page))
         .route("/access", get(page))
         .route("/membership", get(page))
+        .route("/passkey", get(page))
         .route("/home", get(home))
         .route("/back", get(back))
         .route("/app.js", get(script))

@@ -52,6 +52,9 @@ pub struct LoggedIn {
     pub id: Uuid,
     pub email: Option<String>,
     pub username: Option<String>,
+    /// When the login had a passkey touched, as the token says
+    /// (`passkey_at`, #186).
+    pub touched_at: Option<chrono::DateTime<Utc>>,
 }
 
 /// What a live access token IAM made out to this client says.
@@ -137,6 +140,7 @@ impl Identity {
         challenge: &str,
         nonce: &str,
         signup: bool,
+        passkey: bool,
     ) -> String {
         let mut query = url::form_urlencoded::Serializer::new(String::new());
         query
@@ -150,6 +154,11 @@ impl Identity {
             .append_pair("code_challenge_method", "S256");
         if signup {
             query.append_pair("prompt", "create");
+        }
+        // A passkey touch at IAM first (OpenID's phishing-resistant ACR),
+        // for a session that carries the staff permissions (#186).
+        if passkey {
+            query.append_pair("acr_values", "phr");
         }
         format!("{}/oauth/authorize?{}", self.issuer, query.finish())
     }
@@ -202,6 +211,7 @@ impl Identity {
                     id,
                     email,
                     username,
+                    touched_at: None,
                 }));
             }
         };
@@ -402,6 +412,10 @@ fn logged_in(claims: &Map<String, Value>) -> Option<LoggedIn> {
         id: text("sub")?.parse().ok()?,
         email: text("email"),
         username: text("preferred_username"),
+        touched_at: claims
+            .get("passkey_at")
+            .and_then(Value::as_i64)
+            .and_then(|t| chrono::DateTime::from_timestamp(t, 0)),
     })
 }
 
@@ -512,6 +526,7 @@ mod tests {
             "ch",
             "no",
             true,
+            false,
         ))
         .unwrap();
         assert_eq!(url.host_str(), Some("iam.test"));
@@ -523,8 +538,14 @@ mod tests {
         assert_eq!(q["prompt"], "create");
         assert_eq!((&*q["state"], &*q["nonce"]), ("st", "no"));
         assert!(
-            !iam.authorize_url("x", "s", "c", "n", false)
+            !iam.authorize_url("x", "s", "c", "n", false, false)
                 .contains("prompt")
+        );
+        assert!(!q.contains_key("acr_values"));
+        assert!(
+            iam.authorize_url("x", "s", "c", "n", false, true)
+                .contains("acr_values=phr"),
+            "a staff login asks for a passkey touch"
         );
         assert_eq!(
             iam.logout_url("https://example.com/"),

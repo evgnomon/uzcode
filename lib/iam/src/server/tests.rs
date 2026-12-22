@@ -19,6 +19,7 @@ use tower::ServiceExt;
 
 use super::config::Settings;
 use super::mail::{Mailer, Sent};
+use super::passkey::{self, soft::Authenticator};
 use super::store::Store;
 use super::{App, accounts, import, routes};
 
@@ -27,6 +28,8 @@ const SECRET: &str = "forgejo-secret";
 const CONSOLE_CALLBACK: &str = "https://api.example.com/auth/callback";
 const CONSOLE_SECRET: &str = "console-secret";
 const CONSOLE_HOME: &str = "https://example.com/";
+/// `uz iam`'s client: no secret, back to the loopback address.
+const UZ_CALLBACK: &str = "http://127.0.0.1/callback";
 
 /// A new, empty database's URL.
 async fn fresh_database() -> Option<String> {
@@ -79,6 +82,12 @@ async fn app_with(change: impl FnOnce(&mut Settings)) -> Option<TestApp> {
             "post_logout_redirect_uris": [CONSOLE_HOME],
         })
         .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("uz"),
+        json!({"public": true, "redirect_uris": [UZ_CALLBACK], "permission": "iam.manage"})
+            .to_string(),
     )
     .unwrap();
     let mut settings = Settings::from_env().unwrap();
@@ -234,6 +243,46 @@ async fn subject(t: &TestApp, id: &str, client: Option<(&str, &str)>) -> Answer 
         request = request.header(header::AUTHORIZATION, basic(client, secret));
     }
     request_app(&t.app, request.body(Body::empty()).unwrap()).await
+}
+
+/// Adds a new software passkey to `browser`'s account.
+async fn add_passkey(t: &TestApp, browser: &mut Browser) -> Authenticator {
+    let key = Authenticator::new();
+    let challenge = browser
+        .post(
+            "/account/passkeys/challenge",
+            json!({"purpose": "register"}),
+        )
+        .await;
+    assert_eq!(challenge.status, StatusCode::OK, "{}", challenge.body);
+    let challenge = challenge.body["challenge"].as_str().unwrap();
+    let origin = passkey::origin(&t.app.settings);
+    let added = browser
+        .post(
+            "/account/passkeys",
+            key.register(challenge, &passkey::rp_id(&t.app.settings), &origin),
+        )
+        .await;
+    assert_eq!(added.status, StatusCode::CREATED, "{}", added.body);
+    key
+}
+
+/// A touch of `key` in `browser`'s session.
+async fn touch(t: &TestApp, browser: &mut Browser, key: &mut Authenticator) -> Answer {
+    let challenge = browser
+        .post("/account/passkeys/challenge", json!({"purpose": "assert"}))
+        .await;
+    assert_eq!(challenge.status, StatusCode::OK, "{}", challenge.body);
+    let challenge = challenge.body["challenge"].as_str().unwrap();
+    let origin = passkey::origin(&t.app.settings);
+    let answer = browser
+        .post(
+            "/auth/passkey",
+            key.assert(challenge, &passkey::rp_id(&t.app.settings), &origin),
+        )
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+    answer
 }
 
 fn authorize_path() -> String {
@@ -666,7 +715,9 @@ async fn a_site_gets_a_login_only_with_its_permission_and_tokens_carry_them() {
     assert_eq!(id_token["preferred_username"], "ada");
     let held = id_token["permissions"].as_array().unwrap();
     assert!(held.contains(&json!("login.forgejo")), "{id_token}");
-    assert!(held.contains(&json!("iam.manage")), "{id_token}");
+    // Staff powers only after a passkey touch (#186).
+    assert!(!held.contains(&json!("iam.manage")), "{id_token}");
+    assert!(id_token.get("passkey_at").is_none(), "{id_token}");
     assert!(id_token["exp"].as_i64().unwrap() - id_token["iat"].as_i64().unwrap() <= 600);
     // A code is good once.
     let again = swap(
@@ -752,6 +803,13 @@ async fn managing_needs_iam_manage() {
             .uri(path)
             .header(header::CONTENT_TYPE, "application/json")
     };
+    // Holding it isn't enough: it takes a passkey touch.
+    let answer = ada.get("/iam/roles").await;
+    assert_eq!(answer.status, StatusCode::FORBIDDEN);
+    assert_eq!(answer.body["missing"], "iam.manage");
+    assert_eq!(answer.body["passkey"], true);
+    let mut key = add_passkey(&t, &mut ada).await;
+    touch(&t, &mut ada, &mut key).await;
     let answer = ada
         .send(
             request(Method::PUT, "/iam/users/bob@example.com/roles/member"),
@@ -1012,4 +1070,175 @@ async fn the_console_logs_anyone_in_and_asks_what_they_hold() {
         .get("/oauth/logout?client_id=console&post_logout_redirect_uri=https%3A%2F%2Fevil.example")
         .await;
     assert_eq!(answer.location(), "/login");
+}
+
+/// `uz iam`'s login: the authorize path for the public client `uz`, back to
+/// the loopback address on `port`, asking for a touch.
+fn uz_authorize(port: u16, challenge: &str) -> String {
+    let back = format!("http://127.0.0.1:{port}/callback");
+    let back: String = url::form_urlencoded::byte_serialize(back.as_bytes()).collect();
+    format!(
+        "/oauth/authorize?response_type=code&client_id=uz&redirect_uri={back}&scope=openid\
+         &state=s&code_challenge={challenge}&code_challenge_method=S256&acr_values=phr"
+    )
+}
+
+/// The code a login was sent back with.
+fn code_of(location: &str) -> String {
+    url::Url::parse(location)
+        .unwrap()
+        .query_pairs()
+        .find(|(k, _)| k == "code")
+        .map(|(_, v)| v.into_owned())
+        .unwrap_or_else(|| panic!("no code in {location}"))
+}
+
+/// `uz iam`'s swap: a code and a PKCE verifier, and no secret.
+async fn uz_swap(t: &TestApp, form: String) -> Answer {
+    let request = Request::post("/oauth/token")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from(form))
+        .unwrap();
+    request_app(&t.app, request).await
+}
+
+async fn with_bearer(t: &TestApp, path: &str, token: &str) -> Answer {
+    let request = Request::get(path)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    request_app(&t.app, request).await
+}
+
+/// #186's done: a staff token made without a passkey touch gets 403
+/// `missing: iam.manage`, and one made after a touch works.
+#[tokio::test]
+async fn staff_tokens_need_a_passkey_touch() {
+    let Some(t) = app().await else {
+        return;
+    };
+    let mut ada = Browser::new(&t);
+    sign_up(&t, &mut ada, "ada", "ada@example.com").await;
+    let id = t
+        .app
+        .store
+        .find_email_user("ada@example.com")
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    iam::join_group(&t.app.store.pool, &id, "staff", "test")
+        .await
+        .unwrap();
+    let verifier = "a-verifier-long-enough-for-pkce-0123456789";
+    let challenge = super::oidc::s256(verifier);
+
+    // A login without a touch, as a password and a mailed code give: a
+    // token that may not manage.
+    let code = t
+        .app
+        .store
+        .start_oauth_code(&super::oidc::Grant {
+            client_id: "uz".into(),
+            user_id: id,
+            redirect_uri: "http://127.0.0.1:40123/callback".into(),
+            scope: "openid".into(),
+            nonce: None,
+            code_challenge: Some(challenge.clone()),
+            touched_at: None,
+        })
+        .await
+        .unwrap();
+    let back: String =
+        url::form_urlencoded::byte_serialize(b"http://127.0.0.1:40123/callback").collect();
+    let tokens = uz_swap(
+        &t,
+        format!(
+            "grant_type=authorization_code&code={code}&redirect_uri={back}&client_id=uz\
+             &code_verifier={verifier}"
+        ),
+    )
+    .await;
+    assert_eq!(tokens.status, StatusCode::OK, "{}", tokens.body);
+    let untouched = tokens.body["access_token"].as_str().unwrap();
+    let answer = with_bearer(&t, "/iam/roles", untouched).await;
+    assert_eq!(answer.status, StatusCode::FORBIDDEN);
+    assert_eq!(answer.body["missing"], "iam.manage");
+
+    // Asking for a touch: off to the passkey page first.
+    let answer = ada.get(&uz_authorize(40123, &challenge)).await;
+    assert!(
+        answer
+            .location()
+            .starts_with("/passkey?next=%2Foauth%2Fauthorize"),
+        "{}",
+        answer.location()
+    );
+    let mut key = add_passkey(&t, &mut ada).await;
+    // A second passkey takes a touch of the first.
+    let refused = ada
+        .post(
+            "/account/passkeys/challenge",
+            json!({"purpose": "register"}),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    let touched = touch(&t, &mut ada, &mut key).await;
+    assert!(touched.body["touch_until"].is_string(), "{}", touched.body);
+
+    // Now the login goes back, on whatever port, with a code for a token
+    // that manages.
+    let answer = ada.get(&uz_authorize(40124, &challenge)).await;
+    assert!(
+        answer
+            .location()
+            .starts_with("http://127.0.0.1:40124/callback?code="),
+        "{}",
+        answer.location()
+    );
+    let code = code_of(&answer.location());
+    let back: String =
+        url::form_urlencoded::byte_serialize(b"http://127.0.0.1:40124/callback").collect();
+    // No secret means PKCE or nothing.
+    let without = uz_swap(
+        &t,
+        format!("grant_type=authorization_code&code={code}&redirect_uri={back}&client_id=uz"),
+    )
+    .await;
+    assert_eq!(without.status, StatusCode::BAD_REQUEST);
+    let answer = ada.get(&uz_authorize(40124, &challenge)).await;
+    let code = code_of(&answer.location());
+    let tokens = uz_swap(
+        &t,
+        format!(
+            "grant_type=authorization_code&code={code}&redirect_uri={back}&client_id=uz\
+             &code_verifier={verifier}"
+        ),
+    )
+    .await;
+    assert_eq!(tokens.status, StatusCode::OK, "{}", tokens.body);
+    let access = tokens.body["access_token"].as_str().unwrap();
+    assert_eq!(claims(access)["acr"], "phr");
+    let answer = with_bearer(&t, "/iam/roles", access).await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+
+    // Its refresh keeps the touch, and so the power, for its hours.
+    let refresh = tokens.body["refresh_token"].as_str().unwrap();
+    let renewed = uz_swap(
+        &t,
+        format!("grant_type=refresh_token&refresh_token={refresh}&client_id=uz"),
+    )
+    .await;
+    assert_eq!(renewed.status, StatusCode::OK, "{}", renewed.body);
+    let access = renewed.body["access_token"].as_str().unwrap();
+    assert_eq!(
+        with_bearer(&t, "/iam/roles", access).await.status,
+        StatusCode::OK
+    );
+
+    // A loopback address on another path, or another host, isn't ours.
+    let elsewhere = ada
+        .get(&uz_authorize(40124, &challenge).replace("callback", "other"))
+        .await;
+    assert_eq!(elsewhere.status, StatusCode::BAD_REQUEST);
 }

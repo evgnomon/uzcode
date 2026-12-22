@@ -26,7 +26,9 @@ pub const SESSION_COOKIE: &str = "uz_session";
 /// (`Authorization: Bearer`), and what it may do: what IAM says its
 /// identity holds now (see [`crate::identity`]), cut down to what the
 /// credential carries (a session or an IAM token all of it, an API key
-/// what was chosen for it).
+/// what was chosen for it), and the staff permissions only after a passkey
+/// touch (#186): a session's login had one, an IAM token says so; an API
+/// key never.
 #[derive(Debug, Clone)]
 pub struct Client(pub ApiKeyRecord, pub iam::Permissions);
 
@@ -48,7 +50,9 @@ impl Client {
         };
         key.email = subject.email;
         key.username = subject.username;
-        let permissions = key.carries.cut(subject.permissions);
+        let carried = key.carries.cut(subject.permissions);
+        let permissions = iam::behind_touch(carried.clone(), key.touched_at, chrono::Utc::now());
+        key.wants_touch = carried.difference(&permissions).cloned().collect();
         Ok(Some(Client(key, permissions)))
     }
 
@@ -93,10 +97,13 @@ impl Client {
     }
 
     /// The 403 naming `permission` unless the caller holds it: one saying
-    /// the key wasn't given it, or that the account hasn't got it.
+    /// the key wasn't given it, that it takes a passkey touch, or that the
+    /// account hasn't got it.
     pub fn require(&self, permission: &'static str) -> AppResult<()> {
         if self.may(permission) {
             Ok(())
+        } else if self.0.wants_touch.contains(permission) {
+            Err(AppError::wants_touch(permission))
         } else if self.0.carries.given(permission) {
             Err(AppError::missing(permission))
         } else {
@@ -203,6 +210,7 @@ impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for JsonBody<T> {
                 status: StatusCode::UNPROCESSABLE_ENTITY,
                 detail: json!([{"type": kind, "loc": ["body"], "msg": err.to_string()}]),
                 missing: None,
+                touch: false,
             }
         })
     }

@@ -26,6 +26,8 @@ export class ApiError extends Error {
     readonly status: number,
     /** For a 403, the permission the account hasn't got (e.g. `hosts.enroll`). */
     readonly missing?: string,
+    /** For a 403 for a staff permission the account holds: a passkey touch at IAM opens it. */
+    readonly passkey = false,
   ) {
     super(message);
   }
@@ -60,6 +62,7 @@ async function call<T>(method: string, path: string, body?: unknown, signal?: Ab
       typeof json.detail === "string" ? json.detail : ON_OUR_SIDE,
       res.status,
       typeof json.missing === "string" ? json.missing : undefined,
+      json.passkey === true,
     );
   return json as T;
 }
@@ -77,16 +80,30 @@ export const put = <T = unknown,>(path: string, body: unknown) => call<T>("PUT",
 export const del = (path: string) => call<unknown>("DELETE", path);
 
 /**
+ * Where a login that touches a passkey at IAM goes, and comes back to `next`
+ * (a path here): staff powers come only with one.
+ */
+export function passkeyLoginUrl(next: string): string {
+  return `${apiUrl()}/auth/login?passkey=1&next=${encodeURIComponent(next)}`;
+}
+
+/**
  * POSTs to what only staff do, at its {@link staffUrl}. Off the mesh it can't
  * get there (the edge turns it away, a browser sees no answer), and an
  * account without the permission gets a 403: both are a `false`, not an
- * error, and so is no answer within `wait` ms. Any other error is thrown.
+ * error, and so is no answer within `wait` ms. Staff on the mesh whose session
+ * came without a passkey touch are sent to log in again with one, and come
+ * back here. Any other error is thrown.
  */
 export async function staffPost(path: string, body: unknown = {}, wait = 8000): Promise<boolean> {
   try {
     await call("POST", path, body, AbortSignal.timeout(wait), staffUrl(apiUrl()));
     return true;
   } catch (err) {
+    if (err instanceof ApiError && err.status === 403 && err.passkey && typeof location !== "undefined") {
+      location.assign(passkeyLoginUrl(location.pathname + location.search));
+      return false;
+    }
     if (!(err instanceof ApiError) || [0, 403, 404].includes(err.status)) return false;
     throw err;
   }

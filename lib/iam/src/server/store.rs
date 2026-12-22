@@ -83,16 +83,39 @@ impl Store {
         Ok(token)
     }
 
-    /// Who the live session `token` is for.
-    pub async fn session(&self, token: &str) -> Result<Option<Who>> {
-        Ok(sqlx::query_as(
-            "SELECT u.id, u.email, u.username FROM sessions s JOIN users u ON u.id = s.user_id
+    /// Who the live session `token` is for, and when it last had a passkey
+    /// touched.
+    pub async fn session(&self, token: &str) -> Result<Option<(Who, Option<DateTime<Utc>>)>> {
+        type Row = (Uuid, String, Option<String>, Option<DateTime<Utc>>);
+        let row: Option<Row> = sqlx::query_as(
+            "SELECT u.id, u.email, u.username, s.touched_at
+               FROM sessions s JOIN users u ON u.id = s.user_id
               WHERE s.token_hash = $1 AND s.revoked_at IS NULL AND s.expires_at > $2",
         )
         .bind(hash(token))
         .bind(Utc::now())
         .fetch_optional(&self.pool)
-        .await?)
+        .await?;
+        Ok(row.map(|(id, email, username, touched)| {
+            (
+                Who {
+                    id,
+                    email,
+                    username,
+                },
+                touched,
+            )
+        }))
+    }
+
+    /// The session `token` had a passkey touched at `at`.
+    pub async fn touch_session(&self, token: &str, at: DateTime<Utc>) -> Result<()> {
+        sqlx::query("UPDATE sessions SET touched_at = $2 WHERE token_hash = $1")
+            .bind(hash(token))
+            .bind(at)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     /// Log the session `token` out.
@@ -141,7 +164,13 @@ impl Store {
 
     /// When the sessions and codes of the past go: now and then, on a log in.
     pub async fn sweep(&self, now: DateTime<Utc>) -> Result<()> {
-        for table in ["sessions", "oauth_codes", "refresh_tokens", "email_codes"] {
+        for table in [
+            "sessions",
+            "oauth_codes",
+            "refresh_tokens",
+            "email_codes",
+            "passkey_challenges",
+        ] {
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DELETE FROM {table} WHERE expires_at < $1"
             )))

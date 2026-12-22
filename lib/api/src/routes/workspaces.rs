@@ -499,6 +499,7 @@ pub(crate) async fn act_on(app: &App, host: &HostRow, ticket: Ticket, act: &Act)
             detail => detail.clone(),
         },
         missing: None,
+        touch: false,
     })
 }
 

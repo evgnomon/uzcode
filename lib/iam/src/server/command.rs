@@ -17,7 +17,8 @@ pub const USAGE: &str = "       uz-iam iam show EMAIL
        uz-iam iam group [NAME]
        uz-iam iam grant EMAIL role NAME [--until DATE]
        uz-iam iam grant EMAIL group NAME
-       uz-iam iam revoke EMAIL role|group NAME";
+       uz-iam iam revoke EMAIL role|group NAME
+       uz-iam iam passkey EMAIL [remove ID]";
 
 pub const HELP: &str = "  iam show          what an account holds: its groups, its roles and each
                     permission, with what gives it
@@ -25,7 +26,10 @@ pub const HELP: &str = "  iam show          what an account holds: its groups, i
   iam grant         give an account a role (until DATE: YYYY-MM-DD, the
                     start of that day in UTC, or an RFC 3339 time) or put it
                     in a group
-  iam revoke        take a role away, or take the account out of a group";
+  iam revoke        take a role away, or take the account out of a group
+  iam passkey       an account's passkeys, which staff powers need a touch
+                    of; remove ID takes one away (a lost key, or one that
+                    isn't theirs)";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
@@ -48,6 +52,11 @@ pub enum Command {
     LeaveGroup {
         email: String,
         group: String,
+    },
+    Passkeys(String),
+    RemovePasskey {
+        email: String,
+        id: String,
     },
 }
 
@@ -80,6 +89,11 @@ pub fn parse(args: &[&str]) -> Result<Command> {
         ["revoke", email, "group", group] => Command::LeaveGroup {
             email: owned(email),
             group: owned(group),
+        },
+        ["passkey", email] => Command::Passkeys(owned(email)),
+        ["passkey", email, "remove", id] => Command::RemovePasskey {
+            email: owned(email),
+            id: owned(id),
         },
         _ => bail!("usage:\n{USAGE}"),
     })
@@ -190,6 +204,31 @@ pub async fn execute(store: &Store, command: &Command, operator: &str) -> Result
                 format!("{email} didn't hold role {role} directly\n")
             })
         }
+        Command::Passkeys(email) => {
+            let id = account(store, email).await?;
+            let keys = store.passkeys(&id).await?;
+            if keys.is_empty() {
+                return Ok(format!("{email} has no passkey\n"));
+            }
+            Ok(keys
+                .iter()
+                .map(|k| {
+                    let used = k
+                        .last_used_at
+                        .map(|t| format!(", last touched {}", day(t)))
+                        .unwrap_or_default();
+                    format!("{} {:?}, added {}{used}\n", k.id, k.name, day(k.created_at))
+                })
+                .collect())
+        }
+        Command::RemovePasskey { email, id: key } => {
+            let id = account(store, email).await?;
+            if !store.remove_passkey(&id, key).await? {
+                bail!("{email} has no passkey {key}");
+            }
+            tracing::info!(target: iam::AUDIT, who = operator, user = %id, passkey = %key, "passkey removed");
+            Ok(format!("{email} no longer has passkey {key}\n"))
+        }
         Command::LeaveGroup { email, group } => {
             let id = account(store, email).await?;
             Ok(if iam::leave_group(pool, &id, group).await? {
@@ -277,5 +316,12 @@ mod tests {
             }
         );
         assert!(parse(&["grant", "a@b.c", "staff"]).is_err());
+        assert_eq!(
+            parse(&["passkey", "a@b.c", "remove", "k1"]).unwrap(),
+            Command::RemovePasskey {
+                email: "a@b.c".into(),
+                id: "k1".into(),
+            }
+        );
     }
 }

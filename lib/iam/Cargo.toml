@@ -23,6 +23,10 @@ path = "src/main.rs"
 required-features = ["server"]
 
 [features]
+# `uz iam ...` on staff's own machine (#186): the management API from the
+# mesh, with a token made after a passkey touch. Reads the user config as
+# uz does, so it links uz; the image builds `server` alone.
+cli = ["server", "dep:uz"]
 server = [
     "dep:axum",
     "dep:base64",
@@ -63,7 +67,7 @@ dotenvy = { workspace = true, optional = true }
 hmac = { version = "0.12", optional = true }
 mail-send = { version = "0.6", optional = true, default-features = false, features = ["builder", "tls12"] }
 # ES256 for the OpenID Connect tokens, as uz-agent-api signs them.
-p256 = { version = "0.13", optional = true, features = ["ecdsa"] }
+p256 = { version = "0.13", optional = true, features = ["ecdsa", "pkcs8"] }
 rand = { version = "0.9", optional = true }
 # Billing calls the payment provider's API (#174).
 reqwest = { workspace = true, optional = true, features = ["json", "query", "form", "rustls-no-provider"] }
@@ -77,6 +81,7 @@ tracing = { version = "0.1", optional = true }
 tracing-subscriber = { version = "0.3", optional = true, features = ["env-filter"] }
 unicode-normalization = { version = "0.1", optional = true }
 url = { version = "2", optional = true }
+uz = { path = "../uz", optional = true }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

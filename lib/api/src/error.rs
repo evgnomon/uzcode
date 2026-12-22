@@ -19,6 +19,9 @@ pub struct AppError {
     /// For a 403 for want of a permission, the permission: the body says
     /// it as `missing`, so the console can say what's needed.
     pub missing: Option<&'static str>,
+    /// A passkey touch would open it (#186): the body says `"passkey":
+    /// true`, so the console sends the browser to log in with one.
+    pub touch: bool,
 }
 
 pub type AppResult<T> = Result<T, AppError>;
@@ -29,6 +32,7 @@ impl AppError {
             status,
             detail: Value::String(detail.into()),
             missing: None,
+            touch: false,
         }
     }
 
@@ -63,6 +67,23 @@ impl AppError {
         }
     }
 
+    /// The 403 for a staff permission the account holds, which a session
+    /// carries only after a passkey touch at IAM (#186).
+    pub fn wants_touch(permission: &'static str) -> Self {
+        Self {
+            missing: Some(permission),
+            touch: true,
+            ..Self::new(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "{permission} comes only after a passkey touch: log in again with your \
+                     passkey (/auth/login?passkey=1); it holds for {} hours.",
+                    iam::TOUCH_HOURS
+                ),
+            )
+        }
+    }
+
     pub fn bad_request(detail: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, detail)
     }
@@ -85,15 +106,19 @@ impl AppError {
             status: StatusCode::UNPROCESSABLE_ENTITY,
             detail: json!([{"type": "value_error", "loc": loc, "msg": msg.into()}]),
             missing: None,
+            touch: false,
         }
     }
 }
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        let body = match self.missing {
-            Some(missing) => json!({"detail": self.detail, "missing": missing}),
-            None => json!({"detail": self.detail}),
+        let body = match (self.missing, self.touch) {
+            (Some(missing), true) => {
+                json!({"detail": self.detail, "missing": missing, "passkey": true})
+            }
+            (Some(missing), false) => json!({"detail": self.detail, "missing": missing}),
+            (None, _) => json!({"detail": self.detail}),
         };
         (self.status, Json(body)).into_response()
     }

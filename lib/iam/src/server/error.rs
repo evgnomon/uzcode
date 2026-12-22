@@ -2,7 +2,8 @@
 // Copyright (C) The uzcode Authors (see AUTHORS)
 
 //! HTTP errors, in the API's shape: `{"detail": ...}`, and for a 403 for
-//! want of a permission, `{"detail": ..., "missing": "iam.manage"}`.
+//! want of a permission, `{"detail": ..., "missing": "iam.manage"}`, with `"passkey": true`
+//! when a passkey touch would give it (#186).
 
 use axum::Json;
 use axum::http::StatusCode;
@@ -14,6 +15,8 @@ pub struct AppError {
     pub status: StatusCode,
     pub detail: String,
     pub missing: Option<&'static str>,
+    /// A passkey touch would open it.
+    pub touch: bool,
 }
 
 pub type AppResult<T> = Result<T, AppError>;
@@ -24,6 +27,7 @@ impl AppError {
             status,
             detail: detail.into(),
             missing: None,
+            touch: false,
         }
     }
 
@@ -37,6 +41,24 @@ impl AppError {
                 format!(
                     "This needs the permission {permission} ({opens}), which your account \
                      hasn't got."
+                ),
+            )
+        }
+    }
+
+    /// A 403 for want of `permission`, a staff one the account holds but
+    /// gets only after a passkey touch (#186). It names what's missing as
+    /// [`AppError::missing`] does, and says how to get it.
+    pub fn wants_touch(permission: &'static str) -> Self {
+        Self {
+            missing: Some(permission),
+            touch: true,
+            ..Self::new(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "{permission} comes only after a passkey touch: log in again and touch \
+                     your passkey (it holds for {} hours).",
+                    iam::TOUCH_HOURS
                 ),
             )
         }
@@ -57,9 +79,12 @@ impl AppError {
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        let body = match self.missing {
-            Some(missing) => json!({"detail": self.detail, "missing": missing}),
-            None => json!({"detail": self.detail}),
+        let body = match (self.missing, self.touch) {
+            (Some(missing), true) => {
+                json!({"detail": self.detail, "missing": missing, "passkey": true})
+            }
+            (Some(missing), false) => json!({"detail": self.detail, "missing": missing}),
+            (None, _) => json!({"detail": self.detail}),
         };
         (self.status, Json(body)).into_response()
     }

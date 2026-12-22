@@ -25,4 +25,4 @@ ENV UZ_IAM_BIND=0.0.0.0:8000
 EXPOSE 8000
 USER 65534
 
-CMD ["uz-iam"]
+CMD ["uz-iam", "serve"]

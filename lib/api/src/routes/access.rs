@@ -416,7 +416,8 @@ mod tests {
 
     /// A new account gets 403 on every route but its account and the
     /// public ones, naming what's missing; a member gets past every check
-    /// but the catalog's, and staff past all of them.
+    /// but the catalog's, and staff past all of them, the catalog's only
+    /// with a session whose login had a passkey touched (#186).
     #[tokio::test]
     async fn a_new_account_gets_403_but_on_its_account() {
         let Some(t) = testing::app(|_| {}).await else {
@@ -433,7 +434,8 @@ mod tests {
         iam::join_group(&pool, &staff, "staff", "test")
             .await
             .unwrap();
-        let staff = testing::session(store, &staff).await;
+        let untouched = testing::session(store, &staff).await;
+        let staff = testing::touched_session(store, &staff).await;
 
         let mut checked = 0;
         for route in api().routes() {
@@ -463,6 +465,12 @@ mod tests {
                     "{what}: {}",
                     answer.body
                 );
+            }
+            let answer = call(app, method, &path, Some(&untouched), None).await;
+            if permission == "catalog.sync" {
+                assert_eq!(answer.status, StatusCode::FORBIDDEN, "{what}");
+                assert_eq!(answer.body["missing"], "catalog.sync");
+                assert_eq!(answer.body["passkey"], true, "{}", answer.body);
             }
             let answer = call(app, method, &path, Some(&staff), None).await;
             assert_ne!(

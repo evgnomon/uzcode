@@ -81,6 +81,9 @@ struct LoginIn {
     next: Option<String>,
     /// The console's "Sign up": IAM's sign up page first.
     signup: Option<String>,
+    /// A passkey touch at IAM, for a session with the staff permissions
+    /// (#186).
+    passkey: Option<String>,
 }
 
 /// Step one: off to IAM, with what the way back needs in a cookie.
@@ -102,6 +105,7 @@ async fn login(State(app): State<Arc<App>>, Query(q): Query<LoginIn>) -> Respons
         &s256(&verifier),
         &nonce,
         q.signup.is_some(),
+        q.passkey.is_some(),
     );
     ([(header::SET_COOKIE, started)], Redirect::to(&to)).into_response()
 }
@@ -180,7 +184,10 @@ async fn callback(
     // What they hold is read afresh: a login may have started a trial.
     app.identity.forget(&who.id);
     let expires = Utc::now() + chrono::Duration::days(SESSION_DAYS);
-    let session = app.store.issue_session(&who.id, expires).await?;
+    let session = app
+        .store
+        .issue_session(&who.id, expires, who.touched_at)
+        .await?;
     let session = set_cookie(
         settings,
         SESSION_COOKIE,
@@ -285,6 +292,17 @@ fn chosen(caller: &Client, asked: &[String]) -> AppResult<iam::Permissions> {
                 format!("There's no permission {name}."),
             ));
         };
+        // A key is a bearer secret with no touch behind it, so it never
+        // carries what only staff do (#186).
+        if iam::staff_only(permission.name) {
+            return Err(AppError::invalid(
+                &["body", "permissions"],
+                format!(
+                    "An API key can't carry {name}: staff powers need a passkey touch, which a \
+                     key hasn't got."
+                ),
+            ));
+        }
         caller.require(permission.name)?;
         permissions.insert(permission.name.to_string());
     }
@@ -575,9 +593,9 @@ mod tests {
         assert_eq!(keys[0]["legacy"], false);
     }
 
-    /// A key is never asked for more than its maker has: a member can't
-    /// give one `catalog.sync`, and a key can't make one that does more
-    /// than itself.
+    /// A key is never asked for more than its maker has, and never for
+    /// what only staff do (it has no passkey touch behind it, #186); a key
+    /// can't make one that does more than itself.
     #[tokio::test]
     async fn a_key_gets_no_more_than_its_maker_has() {
         let Some(t) = testing::app(|_| {}).await else {
@@ -596,8 +614,42 @@ mod tests {
             Some(ask(json!(["hosts.list", "catalog.sync"]))),
         )
         .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{}",
+            refused.body
+        );
+        let staff = testing::user(&app.store, "staff@example.com").await;
+        let pool = app.store.pool_for_user(&staff).await.unwrap();
+        iam::join_group(&pool, &staff, "staff", "test")
+            .await
+            .unwrap();
+        let touched = testing::touched_session(&app.store, &staff).await;
+        let refused = call(
+            app,
+            "POST",
+            "/auth/api-keys",
+            &touched,
+            Some(ask(json!(["iam.manage"]))),
+        )
+        .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{}",
+            refused.body
+        );
+        let refused = call(
+            app,
+            "POST",
+            "/auth/api-keys",
+            &session,
+            Some(ask(json!(["hosts.list", "login.forgejo"]))),
+        )
+        .await;
         assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
-        assert_eq!(refused.body["missing"], "catalog.sync");
+        assert_eq!(refused.body["missing"], "login.forgejo");
 
         for wrong in [json!([]), json!(["hosts.everything"])] {
             let answer = call(app, "POST", "/auth/api-keys", &session, Some(ask(wrong))).await;

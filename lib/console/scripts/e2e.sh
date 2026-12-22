@@ -105,7 +105,7 @@ journey() {
         UZ_IAM_DATABASE_URL="$iam_db" \
         UZ_IAM_SECRET_KEY="iam-$secret" \
         UZ_IAM_OIDC_CLIENTS_DIR="$tmp/oidc-clients" \
-        "$iam_bin" >"$tmp/iam.log" 2>&1) &
+        "$iam_bin" serve >"$tmp/iam.log" 2>&1) &
     pids+=($!)
     wait_for http://localhost:8101/health || { tail -n 30 "$tmp/iam.log" >&2; return 1; }
     (cd "$tmp" && exec env -i PATH="$PATH" HOME="$HOME" RUST_LOG=info NO_COLOR=1 \

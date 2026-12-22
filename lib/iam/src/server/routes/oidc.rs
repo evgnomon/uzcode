@@ -63,8 +63,25 @@ fn keys(app: &App) -> Keys {
 /// What an access token says of a user: never more than the ID token.
 const ACCESS: &str = "access";
 
-/// The user a live access token IAM made is for.
-pub fn access_token_user(app: &App, token: &str) -> Option<Uuid> {
+/// The ID and access tokens' claim saying when the login they come from
+/// had a passkey touched (unix seconds), while that still opens the staff
+/// permissions; with it, `acr` is [`PHISHING_RESISTANT`].
+pub const PASSKEY_AT: &str = "passkey_at";
+
+/// The authentication context a passkey touch is, as OpenID's EAP ACR
+/// values name it: phishing-resistant. A site asks for it with
+/// `acr_values=phr`, and IAM has the person touch a passkey first.
+pub const PHISHING_RESISTANT: &str = "phr";
+
+/// What a live access token IAM made says.
+#[derive(Debug, Clone, Copy)]
+pub struct AccessToken {
+    pub user_id: Uuid,
+    pub touched_at: Option<chrono::DateTime<Utc>>,
+}
+
+/// What the live access token `token` says, if IAM made it.
+pub fn access_token(app: &App, token: &str) -> Option<AccessToken> {
     let claims = keys(app).verify(token)?;
     let live = claims.get("exp").and_then(Value::as_i64) > Some(Utc::now().timestamp());
     let ours = claims.get("iss").and_then(Value::as_str) == Some(&app.settings.public_url);
@@ -72,7 +89,13 @@ pub fn access_token_user(app: &App, token: &str) -> Option<Uuid> {
     if !(live && ours && access) {
         return None;
     }
-    claims.get("sub")?.as_str()?.parse().ok()
+    Some(AccessToken {
+        user_id: claims.get("sub")?.as_str()?.parse().ok()?,
+        touched_at: claims
+            .get(PASSKEY_AT)
+            .and_then(Value::as_i64)
+            .and_then(|t| chrono::DateTime::from_timestamp(t, 0)),
+    })
 }
 
 async fn discovery(State(app): State<Arc<App>>) -> Json<Value> {
@@ -90,12 +113,15 @@ async fn discovery(State(app): State<Arc<App>>) -> Json<Value> {
         "subject_types_supported": ["public"],
         "id_token_signing_alg_values_supported": ["ES256"],
         "scopes_supported": ["openid", "email", "profile", "offline_access"],
+        "acr_values_supported": [PHISHING_RESISTANT],
         "claims_supported": [
             "sub", "iss", "aud", "exp", "iat", "nonce",
             "email", "email_verified", "preferred_username", "nickname", "name",
-            "permissions",
+            "permissions", "acr", PASSKEY_AT,
         ],
-        "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post"],
+        "token_endpoint_auth_methods_supported": [
+            "client_secret_basic", "client_secret_post", "none",
+        ],
         "code_challenge_methods_supported": ["S256"],
         "authorization_response_iss_parameter_supported": true,
     }))
@@ -120,6 +146,8 @@ struct AuthorizeIn {
     code_challenge: Option<String>,
     code_challenge_method: Option<String>,
     prompt: Option<String>,
+    /// `phr`: a passkey touch first, if the session hasn't one that holds.
+    acr_values: Option<String>,
 }
 
 /// A path on IAM with `params`.
@@ -142,7 +170,7 @@ async fn authorize(
     // to the address: it could be anyone's.
     let client = oidc::client(&app.settings, &q.client_id)?
         .ok_or_else(|| AppError::bad_request("That site doesn't log in here."))?;
-    if !client.redirect_uris.contains(&q.redirect_uri) {
+    if !client.may_redirect_to(&q.redirect_uri) {
         return Err(AppError::bad_request(
             "That address isn't one this site may be sent back to.",
         ));
@@ -192,6 +220,16 @@ async fn authorize(
             "Only the S256 code challenge is supported.",
         );
     }
+    if client.public && q.code_challenge.is_none() {
+        return error(
+            "invalid_request",
+            "A client with no secret has to send a PKCE code challenge.",
+        );
+    }
+    let wants_touch = q
+        .acr_values
+        .as_deref()
+        .is_some_and(|v| v.split_whitespace().any(|a| a == PHISHING_RESISTANT));
 
     // Here again once they've logged in, or picked a username: a path on
     // IAM, so the pages never send anyone elsewhere.
@@ -209,6 +247,7 @@ async fn authorize(
         };
         return Ok(page(first, &[("next", &again)]));
     };
+    let touched_at = caller.touched_at();
     let who = caller.0;
     // Before the username: someone who may not log in has no need of one.
     if let Needs::Permission(needs) = needs
@@ -233,6 +272,12 @@ async fn authorize(
         }
         return Ok(page("/", &[("next", &again)]));
     }
+    if wants_touch && !iam::touch_holds(touched_at, Utc::now()) {
+        if none {
+            return error("interaction_required", "That takes a passkey touch.");
+        }
+        return Ok(page("/passkey", &[("next", &again)]));
+    }
 
     let code = app
         .store
@@ -243,6 +288,7 @@ async fn authorize(
             scope: q.scope.clone(),
             nonce: q.nonce.clone(),
             code_challenge: q.code_challenge.clone(),
+            touched_at,
         })
         .await?;
     back(&[("code", &code)])
@@ -316,15 +362,18 @@ async fn token(
             "Unknown client, or the wrong secret.",
         )
     };
-    let Some((client_id, secret)) = client_credentials(&headers, &body) else {
+    // A public client names itself alone (`token_endpoint_auth_method`
+    // none), and is let in only as one.
+    let named = || body.client_id.clone().map(|id| (id, String::new()));
+    let Some((client_id, secret)) = client_credentials(&headers, &body).or_else(named) else {
         return Ok(bad_client());
     };
     let client = match oidc::client(&app.settings, &client_id)? {
-        Some(client) if client.is_secret(&secret) => client,
+        Some(client) if client.is_secret(&secret) || client.public => client,
         _ => return Ok(bad_client()),
     };
     let bad_grant = |what: &str| oauth_error(StatusCode::BAD_REQUEST, "invalid_grant", what);
-    let (user_id, scope, nonce) = match body.grant_type.as_str() {
+    let (user_id, scope, nonce, touched_at) = match body.grant_type.as_str() {
         "authorization_code" => {
             // Taken even when the rest is wrong: a code is good for one try.
             let Some(grant) = app.store.take_oauth_code(&body.code).await? else {
@@ -338,8 +387,10 @@ async fn token(
                 if oidc::s256(verifier) != *challenge {
                     return Ok(bad_grant("The code is wrong, used or run out."));
                 }
+            } else if client.public {
+                return Ok(bad_grant("The code is wrong, used or run out."));
             }
-            (grant.user_id, grant.scope, grant.nonce)
+            (grant.user_id, grant.scope, grant.nonce, grant.touched_at)
         }
         "refresh_token" => {
             let Some(refresh) = app.store.take_refresh(&body.refresh_token).await? else {
@@ -348,7 +399,7 @@ async fn token(
             if refresh.client_id != client_id {
                 return Ok(bad_grant("The refresh token is wrong, used or run out."));
             }
-            (refresh.user_id, refresh.scope, None)
+            (refresh.user_id, refresh.scope, None, refresh.touched_at)
         }
         _ => {
             return Ok(oauth_error(
@@ -376,9 +427,16 @@ async fn token(
             client_id: client_id.clone(),
             user_id,
             scope: scope.clone(),
+            touched_at,
         })
         .await?;
-    let (id_token, access_token) = tokens(&app, &client_id, &who, &held, &scope, nonce.as_deref());
+    let made = Made {
+        client_id: &client_id,
+        scope: &scope,
+        nonce: nonce.as_deref(),
+        touched_at,
+    };
+    let (id_token, access_token) = tokens(&app, &who, held, &made);
     Ok((
         [
             (header::CACHE_CONTROL, "no-store"),
@@ -396,20 +454,29 @@ async fn token(
         .into_response())
 }
 
-/// The ID token and the access token for `who` at `client_id`, both with
-/// the permissions they hold (`held`).
-fn tokens(
-    app: &App,
-    client_id: &str,
-    who: &Who,
-    held: &iam::Permissions,
-    scope: &str,
-    nonce: Option<&str>,
-) -> (String, String) {
+/// What tokens are made for: a site, the scope, the login's nonce and
+/// when it had a passkey touched.
+struct Made<'a> {
+    client_id: &'a str,
+    scope: &'a str,
+    nonce: Option<&'a str>,
+    touched_at: Option<chrono::DateTime<Utc>>,
+}
+
+/// The ID token and the access token for `who`, both with the permissions
+/// they hold (`held`), the staff ones only while a passkey touch holds.
+fn tokens(app: &App, who: &Who, held: iam::Permissions, made: &Made) -> (String, String) {
     let keys = keys(app);
     let issuer = &app.settings.public_url;
-    let now = Utc::now().timestamp();
+    let at = Utc::now();
+    let now = at.timestamp();
+    let client_id = made.client_id;
+    let held = iam::behind_touch(held, made.touched_at, at);
     let permissions: Vec<&String> = held.iter().collect();
+    let touched = made
+        .touched_at
+        .filter(|t| iam::touch_holds(Some(*t), at))
+        .map(|t| t.timestamp());
     let mut id = oidc::claims(who);
     id.insert("iss".into(), json!(issuer));
     id.insert("aud".into(), json!(client_id));
@@ -417,20 +484,26 @@ fn tokens(
     id.insert("iat".into(), json!(now));
     id.insert("exp".into(), json!(now + TOKEN_SECONDS));
     id.insert("permissions".into(), json!(permissions));
-    if let Some(nonce) = nonce {
+    if let Some(nonce) = made.nonce {
         id.insert("nonce".into(), json!(nonce));
     }
-    let access = json!({
+    let mut access = json!({
         "iss": issuer,
         "sub": who.id.to_string(),
         "aud": client_id,
         "client_id": client_id,
         "token_use": ACCESS,
-        "scope": scope,
+        "scope": made.scope,
         "permissions": permissions,
         "iat": now,
         "exp": now + TOKEN_SECONDS,
     });
+    if let Some(touched) = touched {
+        for claims in [&mut id, access.as_object_mut().expect("an object")] {
+            claims.insert(PASSKEY_AT.into(), json!(touched));
+            claims.insert("acr".into(), json!(PHISHING_RESISTANT));
+        }
+    }
     (keys.sign(&Value::Object(id)), keys.sign(&access))
 }
 
@@ -444,7 +517,8 @@ async fn userinfo(State(app): State<Arc<App>>, headers: HeaderMap) -> AppResult<
         )
             .into_response()
     };
-    let Some(user_id) = bearer(&headers).and_then(|t| access_token_user(&app, &t)) else {
+    let Some(user_id) = bearer(&headers).and_then(|t| access_token(&app, &t).map(|a| a.user_id))
+    else {
         return Ok(unauthorized());
     };
     let Some(who) = app.store.who(&user_id).await? else {

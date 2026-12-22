@@ -161,7 +161,8 @@ A new identity gets nothing by default. What it may do comes from roles, which i
 (maybe until a set time), and from groups it's in (ADR-0003, `lib/iam`). The roles and groups ship
 with the code: `member` is what a paying user needs for their own hosts, workspaces, servers,
 providers, tasks and API keys, and group `staff` holds `member` and `staff`. Who holds what is
-data at IAM, and you manage it there (`uz-iam iam show EMAIL`, `grant`, `revoke`). What a
+data at IAM, and you manage it there: `uz iam show EMAIL`, `grant`, `revoke` from the mesh, after
+a passkey touch (`uz-iam iam ...` in IAM's pod is the break-glass way). What a
 session or an API key may do here is what IAM says the identity holds now
 (`/oauth/subjects/{id}`), kept for `UZCODE_AGENT_IAM_CACHE_SECONDS`; an API key carries no more
 than what was chosen for it.
@@ -175,7 +176,10 @@ things: `hosts.delete` deletes your hosts. `POST /servers/sync` writes the catal
 shares, so it needs `catalog.sync`, which `member` hasn't got. It's staff's only, so the edge
 keeps it off the internet (a 404 on `api.<host>`) and serves it on `api.<host>:8443` to the mesh
 alone, through the bastion (ADR-0001's `staff` zone); every call to it, let through or not, is a
-line under the `audit` target in the log.
+line under the `audit` target in the log. A session carries it only for 12 hours after a passkey
+touch at IAM: its login has to come with one (`/auth/login?passkey=1`, which the console's
+hosts page sends staff to), else the 403 says `"passkey": true`. An API key never carries it,
+nor `iam.manage`.
 
 ### Membership
 

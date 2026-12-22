@@ -16,6 +16,7 @@ mod billing;
 mod manage;
 mod oidc;
 mod pages;
+mod passkeys;
 
 use std::sync::Arc;
 
@@ -27,7 +28,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
@@ -46,6 +47,7 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(account::routes())
         .merge(billing::routes())
         .merge(oidc::routes())
+        .merge(passkeys::routes())
         .merge(manage::routes(app.clone()))
         .fallback(|| async { AppError::not_found("Not Found") })
         .layer(middleware::from_fn(same_site_only))
@@ -127,36 +129,90 @@ pub fn bearer(headers: &HeaderMap) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-/// Who's calling: a live session, or a live access token IAM made.
+/// Who's calling: a live session, or a live access token IAM made, and
+/// how.
 #[derive(Debug, Clone)]
-pub struct Caller(pub Who);
+pub struct Caller(pub Who, pub Via);
+
+/// What a caller came with.
+#[derive(Debug, Clone)]
+pub enum Via {
+    /// The session cookie, `token`; a passkey was last touched in it at
+    /// `touched_at`.
+    Session {
+        token: String,
+        touched_at: Option<DateTime<Utc>>,
+    },
+    /// An access token, made from a login touched at `touched_at`.
+    Token { touched_at: Option<DateTime<Utc>> },
+}
 
 impl Caller {
-    async fn find(app: &App, headers: &HeaderMap) -> Result<Option<Caller>, AppError> {
+    pub async fn find(app: &App, headers: &HeaderMap) -> Result<Option<Caller>, AppError> {
         if let Some(token) = bearer(headers) {
-            let Some(user_id) = oidc::access_token_user(app, &token) else {
+            let Some(access) = oidc::access_token(app, &token) else {
                 return Ok(None);
             };
-            return Ok(app.store.who(&user_id).await?.map(Caller));
+            let via = Via::Token {
+                touched_at: access.touched_at,
+            };
+            return Ok(app
+                .store
+                .who(&access.user_id)
+                .await?
+                .map(|who| Caller(who, via)));
         }
-        match cookie(headers, SESSION_COOKIE) {
-            Some(token) => Ok(app.store.session(&token).await?.map(Caller)),
-            None => Ok(None),
+        let Some(token) = cookie(headers, SESSION_COOKIE) else {
+            return Ok(None);
+        };
+        Ok(app
+            .store
+            .session(&token)
+            .await?
+            .map(|(who, touched_at)| Caller(who, Via::Session { token, touched_at })))
+    }
+
+    /// When the caller last touched a passkey, as far as what it came with
+    /// says.
+    pub fn touched_at(&self) -> Option<DateTime<Utc>> {
+        match &self.1 {
+            Via::Session { touched_at, .. } | Via::Token { touched_at } => *touched_at,
         }
     }
 
-    /// The 403 naming `permission` unless the caller holds it now.
-    pub async fn require(&self, app: &App, permission: &'static str) -> Result<(), AppError> {
-        if app
-            .store
-            .permissions(&self.0.id)
-            .await?
-            .contains(permission)
-        {
-            Ok(())
-        } else {
-            Err(AppError::missing(permission))
+    /// The session's token, when it came with the session cookie.
+    pub fn session(&self) -> Option<&str> {
+        match &self.1 {
+            Via::Session { token, .. } => Some(token),
+            Via::Token { .. } => None,
         }
+    }
+
+    /// What the caller may do now: what its account holds, without the
+    /// staff permissions unless a passkey touch still holds
+    /// ([`iam::behind_touch`]).
+    pub async fn permissions(&self, app: &App) -> Result<iam::Permissions, AppError> {
+        let held = app.store.permissions(&self.0.id).await?;
+        Ok(iam::behind_touch(held, self.touched_at(), Utc::now()))
+    }
+
+    /// The 403 naming `permission` unless the caller holds it now. For a
+    /// staff permission the account holds, without a touch, it says a
+    /// touch opens it.
+    pub async fn require(&self, app: &App, permission: &'static str) -> Result<(), AppError> {
+        if self.permissions(app).await?.contains(permission) {
+            return Ok(());
+        }
+        if iam::staff_only(permission)
+            && app
+                .store
+                .permissions(&self.0.id)
+                .await?
+                .contains(permission)
+        {
+            return Err(AppError::wants_touch(permission));
+        }
+        Err(AppError::missing(permission))
     }
 }
 

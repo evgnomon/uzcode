@@ -55,7 +55,10 @@
 //!
 //! The sites that log in with IAM are the keys of iam/oidc-clients, one per
 //! client, mounted into IAM, which reads them on each login; each site's
-//! role adds its own (#171). The issuer is `https://<iam_host>`.
+//! role adds its own (#171). The issuer is `https://<iam_host>`. This role
+//! adds `uz`, the client of `uz iam` on staff's machines: public (no
+//! secret, PKCE), back to the loopback address, for `iam.manage`, whose
+//! tokens manage only after a passkey touch (#186).
 
 use crate::configure::ctx::Ctx;
 use crate::configure::engine::{Outcome, Plan, Task};
@@ -541,6 +544,17 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()>
              store); iam-stripe stays as it is",
         )
         .run(move |ctx| async move { stripe(&ctx, &c, &s).await }),
+    );
+
+    let c = cluster.clone();
+    plan.add(
+        Task::new(
+            "iam/uz-client",
+            "Keep uz iam's client (public, back to the loopback address) in iam/oidc-clients",
+        )
+        .tags(&["iam"])
+        .after(["iam/namespace"])
+        .run(move |ctx| async move { put_client(&ctx, &c, UZ_CLIENT_ID, uz_client()).await }),
     );
 
     let (c, s) = (cluster.clone(), settings.clone());
@@ -1032,11 +1046,38 @@ pub(super) async fn keep_client(
     };
     let mut want = client;
     want["secret"] = json!(secret);
+    match put_client(ctx, cluster, client_id, want).await? {
+        Outcome::Ok => Ok(outcome),
+        changed => Ok(changed),
+    }
+}
+
+/// `uz iam`'s client (#186): public, with no secret, back to the loopback
+/// address on any port, for staff (`iam.manage`). Its tokens manage only
+/// after a passkey touch.
+pub const UZ_CLIENT_ID: &str = "uz";
+
+fn uz_client() -> Value {
+    json!({
+        "public": true,
+        "redirect_uris": ["http://127.0.0.1/callback"],
+        "permission": "iam.manage",
+    })
+}
+
+/// Keeps `client_id`'s key in iam/oidc-clients as `want`; the other
+/// sites' stay as they are.
+async fn put_client(
+    ctx: &Ctx,
+    cluster: &Cluster,
+    client_id: &str,
+    want: Value,
+) -> Result<Outcome> {
     let have = secret_field(cluster, NAMESPACE, OIDC_CLIENTS, client_id)
         .await
         .and_then(|v| serde_json::from_str::<Value>(&v).ok());
     if have.as_ref() == Some(&want) {
-        return Ok(outcome);
+        return Ok(Outcome::Ok);
     }
     if ctx.check() {
         return Ok(Outcome::Changed);

@@ -21,12 +21,15 @@
 
 mod accounts;
 mod billing;
+#[cfg(feature = "cli")]
+mod cli;
 mod command;
 mod config;
 mod error;
 mod import;
 mod mail;
 mod oidc;
+mod passkey;
 mod routes;
 mod store;
 #[cfg(test)]
@@ -47,11 +50,11 @@ pub struct App {
     pub http: reqwest::Client,
 }
 
-const USAGE: &str = "usage: uz-iam [serve]
+const USAGE: &str = "usage: uz-iam serve
        uz-iam migrate
        uz-iam import-api POSTGRES_URL...";
 
-const HELP: &str = "  serve             migrate the database, then serve IAM (the default)
+const HELP: &str = "  serve             migrate the database, then serve IAM
   migrate           bring the database up to date and exit
   import-api        copy the accounts of uz-agent-api's databases (its main
                     one and each shard) into IAM's, keeping their ids; running
@@ -64,8 +67,12 @@ _WEBHOOK_SECRET, which switch paying on (Stripe's webhook goes to
 <PUBLIC_URL>/stripe/webhook).";
 
 fn usage() -> String {
+    #[cfg(feature = "cli")]
+    let (cli_usage, cli_help) = (format!("\n{}", cli::USAGE), format!("\n{}", cli::HELP));
+    #[cfg(not(feature = "cli"))]
+    let (cli_usage, cli_help) = (String::new(), String::new());
     format!(
-        "{USAGE}\n{}\n\n{HELP}\n{}\n\n{SETTINGS}",
+        "{USAGE}\n{}{cli_usage}\n\n{HELP}\n{}{cli_help}\n\n{SETTINGS}",
         command::USAGE,
         command::HELP
     )
@@ -78,8 +85,12 @@ pub async fn run() -> Result<()> {
         println!("{}", usage());
         return Ok(());
     }
+    #[cfg(feature = "cli")]
+    if cli::wants(&args) {
+        return cli::run(&args).await;
+    }
     match args.as_slice() {
-        [] | ["serve"] => serve(Settings::from_env()?).await,
+        ["serve"] => serve(Settings::from_env()?).await,
         ["migrate"] => {
             let store = Store::connect(&Settings::from_env()?.database_url).await?;
             store.migrate().await?;

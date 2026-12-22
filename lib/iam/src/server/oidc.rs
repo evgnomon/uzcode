@@ -49,6 +49,8 @@ pub const REFRESH_DAYS: i64 = 30;
 /// A site that logs in with IAM.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Client {
+    /// What it swaps codes with; a public client has none.
+    #[serde(default)]
     pub secret: String,
     pub redirect_uris: Vec<String>,
     /// What a person needs to log in to it.
@@ -73,6 +75,12 @@ pub struct Client {
     /// Where IAM may send the browser once it has logged out there.
     #[serde(default)]
     pub post_logout_redirect_uris: Vec<String>,
+    /// A program on someone's own machine, like `uz iam`, which can keep no
+    /// secret (RFC 8252): it swaps its codes with PKCE alone, and a
+    /// redirect URI on the loopback address (`http://127.0.0.1/callback`)
+    /// stands for that path on any port. Its `secret` is never used.
+    #[serde(default)]
+    pub public: bool,
 }
 
 /// Who may log in to a site.
@@ -98,9 +106,33 @@ impl Needs {
 }
 
 impl Client {
-    /// Whether `secret` is this client's, in constant time.
+    /// Whether `secret` is this client's, in constant time. A public
+    /// client has none.
     pub fn is_secret(&self, secret: &str) -> bool {
-        !self.secret.is_empty() && bool::from(self.secret.as_bytes().ct_eq(secret.as_bytes()))
+        !self.public
+            && !self.secret.is_empty()
+            && bool::from(self.secret.as_bytes().ct_eq(secret.as_bytes()))
+    }
+
+    /// Whether a login may be sent back to `uri`: one of its
+    /// `redirect_uris`, or for a public client, one of them on the
+    /// loopback address with any port, as RFC 8252 has it.
+    pub fn may_redirect_to(&self, uri: &str) -> bool {
+        if self.redirect_uris.iter().any(|r| r == uri) {
+            return true;
+        }
+        if !self.public {
+            return false;
+        }
+        let Ok(mut given) = url::Url::parse(uri) else {
+            return false;
+        };
+        let loopback = given.scheme() == "http"
+            && matches!(given.host_str(), Some("127.0.0.1") | Some("[::1]"));
+        if !loopback || given.set_port(None).is_err() {
+            return false;
+        }
+        self.redirect_uris.iter().any(|r| r == given.as_str())
     }
 
     /// Who may log in to it: `anyone`, else who holds its permission as
@@ -295,6 +327,8 @@ pub struct Grant {
     pub scope: String,
     pub nonce: Option<String>,
     pub code_challenge: Option<String>,
+    /// When the session it came from last had a passkey touched.
+    pub touched_at: Option<DateTime<Utc>>,
 }
 
 /// What a refresh token stands for.
@@ -303,6 +337,8 @@ pub struct Refresh {
     pub client_id: String,
     pub user_id: Uuid,
     pub scope: String,
+    /// When the login it carries on had a passkey touched.
+    pub touched_at: Option<DateTime<Utc>>,
 }
 
 impl Store {
@@ -313,8 +349,8 @@ impl Store {
         sqlx::query(
             "INSERT INTO oauth_codes
                  (code_hash, client_id, user_id, redirect_uri, scope, nonce, code_challenge,
-                  expires_at, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                  expires_at, created_at, touched_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
         )
         .bind(hash(&code))
         .bind(&grant.client_id)
@@ -325,6 +361,7 @@ impl Store {
         .bind(&grant.code_challenge)
         .bind(now + chrono::Duration::seconds(CODE_SECONDS))
         .bind(now)
+        .bind(grant.touched_at)
         .execute(&self.pool)
         .await?;
         Ok(code)
@@ -343,16 +380,27 @@ impl Store {
             Option<String>,
             Option<String>,
             DateTime<Utc>,
+            Option<DateTime<Utc>>,
         );
         let row: Option<Row> = sqlx::query_as(
             "DELETE FROM oauth_codes WHERE code_hash = $1
-             RETURNING client_id, user_id, redirect_uri, scope, nonce, code_challenge, expires_at",
+             RETURNING client_id, user_id, redirect_uri, scope, nonce, code_challenge, expires_at,
+                       touched_at",
         )
         .bind(hash(code))
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.and_then(
-            |(client_id, user_id, redirect_uri, scope, nonce, code_challenge, expires_at)| {
+            |(
+                client_id,
+                user_id,
+                redirect_uri,
+                scope,
+                nonce,
+                code_challenge,
+                expires_at,
+                touched_at,
+            )| {
                 (expires_at > Utc::now()).then_some(Grant {
                     client_id,
                     user_id,
@@ -360,6 +408,7 @@ impl Store {
                     scope,
                     nonce,
                     code_challenge,
+                    touched_at,
                 })
             },
         ))
@@ -370,8 +419,9 @@ impl Store {
         let token = token_urlsafe();
         let now = Utc::now();
         sqlx::query(
-            "INSERT INTO refresh_tokens (token_hash, client_id, user_id, scope, expires_at, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6)",
+            "INSERT INTO refresh_tokens
+                 (token_hash, client_id, user_id, scope, expires_at, created_at, touched_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
         )
         .bind(hash(&token))
         .bind(&refresh.client_id)
@@ -379,6 +429,7 @@ impl Store {
         .bind(&refresh.scope)
         .bind(now + chrono::Duration::days(REFRESH_DAYS))
         .bind(now)
+        .bind(refresh.touched_at)
         .execute(&self.pool)
         .await?;
         Ok(token)
@@ -389,20 +440,24 @@ impl Store {
         if token.is_empty() {
             return Ok(None);
         }
-        let row: Option<(String, Uuid, String, DateTime<Utc>)> = sqlx::query_as(
+        type Row = (String, Uuid, String, DateTime<Utc>, Option<DateTime<Utc>>);
+        let row: Option<Row> = sqlx::query_as(
             "DELETE FROM refresh_tokens WHERE token_hash = $1
-             RETURNING client_id, user_id, scope, expires_at",
+             RETURNING client_id, user_id, scope, expires_at, touched_at",
         )
         .bind(hash(token))
         .fetch_optional(&self.pool)
         .await?;
-        Ok(row.and_then(|(client_id, user_id, scope, expires_at)| {
-            (expires_at > Utc::now()).then_some(Refresh {
-                client_id,
-                user_id,
-                scope,
-            })
-        }))
+        Ok(
+            row.and_then(|(client_id, user_id, scope, expires_at, touched_at)| {
+                (expires_at > Utc::now()).then_some(Refresh {
+                    client_id,
+                    user_id,
+                    scope,
+                    touched_at,
+                })
+            }),
+        )
     }
 }
 

@@ -94,6 +94,36 @@ pub fn staff_only(permission: &str) -> bool {
 /// The log target staff calls are written under, the audit log.
 pub const AUDIT: &str = "audit";
 
+/// How long a passkey touch opens the [`STAFF_ONLY`] permissions for
+/// (#186): a session, its tokens and their refreshes carry them this long
+/// after the touch, then need a new one.
+pub const TOUCH_HOURS: i64 = 12;
+
+/// Whether a passkey touch at `at` still opens the [`STAFF_ONLY`]
+/// permissions at `now`.
+pub fn touch_holds(at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
+    at.is_some_and(|at| at <= now + chrono::Duration::minutes(1) && now - at < touch_window())
+}
+
+fn touch_window() -> chrono::Duration {
+    chrono::Duration::hours(TOUCH_HOURS)
+}
+
+/// What a credential carries of `held`: all of it after a passkey touch
+/// that still holds (`touched`, [`touch_holds`]), else everything but the
+/// [`STAFF_ONLY`] permissions. ADR-0001 puts phishing-resistant MFA behind
+/// staff powers, and a password, a mailed code or an API key aren't.
+pub fn behind_touch(
+    held: Permissions,
+    touched: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Permissions {
+    if touch_holds(touched, now) {
+        return held;
+    }
+    held.into_iter().filter(|p| !staff_only(p)).collect()
+}
+
 /// The address a call came from, as the edge saw it: the last entry of
 /// `X-Forwarded-For`, which Envoy adds after whatever the client sent.
 pub fn forwarded_for(header: Option<&str>) -> Option<&str> {
@@ -593,6 +623,23 @@ mod tests {
         }
         assert!(staff_only("iam.manage"));
         assert!(!staff_only("hosts.list"));
+    }
+
+    #[test]
+    fn staff_permissions_only_behind_a_touch() {
+        let now = Utc::now();
+        let held: Permissions = ["hosts.list", "iam.manage", "catalog.sync"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let cut = behind_touch(held.clone(), None, now);
+        assert_eq!(cut.into_iter().collect::<Vec<_>>(), ["hosts.list"]);
+        let fresh = now - chrono::Duration::hours(TOUCH_HOURS - 1);
+        assert_eq!(behind_touch(held.clone(), Some(fresh), now), held);
+        let stale = now - chrono::Duration::hours(TOUCH_HOURS);
+        assert!(!behind_touch(held.clone(), Some(stale), now).contains("iam.manage"));
+        let ahead = now + chrono::Duration::hours(1);
+        assert!(!touch_holds(Some(ahead), now), "a touch from the future");
     }
 
     #[test]

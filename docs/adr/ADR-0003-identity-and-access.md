@@ -136,7 +136,10 @@ The first roles and groups:
   `iam.manage`. The last two are ADR-0001's `staff` zone (`iam::STAFF_ONLY`,
   #185): their routes answer 404 on the internet and are served on port
   8443 of the same name to the mesh only, through the bastion, and every
-  call to them is in the audit log.
+  call to them is in the audit log. A session or token carries them only
+  for 12 hours after a passkey touch at IAM (WebAuthn, `iam::TOUCH_HOURS`,
+  #186); a password, a mailed code or an API key never does. `uz iam`
+  logs in with one and calls the management API from the mesh.
 - Group **`staff`**: roles `member` and `staff`.
   hamed.ghasemzadeh@clusterlean.com is in it.
 

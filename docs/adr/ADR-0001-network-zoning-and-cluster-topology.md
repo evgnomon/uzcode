@@ -717,9 +717,9 @@ Not done by uzcode (yet), and left to the managed services or to you:
   and the object-locked audit bucket (nothing ships the audit log there yet).
 - The blocklist fed by Spamhaus DROP and Stalwart's bans (#183, #184)
   (Amendment 3).
-- Staff tokens behind a passkey (#152), and the staff port closed in the
-  ingress nodes' firewall to all but the bastions, ahead of Envoy's own
-  check (Amendment 3).
+- The staff port closed in the ingress nodes' firewall to all but the
+  bastions, ahead of Envoy's own check (#187, Amendment 3). Staff tokens
+  are behind a passkey touch at IAM (#186).
 - gVisor, Falco/Tetragon and the mesh.
 - Image builds and registry pushes from CI jobs (#63), and the internal
   edge that takes the registry off the internet (#64).
