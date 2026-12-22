@@ -32,6 +32,11 @@
 //!   once cert-manager is there (`lib/infra/k8s/cert-manager/install.sh`,
 //!   which turns its Gateway API support on).
 //!
+//! Every Gateway holds its connections to [`CONNECTION_LIMIT`] per Envoy
+//! ([`connection_limit`], #29), so a flood on one site, or on mail, can't
+//! take the Envoys' memory from the rest. Per address, the ingress nodes'
+//! host firewall limits them before Envoy sees them.
+//!
 //! Ports that aren't HTTP (mail, DNS, git over SSH) are a [`Passthrough`]:
 //! a role's own Gateway with TCP and UDP listeners, and routes that pass
 //! the bytes through, with the PROXY protocol where the backend wants the
@@ -532,7 +537,8 @@ impl Settings {
                 }],
             },
         });
-        json!({"apiVersion": "v1", "kind": "List", "items": [proxy, class, edge]})
+        let limit = connection_limit(NAMESPACE, EDGE, &[]);
+        json!({"apiVersion": "v1", "kind": "List", "items": [proxy, class, edge, limit]})
     }
 
     /// The `letsencrypt` ClusterIssuer: HTTP-01 through Traefik while it
@@ -1619,6 +1625,7 @@ impl Site<'_> {
                 },
             }));
         }
+        objects.push(connection_limit(self.namespace, self.name, &[]));
         objects
     }
 
@@ -1785,6 +1792,15 @@ impl Passthrough<'_> {
                 })
             })
             .collect();
+        let sections: Vec<&str> = self
+            .ports
+            .iter()
+            .filter(|p| !p.udp)
+            .map(|p| p.name)
+            .collect();
+        if !sections.is_empty() {
+            objects.push(connection_limit(self.namespace, self.name, &sections));
+        }
         if self.proxy_protocol && !tcp.is_empty() {
             objects.push(json!({
                 "apiVersion": "gateway.envoyproxy.io/v1alpha1",
@@ -1798,6 +1814,47 @@ impl Passthrough<'_> {
         }
         objects
     }
+}
+
+/// The most connections each Envoy holds open at once for one Gateway (on
+/// HTTPS, for each of its listeners); past it, Envoy closes new ones at
+/// once. Far above what a site takes, it keeps a flood on one Gateway from
+/// taking the memory the others need: each holds up to a few tens of KiB a
+/// connection, and the Envoys have a few GiB between every Gateway.
+pub const CONNECTION_LIMIT: u32 = 4096;
+
+/// [`connection_limit`]'s name, for `gateway`.
+pub fn connection_limit_name(gateway: &str) -> String {
+    format!("{gateway}-connections")
+}
+
+/// The `ClientTrafficPolicy` that holds `gateway`'s connections to
+/// [`CONNECTION_LIMIT`] (#29): the whole Gateway, or only its listeners
+/// `sections` (a [`Passthrough`]'s TCP ones; UDP has no connections). A
+/// Gateway takes one `ClientTrafficPolicy`, so one that needs another
+/// (`client_address`) carries the limit itself instead.
+pub fn connection_limit(namespace: &str, gateway: &str, sections: &[&str]) -> Value {
+    let target = |section: Option<&str>| {
+        let mut t =
+            json!({"group": "gateway.networking.k8s.io", "kind": "Gateway", "name": gateway});
+        if let Some(section) = section {
+            t["sectionName"] = json!(section);
+        }
+        t
+    };
+    let targets: Vec<Value> = match sections {
+        [] => vec![target(None)],
+        sections => sections.iter().map(|s| target(Some(s))).collect(),
+    };
+    json!({
+        "apiVersion": "gateway.envoyproxy.io/v1alpha1",
+        "kind": "ClientTrafficPolicy",
+        "metadata": {"name": connection_limit_name(gateway), "namespace": namespace},
+        "spec": {
+            "targetRefs": targets,
+            "connection": {"connectionLimit": {"value": CONNECTION_LIMIT}},
+        },
+    })
 }
 
 /// The headers a client could name another address in, which
@@ -1819,6 +1876,8 @@ pub fn client_address_name(gateway: &str) -> String {
 /// with the request (`earlyRequestHeaders`), and the header the backend
 /// gets holds one address, the one Envoy saw. The Envoys see the client's
 /// own address: their Service keeps it (`externalTrafficPolicy: Local`).
+/// It holds the Gateway to [`CONNECTION_LIMIT`] too, in place of
+/// [`connection_limit`], which the Gateway can't take beside it.
 pub fn client_address(namespace: &str, gateway: &str) -> Value {
     json!({
         "apiVersion": "gateway.envoyproxy.io/v1alpha1",
@@ -1831,6 +1890,7 @@ pub fn client_address(namespace: &str, gateway: &str) -> Value {
                 "name": gateway,
             }],
             "headers": {"earlyRequestHeaders": {"remove": CLIENT_ADDRESS_HEADERS}},
+            "connection": {"connectionLimit": {"value": CONNECTION_LIMIT}},
         },
     })
 }
@@ -2181,6 +2241,53 @@ mod tests {
     }
 
     #[test]
+    fn every_gateway_holds_its_connections_to_a_limit() {
+        let limits = |objects: &[Value]| -> Vec<Value> {
+            objects
+                .iter()
+                .filter(|o| o["kind"] == "ClientTrafficPolicy")
+                .cloned()
+                .collect()
+        };
+        // Port 53: only its TCP listener has connections to count.
+        let ports = [
+            Port {
+                name: "dns",
+                port: 53,
+                udp: true,
+            },
+            Port {
+                name: "dns-tcp",
+                port: 53,
+                udp: false,
+            },
+        ];
+        let dns = Passthrough {
+            namespace: "dns",
+            name: "dns",
+            service: "dns",
+            ports: &ports,
+            proxy_protocol: false,
+        };
+        let found = limits(&dns.objects());
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            found[0]["spec"]["targetRefs"],
+            json!([{"group": "gateway.networking.k8s.io", "kind": "Gateway", "name": "dns", "sectionName": "dns-tcp"}])
+        );
+        let udp_only = Passthrough {
+            ports: &ports[..1],
+            ..dns
+        };
+        assert!(limits(&udp_only.objects()).is_empty());
+        // Port 80, the edge's own.
+        let manifest = settings(true, false).manifest();
+        let edge = item(&manifest, "ClientTrafficPolicy");
+        assert_eq!(edge["metadata"]["name"], connection_limit_name(EDGE));
+        assert_eq!(edge["spec"]["targetRefs"][0]["name"], EDGE);
+    }
+
+    #[test]
     fn a_site_is_a_gateway_a_route_and_a_redirect() {
         let site = Site {
             namespace: "rustfs",
@@ -2193,7 +2300,16 @@ mod tests {
             moved: &[],
         };
         let objects = site.objects();
-        assert_eq!(objects.len(), 3);
+        assert_eq!(objects.len(), 4);
+        let limit = &objects[3];
+        assert_eq!(limit["kind"], "ClientTrafficPolicy");
+        assert_eq!(limit["metadata"]["name"], "rustfs-connections");
+        assert_eq!(limit["spec"]["targetRefs"][0]["name"], "rustfs");
+        assert!(limit["spec"]["targetRefs"][0].get("sectionName").is_none());
+        assert_eq!(
+            limit["spec"]["connection"]["connectionLimit"]["value"],
+            CONNECTION_LIMIT
+        );
         let gateway = &objects[0];
         assert_eq!(
             gateway["metadata"]["annotations"]["cert-manager.io/cluster-issuer"],

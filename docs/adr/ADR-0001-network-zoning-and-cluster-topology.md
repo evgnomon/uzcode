@@ -666,6 +666,17 @@ What that sets up:
   lock anyone out. After a reboot the rules are back on the daemon's
   first pass; in the seconds before, nothing listens on 51820 and SSH
   takes keys only.
+- Floods from one address are slowed down at the ingress nodes (#29):
+  every host's firewall holds each address (an IPv6 one by its /64) to
+  128 connections at once and 32 new ones a second, after a burst of
+  128, on every port anyone may reach: the sites, mail, DNS (UDP too),
+  git over SSH and whatever else the cluster publishes through a
+  `LoadBalancer`, which the daemon reads every minute. It's a chain of
+  its own in `mangle PREROUTING`, ahead of ServiceLB and Envoy; the
+  nodes but the untrusted zones', the pods and the mesh aren't limited.
+  `uz net firewall limits HOST` changes or turns them off, kept in the
+  inventory like the rest. Each Gateway holds its connections to 4096 per
+  Envoy, so a flood on one site leaves the others theirs.
 - The console and the uzcode API mount no Kubernetes token, and reach
   the hosts only through the daemons' outbound relay (each controller
   dials the API; nothing listens on the hosts for it).
@@ -688,9 +699,8 @@ Not done by uzcode (yet), and left to the managed services or to you:
 
 - The WAF, load balancer, managed IdP, database, Cloud NAT, observability
   and the object-locked audit bucket (nothing ships the audit log there yet).
-- Per-address limits in the ingress nodes' firewall and Envoy's
-  connection limits (#29), and the blocklist fed by Spamhaus DROP and
-  Stalwart's bans (#183, #184) (Amendment 3).
+- The blocklist fed by Spamhaus DROP and Stalwart's bans (#183, #184)
+  (Amendment 3).
 - The `staff` zone: `iam.manage` and `catalog.sync` only from the mesh
   (#185).
 - gVisor, Falco/Tetragon and the mesh.

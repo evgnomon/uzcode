@@ -458,6 +458,34 @@ pub fn join_records(secrets: &serde_json::Value) -> Vec<JoinRecord> {
         .collect()
 }
 
+/// The ports the cluster publishes to anyone, as `"tcp:443"`, from
+/// `kubectl get services -A -o json`: those of every `LoadBalancer`
+/// Service, which ServiceLB answers on at the nodes' own addresses (the
+/// edge's sites, mail, DNS and git over SSH, whatever its port). Sorted,
+/// each once. The firewall holds every address to its limits on them
+/// (#29).
+pub fn published_ports(services: &serde_json::Value) -> Vec<String> {
+    let mut ports: Vec<String> = services["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|svc| svc["spec"]["type"] == "LoadBalancer")
+        .flat_map(|svc| svc["spec"]["ports"].as_array().cloned().unwrap_or_default())
+        .filter_map(|p| {
+            let port = p["port"].as_u64().filter(|p| (1..=65535).contains(p))?;
+            let proto = match p["protocol"].as_str().unwrap_or("TCP") {
+                "TCP" => "tcp",
+                "UDP" => "udp",
+                _ => return None,
+            };
+            Some(format!("{proto}:{port}"))
+        })
+        .collect();
+    ports.sort();
+    ports.dedup();
+    ports
+}
+
 /// The cluster's nodes as the firewall sees them (#92): who to let in,
 /// read from the Nodes (and, on a controller, the join records) instead of
 /// a list delivered by hand, so a node that joins by itself is let in by
@@ -1620,6 +1648,26 @@ pub fn accept(settings: &Settings) -> Result<bool> {
 mod tests {
     use super::*;
     use crate::config::Interface;
+
+    #[test]
+    fn the_published_ports_are_the_load_balancers() {
+        let services = serde_json::json!({"items": [
+            {"spec": {"type": "LoadBalancer", "ports": [
+                {"port": 443, "protocol": "TCP"},
+                {"port": 2222, "protocol": "TCP"},
+                {"port": 53, "protocol": "UDP"},
+                {"port": 80},
+            ]}},
+            {"spec": {"type": "LoadBalancer", "ports": [{"port": 443, "protocol": "TCP"}]}},
+            {"spec": {"type": "ClusterIP", "ports": [{"port": 8080, "protocol": "TCP"}]}},
+            {"spec": {"type": "LoadBalancer", "ports": [{"port": 9, "protocol": "SCTP"}]}},
+        ]});
+        assert_eq!(
+            published_ports(&services),
+            ["tcp:2222", "tcp:443", "tcp:80", "udp:53"]
+        );
+        assert!(published_ports(&serde_json::json!({})).is_empty());
+    }
 
     fn mesh() -> Config {
         Config {

@@ -441,7 +441,15 @@ impl Settings {
             mail["spec"]["externalTrafficPolicy"] = json!("Local");
             items.push(mail);
         }
-        items.extend(self.site().objects());
+        // On the edge, the web admin's connection limit comes with its
+        // client_address policy: a Gateway takes one.
+        let limit = envoy_gateway::connection_limit_name(NAME);
+        items.extend(
+            self.site()
+                .objects()
+                .into_iter()
+                .filter(|o| !(self.edge && o["metadata"]["name"] == limit.as_str())),
+        );
         json!({"apiVersion": "v1", "kind": "List", "items": items})
     }
 }
@@ -1667,14 +1675,34 @@ mod tests {
         assert_eq!(policy["spec"]["targetRefs"].as_array().unwrap().len(), 5);
         let netpol = item(&m, "NetworkPolicy");
         assert_eq!(netpol["metadata"]["namespace"], NAMESPACE);
-        let client = item(&m, "ClientTrafficPolicy");
+        let named = |m: &Value, name: &str| {
+            items(m, "ClientTrafficPolicy")
+                .into_iter()
+                .find(|p| p["metadata"]["name"] == name)
+                .cloned()
+        };
+        let client = named(&m, &envoy_gateway::client_address_name(NAME)).unwrap();
         assert_eq!(client["spec"]["targetRefs"][0]["name"], NAME);
         assert_eq!(
             client["spec"]["headers"]["earlyRequestHeaders"]["remove"],
             json!(["X-Forwarded-For", "Forwarded"])
         );
+        // The web admin's Gateway takes one policy, which holds its
+        // connections too; the mail ports' Gateway has its own.
+        assert_eq!(
+            client["spec"]["connection"]["connectionLimit"]["value"],
+            envoy_gateway::CONNECTION_LIMIT
+        );
+        assert!(named(&m, &envoy_gateway::connection_limit_name(NAME)).is_none());
+        let ports = named(&m, &envoy_gateway::connection_limit_name(MAIL_SERVICE)).unwrap();
+        assert_eq!(ports["spec"]["targetRefs"].as_array().unwrap().len(), 5);
+        assert_eq!(
+            ports["spec"]["targetRefs"][0]["sectionName"],
+            MAIL_PORTS[0].0
+        );
         // While Traefik serves the web admin, the edge isn't in front of it.
-        assert!(items(&settings().manifest("10Gi", None), "ClientTrafficPolicy").is_empty());
+        let traefik = settings().manifest("10Gi", None);
+        assert!(named(&traefik, &envoy_gateway::client_address_name(NAME)).is_none());
     }
 
     #[test]

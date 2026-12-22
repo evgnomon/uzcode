@@ -792,6 +792,22 @@ pub fn live_members(settings: &Settings) -> Option<kube::Members> {
     Some(kube::members(&nodes, &joins, &node_name(settings), now()))
 }
 
+/// The ports the cluster publishes ([`kube::published_ports`]), read with
+/// kube-proxy's credentials, which may list Services; `None` when this is
+/// no node or k3s doesn't answer.
+pub fn live_published(settings: &Settings) -> Option<Vec<String>> {
+    if !settings.enabled || !Path::new(KUBEPROXY_KUBECONFIG).exists() {
+        return None;
+    }
+    let out = kubectl(
+        KUBEPROXY_KUBECONFIG,
+        &["get", "services", "-A", "-o", "json"],
+    )
+    .ok()?;
+    let services = serde_json::from_str(&out).ok()?;
+    Some(kube::published_ports(&services))
+}
+
 /// On a controller: put each server that joined in its zone, as `uz kube
 /// enable --zone` does (the zone label is the admin's, ServiceLB answers
 /// on the ingress nodes alone), then delete its join record, which is

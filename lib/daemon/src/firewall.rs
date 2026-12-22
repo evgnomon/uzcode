@@ -17,6 +17,11 @@
 //! table, closes the NodePorts to all but the cluster: kube-proxy sends
 //! them on to pods before `INPUT` sees them ([`nodeport_rules`]).
 //!
+//! A third, [`LIMIT_CHAIN`], also in `mangle`, holds every address to
+//! per-address connection and rate limits on the ports anyone may reach
+//! ([`Settings::limits`], [`limit_rules`]), so a flood from one address
+//! is slowed down at the host, ahead of Envoy and the servers behind it.
+//!
 //! The settings are an ordinary file on the host, [`SETTINGS_PATH`],
 //! written by `uz net firewall` and read here. No file is not an error: it
 //! means the default policy, which is exactly the default-deny inbound the
@@ -121,6 +126,98 @@ pub struct Settings {
     /// keep-on-stop`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub keep_on_stop: bool,
+    /// Per-address connection and rate limits on the ports anyone may
+    /// reach (#29), so one address opening connections in a loop is
+    /// slowed down at the host instead of crowding everyone else out. On
+    /// by default, with values a person (or an office behind one address)
+    /// never comes near; written only when changed. Set with `uz net
+    /// firewall limits`.
+    #[serde(default, skip_serializing_if = "Limits::is_default")]
+    pub limits: Limits,
+}
+
+/// [`Settings::limits`]: what one address may do on each public port.
+///
+/// The ports are the ones anyone may reach: the edge's well-known ones
+/// ([`EDGE_PORTS`]: the sites, mail and DNS), the `allow` entries without
+/// a source, every port the cluster publishes through a `LoadBalancer`
+/// (git over SSH among them, whatever its port) and [`Limits::ports`].
+/// The host's own SSH and the WireGuard port aren't among them unless
+/// named. The other nodes but those of an untrusted zone, the pods, the
+/// mesh and loopback aren't limited.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Limits {
+    /// Whether the limits are in force (with the policy).
+    pub enabled: bool,
+    /// The most TCP connections one address holds open to a port at once;
+    /// past that, its new ones are dropped until some close.
+    pub connections: u32,
+    /// New connections (UDP: new flows, e.g. DNS queries) one address may
+    /// open to a port per second, once its burst is spent. Past that,
+    /// they're dropped, so a client in a loop backs off and retries.
+    pub rate: u32,
+    /// How many new connections one address may open at once before
+    /// `rate` holds it back.
+    pub burst: u32,
+    /// More ports to limit, as `"<tcp|udp>:<port>"`, e.g. `"tcp:8443"`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<String>,
+}
+
+/// The ports anyone may reach on an ingress node, limited whether or not
+/// anything says they're open: the sites (80, 443), mail (25, 465, 587,
+/// 993, 995) and DNS (53).
+pub const EDGE_PORTS: [&str; 9] = [
+    "tcp:80", "tcp:443", "tcp:25", "tcp:465", "tcp:587", "tcp:993", "tcp:995", "tcp:53", "udp:53",
+];
+
+impl Default for Limits {
+    fn default() -> Limits {
+        Limits {
+            enabled: true,
+            connections: 128,
+            rate: 32,
+            burst: 128,
+            ports: Vec::new(),
+        }
+    }
+}
+
+impl Limits {
+    pub fn is_default(&self) -> bool {
+        *self == Limits::default()
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        for (what, value, max) in [
+            ("connections", self.connections, 65_535),
+            ("rate", self.rate, 10_000),
+            ("burst", self.burst, 10_000),
+        ] {
+            if value == 0 || value > max {
+                bail!("limits: {what} must be 1-{max}, not {value}");
+            }
+        }
+        for spec in &self.ports {
+            let port = parse_allow(spec).with_ctx(|| "limits: ports".to_string())?;
+            if port.source.is_some() {
+                bail!("limits: port {spec:?} takes no source: every address is limited");
+            }
+        }
+        Ok(())
+    }
+
+    /// In words, for the journal and `uz net firewall status`.
+    pub fn describe(&self) -> String {
+        if !self.enabled {
+            return "off".into();
+        }
+        format!(
+            "{} connections at once, {} new a second (bursts of {}) per address and port",
+            self.connections, self.rate, self.burst
+        )
+    }
 }
 
 fn yes() -> bool {
@@ -141,6 +238,7 @@ impl Default for Settings {
             ssh_via: Vec::new(),
             allow: Vec::new(),
             keep_on_stop: false,
+            limits: Limits::default(),
         }
     }
 }
@@ -184,6 +282,7 @@ impl Settings {
         for rule in &self.allow {
             parse_allow(rule)?;
         }
+        self.limits.validate()?;
         for (what, sources) in [("ssh_from", &self.ssh_from), ("wg_from", &self.wg_from)] {
             for source in sources.iter().flatten() {
                 if source_family(source).is_none() && !is_name(source) {
@@ -585,6 +684,160 @@ pub fn nodeport_rules(
     Ok(rules)
 }
 
+/// The chain in the `mangle` table, hooked first into `PREROUTING` in
+/// each family, that holds every address to [`Settings::limits`] on the
+/// public ports ([`limit_rules`]). It goes with the inbound policy, as
+/// [`NODEPORT_CHAIN`] does.
+pub const LIMIT_CHAIN: &str = "UZ_LIMITS";
+
+/// The ports [`Settings::limits`] covers, as (`tcp`|`udp`, iptables port),
+/// each once: [`EDGE_PORTS`], the `allow` entries open to anyone, the
+/// ports the cluster publishes (`published`, as `"tcp:2222"`) and the
+/// limits' own. Not the host's SSH port (`ssh_port`), which sshd guards
+/// itself and the admins need however many sessions they open, unless the
+/// limits name it.
+pub fn limited_ports(
+    settings: &Settings,
+    ssh_port: u16,
+    published: &[String],
+) -> Result<Vec<(String, String)>> {
+    let mut ports: Vec<(String, String)> = Vec::new();
+    let ssh = ssh_port.to_string();
+    let mut add = |spec: &str, named: bool| -> Result<()> {
+        let allow = parse_allow(spec)?;
+        if allow.source.is_some() || (!named && allow.proto == "tcp" && allow.port == ssh) {
+            return Ok(());
+        }
+        let port = (allow.proto, allow.port);
+        if !ports.contains(&port) {
+            ports.push(port);
+        }
+        Ok(())
+    };
+    for spec in EDGE_PORTS {
+        add(spec, false)?;
+    }
+    for spec in settings.allow.iter().chain(published) {
+        add(spec, false)?;
+    }
+    for spec in &settings.limits.ports {
+        add(spec, true)?;
+    }
+    Ok(ports)
+}
+
+/// What holds every address to [`Settings::limits`] on the public ports
+/// ([`limited_ports`]), as rules for [`LIMIT_CHAIN`]. `mangle PREROUTING`
+/// sees a connection before kube-proxy or ServiceLB send it on to a pod,
+/// so the edge's ports are covered as well as what the host serves
+/// itself. Only new connections to the host's own addresses (its Floating
+/// IPs among them) are judged. What the host trusts goes on (`RETURN`):
+/// loopback, the pods, the mesh's tunnel and the cluster's nodes but those
+/// of an untrusted zone, whose workspaces are users like any other. For
+/// each port, an address past `connections` open ones (TCP) or past `rate`
+/// new ones a second, after a burst of `burst`, has its new ones dropped:
+/// a client retries later, a loop is slowed down. An IPv6 address counts
+/// by its /64, which one machine usually has whole. Empty when the limits
+/// are off or there's nothing to limit.
+pub fn limit_rules(
+    family: Family,
+    settings: &Settings,
+    ssh_port: u16,
+    cfg: &Config,
+    kube: &kube::Settings,
+    published: &[String],
+) -> Result<Vec<Vec<String>>> {
+    let limits = &settings.limits;
+    let ports = limited_ports(settings, ssh_port, published)?;
+    if !limits.enabled || ports.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut rules = vec![rule(&["-i", "lo", "-j", "RETURN"])];
+    if kube.enabled {
+        for iface in kube::POD_INTERFACES {
+            rules.push(rule(&["-i", iface, "-j", "RETURN"]));
+        }
+    }
+    if cfg.mesh_enabled() {
+        rules.push(rule(&["-i", cfg.interface.name.as_str(), "-j", "RETURN"]));
+    }
+    if kube.enabled {
+        for peer in kube
+            .peers
+            .iter()
+            .filter(|p| source_family(p) == Some(family) && !kube.untrusted.contains(p))
+        {
+            rules.push(rule(&["-s", peer, "-j", "RETURN"]));
+        }
+    }
+    rules.push(rule(&[
+        "-m",
+        "conntrack",
+        "!",
+        "--ctstate",
+        "NEW",
+        "-j",
+        "RETURN",
+    ]));
+    rules.push(rule(&[
+        "-m",
+        "addrtype",
+        "!",
+        "--dst-type",
+        "LOCAL",
+        "-j",
+        "RETURN",
+    ]));
+    let (fam, mask) = match family {
+        Family::V4 => ("4", "32"),
+        Family::V6 => ("6", "64"),
+    };
+    let connections = limits.connections.to_string();
+    let rate = format!("{}/sec", limits.rate);
+    let burst = limits.burst.to_string();
+    for (proto, port) in &ports {
+        if proto == "tcp" {
+            rules.push(rule(&[
+                "-p",
+                proto,
+                "--dport",
+                port,
+                "-m",
+                "connlimit",
+                "--connlimit-above",
+                &connections,
+                "--connlimit-mask",
+                mask,
+                "-j",
+                "DROP",
+            ]));
+        }
+        // At most 15 characters: "uz6u65000-65535".
+        let name = format!("uz{fam}{}{}", &proto[..1], port.replace(':', "-"));
+        rules.push(rule(&[
+            "-p",
+            proto,
+            "--dport",
+            port,
+            "-m",
+            "hashlimit",
+            "--hashlimit-above",
+            &rate,
+            "--hashlimit-burst",
+            &burst,
+            "--hashlimit-mode",
+            "srcip",
+            "--hashlimit-srcmask",
+            mask,
+            "--hashlimit-name",
+            &name,
+            "-j",
+            "DROP",
+        ]));
+    }
+    Ok(rules)
+}
+
 /// The port to keep open for SSH: the setting, or what `sshd -T` reports,
 /// or 22 as a last resort.
 pub fn ssh_port(settings: &Settings) -> u16 {
@@ -620,16 +873,19 @@ pub fn accept(settings: &Settings) -> Result<bool> {
 }
 
 /// Bring [`CHAIN`] to match `settings` in both families: create and hook
-/// it if needed, flush it, then append the policy's rules. Safe to call
-/// repeatedly.
+/// it if needed, flush it, then append the policy's rules; the same for
+/// the `mangle` chains that go with it ([`NODEPORT_CHAIN`],
+/// [`LIMIT_CHAIN`]). `published` are the ports the cluster publishes
+/// (`"tcp:2222"`), which the limits cover too. Safe to call repeatedly.
 pub fn apply(
     settings: &Settings,
     ssh_port: u16,
     cfg: &Config,
     kube: &kube::Settings,
+    published: &[String],
 ) -> Result<()> {
     for family in FAMILIES {
-        apply_family(family, settings, ssh_port, cfg, kube)?;
+        apply_family(family, settings, ssh_port, cfg, kube, published)?;
     }
     Ok(())
 }
@@ -640,6 +896,7 @@ fn apply_family(
     ssh_port: u16,
     cfg: &Config,
     kube: &kube::Settings,
+    published: &[String],
 ) -> Result<()> {
     let rules = inbound_rules(family, settings, ssh_port, cfg, kube)?;
 
@@ -652,29 +909,36 @@ fn apply_family(
     }
 
     let nodeports = nodeport_rules(family, settings, cfg, kube)?;
-    if nodeports.is_empty() {
-        unguard(family, NODEPORT_CHAIN, "PREROUTING");
+    fill_mangle(family, NODEPORT_CHAIN, &nodeports)?;
+    let limits = limit_rules(family, settings, ssh_port, cfg, kube, published)?;
+    fill_mangle(family, LIMIT_CHAIN, &limits)
+}
+
+/// Make `chain` in the `mangle` table hold `rules`, hooked first into
+/// `PREROUTING`; with no rules, take it away.
+fn fill_mangle(family: Family, chain: &str, rules: &[Vec<String>]) -> Result<()> {
+    if rules.is_empty() {
+        unguard(family, chain, "PREROUTING");
         return Ok(());
     }
     let t = ["-t", "mangle"];
-    if !probe(family, &[&t[..], &["-n", "-L", NODEPORT_CHAIN]].concat()) {
-        run(family, &[&t[..], &["-N", NODEPORT_CHAIN]].concat())
-            .with_ctx(|| format!("create chain mangle {NODEPORT_CHAIN}"))?;
+    if !probe(family, &[&t[..], &["-n", "-L", chain]].concat()) {
+        run(family, &[&t[..], &["-N", chain]].concat())
+            .with_ctx(|| format!("create chain mangle {chain}"))?;
     }
     if !probe(
         family,
-        &[&t[..], &["-C", "PREROUTING", "-j", NODEPORT_CHAIN]].concat(),
+        &[&t[..], &["-C", "PREROUTING", "-j", chain]].concat(),
     ) {
         run(
             family,
-            &[&t[..], &["-I", "PREROUTING", "1", "-j", NODEPORT_CHAIN]].concat(),
+            &[&t[..], &["-I", "PREROUTING", "1", "-j", chain]].concat(),
         )
-        .with_ctx(|| format!("hook {NODEPORT_CHAIN} into mangle PREROUTING"))?;
+        .with_ctx(|| format!("hook {chain} into mangle PREROUTING"))?;
     }
-    run(family, &[&t[..], &["-F", NODEPORT_CHAIN]].concat())
-        .with_ctx(|| format!("flush mangle {NODEPORT_CHAIN}"))?;
-    for r in &nodeports {
-        let mut argv = vec!["-t", "mangle", "-A", NODEPORT_CHAIN];
+    run(family, &[&t[..], &["-F", chain]].concat()).with_ctx(|| format!("flush mangle {chain}"))?;
+    for r in rules {
+        let mut argv = vec!["-t", "mangle", "-A", chain];
         argv.extend(r.iter().map(String::as_str));
         run(family, &argv).with_ctx(|| format!("add rule: {}", r.join(" ")))?;
     }
@@ -691,6 +955,7 @@ pub fn flush() -> Result<()> {
         let _ = run(family, &["-F", CHAIN]);
         let _ = run(family, &["-X", CHAIN]);
         unguard(family, NODEPORT_CHAIN, "PREROUTING");
+        unguard(family, LIMIT_CHAIN, "PREROUTING");
     }
     Ok(())
 }
@@ -749,7 +1014,8 @@ fn unguard(family: Family, chain: &str, hook: &str) {
     }
 }
 
-/// [`CHAIN`] as text for both families, for `uz net firewall status`.
+/// [`CHAIN`] (and [`LIMIT_CHAIN`]) as text for both families, for `uz
+/// net firewall status`.
 pub fn ruleset() -> Result<String> {
     let mut out = String::new();
     for family in FAMILIES {
@@ -757,6 +1023,15 @@ pub fn ruleset() -> Result<String> {
             && o.status.success()
         {
             out.push_str(&format!("# {}\n", family.command()));
+            out.push_str(&String::from_utf8_lossy(&o.stdout));
+            out.push('\n');
+        }
+        if let Ok(o) = Command::new(family.command())
+            .args(["-t", "mangle", "-S", LIMIT_CHAIN])
+            .output()
+            && o.status.success()
+        {
+            out.push_str(&format!("# {} -t mangle\n", family.command()));
             out.push_str(&String::from_utf8_lossy(&o.stdout));
             out.push('\n');
         }
@@ -1193,6 +1468,133 @@ mod tests {
             ..Settings::default()
         };
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn every_public_port_is_limited_per_address() {
+        let kube = kube::Settings {
+            enabled: true,
+            agent: true,
+            peers: vec!["198.51.100.1".into(), "198.51.100.2".into()],
+            untrusted: vec!["198.51.100.2".into()],
+            ..kube::Settings::default()
+        };
+        let settings = Settings {
+            allow: vec![
+                "tcp:8443".into(),
+                "tcp:9000:10.0.0.0/8".into(),
+                "tcp:22".into(),
+            ],
+            ..Settings::default()
+        };
+        let published = vec!["tcp:2222".to_string(), "tcp:443".to_string()];
+        let ports = limited_ports(&settings, 22, &published).unwrap();
+        let ports: Vec<String> = ports.iter().map(|(p, n)| format!("{p}:{n}")).collect();
+        assert_eq!(
+            ports,
+            [
+                "tcp:80", "tcp:443", "tcp:25", "tcp:465", "tcp:587", "tcp:993", "tcp:995",
+                "tcp:53", "udp:53", "tcp:8443", "tcp:2222",
+            ]
+        );
+
+        let v4 = joined(
+            &limit_rules(Family::V4, &settings, 22, &mesh_config(), &kube, &published).unwrap(),
+        );
+        // The trusted go on first; the untrusted node is limited.
+        assert_eq!(
+            v4[..8],
+            [
+                "-i lo -j RETURN",
+                "-i cni0 -j RETURN",
+                "-i flannel.1 -j RETURN",
+                "-i flannel-wg -j RETURN",
+                "-i wg-uz -j RETURN",
+                "-s 198.51.100.1 -j RETURN",
+                "-m conntrack ! --ctstate NEW -j RETURN",
+                "-m addrtype ! --dst-type LOCAL -j RETURN",
+            ]
+        );
+        assert!(!v4.iter().any(|r| r.contains("198.51.100.2")), "{v4:?}");
+        assert!(v4.contains(
+            &"-p tcp --dport 443 -m connlimit --connlimit-above 128 --connlimit-mask 32 -j DROP"
+                .to_string()
+        ));
+        assert!(
+            v4.contains(
+                &"-p tcp --dport 2222 -m hashlimit --hashlimit-above 32/sec --hashlimit-burst 128 \
+              --hashlimit-mode srcip --hashlimit-srcmask 32 --hashlimit-name uz4t2222 -j DROP"
+                    .to_string()
+            )
+        );
+        // UDP has no connections to count, only a rate.
+        assert!(
+            !v4.iter()
+                .any(|r| r.contains("-p udp") && r.contains("connlimit"))
+        );
+        assert!(
+            v4.iter()
+                .any(|r| r.contains("-p udp --dport 53 -m hashlimit"))
+        );
+        // Not the host's SSH, even when allowed, nor what only some may reach.
+        assert!(!v4.iter().any(|r| r.contains("--dport 22 ")), "{v4:?}");
+        assert!(!v4.iter().any(|r| r.contains("--dport 9000")), "{v4:?}");
+        for r in v4.iter().filter(|r| r.contains("hashlimit-name")) {
+            let name = r.split("--hashlimit-name ").nth(1).unwrap();
+            assert!(name.split(' ').next().unwrap().len() <= 15, "{r}");
+        }
+
+        // IPv6 counts an address by its /64.
+        let v6 = joined(
+            &limit_rules(Family::V6, &settings, 22, &Config::default(), &kube, &[]).unwrap(),
+        );
+        assert!(
+            v6.contains(
+                &"-p tcp --dport 80 -m connlimit --connlimit-above 128 --connlimit-mask 64 -j DROP"
+                    .to_string()
+            )
+        );
+        assert!(!v6.iter().any(|r| r.contains("198.51.100")), "{v6:?}");
+
+        // Named, the SSH port is limited too; off, nothing is.
+        let mut named = settings.clone();
+        named.limits.ports.push("tcp:22".into());
+        let v4 =
+            joined(&limit_rules(Family::V4, &named, 22, &Config::default(), &kube, &[]).unwrap());
+        assert!(v4.iter().any(|r| r.contains("--dport 22 ")), "{v4:?}");
+        named.limits.enabled = false;
+        assert!(
+            limit_rules(Family::V4, &named, 22, &Config::default(), &kube, &[])
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn limits_are_kept_only_when_changed_and_checked() {
+        let default = Settings::default();
+        assert!(!default.encode().unwrap().contains("limits"));
+        let mut changed = Settings::default();
+        changed.limits.connections = 64;
+        changed.limits.ports.push("tcp:2222".into());
+        let body = changed.encode().unwrap();
+        let back = Settings::parse(&body).unwrap();
+        assert_eq!(back.limits.connections, 64);
+        assert_eq!(back.limits.rate, Limits::default().rate);
+        assert_eq!(back.limits.ports, ["tcp:2222"]);
+        // A partial table takes the defaults for the rest.
+        let partial = Settings::parse("[limits]\nrate = 10\n").unwrap();
+        assert_eq!(partial.limits.rate, 10);
+        assert_eq!(partial.limits.connections, 128);
+        assert!(partial.limits.enabled);
+        for bad in [
+            "[limits]\nrate = 0\n",
+            "[limits]\nburst = 20000\n",
+            "[limits]\nports = [\"tcp:443:10.0.0.0/8\"]\n",
+            "[limits]\nports = [\"icmp:1\"]\n",
+        ] {
+            assert!(Settings::parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -24,6 +24,13 @@
 //! of those that's no node any more drops out. One never seen is a node
 //! on its way in, and stays.
 //!
+//! Every port anyone may reach - the edge's sites, mail and DNS, git over
+//! SSH and whatever else the cluster publishes through a `LoadBalancer`
+//! (read every tick, like the Nodes) - is held to per-address connection
+//! and rate limits ([`crate::firewall::Settings::limits`], #29), so one
+//! address flooding an ingress node is slowed down there, and the rest
+//! still get in.
+//!
 //! A host behind a bastion lets SSH in from the bastion only: `uz net
 //! mesh apply` puts the bastion's address in the settings
 //! ([`crate::firewall::Settings::ssh_via`]) when its gateway passes SSH
@@ -94,6 +101,10 @@ pub struct Firewall {
     /// The delivered peers seen as nodes ([`kube::seen_peers`]), kept in
     /// [`fw::STATE_PATH`]; `None` until read from there.
     seen: Option<Vec<String>>,
+    /// The ports the cluster publishes ([`kube::published_ports`]) when
+    /// last read, which the limits cover (#29); kept while k3s doesn't
+    /// answer.
+    published: Vec<String>,
 }
 
 /// [`fw::STATE_PATH`]'s content.
@@ -146,7 +157,12 @@ impl Module for Firewall {
         let delivered = kube::Settings::load(kube::SETTINGS_PATH)?;
         self.follow(&delivered)?;
         let seen = self.seen.clone().unwrap_or_default();
-        let stamp = Stamp::now(self.resolved.clone(), self.members.clone(), seen.clone());
+        let stamp = Stamp::now(
+            self.resolved.clone(),
+            self.members.clone(),
+            seen.clone(),
+            self.published.clone(),
+        );
         if !force && self.converged.as_ref() == Some(&stamp) {
             return Ok(());
         }
@@ -185,7 +201,7 @@ impl Module for Firewall {
         let concrete = settings.concrete(&cfg, |name| {
             self.resolved.get(name).cloned().unwrap_or_default()
         });
-        fw::apply(&concrete, ssh, &cfg, &kube)?;
+        fw::apply(&concrete, ssh, &cfg, &kube, &self.published)?;
 
         self.converged = Some(stamp);
         let from = match settings.ssh_sources() {
@@ -211,6 +227,15 @@ impl Module for Firewall {
             "firewall: default-deny inbound (ipv4+ipv6), ssh {ssh} from {from}{wg}, {} extra rule(s){kept}",
             settings.allow.len()
         );
+        let limited = fw::limited_ports(&concrete, ssh, &self.published)?;
+        if settings.limits.enabled && !limited.is_empty() {
+            let ports: Vec<String> = limited.iter().map(|(p, n)| format!("{p}:{n}")).collect();
+            eprintln!(
+                "firewall: limits on {}: {}",
+                ports.join(" "),
+                settings.limits.describe()
+            );
+        }
         Ok(())
     }
 
@@ -235,7 +260,11 @@ impl Firewall {
     fn follow(&mut self, kube: &kube::Settings) -> Result<()> {
         if !kube.enabled {
             self.members = None;
+            self.published.clear();
             return Ok(());
+        }
+        if let Some(published) = crate::daemon::kube::live_published(kube) {
+            self.published = published;
         }
         let seen = match self.seen.take() {
             Some(seen) => seen,
@@ -364,13 +393,14 @@ fn enabled(unit: &str) -> bool {
 }
 
 /// When the files the firewall depends on last changed, what the names
-/// among its sources resolved to, the cluster's nodes, and the delivered
-/// peers seen as nodes.
+/// among its sources resolved to, the cluster's nodes, the delivered
+/// peers seen as nodes, and the ports the cluster publishes.
 #[derive(PartialEq, Eq)]
 struct Stamp(
     [Option<SystemTime>; 3],
     BTreeMap<String, Vec<String>>,
     Option<kube::Members>,
+    Vec<String>,
     Vec<String>,
 );
 
@@ -379,6 +409,7 @@ impl Stamp {
         resolved: BTreeMap<String, Vec<String>>,
         members: Option<kube::Members>,
         seen: Vec<String>,
+        published: Vec<String>,
     ) -> Stamp {
         let mtime = |p: &str| fs::metadata(p).and_then(|m| m.modified()).ok();
         Stamp(
@@ -390,6 +421,7 @@ impl Stamp {
             resolved,
             members,
             seen,
+            published,
         )
     }
 }

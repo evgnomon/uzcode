@@ -78,6 +78,17 @@ to open it.
                               its address to a new host
   keep-on-stop HOST --off     open the host when the daemon stops again
                               (the default)
+  limits HOST [KEY=VALUE...]  per-address limits on every port anyone may
+                              reach (the sites, mail, DNS, the open allow
+                              entries and whatever the cluster publishes,
+                              git over SSH among them): connections=N at
+                              once (TCP), rate=N new ones a second after a
+                              burst=N, ports=tcp:8443,... more ports to
+                              limit. On by default (128 at once, 32 a
+                              second, bursts of 128); without KEY, shows
+                              them
+  limits HOST --off|--on      turn the limits off, or on again
+  limits HOST --default       back to the defaults
   enable HOST                 turn the default-deny policy on
   disable HOST                turn it off (open the host)
   save [HOST...]              keep what the hosts have now in the
@@ -117,7 +128,7 @@ fn run(args: &[String]) -> Result<()> {
             Ok(())
         }
         "status" | "allow" | "unallow" | "ssh-port" | "ssh-from" | "wg-from" | "keep-on-stop"
-        | "enable" | "disable" | "save" | "apply"
+        | "limits" | "enable" | "disable" | "save" | "apply"
             if wants_help(rest) =>
         {
             let section = usage_of(USAGE, &format!("  {cmd} "));
@@ -132,6 +143,7 @@ fn run(args: &[String]) -> Result<()> {
         "ssh-from" => ssh_from(rest),
         "wg-from" => wg_from(rest),
         "keep-on-stop" => keep_on_stop(rest),
+        "limits" => limits(rest),
         "enable" => set_enabled(rest, true),
         "disable" => set_enabled(rest, false),
         "save" => save(rest),
@@ -172,6 +184,7 @@ fn status(args: &[String]) -> Result<()> {
         let target = reach(name)?;
         let found = gather(&target, name, &names)?;
         print!("{}", report::render(&found.host, &found.live));
+        println!("limits: {}", found.limits);
         if raw {
             print!("{}", found.raw);
         }
@@ -230,6 +243,8 @@ struct Gathered {
     live: Vec<report::Live>,
     /// The chain as iptables prints it, for `--raw`.
     raw: String,
+    /// The per-address limits in words, and whether they're in force.
+    limits: String,
 }
 
 /// Read a host's firewall in one trip, as root: the settings, the live
@@ -250,8 +265,11 @@ fn gather(target: &Target, name: &str, names: &HashMap<String, String>) -> Resul
              if {tool} -C INPUT -j {chain} 2>/dev/null; then echo '{SECTION}hooked'; fi; \
              if {tool} -t mangle -C PREROUTING -j {nodeports} 2>/dev/null \
                 && {tool} -t mangle -S {nodeports} 2>/dev/null | grep -q -- '-j DROP'; \
-             then echo '{SECTION}nodeports'; fi; ",
-            nodeports = firewall::NODEPORT_CHAIN
+             then echo '{SECTION}nodeports'; fi; \
+             if {tool} -t mangle -C PREROUTING -j {limits} 2>/dev/null; then \
+             echo '{SECTION}limited'; {tool} -t mangle -S {limits} 2>/dev/null; fi; ",
+            nodeports = firewall::NODEPORT_CHAIN,
+            limits = firewall::LIMIT_CHAIN,
         ));
     }
     script.push_str(&format!(
@@ -332,7 +350,23 @@ fn gather(target: &Target, name: &str, names: &HashMap<String, String>) -> Resul
         }),
         names,
     };
-    Ok(Gathered { host, live, raw })
+    let limited = firewall::FAMILIES
+        .iter()
+        .all(|family| section(family.command()).contains(&format!("{SECTION}limited")));
+    let limits = match (settings.enabled && settings.limits.enabled, limited) {
+        (true, true) => settings.limits.describe(),
+        (true, false) => format!(
+            "{}, but not in force (the daemon hasn't applied them yet, or is older than this)",
+            settings.limits.describe()
+        ),
+        (false, _) => "off".into(),
+    };
+    Ok(Gathered {
+        host,
+        live,
+        raw,
+        limits,
+    })
 }
 
 /// What a script printed, split at the [`SECTION`] markers. The family
@@ -740,6 +774,77 @@ fn keep_on_stop(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+const LIMITS_USAGE: &str = "usage: uz net firewall limits HOST \
+    [connections=N] [rate=N] [burst=N] [ports=RULE,...] | --off | --on | --default";
+
+/// The per-address limits on a host's public ports: shown, changed, off
+/// or on, or back to the defaults.
+fn limits(args: &[String]) -> Result<()> {
+    let (name, rest) = split(args, LIMITS_USAGE)?;
+    if rest.is_empty() {
+        let target = reach(name)?;
+        let settings = match stored_inventory(name)?
+            .as_ref()
+            .and_then(|inv| inv.host(name)?.firewall.clone())
+        {
+            Some(stored) => stored,
+            None => read_settings(&target)?,
+        };
+        println!("{name}: limits {}", settings.limits.describe());
+        if !settings.limits.ports.is_empty() {
+            println!("{name}: also on {}", settings.limits.ports.join(", "));
+        }
+        return Ok(());
+    }
+    // Try the change on the defaults first, so a bad one stops before any
+    // host is touched.
+    let mut trial = firewall::Limits::default();
+    change_limits(&mut trial, rest)?;
+    trial.validate()?;
+    update(name, |settings| {
+        change_limits(&mut settings.limits, rest)?;
+        settings.limits.validate()
+    })?;
+    Ok(())
+}
+
+/// What `limits`'s arguments (`--off`, `--on`, `--default` or
+/// `KEY=VALUE`s) do to `limits`.
+fn change_limits(limits: &mut firewall::Limits, args: &[String]) -> Result<()> {
+    match args {
+        [flag] if flag == "--off" => limits.enabled = false,
+        [flag] if flag == "--on" => limits.enabled = true,
+        [flag] if flag == "--default" => *limits = firewall::Limits::default(),
+        sets => {
+            for arg in sets {
+                let Some((key, value)) = arg.split_once('=') else {
+                    bail!("{LIMITS_USAGE}\n\nwant KEY=VALUE, not {arg:?}");
+                };
+                let number = || {
+                    value
+                        .parse::<u32>()
+                        .map_err(|_| err!("{key}={value:?}: not a number"))
+                };
+                match key {
+                    "connections" => limits.connections = number()?,
+                    "rate" => limits.rate = number()?,
+                    "burst" => limits.burst = number()?,
+                    "ports" => {
+                        limits.ports = value
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|p| !p.is_empty())
+                            .map(String::from)
+                            .collect();
+                    }
+                    other => bail!("{LIMITS_USAGE}\n\nunknown key {other:?}"),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn set_enabled(args: &[String], enabled: bool) -> Result<()> {
     let name = if enabled {
         split(args, "usage: uz net firewall enable HOST")?.0
@@ -948,6 +1053,26 @@ fn deliver(target: &Target, name: &str, settings: &Settings) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn limits_take_flags_and_settings() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let mut l = firewall::Limits::default();
+        change_limits(
+            &mut l,
+            &args(&["connections=64", "ports=tcp:2222, tcp:8443"]),
+        )
+        .unwrap();
+        assert_eq!(l.connections, 64);
+        assert_eq!(l.ports, ["tcp:2222", "tcp:8443"]);
+        change_limits(&mut l, &args(&["--off"])).unwrap();
+        assert!(!l.enabled);
+        change_limits(&mut l, &args(&["--default"])).unwrap();
+        assert!(l.is_default());
+        for bad in [&["rate"][..], &["rate=fast"], &["speed=1"]] {
+            assert!(change_limits(&mut l, &args(bad)).is_err(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn the_alias_is_pointed_at_the_mesh_keeping_the_public_address() {
