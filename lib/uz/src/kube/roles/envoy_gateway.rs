@@ -251,7 +251,20 @@ pub struct Settings {
     /// backends (spam checks, bans, rate limits), and one such pod dropped
     /// the mail ports altogether (#148).
     pub edge_ips: Vec<IpAddr>,
+    /// The bastions' Floating IPs ([`groups::bastion_ips`]), the only ones
+    /// the staff port takes. The Envoys' Service says them, with the port
+    /// ([`STAFF_PORT_ANNOTATION`]), so the ingress nodes' daemons drop
+    /// everyone else's connections to it (#187).
+    pub staff_from: Vec<IpAddr>,
 }
+
+/// On the Envoys' Service: [`STAFF_PORT`], and who may reach it
+/// ([`Settings::staff_from`], space-separated). Every ingress node's
+/// daemon reads them with the Services it reads anyway and keeps the
+/// port to those (and the cluster) in its firewall (`uzcoded`'s
+/// `kube::STAFF_PORT_ANNOTATION`, the same names).
+pub const STAFF_PORT_ANNOTATION: &str = "uzcode.ai/staff-port";
+pub const STAFF_SOURCES_ANNOTATION: &str = "uzcode.ai/staff-sources";
 
 impl Settings {
     pub fn load(vars: &Vars, cluster: &Cluster) -> Result<Settings> {
@@ -281,6 +294,7 @@ impl Settings {
             waf_sites,
             waf_directives: var(vars, "envoy_gateway_waf_directives")?.unwrap_or_default(),
             edge_ips: groups::context_edge_ips(&cluster.context)?,
+            staff_from: groups::context_bastion_ips(&cluster.context)?,
         }
         .with_memory(var(vars, "envoy_gateway_memory")?))
     }
@@ -467,10 +481,16 @@ impl Settings {
             // runs an Envoy, so none drops what it takes.
             "externalTrafficPolicy": "Local",
         });
+        // The ingress nodes' daemons keep the staff port to the bastions
+        // (#187).
+        let staff_from: Vec<String> = self.staff_from.iter().map(IpAddr::to_string).collect();
+        service["annotations"] = json!({
+            STAFF_PORT_ANNOTATION: STAFF_PORT.to_string(),
+            STAFF_SOURCES_ANNOTATION: staff_from.join(" "),
+        });
         if self.zoned() {
             // ServiceLB's pods run in kube-system, which may tolerate it.
-            service["annotations"] =
-                json!({LB_TOLERATIONS: json!([ingress_toleration]).to_string()});
+            service["annotations"][LB_TOLERATIONS] = json!(json!([ingress_toleration]).to_string());
         }
         if !self.edge_ips.is_empty() {
             service["patch"] = json!({
@@ -1535,7 +1555,10 @@ pub const STAFF_LISTENER: &str = "staff";
 /// IPs, which everything a mesh member sends through a bastion leaves
 /// with. A mesh member's daemon steers the port to the edge through the
 /// bastion (its `tcp:8443:kube-edge` gateway), so from the mesh it's
-/// `https://<name>:8443/...`; anyone else gets 403 there.
+/// `https://<name>:8443/...`. Anyone else doesn't get there: the ingress
+/// nodes' firewall drops their connections to the port (#187, the Envoys'
+/// Service says the port and the bastions, [`STAFF_PORT_ANNOTATION`]), and
+/// Envoy answers what slips through with a 403.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Staff<'a> {
     pub paths: &'a [StaffPath],
@@ -2362,7 +2385,33 @@ mod tests {
             json!({"key": CONTROL_PLANE, "operator": "DoesNotExist"})
         );
         assert_eq!(pod["tolerations"], json!([]));
-        assert!(k8s["envoyService"].get("annotations").is_none());
+        assert!(
+            k8s["envoyService"]["annotations"]
+                .get(LB_TOLERATIONS)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn the_envoys_service_says_the_staff_port_and_the_bastions() {
+        let mut s = settings(true, false);
+        s.staff_from = vec![
+            "145.225.74.129".parse().unwrap(),
+            "2001:db8::1".parse().unwrap(),
+        ];
+        let m = s.manifest();
+        let notes = &item(&m, "EnvoyProxy")["spec"]["provider"]["kubernetes"]["envoyService"]["annotations"];
+        assert_eq!(notes[STAFF_PORT_ANNOTATION], "8443");
+        assert_eq!(
+            notes[STAFF_SOURCES_ANNOTATION],
+            "145.225.74.129 2001:db8::1"
+        );
+        assert!(notes[LB_TOLERATIONS].is_string());
+        // No bastion: the port still closes, to all but the cluster.
+        let m = settings(false, false).manifest();
+        let notes = &item(&m, "EnvoyProxy")["spec"]["provider"]["kubernetes"]["envoyService"]["annotations"];
+        assert_eq!(notes[STAFF_PORT_ANNOTATION], "8443");
+        assert_eq!(notes[STAFF_SOURCES_ANNOTATION], "");
     }
 
     #[test]

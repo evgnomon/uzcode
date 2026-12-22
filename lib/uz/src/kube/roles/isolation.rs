@@ -25,6 +25,12 @@
 //!   whether its SSH takes the internet instead (`uzcode.ai/ssh-from`,
 //!   `open` or `locked`), and a node that says open, or nothing, fails it;
 //!   `control_plane/closed` reads the API's state from the controllers.
+//!   The staff port (8443, ADR-0001's `staff` zone) is probed closed on the
+//!   edge nodes' own addresses; on their Floating IPs a mesh member goes
+//!   through the bastion, which is let in, so each edge node's daemon says
+//!   whether its firewall keeps the port to the bastions
+//!   (`uzcode.ai/staff-from`), and one that says open, or nothing, fails
+//!   it (#187).
 //!
 //! Variables (`-e` or the user config):
 //!
@@ -34,11 +40,13 @@
 use crate::configure::ctx::Ctx;
 use crate::configure::engine::{Outcome, Plan, Task};
 use crate::configure::vars::Vars;
-use crate::kube::cluster::{API_LOCKED, Cluster, Node, SSH_FROM_ANNOTATION, edge_nodes};
+use crate::kube::cluster::{
+    API_LOCKED, Cluster, Node, SSH_FROM_ANNOTATION, STAFF_FROM_ANNOTATION, edge_nodes,
+};
 use crate::kube::probe::{self, UNTRUSTED};
 use crate::kube::remote::kubectl_json;
 use crate::kube::roles::control_plane::{answers, public_nodes};
-use crate::kube::roles::envoy_gateway::NAMESPACE as EDGE_NAMESPACE;
+use crate::kube::roles::envoy_gateway::{NAMESPACE as EDGE_NAMESPACE, STAFF_PORT};
 use crate::kube::var;
 use crate::workspace::edge_ports;
 use anyhow::{Result, bail};
@@ -165,12 +173,14 @@ async fn zones(ctx: &Ctx, cluster: &Cluster, edge: &[u16]) -> Result<Outcome> {
     Ok(Outcome::Ok)
 }
 
-/// The ports a node should keep from the internet: [`NODE_PORTS`] and
-/// `node_ports` everywhere; the edge's public ones too, but on the edge.
+/// The ports a node should keep from the internet: [`NODE_PORTS`],
+/// `node_ports` and the staff port everywhere; the edge's public ones too,
+/// but on the edge.
 fn closed_ports(on_edge: bool, node_ports: &BTreeSet<u16>, edge: &[u16]) -> Vec<u16> {
     let mut ports: BTreeSet<u16> = NODE_PORTS
         .into_iter()
         .chain(node_ports.iter().copied())
+        .chain([STAFF_PORT])
         .collect();
     if !on_edge {
         ports.extend(EDGE_PUBLIC);
@@ -228,6 +238,9 @@ async fn internet(ctx: &Ctx, cluster: &Arc<Cluster>, edge: &[u16]) -> Result<Out
     }
     answered.sort();
     answered.extend(ssh_problems(&cluster.nodes));
+    if has_edge {
+        answered.extend(staff_problems(&edge_nodes(&cluster.nodes)));
+    }
     ctx.note(&format!(
         "{probed} address:port(s) probed from here; SSH (22) and the API (6443) go \
          through the bastion from a mesh member, so they aren't: SSH of {} node(s) \
@@ -246,8 +259,32 @@ async fn internet(ctx: &Ctx, cluster: &Arc<Cluster>, edge: &[u16]) -> Result<Out
             answered.join("\n- ")
         );
     }
-    ctx.note("only the edge answers the internet, on its public ports");
+    ctx.note(&format!(
+        "only the edge answers the internet, on its public ports; its staff port \
+         ({STAFF_PORT}) takes the bastions only"
+    ));
     Ok(Outcome::Ok)
+}
+
+/// The edge nodes whose firewall doesn't keep the staff port to the
+/// bastions, by what their daemons note.
+fn staff_problems(edge: &[&Node]) -> Vec<String> {
+    edge.iter()
+        .filter_map(|n| match n.annotations.get(STAFF_FROM_ANNOTATION) {
+            Some(state) if state == API_LOCKED => None,
+            Some(_) => Some(format!(
+                "{}: its staff port ({STAFF_PORT}) takes the internet at its firewall \
+                 (Envoy alone turns it away); its firewall off, or the Envoys' Service \
+                 without the bastions (`uz kube sync -t envoy_gateway`)",
+                n.name
+            )),
+            None => Some(format!(
+                "{}: its daemon doesn't say whether its staff port ({STAFF_PORT}) is \
+                 locked; `uz daemon install {0}` brings one that does",
+                n.name
+            )),
+        })
+        .collect()
 }
 
 /// The nodes whose SSH isn't locked, by what their daemons note.
@@ -278,7 +315,7 @@ mod tests {
     fn the_edge_keeps_its_public_ports_and_nothing_else() {
         let node_ports: BTreeSet<u16> = [30137, 32442].into();
         let edge = closed_ports(true, &node_ports, &[80, 443, 2222]);
-        for p in [2379, 10250, 9100, 30137, 32442] {
+        for p in [2379, 10250, 9100, 30137, 32442, 8443] {
             assert!(edge.contains(&p), "{p}");
         }
         for p in [25, 53, 80, 443, 465, 587, 993, 995, 2222] {
@@ -315,5 +352,29 @@ mod tests {
         assert_eq!(problems.len(), 2, "{problems:?}");
         assert!(problems[0].starts_with("worker-1:") && problems[0].contains("ssh-from worker-1"));
         assert!(problems[1].starts_with("worker-2:") && problems[1].contains("doesn't say"));
+    }
+
+    #[test]
+    fn an_edge_node_whose_staff_port_is_open_or_unknown_is_a_problem() {
+        let node = |name: &str, staff: Option<&str>| {
+            let mut n = Node {
+                name: name.into(),
+                ..Node::default()
+            };
+            if let Some(state) = staff {
+                n.annotations
+                    .insert(STAFF_FROM_ANNOTATION.into(), state.into());
+            }
+            n
+        };
+        let nodes = [
+            node("ingress-a", Some("locked")),
+            node("ingress-b", Some("open")),
+            node("ingress-c", None),
+        ];
+        let problems = staff_problems(&nodes.iter().collect::<Vec<_>>());
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems[0].starts_with("ingress-b:") && problems[0].contains("8443"));
+        assert!(problems[1].starts_with("ingress-c:") && problems[1].contains("doesn't say"));
     }
 }

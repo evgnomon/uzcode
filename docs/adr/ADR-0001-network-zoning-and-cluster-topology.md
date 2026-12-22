@@ -616,7 +616,13 @@ What that sets up:
   404 (an `HTTPRouteFilter`), whatever token comes with them. The same
   names serve them on port 8443, a listener of the site's Gateway with
   the same certificate, to the bastions' Floating IPs only (a
-  `SecurityPolicy`; anyone else gets 403): a bastion with
+  `SecurityPolicy`; anyone else gets 403). The ingress nodes' firewall
+  keeps it so a step earlier (#187): the Envoys' Service says the port
+  and the bastions (`uzcode.ai/staff-port`, `uzcode.ai/staff-sources`),
+  and each ingress node's daemon drops a new connection to 8443 on its
+  addresses, the Floating IPs too, from anyone but those, the nodes, the
+  pods and the mesh, so from the internet the port doesn't answer at all.
+  A bastion with
   `tcp:8443:kube-edge` in its gateway (the ingress groups' Floating IPs)
   passes the port on, so from a mesh member it's
   `https://iam.clusterlean.com:8443/iam/roles`. The console's hosts page

@@ -31,6 +31,14 @@
 //! address flooding an ingress node is slowed down there, and the rest
 //! still get in.
 //!
+//! On the edge (an ingress node), the `staff` zone's port, where Envoy
+//! serves the staff routes to the bastions alone (ADR-0001, #185), takes
+//! nobody else either (#187): the edge's Service says the port and the
+//! bastions' Floating IPs (read every tick with the other Services), and
+//! the module drops a new connection to it from anyone but those, the
+//! nodes, the pods and the mesh. It says so on its node
+//! ([`crate::kube::STAFF_FROM_ANNOTATION`]), for `uz kube sync -C`.
+//!
 //! A host behind a bastion lets SSH in from the bastion only: `uz net
 //! mesh apply` puts the bastion's address in the settings
 //! ([`crate::firewall::Settings::ssh_via`]) when its gateway passes SSH
@@ -105,6 +113,17 @@ pub struct Firewall {
     /// last read, which the limits cover (#29); kept while k3s doesn't
     /// answer.
     published: Vec<String>,
+    /// The edge's staff port as its Service says ([`kube::staff_of`]) when
+    /// last read (#187), which an edge node keeps to the bastions; kept
+    /// while k3s doesn't answer.
+    staff: Option<kube::Staff>,
+    /// What this node should say of its staff port
+    /// ([`kube::STAFF_FROM_ANNOTATION`]), when it's the edge, and what it
+    /// last said.
+    staff_state: Option<&'static str>,
+    staff_noted: Option<&'static str>,
+    /// Noting it failed, and the journal said so.
+    staff_note_failed: bool,
 }
 
 /// [`fw::STATE_PATH`]'s content.
@@ -156,17 +175,22 @@ impl Module for Firewall {
         self.resolve(&settings.names(&cfg));
         let delivered = kube::Settings::load(kube::SETTINGS_PATH)?;
         self.follow(&delivered)?;
+        self.note_staff(&delivered);
         let seen = self.seen.clone().unwrap_or_default();
         let stamp = Stamp::now(
             self.resolved.clone(),
             self.members.clone(),
             seen.clone(),
             self.published.clone(),
+            self.staff.clone(),
         );
         if !force && self.converged.as_ref() == Some(&stamp) {
             return Ok(());
         }
         self.converged = None;
+        // The edge keeps the staff port to the bastions (#187).
+        let edge = delivered.enabled && self.members.as_ref().is_some_and(|m| m.edge);
+        let staff = self.staff.clone().filter(|_| edge);
 
         // The pod guard goes with k3s, firewall on or off. The nodes are
         // the ones `uz kube` delivered (but for those whose node left) and
@@ -189,6 +213,8 @@ impl Module for Firewall {
         if !settings.enabled {
             fw::flush()?;
             self.converged = Some(stamp);
+            self.staff_state = edge.then_some(kube::API_OPEN);
+            self.note_staff(&kube);
             if force {
                 eprintln!("firewall: off");
             }
@@ -201,9 +227,31 @@ impl Module for Firewall {
         let concrete = settings.concrete(&cfg, |name| {
             self.resolved.get(name).cloned().unwrap_or_default()
         });
-        fw::apply(&concrete, ssh, &cfg, &kube, &self.published)?;
+        fw::apply(&concrete, ssh, &cfg, &kube, &self.published, staff.as_ref())?;
 
         self.converged = Some(stamp);
+        let state = match &staff {
+            Some(_) => kube::API_LOCKED,
+            None => kube::API_OPEN,
+        };
+        if edge && self.staff_state != Some(state) {
+            match &staff {
+                Some(s) if s.from.is_empty() => eprintln!(
+                    "firewall: the staff port {} takes the cluster only (no bastion)",
+                    s.port
+                ),
+                Some(s) => eprintln!(
+                    "firewall: the staff port {} takes the cluster and the bastions {} only",
+                    s.port,
+                    s.from.join(", ")
+                ),
+                None => eprintln!(
+                    "firewall: the edge's Service names no staff port yet; Envoy alone guards it"
+                ),
+            }
+        }
+        self.staff_state = edge.then_some(state);
+        self.note_staff(&kube);
         let from = match settings.ssh_sources() {
             None => "anyone".to_string(),
             Some(_) if !settings.ssh_via.is_empty() => {
@@ -261,10 +309,12 @@ impl Firewall {
         if !kube.enabled {
             self.members = None;
             self.published.clear();
+            self.staff = None;
             return Ok(());
         }
-        if let Some(published) = crate::daemon::kube::live_published(kube) {
+        if let Some((published, staff)) = crate::daemon::kube::live_published(kube) {
             self.published = published;
+            self.staff = staff;
         }
         let seen = match self.seen.take() {
             Some(seen) => seen,
@@ -310,6 +360,37 @@ impl Firewall {
         }
         self.members = Some(now);
         Ok(())
+    }
+
+    /// Put what this edge node says of its staff port on its node
+    /// ([`kube::STAFF_FROM_ANNOTATION`]) when that changed, trying again
+    /// every tick until k3s takes it.
+    fn note_staff(&mut self, kube: &kube::Settings) {
+        let Some(state) = self.staff_state else {
+            return;
+        };
+        if self.staff_noted == Some(state) || !kube.enabled {
+            return;
+        }
+        let node = crate::daemon::kube::node_name(kube);
+        match crate::daemon::kube::note(&node, &[(kube::STAFF_FROM_ANNOTATION, state.into())]) {
+            Ok(_) => {
+                eprintln!(
+                    "firewall: node {node} says {}={state}",
+                    kube::STAFF_FROM_ANNOTATION
+                );
+                self.staff_noted = Some(state);
+                self.staff_note_failed = false;
+            }
+            Err(e) if !self.staff_note_failed => {
+                eprintln!(
+                    "firewall: noting {}={state} once k3s answers ({e})",
+                    kube::STAFF_FROM_ANNOTATION
+                );
+                self.staff_note_failed = true;
+            }
+            Err(_) => {}
+        }
     }
 
     /// Look `names` up again, keeping the last answer of one that has
@@ -394,7 +475,7 @@ fn enabled(unit: &str) -> bool {
 
 /// When the files the firewall depends on last changed, what the names
 /// among its sources resolved to, the cluster's nodes, the delivered
-/// peers seen as nodes, and the ports the cluster publishes.
+/// peers seen as nodes, the ports the cluster publishes and the staff port.
 #[derive(PartialEq, Eq)]
 struct Stamp(
     [Option<SystemTime>; 3],
@@ -402,6 +483,7 @@ struct Stamp(
     Option<kube::Members>,
     Vec<String>,
     Vec<String>,
+    Option<kube::Staff>,
 );
 
 impl Stamp {
@@ -410,6 +492,7 @@ impl Stamp {
         members: Option<kube::Members>,
         seen: Vec<String>,
         published: Vec<String>,
+        staff: Option<kube::Staff>,
     ) -> Stamp {
         let mtime = |p: &str| fs::metadata(p).and_then(|m| m.modified()).ok();
         Stamp(
@@ -422,6 +505,7 @@ impl Stamp {
             members,
             seen,
             published,
+            staff,
         )
     }
 }

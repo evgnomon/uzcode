@@ -495,7 +495,7 @@ fn oidc(settings: &Settings) -> Result<()> {
 /// Put the annotations `notes` on this host's node; its name, as k3s
 /// names it, on success. With the kubelet's own credentials, which a
 /// worker has too and which may change its own Node and no other.
-fn note(node: &str, notes: &[(&str, String)]) -> Result<String> {
+pub(super) fn note(node: &str, notes: &[(&str, String)]) -> Result<String> {
     let mut args = vec!["annotate".to_string(), "--overwrite".into(), "node".into()];
     args.push(node.to_string());
     args.extend(notes.iter().map(|(key, state)| format!("{key}={state}")));
@@ -792,10 +792,11 @@ pub fn live_members(settings: &Settings) -> Option<kube::Members> {
     Some(kube::members(&nodes, &joins, &node_name(settings), now()))
 }
 
-/// The ports the cluster publishes ([`kube::published_ports`]), read with
-/// kube-proxy's credentials, which may list Services; `None` when this is
-/// no node or k3s doesn't answer.
-pub fn live_published(settings: &Settings) -> Option<Vec<String>> {
+/// The ports the cluster publishes ([`kube::published_ports`]) and the
+/// edge's staff port ([`kube::staff_of`]), read with kube-proxy's
+/// credentials, which may list Services; `None` when this is no node or
+/// k3s doesn't answer.
+pub fn live_published(settings: &Settings) -> Option<(Vec<String>, Option<kube::Staff>)> {
     if !settings.enabled || !Path::new(KUBEPROXY_KUBECONFIG).exists() {
         return None;
     }
@@ -805,7 +806,7 @@ pub fn live_published(settings: &Settings) -> Option<Vec<String>> {
     )
     .ok()?;
     let services = serde_json::from_str(&out).ok()?;
-    Some(kube::published_ports(&services))
+    Some((kube::published_ports(&services), kube::staff_of(&services)))
 }
 
 /// On a controller: put each server that joined in its zone, as `uz kube

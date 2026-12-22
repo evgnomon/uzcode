@@ -44,6 +44,11 @@ pub const API_LOCKED: &str = "locked";
 /// [`API_LOCKED`].
 pub const SSH_FROM_ANNOTATION: &str = "uzcode.ai/ssh-from";
 
+/// The annotation an edge node's uzcode daemon puts on its node: `locked`
+/// while its firewall keeps the staff port (8443) to the bastions and the
+/// cluster, `open` while it doesn't (#187). Locked is [`API_LOCKED`].
+pub const STAFF_FROM_ANNOTATION: &str = "uzcode.ai/staff-from";
+
 #[derive(Debug, Clone, Default)]
 pub struct Cluster {
     /// The kubeconfig context every kubectl and helm call is pinned to, so

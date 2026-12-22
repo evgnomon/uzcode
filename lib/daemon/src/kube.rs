@@ -500,6 +500,21 @@ pub struct Members {
     pub untrusted: Vec<String>,
     /// The pod ranges of the nodes in an untrusted zone.
     pub untrusted_pods: Vec<String>,
+    /// This node is the edge, where the Envoys answer: in the ingress zone,
+    /// or, while no node is, a worker in no tainted zone (as
+    /// `uz::kube::cluster::edge_nodes` says). Its firewall closes the staff
+    /// port ([`Staff`]).
+    pub edge: bool,
+}
+
+impl Members {
+    /// Whether the cluster said nothing about the other nodes.
+    pub fn no_nodes(&self) -> bool {
+        self.peers.is_empty()
+            && self.controllers.is_empty()
+            && self.untrusted.is_empty()
+            && self.untrusted_pods.is_empty()
+    }
 }
 
 /// The [`Members`] in `kubectl get nodes -o json` and the join records
@@ -515,6 +530,7 @@ pub fn members(nodes: &serde_json::Value, joins: &[JoinRecord], own: &str, now: 
         }
     };
     let items = nodes["items"].as_array().cloned().unwrap_or_default();
+    m.edge = edge_node(&items, own);
     for node in &items {
         let name = node["metadata"]["name"].as_str().unwrap_or_default();
         if name.is_empty() {
@@ -582,6 +598,88 @@ pub fn members(nodes: &serde_json::Value, joins: &[JoinRecord], own: &str, now: 
         }
     }
     m
+}
+
+/// Whether the node called `own` among `nodes` (`kubectl get nodes -o
+/// json`'s items) is the edge ([`Members::edge`]): labelled into the
+/// ingress zone; or, while no node is, no controller and in no tainted
+/// zone.
+fn edge_node(nodes: &[serde_json::Value], own: &str) -> bool {
+    let zone =
+        |n: &serde_json::Value| n["metadata"]["labels"][ZONE_LABEL].as_str() == Some(ZONE_INGRESS);
+    let Some(node) = nodes.iter().find(|n| n["metadata"]["name"] == own) else {
+        return false;
+    };
+    if nodes.iter().any(zone) {
+        return zone(node);
+    }
+    let controller = node["metadata"]["labels"][CONTROL_PLANE_LABEL].as_str() == Some("true");
+    let tainted = node["spec"]["taints"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|t| t["key"].as_str() == Some(ZONE_TAINT_KEY));
+    !controller && !tainted
+}
+
+/// The namespace the edge's Envoys run in (`uz::kube::roles::envoy_gateway::NAMESPACE`).
+pub const EDGE_NAMESPACE: &str = "envoy-gateway-system";
+
+/// On the edge's `LoadBalancer` Service: the port the `staff` zone's routes
+/// answer on (ADR-0001, #185), and who may reach it, as `uz kube sync -t
+/// envoy_gateway` puts them there (`uz::kube::roles::envoy_gateway`, the
+/// same names). The bastions' Floating IPs, space-separated.
+pub const STAFF_PORT_ANNOTATION: &str = "uzcode.ai/staff-port";
+pub const STAFF_SOURCES_ANNOTATION: &str = "uzcode.ai/staff-sources";
+
+/// The annotation an edge node's daemon puts on its node: whether its
+/// firewall keeps the staff port ([`Staff`]) to the bastions
+/// ([`API_LOCKED`]) or not ([`API_OPEN`]). `uz kube sync -C -t isolation`
+/// reads it, since from a mesh member the port goes through the bastion
+/// and a probe of the Floating IPs proves nothing.
+pub const STAFF_FROM_ANNOTATION: &str = "uzcode.ai/staff-from";
+
+/// The `staff` zone's port on the edge (#187): Envoy lets only the
+/// bastions through it, and the edge nodes' firewall keeps everyone else
+/// from even reaching Envoy there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Staff {
+    pub port: u16,
+    /// The addresses or CIDRs let in: the bastions' Floating IPs. Empty,
+    /// nobody but the cluster.
+    pub from: Vec<String>,
+}
+
+/// The [`Staff`] port the edge's Service says (`kubectl get services -A
+/// -o json`): the `LoadBalancer` Service in [`EDGE_NAMESPACE`] with
+/// [`STAFF_PORT_ANNOTATION`]. Nobody else's Service is believed. A source
+/// that is no address or CIDR is left out. `None` when no Service says.
+pub fn staff_of(services: &serde_json::Value) -> Option<Staff> {
+    services["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|svc| {
+            svc["metadata"]["namespace"] == EDGE_NAMESPACE && svc["spec"]["type"] == "LoadBalancer"
+        })
+        .find_map(|svc| {
+            let notes = &svc["metadata"]["annotations"];
+            let port = notes[STAFF_PORT_ANNOTATION]
+                .as_str()?
+                .trim()
+                .parse::<u16>()
+                .ok()
+                .filter(|p| *p > 0)?;
+            let mut from: Vec<String> = notes[STAFF_SOURCES_ANNOTATION]
+                .as_str()
+                .unwrap_or_default()
+                .split([' ', ','])
+                .filter(|s| s.parse::<IpAddr>().is_ok() || parse_cidr(s).is_ok())
+                .map(str::to_string)
+                .collect();
+            from.dedup();
+            Some(Staff { port, from })
+        })
 }
 
 /// What a controller does about a join record ([`admissions`]).
@@ -1263,7 +1361,7 @@ impl Settings {
     /// nothing.
     pub fn with_members(&self, m: &Members, seen: &[String]) -> Settings {
         let mut s = self.clone();
-        if !s.enabled || *m == Members::default() {
+        if !s.enabled || m.no_nodes() {
             return s;
         }
         let gone = self.gone_peers(m, seen);
@@ -1294,7 +1392,7 @@ impl Settings {
     /// The delivered peers [`Settings::with_members`] lets go: those that
     /// were nodes (`seen`) and aren't among the cluster's members `m` now.
     pub fn gone_peers(&self, m: &Members, seen: &[String]) -> Vec<String> {
-        if *m == Members::default() {
+        if m.no_nodes() {
             return Vec::new();
         }
         self.peers
@@ -1983,6 +2081,65 @@ mod tests {
                 JOIN_EXPIRES_ANNOTATION: expires.to_string(),
             },
         }})
+    }
+
+    #[test]
+    fn the_edge_is_the_ingress_zone_else_the_plain_workers() {
+        let zoned = serde_json::json!({"items": [
+            node("cp-1", "10.0.0.1", serde_json::json!({CONTROL_PLANE_LABEL: "true"})),
+            node("ingress-1", "10.0.0.2", serde_json::json!({ZONE_LABEL: "ingress"})),
+            node("worker-1", "10.0.0.3", serde_json::json!({ZONE_LABEL: "worker"})),
+        ]});
+        let edge = |nodes: &serde_json::Value, own: &str| members(nodes, &[], own, 1000).edge;
+        assert!(edge(&zoned, "ingress-1"));
+        assert!(!edge(&zoned, "worker-1") && !edge(&zoned, "cp-1") && !edge(&zoned, "nobody"));
+        let plain = serde_json::json!({"items": [
+            node("cp-1", "10.0.0.1", serde_json::json!({CONTROL_PLANE_LABEL: "true"})),
+            node("worker-1", "10.0.0.3", serde_json::json!({})),
+        ]});
+        assert!(edge(&plain, "worker-1") && !edge(&plain, "cp-1"));
+        // The edge alone says nothing about the other nodes.
+        let alone = serde_json::json!({"items": [node("w", "10.0.0.3", serde_json::json!({}))]});
+        let m = members(&alone, &[], "w", 1000);
+        assert!(m.edge && m.no_nodes());
+    }
+
+    #[test]
+    fn the_staff_port_is_what_the_edges_service_says() {
+        let svc = |ns: &str, notes: serde_json::Value| {
+            serde_json::json!({
+                "metadata": {"namespace": ns, "annotations": notes},
+                "spec": {"type": "LoadBalancer"},
+            })
+        };
+        let services = serde_json::json!({"items": [
+            // Nobody else's Service is believed.
+            svc("workspace", serde_json::json!({
+                STAFF_PORT_ANNOTATION: "8443",
+                STAFF_SOURCES_ANNOTATION: "0.0.0.0/0",
+            })),
+            svc(EDGE_NAMESPACE, serde_json::json!({
+                STAFF_PORT_ANNOTATION: "8443",
+                STAFF_SOURCES_ANNOTATION: "145.225.74.129 junk 2001:db8::/48",
+            })),
+        ]});
+        assert_eq!(
+            staff_of(&services),
+            Some(Staff {
+                port: 8443,
+                from: vec!["145.225.74.129".into(), "2001:db8::/48".into()],
+            })
+        );
+        let nobody = serde_json::json!({"items": [
+            svc(EDGE_NAMESPACE, serde_json::json!({STAFF_PORT_ANNOTATION: "8443"})),
+        ]});
+        assert_eq!(staff_of(&nobody).unwrap().from, Vec::<String>::new());
+        let unsaid = serde_json::json!({"items": [svc(EDGE_NAMESPACE, serde_json::json!({}))]});
+        assert_eq!(staff_of(&unsaid), None);
+        let bad = serde_json::json!({"items": [
+            svc(EDGE_NAMESPACE, serde_json::json!({STAFF_PORT_ANNOTATION: "0"})),
+        ]});
+        assert_eq!(staff_of(&bad), None);
     }
 
     #[test]

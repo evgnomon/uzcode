@@ -22,6 +22,9 @@
 //! ([`Settings::limits`], [`limit_rules`]), so a flood from one address
 //! is slowed down at the host, ahead of Envoy and the servers behind it.
 //!
+//! A fourth, [`STAFF_CHAIN`], on the edge only, keeps the `staff` zone's
+//! port to the bastions ([`staff_rules`], #187).
+//!
 //! The settings are an ordinary file on the host, [`SETTINGS_PATH`],
 //! written by `uz net firewall` and read here. No file is not an error: it
 //! means the default policy, which is exactly the default-deny inbound the
@@ -690,6 +693,76 @@ pub fn nodeport_rules(
 /// [`NODEPORT_CHAIN`] does.
 pub const LIMIT_CHAIN: &str = "UZ_LIMITS";
 
+/// The chain in the `mangle` table, hooked first into `PREROUTING` in
+/// each family, that keeps the edge's staff port to the bastions
+/// ([`staff_rules`]). It goes with the inbound policy, as
+/// [`NODEPORT_CHAIN`] does.
+pub const STAFF_CHAIN: &str = "UZ_STAFF";
+
+/// What keeps the `staff` zone's port on the edge ([`kube::Staff`],
+/// ADR-0001, #187) to the bastions, as rules for [`STAFF_CHAIN`]. Envoy
+/// lets only the bastions' Floating IPs through it and answers anyone else
+/// with a 403; this keeps anyone else from reaching Envoy there at all, so
+/// from the internet the port doesn't answer. kube-proxy hands what comes
+/// to the Envoys' Service (the Floating IPs among it, `externalIPs`) on
+/// before `INPUT`, so it's `mangle PREROUTING`, on the host's own
+/// addresses. What goes on (`RETURN`): loopback, the pods, the mesh's
+/// tunnel, the cluster's nodes but those of an untrusted zone, and the
+/// staff's sources. A new connection to the port from anywhere else is
+/// dropped. Empty when the host isn't the edge (`staff` is `None`) or no
+/// Kubernetes node.
+pub fn staff_rules(
+    family: Family,
+    cfg: &Config,
+    kube: &kube::Settings,
+    staff: Option<&kube::Staff>,
+) -> Vec<Vec<String>> {
+    let Some(staff) = staff.filter(|_| kube.enabled) else {
+        return Vec::new();
+    };
+    let port = staff.port.to_string();
+    let mut rules = vec![rule(&["-i", "lo", "-j", "RETURN"])];
+    for iface in kube::POD_INTERFACES {
+        rules.push(rule(&["-i", iface, "-j", "RETURN"]));
+    }
+    if cfg.mesh_enabled() {
+        rules.push(rule(&["-i", cfg.interface.name.as_str(), "-j", "RETURN"]));
+    }
+    for peer in kube
+        .peers
+        .iter()
+        .filter(|p| source_family(p) == Some(family) && !kube.untrusted.contains(p))
+    {
+        rules.push(rule(&["-s", peer, "-j", "RETURN"]));
+    }
+    for source in staff
+        .from
+        .iter()
+        .filter(|s| source_family(s) == Some(family))
+    {
+        rules.push(rule(&[
+            "-s", source, "-p", "tcp", "--dport", &port, "-j", "RETURN",
+        ]));
+    }
+    rules.push(rule(&[
+        "-p",
+        "tcp",
+        "--dport",
+        &port,
+        "-m",
+        "addrtype",
+        "--dst-type",
+        "LOCAL",
+        "-m",
+        "conntrack",
+        "--ctstate",
+        "NEW",
+        "-j",
+        "DROP",
+    ]));
+    rules
+}
+
 /// The ports [`Settings::limits`] covers, as (`tcp`|`udp`, iptables port),
 /// each once: [`EDGE_PORTS`], the `allow` entries open to anyone, the
 /// ports the cluster publishes (`published`, as `"tcp:2222"`) and the
@@ -875,17 +948,19 @@ pub fn accept(settings: &Settings) -> Result<bool> {
 /// Bring [`CHAIN`] to match `settings` in both families: create and hook
 /// it if needed, flush it, then append the policy's rules; the same for
 /// the `mangle` chains that go with it ([`NODEPORT_CHAIN`],
-/// [`LIMIT_CHAIN`]). `published` are the ports the cluster publishes
-/// (`"tcp:2222"`), which the limits cover too. Safe to call repeatedly.
+/// [`LIMIT_CHAIN`], [`STAFF_CHAIN`]). `published` are the ports the
+/// cluster publishes (`"tcp:2222"`), which the limits cover too; `staff`
+/// the staff port, on the edge. Safe to call repeatedly.
 pub fn apply(
     settings: &Settings,
     ssh_port: u16,
     cfg: &Config,
     kube: &kube::Settings,
     published: &[String],
+    staff: Option<&kube::Staff>,
 ) -> Result<()> {
     for family in FAMILIES {
-        apply_family(family, settings, ssh_port, cfg, kube, published)?;
+        apply_family(family, settings, ssh_port, cfg, kube, published, staff)?;
     }
     Ok(())
 }
@@ -897,6 +972,7 @@ fn apply_family(
     cfg: &Config,
     kube: &kube::Settings,
     published: &[String],
+    staff: Option<&kube::Staff>,
 ) -> Result<()> {
     let rules = inbound_rules(family, settings, ssh_port, cfg, kube)?;
 
@@ -911,7 +987,8 @@ fn apply_family(
     let nodeports = nodeport_rules(family, settings, cfg, kube)?;
     fill_mangle(family, NODEPORT_CHAIN, &nodeports)?;
     let limits = limit_rules(family, settings, ssh_port, cfg, kube, published)?;
-    fill_mangle(family, LIMIT_CHAIN, &limits)
+    fill_mangle(family, LIMIT_CHAIN, &limits)?;
+    fill_mangle(family, STAFF_CHAIN, &staff_rules(family, cfg, kube, staff))
 }
 
 /// Make `chain` in the `mangle` table hold `rules`, hooked first into
@@ -956,6 +1033,7 @@ pub fn flush() -> Result<()> {
         let _ = run(family, &["-X", CHAIN]);
         unguard(family, NODEPORT_CHAIN, "PREROUTING");
         unguard(family, LIMIT_CHAIN, "PREROUTING");
+        unguard(family, STAFF_CHAIN, "PREROUTING");
     }
     Ok(())
 }
@@ -1014,8 +1092,8 @@ fn unguard(family: Family, chain: &str, hook: &str) {
     }
 }
 
-/// [`CHAIN`] (and [`LIMIT_CHAIN`]) as text for both families, for `uz
-/// net firewall status`.
+/// [`CHAIN`] (and [`LIMIT_CHAIN`], [`STAFF_CHAIN`]) as text for both
+/// families, for `uz net firewall status`.
 pub fn ruleset() -> Result<String> {
     let mut out = String::new();
     for family in FAMILIES {
@@ -1026,14 +1104,16 @@ pub fn ruleset() -> Result<String> {
             out.push_str(&String::from_utf8_lossy(&o.stdout));
             out.push('\n');
         }
-        if let Ok(o) = Command::new(family.command())
-            .args(["-t", "mangle", "-S", LIMIT_CHAIN])
-            .output()
-            && o.status.success()
-        {
-            out.push_str(&format!("# {} -t mangle\n", family.command()));
-            out.push_str(&String::from_utf8_lossy(&o.stdout));
-            out.push('\n');
+        for chain in [LIMIT_CHAIN, STAFF_CHAIN] {
+            if let Ok(o) = Command::new(family.command())
+                .args(["-t", "mangle", "-S", chain])
+                .output()
+                && o.status.success()
+            {
+                out.push_str(&format!("# {} -t mangle\n", family.command()));
+                out.push_str(&String::from_utf8_lossy(&o.stdout));
+                out.push('\n');
+            }
         }
     }
     if out.is_empty() {
@@ -1595,6 +1675,83 @@ mod tests {
         ] {
             assert!(Settings::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_edges_staff_port_takes_the_bastions_and_the_cluster_only() {
+        let kube = kube::Settings {
+            enabled: true,
+            agent: true,
+            peers: vec![
+                "198.51.100.1".into(),
+                "198.51.100.2".into(),
+                "2001:db8::1".into(),
+            ],
+            untrusted: vec!["198.51.100.2".into()],
+            ..kube::Settings::default()
+        };
+        let staff = kube::Staff {
+            port: 8443,
+            from: vec!["145.225.74.129".into(), "2001:db8:b::1".into()],
+        };
+        let v4 = joined(&staff_rules(
+            Family::V4,
+            &mesh_config(),
+            &kube,
+            Some(&staff),
+        ));
+        assert_eq!(
+            v4,
+            [
+                "-i lo -j RETURN",
+                "-i cni0 -j RETURN",
+                "-i flannel.1 -j RETURN",
+                "-i flannel-wg -j RETURN",
+                "-i wg-uz -j RETURN",
+                "-s 198.51.100.1 -j RETURN",
+                "-s 145.225.74.129 -p tcp --dport 8443 -j RETURN",
+                "-p tcp --dport 8443 -m addrtype --dst-type LOCAL \
+                 -m conntrack --ctstate NEW -j DROP",
+            ]
+        );
+        let v6 = joined(&staff_rules(
+            Family::V6,
+            &Config::default(),
+            &kube,
+            Some(&staff),
+        ));
+        assert!(
+            v6.contains(&"-s 2001:db8::1 -j RETURN".to_string()),
+            "{v6:?}"
+        );
+        assert!(
+            v6.contains(&"-s 2001:db8:b::1 -p tcp --dport 8443 -j RETURN".to_string()),
+            "{v6:?}"
+        );
+        assert!(!v6.iter().any(|r| r.contains("145.225.74.129")), "{v6:?}");
+        assert!(v6.last().unwrap().ends_with("-j DROP"));
+
+        // No bastion: the cluster only.
+        let alone = kube::Staff {
+            port: 8443,
+            from: Vec::new(),
+        };
+        let v4 = joined(&staff_rules(
+            Family::V4,
+            &Config::default(),
+            &kube,
+            Some(&alone),
+        ));
+        assert!(
+            !v4.iter().any(|r| r.contains("--dport 8443 -j RETURN")),
+            "{v4:?}"
+        );
+        assert!(v4.last().unwrap().ends_with("-j DROP"));
+
+        // Not the edge, or no node: nothing.
+        assert!(staff_rules(Family::V4, &Config::default(), &kube, None).is_empty());
+        let off = kube::Settings::default();
+        assert!(staff_rules(Family::V4, &Config::default(), &off, Some(&staff)).is_empty());
     }
 
     #[test]
