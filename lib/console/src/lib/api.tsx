@@ -5,13 +5,17 @@
 // in the page (server/app.ts puts it there); the session is its cookie.
 
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
+import { locked, type Membership } from "@/lib/membership";
 
 /** GET /account, as the API sends it. */
 export interface Me {
   /** `username` is null for an account from before usernames, until it picks one. */
   user: { email: string; username: string | null } | null;
   billing: boolean;
+  /** Trial, paid, waived or none (lib/console/src/lib/membership.ts); null when logged out. */
+  membership?: Membership | null;
   subscription: { status: string; currentPeriodEnd: string | null; cancelAtPeriodEnd: boolean } | null;
+  /** Paid for, as opposed to a trial or waived. */
   subscribed: boolean;
   /** What this session may do (lib/iam's names); absent when logged out. */
   permissions?: string[];
@@ -96,3 +100,6 @@ export function MeProvider({ children }: { children: ReactNode }) {
 
 /** Who's looking, null until the first answer. */
 export const useMe = () => useContext(MeContext);
+
+/** Whether `me` is logged in and may use the pages that need a membership. */
+export const isMember = (me: Me | null): boolean => Boolean(me?.user) && !locked(me?.membership);

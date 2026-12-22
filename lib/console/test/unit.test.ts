@@ -26,6 +26,7 @@ import {
 } from "../src/lib/hosts.js";
 import { filter, opensPalette, score } from "../src/lib/palette.js";
 import { presetPermissions } from "../src/lib/api-keys.js";
+import { daysLeft, locked, lockedPage, trialNote, UPGRADE, type Membership } from "../src/lib/membership.js";
 import { clusterCost, decisionsOf, liveNodes, money, monthName, nodeLook, rotatePath, sizeText } from "../src/lib/groups.js";
 import {
   ADMIN,
@@ -362,4 +363,30 @@ test("the access page says what's missing, and nothing else", () => {
   assert.match(ask, /^subject=Access%3A%20login.forgejo%20for%20git.clusterlean.com&body=/);
   assert.doesNotMatch(ask, /\+/);
   assert.match(decodeURIComponent(ask), /My account is ada@example.com\./);
+});
+
+test("the trial shows its days left; paid, waived and over show no bar", () => {
+  const now = new Date("2026-12-22T12:00:00Z");
+  const trial = (until: string): Membership => ({ state: "trial", until });
+  assert.equal(daysLeft("2026-12-29T12:00:00Z", now), 7, "a new account's 7 days");
+  assert.equal(daysLeft("2026-12-29T11:00:00Z", now), 7, "part of a day counts as one");
+  assert.equal(daysLeft("2026-12-22T11:00:00Z", now), 0, "nothing left once it's past");
+  assert.equal(daysLeft("not a date", now), 0);
+  assert.match(trialNote(trial("2026-12-29T12:00:00Z"), now)!, /^7 days left in your trial\. .*stop when it does; your hosts keep running\.$/);
+  assert.match(trialNote(trial("2026-12-23T00:00:00Z"), now)!, /^Less than a day left/);
+  assert.equal(trialNote({ state: "paid", until: "2027-01-22T00:00:00Z" }, now), null);
+  assert.equal(trialNote({ state: "waived", until: null }, now), null, "Hamed sees no bar");
+  assert.equal(trialNote({ state: "none", until: "2026-12-01T00:00:00Z" }, now), null);
+  assert.equal(trialNote(null, now), null);
+});
+
+test("only an account with no membership is locked, and only out of hosts, groups and workspaces", () => {
+  const over: Membership = { state: "none", until: "2026-12-01T00:00:00Z" };
+  assert.equal(locked(over), true);
+  for (const state of ["trial", "paid", "waived"] as const) assert.equal(locked({ state, until: null }), false, state);
+  assert.equal(locked(undefined), false, "an API from before memberships locks nothing");
+  for (const path of ["/hosts", "/groups", "/workspaces"]) assert.equal(lockedPage(path, over), true, path);
+  for (const path of ["/account", "/pricing", "/access", "/"]) assert.equal(lockedPage(path, over), false, path);
+  assert.equal(lockedPage("/hosts", { state: "waived", until: null }), false);
+  assert.equal(UPGRADE, "/account?upgrade=1");
 });

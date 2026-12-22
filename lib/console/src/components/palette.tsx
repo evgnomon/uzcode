@@ -7,11 +7,11 @@
 // the shells too, except in full screen, where every key is the shell's.
 
 import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
-import { ArrowRight, ExternalLink, LogOut, Monitor, Moon, Search, Sun } from "lucide-react";
+import { ArrowRight, ExternalLink, Lock, LogOut, Monitor, Moon, Search, Sun } from "lucide-react";
 import { Kbd } from "@/components/kbd";
 import { REPO_URL } from "@/content";
 import { useMe } from "@/lib/api";
-import { forWho, HOTKEYS } from "@/lib/keys";
+import { forWho, hrefFor, HOTKEYS, isLocked } from "@/lib/keys";
 import { filter, opensPalette } from "@/lib/palette";
 import { navigate, useLocation } from "@/lib/router";
 import { useTheme, type Theme } from "@/lib/theme";
@@ -48,18 +48,23 @@ function useCommands(onLogout: () => void): Command[] {
   const { path } = useLocation();
   const [theme, setTheme] = useTheme();
   const member = me ? Boolean(me.user) : null;
-  const pages: Command[] = HOTKEYS.filter((k) => k.href && forWho(k, member)).map((k) => ({
-    id: `page:${k.href}`,
-    label: k.label,
-    keywords: k.keywords,
-    kind: "Page",
-    icon: ArrowRight,
-    key: k.key,
-    current: k.href === path,
-    run: () => {
-      if (k.href !== path) navigate(k.href!);
-    },
-  }));
+  const pages: Command[] = HOTKEYS.filter((k) => k.href && forWho(k, member)).map((k) => {
+    // A page that needs a membership you haven't got: locked, to the upgrade.
+    const closed = isLocked(k, me);
+    return {
+      id: `page:${k.href}`,
+      label: k.label,
+      keywords: closed ? `${k.keywords ?? ""} upgrade membership` : k.keywords,
+      kind: closed ? "Locked, upgrade" : "Page",
+      icon: closed ? Lock : ArrowRight,
+      key: k.key,
+      current: k.href === path,
+      run: () => {
+        const to = hrefFor(k, me)!;
+        if (to !== path) navigate(to);
+      },
+    };
+  });
   const themes: Command[] = THEMES.map((t) => ({
     id: `theme:${t.theme}`,
     label: `Theme: ${t.label}`,

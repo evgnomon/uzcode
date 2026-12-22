@@ -6,7 +6,7 @@ import { Check } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { KeyLegend } from "@/components/kbd";
-import { ErrorNote, Notice, PageHead, Section } from "@/components/layout";
+import { ErrorNote, Notice, PageHead, problem, Section } from "@/components/layout";
 import { CONTACT, PLANS, PROMISE, REPO_URL, TEAM_PRICE, WHO_PAYS } from "@/content";
 import { goTo, useMe } from "@/lib/api";
 import { Link } from "@/lib/router";
@@ -60,14 +60,14 @@ function IndividualAction() {
 function TeamAction() {
   const { me } = useMe();
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<ReactNode>("");
   const subscribe = async () => {
     setBusy(true);
     setError("");
     try {
       await goTo("/billing/checkout");
     } catch (err) {
-      setError((err as Error).message);
+      setError(problem(err));
       setBusy(false);
     }
   };

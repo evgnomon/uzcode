@@ -29,7 +29,15 @@ const fakeApi: Fetch = async (url, init) => {
   if (!apiUp) throw new Error("connection refused");
   const cookie = new Headers(init?.headers).get("cookie") ?? "";
   if (url === "http://api.internal/account") {
-    return json({ user: cookie.includes("uz_session=good") ? { email: "ada@example.com" } : null, billing: false, subscription: null, subscribed: false });
+    // good: in the trial; over: the trial is over; waived: staff, as Hamed.
+    const state = cookie.match(/uz_session=(good|over|waived)\b/)?.[1];
+    if (!state) return json({ user: null, billing: false, membership: null, subscription: null, subscribed: false });
+    const membership = {
+      good: { state: "trial", until: "2099-01-01T00:00:00Z" },
+      over: { state: "none", until: "2000-01-01T00:00:00Z" },
+      waived: { state: "waived", until: null },
+    }[state];
+    return json({ user: { email: "ada@example.com" }, billing: false, membership, subscription: null, subscribed: false });
   }
   if (url === "http://api.internal/stripe/webhook") return json({ received: true });
   return json({ detail: "Not Found" }, 404);
@@ -117,6 +125,30 @@ test("the account is for the logged in, the login for the others", async () => {
   }
   assert.equal((await get("/access?missing=login.forgejo")).status, 200, "the access page is for anyone");
   assert.equal((await get("/signup")).status, 200);
+});
+
+test("in the trial and waived, every page opens; once it's over, only the account", async () => {
+  for (const who of ["uz_session=good", "uz_session=waived"]) {
+    for (const path of ["/account", "/hosts", "/groups", "/workspaces", "/pricing"]) {
+      assert.equal((await get(path, who)).status, 200, `${who} ${path}`);
+    }
+  }
+  const over = "uz_session=over";
+  for (const path of ["/hosts", "/groups", "/workspaces", "/workspaces?host=h&ws=dev"]) {
+    const res = await get(path, over);
+    assert.equal(res.status, 302, path);
+    assert.equal(res.headers.get("location"), "/account?upgrade=1", `${path} sends to the upgrade`);
+  }
+  for (const path of ["/account", "/account?upgrade=1", "/pricing", "/access?missing=hosts.list", "/"]) {
+    assert.equal((await get(path, over)).status, 200, `${path} is still open`);
+  }
+  assert.equal((await get("/login", over)).headers.get("location"), "/account", "still logged in");
+});
+
+test("an API from before memberships locks nothing", async () => {
+  const old: Fetch = async () => json({ user: { email: "ada@example.com" }, billing: false, subscription: null, subscribed: false });
+  const oldApp = createApp(cfg, client, old);
+  assert.equal((await oldApp.request("/hosts", { headers: { cookie: "uz_session=x" } })).status, 200);
 });
 
 test("only the shells' page may run WebAssembly and inline styles", async () => {

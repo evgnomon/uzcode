@@ -12,14 +12,15 @@
 // searches, so a thousand hosts are fifty rows at a time, and the counts
 // on top say where to look first.
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Boxes, Check, ChevronDown, ChevronRight, Cloud, Copy, Plus, Search, Server, SquareTerminal } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Dot, List, Pill, type State } from "@/components/console";
 import { KeyLegend } from "@/components/kbd";
-import { ErrorNote, Section } from "@/components/layout";
-import { ApiError, apiUrl, del, get, post, put, useMe } from "@/lib/api";
+import { ErrorNote, problem, Section } from "@/components/layout";
+import { ApiError, apiUrl, del, get, isMember, post, put, useMe } from "@/lib/api";
+import { UPGRADE } from "@/lib/membership";
 import { adminShellHref } from "@/lib/workspaces";
 import {
   ago,
@@ -69,9 +70,12 @@ const HEALTH: Record<ReturnType<typeof hostHealth>, { state: State; label: strin
 
 export function Hosts() {
   const { me } = useMe();
+  // Without a membership the page is locked: to the account, to upgrade.
+  const member = isMember(me);
   useEffect(() => {
     if (me && !me.user) navigate("/login?next=/hosts", { replace: true });
-  }, [me]);
+    else if (me && !member) navigate(UPGRADE, { replace: true });
+  }, [me, member]);
 
   const [typed, setTyped] = useState("");
   const [search, setSearch] = useState("");
@@ -80,7 +84,7 @@ export function Hosts() {
   const [offset, setOffset] = useState(0);
   const [tick, setTick] = useState(0);
   const [list, setList] = useState<HostList | null>(null);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<ReactNode>("");
   const [waiting, setWaiting] = useState(false);
   const [adding, setAdding] = useState(false);
   const [making, setMaking] = useState<Making[]>([]);
@@ -97,7 +101,7 @@ export function Hosts() {
   // of its own by default until you do.
   const [hasCluster, setHasCluster] = useState<boolean | null>(null);
   useEffect(() => {
-    if (!me?.user) return;
+    if (!member) return;
     get<{ clusters?: unknown[] }>("/workspaces")
       .then((l) => setHasCluster((l.clusters ?? []).length > 0))
       .catch(() => setHasCluster(false));
@@ -113,7 +117,7 @@ export function Hosts() {
   }, [typed]);
 
   useEffect(() => {
-    if (!me?.user) return;
+    if (!member) return;
     const ctl = new AbortController();
     get<HostList>(hostsPath({ search, filter, sort, offset, limit: PAGE }), ctl.signal)
       .then((l) => {
@@ -121,7 +125,7 @@ export function Hosts() {
         setError("");
       })
       .catch((err: Error) => {
-        if (!ctl.signal.aborted) setError(err.message);
+        if (!ctl.signal.aborted) setError(problem(err));
       });
     return () => ctl.abort();
   }, [me, search, filter, sort, offset, tick]);
@@ -168,7 +172,7 @@ export function Hosts() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  if (!me?.user) return null;
+  if (!member || !me?.user) return null;
   const counts = list?.counts;
   const none = list !== null && list.counts.all === 0 && !search && coming.length === 0 && making.length === 0;
   const taken = [...(list?.hosts.map((h) => h.name) ?? []), ...coming.map((c) => c.name), ...making.map((m) => m.name)];
@@ -317,7 +321,7 @@ export function Hosts() {
 function HostRow({ host: h, onRemoved }: { host: Host; onRemoved: () => void }) {
   const [open, setOpen] = useState(false);
   const [sure, setSure] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<ReactNode>("");
   const health = HEALTH[hostHealth(h)];
   // A module that's off on this host isn't broken.
   const broken = h.modules.filter((m) => m.status === "error");
@@ -337,7 +341,7 @@ function HostRow({ host: h, onRemoved }: { host: Host; onRemoved: () => void }) 
       setSure(false);
       onRemoved();
     } catch (err) {
-      setError((err as Error).message);
+      setError(problem(err));
     }
   };
 
@@ -481,7 +485,7 @@ function HostRow({ host: h, onRemoved }: { host: Host; onRemoved: () => void }) 
  */
 function Connect({ hosts, hasCluster, onWaiting }: { hosts: number; hasCluster: boolean | null; onWaiting: (on: boolean) => void }) {
   const [enrollment, setEnrollment] = useState<(Enrollment & { hosts: number }) | null>(null);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<ReactNode>("");
   const [copied, setCopied] = useState(false);
   const [run, setRun] = useState<boolean | null>(null);
   const asked = useRef(0);
@@ -497,7 +501,7 @@ function Connect({ hosts, hasCluster, onWaiting }: { hosts: number; hasCluster: 
       setEnrollment({ ...made, hosts });
       setError("");
     } catch (err) {
-      if (n === asked.current) setError((err as Error).message);
+      if (n === asked.current) setError(problem(err));
     }
   };
   // Whether it runs workspaces is settled once, when it's known whether you
@@ -676,7 +680,7 @@ function NewHost({
   const [run, setRun] = useState<boolean | null>(null);
   const runs = run ?? hasCluster !== true;
   const [step, setStep] = useState<Step>("loading");
-  const [error, setError] = useState("");
+  const [error, setError] = useState<ReactNode>("");
   const [configured, setConfigured] = useState<string[]>([]);
   const [types, setTypes] = useState<ServerType[]>([]);
   const [tokenFor, setTokenFor] = useState("hetzner");
@@ -722,7 +726,7 @@ function NewHost({
       pickProvider(usable[0]!, all);
       setStep("form");
     } catch (err) {
-      setError((err as Error).message);
+      setError(problem(err));
       setStep("token");
     }
   };
@@ -735,7 +739,7 @@ function NewHost({
         else setStep("token");
       })
       .catch((err: Error) => {
-        setError(err.message);
+        setError(problem(err));
         setStep("token");
       });
   }, []);
@@ -748,7 +752,7 @@ function NewHost({
       setToken("");
       await check([...new Set([...configured, tokenFor])]);
     } catch (err) {
-      setError((err as Error).message);
+      setError(problem(err));
     } finally {
       setBusy(false);
     }
@@ -771,7 +775,7 @@ function NewHost({
       const task = await post<Task>("/servers", { name, type: `${chosen.type}-${city}`, host: true, ...clusterAsked(runs) });
       onMade({ task: task.id, name, provider, error: task.error });
     } catch (err) {
-      setError((err as Error).message);
+      setError(problem(err));
       setBusy(false);
     }
   };
@@ -927,13 +931,13 @@ function NewHost({
 
 /** A server the provider is making: its task, with what the provider said if it turned it down. */
 function MakingRow({ making: m, onDropped }: { making: Making; onDropped: () => void }) {
-  const [error, setError] = useState("");
+  const [error, setError] = useState<ReactNode>("");
   const stop = async () => {
     try {
       await del(`/tasks/${m.task}`);
       onDropped();
     } catch (err) {
-      setError((err as Error).message);
+      setError(problem(err));
     }
   };
   return (
@@ -961,7 +965,7 @@ function MakingRow({ making: m, onDropped }: { making: Making; onDropped: () => 
 /** A server made to be a host that hasn't called home yet: booting, installing, or stuck. */
 function ComingRow({ server: c, onClosed }: { server: CloudServer; onClosed: () => void }) {
   const [sure, setSure] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<ReactNode>("");
   const age = (Date.now() - new Date(c.created).getTime()) / 1000;
   const late = age > 15 * 60;
   const close = async () => {
@@ -971,7 +975,7 @@ function ComingRow({ server: c, onClosed }: { server: CloudServer; onClosed: () 
       setSure(false);
       onClosed();
     } catch (err) {
-      setError((err as Error).message);
+      setError(problem(err));
     }
   };
   return (

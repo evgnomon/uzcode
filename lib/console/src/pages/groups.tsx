@@ -10,12 +10,13 @@
 // autoscaler does it new before old. The page looks again every few
 // seconds, so a burst, its scale-down or a rotation shows as it happens.
 
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dot, Pill } from "@/components/console";
-import { ErrorNote, Section } from "@/components/layout";
-import { get, post, useMe } from "@/lib/api";
+import { ErrorNote, problem, Section } from "@/components/layout";
+import { get, isMember, post, useMe } from "@/lib/api";
+import { UPGRADE } from "@/lib/membership";
 import {
   clusterCost,
   decisionsOf,
@@ -47,17 +48,20 @@ const SHOWN = 8;
 
 export function Groups() {
   const { me } = useMe();
+  // Without a membership the page is locked: to the account, to upgrade.
+  const member = isMember(me);
   useEffect(() => {
     if (me && !me.user) navigate("/login?next=/groups", { replace: true });
-  }, [me]);
+    else if (me && !member) navigate(UPGRADE, { replace: true });
+  }, [me, member]);
 
   const [list, setList] = useState<GroupList | null>(null);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<ReactNode>("");
   const [tick, setTick] = useState(0);
   const again = () => setTick((n) => n + 1);
 
   useEffect(() => {
-    if (!me?.user) return;
+    if (!member) return;
     const ctl = new AbortController();
     get<GroupList>("/groups", ctl.signal)
       .then((l) => {
@@ -65,7 +69,7 @@ export function Groups() {
         setError("");
       })
       .catch((err: Error) => {
-        if (!ctl.signal.aborted) setError(err.message);
+        if (!ctl.signal.aborted) setError(problem(err));
       });
     return () => ctl.abort();
   }, [me, tick]);
@@ -80,7 +84,7 @@ export function Groups() {
     };
   }, []);
 
-  if (!me?.user) return null;
+  if (!member || !me?.user) return null;
   return (
     <Section>
       <div className="wrap max-w-[1080px]">
@@ -145,7 +149,7 @@ function GroupCard({ cluster: c, group: g, decisions, onChanged }: { cluster: Gr
   const [sure, setSure] = useState(false);
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState("");
-  const [error, setError] = useState("");
+  const [error, setError] = useState<ReactNode>("");
 
   const rotate = async (node?: string) => {
     setBusy(true);
@@ -159,7 +163,7 @@ function GroupCard({ cluster: c, group: g, decisions, onChanged }: { cluster: Gr
       );
       onChanged();
     } catch (err) {
-      setError((err as Error).message);
+      setError(problem(err));
     } finally {
       setBusy(false);
       setSure(false);

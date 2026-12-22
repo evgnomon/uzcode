@@ -19,8 +19,9 @@ import { createPortal } from "react-dom";
 import { Boxes, Maximize2, Minimize2, PanelLeft, Pencil, Play, Plus, RotateCcw, Square, SquareTerminal, Trash2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dot, type State } from "@/components/console";
-import { TopBar } from "@/components/layout";
-import { apiUrl, del, get, post, useMe } from "@/lib/api";
+import { problem, TopBar } from "@/components/layout";
+import { apiUrl, del, get, isMember, post, useMe } from "@/lib/api";
+import { UPGRADE } from "@/lib/membership";
 import { hostsPath, kubeState, providerLabel, type HostList } from "@/lib/hosts";
 import { navigate, useLocation, useTitle } from "@/lib/router";
 import {
@@ -203,7 +204,7 @@ function useWorkspaces(enabled: boolean, tick: number) {
   const [list, setList] = useState<Workspace[] | null>(null);
   const [clusters, setClusters] = useState<WorkspaceCluster[]>([]);
   const [bastions, setBastions] = useState<Bastion[]>([]);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<ReactNode>("");
   useEffect(() => {
     if (!enabled) return;
     const ctl = new AbortController();
@@ -215,7 +216,7 @@ function useWorkspaces(enabled: boolean, tick: number) {
         setError("");
       })
       .catch((err: Error) => {
-        if (!ctl.signal.aborted) setError(err.message);
+        if (!ctl.signal.aborted) setError(problem(err));
       });
     return () => ctl.abort();
   }, [enabled, tick]);
@@ -258,12 +259,15 @@ export function Workspaces() {
   const front = tabs.find((t) => t.id === active) ?? null;
   useTitle(front ? `${inName(front)} · uzcode.ai` : "Your workspaces · uzcode.ai");
 
+  // Without a membership the page is locked: to the account, to upgrade.
+  const member = isMember(me);
   useEffect(() => {
     const here = `${location.pathname}${query.size ? `?${query}` : ""}`;
     if (me && !me.user) navigate(`/login?next=${encodeURIComponent(here)}`, { replace: true });
-  }, [me, query]);
+    else if (me && !member) navigate(UPGRADE, { replace: true });
+  }, [me, member, query]);
 
-  const { list, clusters, bastions, error } = useWorkspaces(Boolean(me?.user), listTick);
+  const { list, clusters, bastions, error } = useWorkspaces(member, listTick);
   const hostName = useCallback(
     (host: string) => list?.find((w) => w.host_id === host)?.host_name ?? bastions.find((b) => b.host_id === host)?.host_name ?? "",
     [list, bastions],
@@ -279,7 +283,7 @@ export function Workspaces() {
 
   // The address names the open shells and the one in front.
   useEffect(() => {
-    if (!me?.user) return;
+    if (!member) return;
     const at = Math.max(0, tabs.findIndex((t) => t.id === active));
     history.replaceState(null, "", shellsHref(tabs, at));
   }, [me, tabs, active]);
@@ -366,7 +370,7 @@ export function Workspaces() {
     else refocus();
   };
 
-  if (!me?.user) return null;
+  if (!member || !me?.user) return null;
 
   // The name you gave a shell, else its workspace's: two shells in the same
   // workspace, the second is "dev 2".
@@ -629,7 +633,7 @@ function Picker({
   bastions: Bastion[];
   /** Who you'd be in a new one. */
   user: string;
-  error: string;
+  error: ReactNode;
   /** What a shell in `w` is called unless you name it. */
   nameFor: (w: Workspace) => string;
   onPick: (w: Workspace) => void;
@@ -840,7 +844,7 @@ function MakeWorkspace({
   const [name, setName] = useState(() => freeName(list, clusterId));
   const [user, setUser] = useState(suggested);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<ReactNode>("");
   if (!cluster) return null;
   const taken = list.some((w) => w.cluster_id === cluster.cluster_id && w.name === name);
   const why =
@@ -860,7 +864,7 @@ function MakeWorkspace({
       await post(makePath(cluster.host_id, name), { user });
       onMade();
     } catch (err) {
-      setError((err as Error).message);
+      setError(problem(err));
       setBusy(false);
     }
   };
@@ -945,7 +949,7 @@ function MakeWorkspace({
 function CloseWorkspace({ w, onCancel, onClosed }: { w: Workspace; onCancel: () => void; onClosed: () => void }) {
   const [purge, setPurge] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<ReactNode>("");
   const close = async () => {
     setBusy(true);
     setError("");
@@ -953,7 +957,7 @@ function CloseWorkspace({ w, onCancel, onClosed }: { w: Workspace; onCancel: () 
       await del(closePath(w.host_id, w.name, purge));
       onClosed();
     } catch (err) {
-      setError((err as Error).message);
+      setError(problem(err));
       setBusy(false);
     }
   };

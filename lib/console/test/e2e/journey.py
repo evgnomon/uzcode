@@ -14,9 +14,11 @@ workspaces page wait for the cluster and offer a workspace once it's there,
 make a workspace, work in its shell with
 split panes, stop and start it, open the admin shell on the bastion,
 and close the workspace. Once the cluster is up, they see its node
-groups, their cost and what the autoscaler did, and rotate a node. Once
-their trial is over, the hosts page says what's missing while their host
-still calls home. No page may tell them to run `uz`.
+groups, their cost and what the autoscaler did, and rotate a node. In
+the trial every page has a bar with the days left; once it's over, an
+open hosts page says it needs hosts.list, the locked pages send them to
+the account to upgrade, and their host still calls home. No page may
+tell them to run `uz`.
 """
 import asyncio
 import json
@@ -324,13 +326,37 @@ async def main():
         check("it's gone from the list", await soon(lambda: cdp.js(f"!document.querySelector({shell_button!r})"), 20))
         await no_uz("the workspaces page")
 
-        # The trial is over (moved to the past): the pages say what's missing,
-        # and the host still calls home and holds its relay socket.
-        iam("grant", EMAIL, "role", "member", "--until", "2000-01-01")
+        # In the trial, every page has the bar with the days left and Upgrade (#168).
         await goto("/hosts")
         check("leaving with the admin shell open asks first", "beforeunload" in cdp.dialogs, str(cdp.dialogs))
-        check("once the trial is over, the hosts page says what's missing", await soon(has("hosts.list")),
+        bar = "document.querySelector('[data-testid=trial-bar]')"
+        check("in the trial, the bar says the days left and offers Upgrade",
+              await soon(lambda: cdp.js(f"/7 days left in your trial/.test({bar}?.innerText ?? '') && !!{bar}.querySelector('a[href=\"/account?upgrade=1\"]')")),
+              str(await cdp.js(f"{bar}?.innerText")))
+
+        # The trial is over (moved to the past): a page still open says what's
+        # missing, the locked pages send to the account to upgrade, and the
+        # host still calls home and holds its relay socket.
+        iam("grant", EMAIL, "role", "member", "--until", "2000-01-01")
+        await fill('input[aria-label="Search hosts"]', "e2e")
+        check("once the trial is over, the open hosts page says it needs hosts.list",
+              await soon(lambda: cdp.js("!!document.querySelector('[data-missing=\"hosts.list\"]')")),
               await cdp.js("document.body.innerText.slice(0, 400)"))
+        await cdp("Page.navigate", url=CONSOLE + "/hosts")
+        check("and the hosts page sends to the account to upgrade",
+              await soon(lambda: cdp.js("location.pathname + location.search === '/account?upgrade=1' && !!document.querySelector('[data-testid=locked]')")),
+              await page())
+        check("which says what happened and that the hosts keep running",
+              await soon(has("your hosts keep running")), await cdp.js("document.body.innerText.slice(0, 600)"))
+        check("with no trial bar, and the way to upgrade",
+              await cdp.js(f"!{bar} && document.querySelector('[data-membership]')?.dataset.membership === 'none'"))
+        check("the menu shows the hosts locked",
+              await cdp.js("!!document.querySelector('nav[aria-label=Site] a[data-locked][href=\"/account?upgrade=1\"]')"))
+        for path in ("/groups", "/workspaces"):
+            await cdp("Page.navigate", url=CONSOLE + path)
+            check(f"{path} sends to the account too",
+                  await soon(lambda: cdp.js("location.pathname + location.search === '/account?upgrade=1' && document.readyState === 'complete'")),
+                  await page())
         try:
             await host.heartbeat(host.http)
             beat = "ok"

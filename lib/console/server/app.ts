@@ -15,11 +15,16 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Config } from "./config.js";
 import { safeNext } from "../src/lib/safe-next.js";
+import { lockedPage, UPGRADE, type Membership } from "../src/lib/membership.js";
 
 /** The pages the app in src/ has; any other path gets it with a 404. */
 export const PAGES = ["/", "/pricing", "/why", "/docs", "/login", "/signup", "/forgot", "/account", "/hosts", "/groups", "/workspaces", "/access"];
 
-/** Pages for the logged in, and the ones for the logged out. */
+/**
+ * Pages for the logged in, and the ones for the logged out. Of the first,
+ * the ones that need a membership (LOCKED_PAGES) send an account without
+ * one to the account page to upgrade.
+ */
 const MEMBERS = ["/account", "/hosts", "/groups", "/workspaces"];
 const VISITORS = ["/login", "/signup", "/forgot"];
 
@@ -35,20 +40,24 @@ export const API_META = "uz-api";
 /** What the server calls the API with; tests hand in their own. */
 export type Fetch = (url: string, init?: RequestInit) => Promise<Response>;
 
+/** Who the browser is, as far as sending it somewhere goes. */
+export type Visitor = { user: boolean; membership?: Membership | null };
+
 /**
- * Whether the browser sending `cookie` is logged in, by asking the API:
- * null when it can't say, and then nobody is sent anywhere.
+ * Who the browser sending `cookie` is, by asking the API: logged in or
+ * not, and their membership. Null when it can't say, and then nobody is
+ * sent anywhere.
  */
-export async function loggedIn(config: Config, cookie: string | undefined, fetchApi: Fetch): Promise<boolean | null> {
-  if (!cookie?.includes("uz_session=")) return false;
+export async function whoIs(config: Config, cookie: string | undefined, fetchApi: Fetch): Promise<Visitor | null> {
+  if (!cookie?.includes("uz_session=")) return { user: false };
   try {
     const res = await fetchApi(`${config.apiInternalUrl}/account`, {
       headers: { cookie },
       signal: AbortSignal.timeout(3000),
     });
     if (!res.ok) return null;
-    const me = (await res.json()) as { user: unknown };
-    return me.user !== null;
+    const me = (await res.json()) as { user: unknown; membership?: Membership | null };
+    return { user: me.user !== null, membership: me.membership };
   } catch {
     return null;
   }
@@ -111,16 +120,22 @@ export function createApp(config: Config, clientDir: string, fetchApi: Fetch = f
   app.get("/assets/*", serveStatic({ root: clientDir, onFound: (_, c) => c.header("cache-control", "public, max-age=31536000, immutable") }));
 
   const sendTo = (where: string | ((c: Context) => string), when: boolean) => async (c: Context, next: () => Promise<void>) => {
-    if ((await loggedIn(config, c.req.header("cookie"), fetchApi)) === when) return c.redirect(typeof where === "string" ? where : where(c));
+    const who = await whoIs(config, c.req.header("cookie"), fetchApi);
+    if (who?.user === when) return c.redirect(typeof where === "string" ? where : where(c));
     await next();
   };
   // Old links to the shells, the shells they named with them.
   app.get(OLD_SHELL, (c) => c.redirect(`${SHELL}${new URL(c.req.url).search}`, 301));
   for (const path of MEMBERS) {
     app.get(path, async (c, next) => {
-      // Back to the same place after logging in, the query (which shell) too.
-      const search = new URL(c.req.url).search;
-      return sendTo(`/login?next=${path}${search ? encodeURIComponent(search) : ""}`, false)(c, next);
+      const who = await whoIs(config, c.req.header("cookie"), fetchApi);
+      if (who?.user === false) {
+        // Back to the same place after logging in, the query (which shell) too.
+        const search = new URL(c.req.url).search;
+        return c.redirect(`/login?next=${path}${search ? encodeURIComponent(search) : ""}`);
+      }
+      if (who && lockedPage(path, who.membership)) return c.redirect(UPGRADE);
+      await next();
     });
   }
   // Someone logged in already goes on to where the login was for: a page

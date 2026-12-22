@@ -3,12 +3,12 @@
 
 // The account's API keys and the form for a new one (lib/api-keys.ts).
 
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { ErrorNote, Notice } from "@/components/layout";
+import { ErrorNote, Notice, problem } from "@/components/layout";
 import { del, get, post } from "@/lib/api";
 import { presetPermissions, type ApiKey, type Preset } from "@/lib/api-keys";
 
@@ -54,7 +54,7 @@ function KeyForm({ have, onMade }: { have: string[]; onMade: (apiKey: string) =>
   const [preset, setPreset] = useState<Preset>(have.includes("hosts.enroll") ? "register" : "pick");
   const [picked, setPicked] = useState<string[]>([]);
   const [days, setDays] = useState<number | null>(null);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<ReactNode>("");
   const [busy, setBusy] = useState(false);
   const permissions = presetPermissions(preset, have, picked);
 
@@ -70,7 +70,7 @@ function KeyForm({ have, onMade }: { have: string[]; onMade: (apiKey: string) =>
       setPicked([]);
       onMade(made.api_key);
     } catch (err) {
-      setError((err as Error).message);
+      setError(problem(err));
     }
     setBusy(false);
   };
@@ -135,9 +135,9 @@ function KeyForm({ have, onMade }: { have: string[]; onMade: (apiKey: string) =>
 }
 
 function KeyRow({ apiKey: k, onRevoked }: { apiKey: ApiKey; onRevoked: () => void }) {
-  const [error, setError] = useState("");
+  const [error, setError] = useState<ReactNode>("");
   const revoke = () =>
-    del(`/auth/api-keys/${encodeURIComponent(k.id)}`).then(onRevoked, (err: Error) => setError(err.message));
+    del(`/auth/api-keys/${encodeURIComponent(k.id)}`).then(onRevoked, (err: Error) => setError(problem(err)));
   return (
     <li className="border-b py-3 last:border-b-0" data-testid="api-key">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -166,7 +166,7 @@ function KeyRow({ apiKey: k, onRevoked }: { apiKey: ApiKey; onRevoked: () => voi
 /** The account's keys and the form for a new one, for an account that may manage them. */
 export function ApiKeys({ have }: { have: string[] }) {
   const [keys, setKeys] = useState<ApiKey[] | null>(null);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<ReactNode>("");
   const [made, setMade] = useState("");
   const may = have.includes("api_keys.manage");
 
@@ -174,7 +174,7 @@ export function ApiKeys({ have }: { have: string[] }) {
     try {
       setKeys((await get<{ api_keys: ApiKey[] }>("/auth/api-keys")).api_keys);
     } catch (err) {
-      setError((err as Error).message);
+      setError(problem(err));
     }
   }, []);
   useEffect(() => {

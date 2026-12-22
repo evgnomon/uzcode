@@ -8,7 +8,8 @@
 
 import { useEffect } from "react";
 import { navigate, useLocation } from "@/lib/router";
-import { useMe } from "@/lib/api";
+import { useMe, type Me } from "@/lib/api";
+import { lockedPage, UPGRADE } from "@/lib/membership";
 import { nextTheme, useTheme } from "@/lib/theme";
 
 /** One shortcut: the key that presses it, what it reads as, where it lands. */
@@ -44,6 +45,15 @@ export const HOTKEYS: Hotkey[] = [
 export const forWho = (k: Hotkey, member: boolean | null) =>
   !k.for || (member !== null && member === (k.for === "members"));
 
+/**
+ * Whether a key's page needs a membership `me` hasn't got: it's shown
+ * locked, and goes to the account page to upgrade (UPGRADE) instead.
+ */
+export const isLocked = (k: Hotkey, me: Me | null) => Boolean(k.href && me?.user && lockedPage(k.href, me.membership));
+
+/** Where a key's page goes for `me`: the page, or the upgrade when it's locked. */
+export const hrefFor = (k: Hotkey, me: Me | null) => (isLocked(k, me) ? UPGRADE : k.href);
+
 /** True when a keypress would be typed rather than pressed, so no shortcut takes it. */
 const typing = (el: EventTarget | null) =>
   el instanceof HTMLElement && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable);
@@ -69,7 +79,8 @@ export function useHotkeys() {
         setTheme(nextTheme(theme));
         return;
       }
-      if (hot.href !== path) navigate(hot.href);
+      const to = hrefFor(hot, me)!;
+      if (to !== path) navigate(to);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
