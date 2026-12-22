@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { withApi } from "../server/app.js";
 import { load } from "../server/config.js";
 import { safeNext } from "../src/lib/safe-next.js";
+import { loginUrl } from "../src/lib/login.js";
 import { accessAsk, accessNeeded } from "../src/lib/access.js";
 import {
   ago,
@@ -99,14 +100,11 @@ test("a login only sends you somewhere on this site", () => {
   assert.equal(safeNext("/\\evil.example"), "/account");
   assert.equal(safeNext("https://evil.example"), "/account");
   assert.equal(safeNext(undefined), "/account");
-  // The API's login for another site, and only that, once the API is known.
-  const api = "https://api.uzcode.ai";
-  const login = `${api}/oauth/authorize?client_id=forgejo&state=x`;
-  assert.equal(safeNext(login, "/account", api), login);
-  assert.equal(safeNext(login), "/account");
-  assert.equal(safeNext(`${api}/account`, "/account", api), "/account");
-  assert.equal(safeNext("https://api.uzcode.ai.evil.example/oauth/authorize?x", "/account", api), "/account");
-  assert.equal(safeNext(login, "/account", "https://api.uzcode.ai/x"), "/account");
+  assert.equal(safeNext("https://api.uzcode.ai/oauth/authorize?client_id=forgejo"), "/account");
+  // The API's login, which goes on to IAM and back to a page here.
+  assert.equal(loginUrl("https://api.uzcode.ai", "/hosts?x=1"), "https://api.uzcode.ai/auth/login?next=%2Fhosts%3Fx%3D1");
+  assert.equal(loginUrl("https://api.uzcode.ai", null, true), "https://api.uzcode.ai/auth/login?next=%2Faccount&signup=1");
+  assert.equal(loginUrl("https://api.uzcode.ai", "https://evil.example"), "https://api.uzcode.ai/auth/login?next=%2Faccount");
 });
 
 test("the API is where the settings say, inside the cluster too", () => {

@@ -54,10 +54,9 @@
 //!   admin is `forgejo_admin`'s account from the issuer, and the command
 //!   line (`kubectl -n forgejo exec deploy/forgejo -- forgejo admin`) needs
 //!   none. Without it, nobody signs up, and the admin makes the accounts.
-//! * `forgejo_oidc_namespace`: where the issuer reads its clients from, the
-//!   `oidc-clients` secret (default: `iam`, on the same cluster). An
+//!   Its client is a key of iam/oidc-clients, on the same cluster. An
 //!   account keeps its link when the issuer moves, as long as the new one
-//!   gives it the same `sub`: IAM keeps the API's user ids (#171).
+//!   gives it the same `sub`: IAM kept the API's user ids (#171).
 //! * `forgejo_name`: the site's name in titles and mails (default: `uzcode`).
 //! * `forgejo_brand`: a directory with the site's own logo and favicons,
 //!   relative to `~/.config/uzcode`, e.g. `kube/core/forgejo-brand`. Any of
@@ -139,8 +138,7 @@ use crate::configure::modules::copy;
 use crate::configure::vars::Vars;
 use crate::kube::cloudflare::{self, Cloudflare};
 use crate::kube::cluster::{CONTROL_PLANE, Cluster, Node};
-use crate::kube::roles::console::{OIDC_CLIENTS, secret_field};
-use crate::kube::roles::iam::NAMESPACE as IAM_NAMESPACE;
+use crate::kube::roles::console::secret_field;
 use crate::kube::roles::envoy_gateway::{
     self, ISSUER, Leftovers, Passthrough, Port, Site, TRAEFIK_REDIRECT, forget_traefik, release_lb,
     traefik_redirect,
@@ -148,6 +146,7 @@ use crate::kube::roles::envoy_gateway::{
 use crate::kube::roles::hcloud_csi::{
     DRIVER, GENERIC_CLASS, LOCATION_LABEL, PROVIDER, PROVIDER_KEY, TOPOLOGY_KEY,
 };
+use crate::kube::roles::iam::keep_client;
 use crate::kube::{
     apply, files_dir, get_json, helm, kubectl, restricted_container, restricted_pod, unset, var,
 };
@@ -357,8 +356,6 @@ pub struct Settings {
     pub dns_zone: String,
     /// The OpenID Connect issuer that logs people in and makes accounts.
     pub oidc: Option<String>,
-    /// Where the issuer reads its clients from.
-    pub oidc_namespace: String,
     /// The site's name (`APP_NAME`).
     pub name: String,
     /// The mail account notifications go out from; none turns mail off.
@@ -463,8 +460,6 @@ impl Settings {
             traefik: false,
             dns_target,
             oidc,
-            oidc_namespace: var(vars, "forgejo_oidc_namespace")?
-                .unwrap_or_else(|| IAM_NAMESPACE.into()),
             name: var(vars, "forgejo_name")?.unwrap_or_else(|| "uzcode".into()),
             mail_from: match var::<String>(vars, "forgejo_mail_from")? {
                 Some(from) => Some(from.trim().to_lowercase()).filter(|f| !f.is_empty()),
@@ -1334,102 +1329,16 @@ async fn smtp(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
 /// forgejo/forgejo-oauth-uzcode, and handed to the issuer with the address
 /// to send people back to, as the `forgejo` key of its oidc-clients secret.
 async fn oidc_client(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
-    let ns = s.oidc_namespace.as_str();
-    let issuer_ns = kubectl(ctx, cluster)
-        .args(["get", "namespace", ns, "-o", "name"])
-        .any_code()
-        .read_only()
-        .output()
-        .await?;
-    if !issuer_ns.success() {
-        bail!(
-            "there is no {ns} namespace for the issuer to read its clients from: \
-             set up IAM first (uz kube sync -t iam), or set forgejo_oidc_namespace"
-        );
-    }
-
-    let mut outcome = Outcome::Ok;
-    let secret = match secret_field(cluster, NAMESPACE, OAUTH_SECRET, "secret").await {
-        Some(secret) => secret,
-        None => {
-            if ctx.check() {
-                return Ok(Outcome::Changed);
-            }
-            let secret = password::generate(
-                48,
-                Charset {
-                    letters: true,
-                    digits: true,
-                    symbols: false,
-                },
-            )?;
-            // `create`, not `apply`, as for the admin's password.
-            let manifest = json!({
-                "apiVersion": "v1",
-                "kind": "Secret",
-                "metadata": {"name": OAUTH_SECRET, "namespace": NAMESPACE},
-                "stringData": {"key": OIDC_CLIENT_ID, "secret": secret},
-            });
-            kubectl(ctx, cluster)
-                .args(["create", "-f", "-"])
-                .stdin(manifest.to_string())
-                .output()
-                .await?;
-            ctx.log(&format!(
-                "made the client secret in {NAMESPACE}/{OAUTH_SECRET}"
-            ));
-            outcome = Outcome::Changed;
-            secret
-        }
-    };
-
-    let want = json!({
-        "secret": secret,
-        "redirect_uris": [s.callback()],
-        "permission": OIDC_PERMISSION,
-    });
-    let have = secret_field(cluster, ns, OIDC_CLIENTS, OIDC_CLIENT_ID)
-        .await
-        .and_then(|v| serde_json::from_str::<Value>(&v).ok());
-    if have.as_ref() == Some(&want) {
-        return Ok(outcome);
-    }
-    if ctx.check() {
-        return Ok(Outcome::Changed);
-    }
-    let clients = kubectl(ctx, cluster)
-        .args(["-n", ns, "get", "secret", OIDC_CLIENTS, "-o", "name"])
-        .any_code()
-        .read_only()
-        .output()
-        .await?;
-    let data = json!({OIDC_CLIENT_ID: want.to_string()});
-    if clients.success() {
-        // Only this client's key: the other sites' stay as they are.
-        kubectl(ctx, cluster)
-            .args(["-n", ns, "patch", "secret", OIDC_CLIENTS, "--type", "merge"])
-            .args(["--patch-file", "/dev/stdin"])
-            .stdin(json!({"stringData": data}).to_string())
-            .output()
-            .await?;
-    } else {
-        let manifest = json!({
-            "apiVersion": "v1",
-            "kind": "Secret",
-            "metadata": {"name": OIDC_CLIENTS, "namespace": ns},
-            "stringData": data,
-        });
-        kubectl(ctx, cluster)
-            .args(["create", "-f", "-"])
-            .stdin(manifest.to_string())
-            .output()
-            .await?;
-    }
-    ctx.log(&format!(
-        "{ns}/{OIDC_CLIENTS} has the {OIDC_CLIENT_ID} client, back to {}",
-        s.callback()
-    ));
-    Ok(Outcome::Changed)
+    keep_client(
+        ctx,
+        cluster,
+        OIDC_CLIENT_ID,
+        NAMESPACE,
+        OAUTH_SECRET,
+        |secret| json!({"key": OIDC_CLIENT_ID, "secret": secret}),
+        json!({"redirect_uris": [s.callback()], "permission": OIDC_PERMISSION}),
+    )
+    .await
 }
 
 async fn install(
@@ -2267,7 +2176,6 @@ mod tests {
             dns_target: None,
             dns_zone: "example.com".into(),
             oidc: None,
-            oidc_namespace: "iam".into(),
             name: "uzcode".into(),
             mail_from: Some("git@example.com".into()),
             smtp_host: "mail.example.com".into(),

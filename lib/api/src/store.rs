@@ -490,20 +490,18 @@ impl Store {
         self.db.pool(&partition).await
     }
 
-    /// What a user may do (lib/iam), when only their id is at hand.
-    pub async fn user_permissions(&self, user_id: &Uuid) -> Result<iam::Permissions> {
-        let pool = self.pool_for_user(user_id).await?;
-        iam::permissions(&pool, user_id).await
-    }
-
-    /// What a user may do (lib/iam): one query on their own instance.
-    pub async fn permissions(
+    /// What a user may do now, as IAM says it; nothing once IAM has no
+    /// such identity.
+    pub async fn user_permissions(
         &self,
-        partition: &Partition,
+        identity: &crate::identity::Identity,
         user_id: &Uuid,
     ) -> Result<iam::Permissions> {
-        let pool = self.db.pool(partition).await?;
-        iam::permissions(&pool, user_id).await
+        Ok(identity
+            .subject(self, user_id)
+            .await?
+            .map(|s| s.permissions)
+            .unwrap_or_default())
     }
 
     pub(crate) async fn pool_for_table(&self, table: &str) -> Result<sqlx::PgPool> {
@@ -627,6 +625,31 @@ impl Store {
             .fetch_optional(&users)
             .await?;
         Ok(who.map(|who| row.record(&who, partition)))
+    }
+
+    /// The caller behind an access token IAM made: everything the token
+    /// carries, its email and username as its row in `users` has them;
+    /// `None` when it has no row yet.
+    pub async fn identity_record(&self, user_id: &Uuid) -> Result<Option<ApiKeyRecord>> {
+        let partition = self.db.partition_for_user(user_id).await?;
+        let users = self.db.pool(&partition).await?;
+        let who: Option<Who> = sqlx::query_as("SELECT email, username FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_optional(&users)
+            .await?;
+        Ok(who.map(|who| ApiKeyRecord {
+            id: String::new(),
+            user_id: *user_id,
+            email: who.email,
+            username: who.username,
+            partition,
+            label: "IAM access token".into(),
+            created_at: ts(Utc::now()),
+            last_used_at: None,
+            expires_at: None,
+            carries: Carries::All,
+            legacy: false,
+        }))
     }
 
     /// This user's live keys, not their sessions, read through the `user_api_keys` index.

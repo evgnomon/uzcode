@@ -18,6 +18,11 @@
 //!    permissions are read again then, and a user who no longer holds
 //!    what the site needs gets none.
 //! 4. It may read `/oauth/userinfo` with the access token.
+//!
+//! Besides: a site that checks credentials of its own (uz-agent-api's API
+//! keys) asks `/oauth/subjects/{id}` what an identity holds now, with its
+//! secret; and `/oauth/logout` ends the browser's session at IAM and sends
+//! it back to the site.
 
 use std::sync::Arc;
 
@@ -34,10 +39,10 @@ use serde_json::{Value, json};
 use url::Url;
 use uuid::Uuid;
 
-use super::{MaybeCaller, bearer};
+use super::{MaybeCaller, SESSION_COOKIE, bearer, cookie, set_cookie};
 use crate::server::App;
 use crate::server::error::{AppError, AppResult};
-use crate::server::oidc::{self, Grant, Keys, Refresh, TOKEN_SECONDS};
+use crate::server::oidc::{self, Grant, Keys, Needs, Refresh, TOKEN_SECONDS};
 use crate::server::store::Who;
 
 pub fn routes() -> Router<Arc<App>> {
@@ -47,6 +52,8 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/oauth/authorize", get(authorize))
         .route("/oauth/token", axum::routing::post(token))
         .route("/oauth/userinfo", get(userinfo).post(userinfo))
+        .route("/oauth/subjects/{id}", get(subject))
+        .route("/oauth/logout", get(logout))
 }
 
 fn keys(app: &App) -> Keys {
@@ -76,6 +83,8 @@ async fn discovery(State(app): State<Arc<App>>) -> Json<Value> {
         "token_endpoint": format!("{issuer}/oauth/token"),
         "userinfo_endpoint": format!("{issuer}/oauth/userinfo"),
         "jwks_uri": format!("{issuer}/oauth/jwks"),
+        "end_session_endpoint": format!("{issuer}/oauth/logout"),
+        "prompt_values_supported": ["none", "create"],
         "response_types_supported": ["code"],
         "grant_types_supported": ["authorization_code", "refresh_token"],
         "subject_types_supported": ["public"],
@@ -138,7 +147,8 @@ async fn authorize(
             "That address isn't one this site may be sent back to.",
         ));
     }
-    let Some(needs) = client.needs() else {
+    let needs = client.needs();
+    if needs == Needs::Nobody {
         tracing::error!(
             client = %q.client_id,
             permission = ?client.permission,
@@ -147,7 +157,7 @@ async fn authorize(
         return Err(AppError::bad_request(
             "That site doesn't say who may log in to it, so nobody can for now.",
         ));
-    };
+    }
     let back = |params: &[(&str, &str)]| -> AppResult<Response> {
         let mut url = Url::parse(&q.redirect_uri)
             .map_err(|_| AppError::bad_request("The address to go back to isn't a URL."))?;
@@ -191,11 +201,19 @@ async fn authorize(
         if none {
             return error("login_required", "Not logged in.");
         }
-        return Ok(page("/login", &[("next", &again)]));
+        // `prompt=create`: the site's "Sign up" rather than its "Log in".
+        let first = if q.prompt.as_deref() == Some("create") {
+            "/signup"
+        } else {
+            "/login"
+        };
+        return Ok(page(first, &[("next", &again)]));
     };
     let who = caller.0;
     // Before the username: someone who may not log in has no need of one.
-    if !app.store.permissions(&who.id).await?.contains(needs) {
+    if let Needs::Permission(needs) = needs
+        && !app.store.permissions(&who.id).await?.contains(needs)
+    {
         tracing::info!(client = %q.client_id, user = %who.id, missing = needs, "no OIDC code");
         if none {
             return error(
@@ -343,10 +361,13 @@ async fn token(
     let Some(who) = app.store.who(&user_id).await? else {
         return Ok(bad_grant("There's no such account any more."));
     };
+    if client.starts_trial && body.grant_type == "authorization_code" {
+        app.store.start_trial(&user_id).await?;
+    }
     // What they hold now: a grant taken away since the code or the last
     // refresh lands here.
     let held = app.store.permissions(&user_id).await?;
-    if !client.needs().is_some_and(|needs| held.contains(needs)) {
+    if !client.needs().admits(&held) {
         return Ok(bad_grant("This account may no longer log in to this site."));
     }
     let refresh = app
@@ -434,4 +455,84 @@ async fn userinfo(State(app): State<Arc<App>>, headers: HeaderMap) -> AppResult<
         Json(Value::Object(oidc::claims(&who))),
     )
         .into_response())
+}
+
+/// What an identity is and holds now, for a site that may ask
+/// ([`oidc::Client::subjects`]), with its secret: its email and username,
+/// its permissions and its membership. A 404 when there's no such
+/// identity, so the site's own credentials for it stop working.
+async fn subject(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> AppResult<Response> {
+    let client = client_credentials(&headers, &TokenIn::default())
+        .and_then(|(client_id, secret)| {
+            oidc::client(&app.settings, &client_id)
+                .ok()
+                .flatten()
+                .filter(|c| c.is_secret(&secret))
+        })
+        .filter(|c| c.subjects);
+    if client.is_none() {
+        return Ok(oauth_error(
+            StatusCode::UNAUTHORIZED,
+            "invalid_client",
+            "Unknown client, the wrong secret, or one that may not ask.",
+        ));
+    }
+    let who = match id.parse::<Uuid>() {
+        Ok(id) => app.store.who(&id).await?,
+        Err(_) => None,
+    };
+    let Some(who) = who else {
+        return Err(AppError::not_found("There's no such identity."));
+    };
+    let grants = iam::grants(&app.store.pool, &who.id).await?;
+    let now = Utc::now();
+    let membership = grants.membership(now);
+    let permissions: Vec<String> = grants.permissions(now).into_keys().collect();
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "id": who.id,
+            "email": who.email,
+            "username": who.username,
+            "permissions": permissions,
+            "membership": {
+                "state": membership.state,
+                "until": membership.until.map(|t| t.to_rfc3339()),
+            },
+        })),
+    )
+        .into_response())
+}
+
+#[derive(Deserialize, Default)]
+struct LogoutIn {
+    #[serde(default)]
+    client_id: String,
+    #[serde(default)]
+    post_logout_redirect_uri: String,
+}
+
+/// Ends the browser's session here, and sends it back to the site when it
+/// names an address the site listed for that; else to IAM's login.
+async fn logout(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Query(q): Query<LogoutIn>,
+) -> AppResult<Response> {
+    if let Some(token) = cookie(&headers, SESSION_COOKIE) {
+        app.store.end_session(&token).await?;
+    }
+    let clear = set_cookie(&app.settings, SESSION_COOKIE, "", "/", 0, "Lax");
+    let back = oidc::client(&app.settings, &q.client_id)?
+        .filter(|c| {
+            c.post_logout_redirect_uris
+                .contains(&q.post_logout_redirect_uri)
+        })
+        .map(|_| q.post_logout_redirect_uri.clone())
+        .unwrap_or_else(|| "/login".to_string());
+    Ok(([(header::SET_COOKIE, clear)], Redirect::to(&back)).into_response())
 }

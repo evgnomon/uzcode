@@ -1,94 +1,23 @@
 // License-Identifier: HGL
 // Copyright (C) The uzcode Authors (see AUTHORS)
 
-//! OpenID Connect: uzcode.ai as the login of other sites, Forgejo first.
+//! OpenID Connect's tokens, as the API makes and checks them: the key it
+//! signs the admin shells' ID tokens for the clusters with
+//! ([`KubeTokens`], #140), and checking a token against a key of IAM's
+//! (`identity`).
 //!
-//! The routes are in `routes/oidc.rs`; this is what they stand on: the
-//! clients, the key tokens are signed with, the tokens, and the codes.
-//!
-//! - A client is a file in [`Settings::oidc_clients_dir`] named by its id
-//!   (on the cluster, a key of the console/oidc-clients secret): its secret
-//!   the addresses it may be sent back to, and the permission (lib/iam) a
-//!   person needs to log in to it (`forgejo` needs `login.forgejo`). Read
-//!   on each use, so a new one works without a restart. A client naming no
-//!   permission, or one lib/iam doesn't know, logs nobody in.
 //! - Tokens are ES256 JWTs. The key is made from the API's secret key, so
 //!   every instance signs with the same one and nothing new is kept.
-//! - The access token is a JWT too, for the userinfo endpoint only: it
-//!   holds no more than the ID token, and runs out as soon.
 
-use std::path::Path;
-
-use anyhow::{Result, bail};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use hmac::{Hmac, Mac};
 use p256::ecdsa::signature::{Signer, Verifier};
 use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
-use rand::Rng;
-use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
 use uuid::Uuid;
-
-use crate::config::Settings;
-use crate::schema;
-use crate::store::{Store, Who, hash, token_urlsafe};
-
-/// How long a code works: only for the site's server to swap it, at once.
-pub const CODE_SECONDS: i64 = 120;
-/// How long the tokens work.
-pub const TOKEN_SECONDS: i64 = 3600;
-
-/// A site that logs in with uzcode.ai.
-#[derive(Debug, Clone, Deserialize)]
-pub struct Client {
-    pub secret: String,
-    pub redirect_uris: Vec<String>,
-    /// What a person needs to log in to it.
-    #[serde(default)]
-    pub permission: Option<String>,
-}
-
-impl Client {
-    /// Whether `secret` is this client's, in constant time.
-    pub fn is_secret(&self, secret: &str) -> bool {
-        !self.secret.is_empty() && bool::from(self.secret.as_bytes().ct_eq(secret.as_bytes()))
-    }
-
-    /// The permission a person needs to log in to it, as lib/iam knows it;
-    /// `None` when it names none, or one lib/iam doesn't know: then nobody
-    /// may.
-    pub fn needs(&self) -> Option<&'static str> {
-        iam::permission(self.permission.as_deref()?).map(|p| p.name)
-    }
-}
-
-/// The client `id`, if there is one.
-pub fn client(settings: &Settings, id: &str) -> Result<Option<Client>> {
-    // A key of a Kubernetes secret: letters, digits, `-`, `_` and `.`; and
-    // never the volume's own `..data` and the like.
-    let fine = !id.is_empty()
-        && !id.starts_with('.')
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
-    if !fine {
-        return Ok(None);
-    }
-    let path = Path::new(&settings.oidc_clients_dir).join(id);
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => bail!("reading {}: {err}", path.display()),
-    };
-    match serde_json::from_str(&text) {
-        Ok(client) => Ok(Some(client)),
-        Err(err) => bail!("{} isn't a client: {err}", path.display()),
-    }
-}
 
 /// The key tokens are signed with.
 pub struct Keys {
@@ -151,41 +80,53 @@ impl Keys {
 
     /// The claims of a JWT this key signed, or `None`. Whether they still
     /// hold (`exp`, `aud`) is the caller's to check.
+    #[cfg(test)]
     pub fn verify(&self, token: &str) -> Option<Map<String, Value>> {
-        let (input, signature) = token.rsplit_once('.')?;
-        let (header, payload) = input.split_once('.')?;
-        let decode = |part: &str| -> Option<Value> {
-            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(part).ok()?).ok()
-        };
-        if decode(header)?["alg"] != "ES256" {
-            return None;
-        }
-        let signature = Signature::from_slice(&URL_SAFE_NO_PAD.decode(signature).ok()?).ok()?;
-        self.verifying.verify(input.as_bytes(), &signature).ok()?;
-        match decode(payload)? {
-            Value::Object(claims) => Some(claims),
-            _ => None,
-        }
+        verify_with(&self.verifying, token)
     }
 }
 
-/// What the person is, as the tokens and userinfo say it. Every client is
-/// one we set up, so each gets the email and the username whatever scope it
-/// asked for: Forgejo can't make an account without them.
-pub fn claims(user_id: &Uuid, who: &Who) -> Map<String, Value> {
-    let mut claims = Map::new();
-    claims.insert("sub".into(), json!(user_id.to_string()));
-    if let Some(email) = &who.email {
-        claims.insert("email".into(), json!(email));
-        // An email account is only made once a code mailed to it is typed in.
-        claims.insert("email_verified".into(), json!(true));
+fn decode_part(part: &str) -> Option<Value> {
+    serde_json::from_slice(&URL_SAFE_NO_PAD.decode(part).ok()?).ok()
+}
+
+/// The `kid` a JWT's header names, if it's an ES256 one.
+pub fn kid(token: &str) -> Option<String> {
+    let header = decode_part(token.split('.').next()?)?;
+    if header["alg"] != "ES256" {
+        return None;
     }
-    if let Some(username) = &who.username {
-        for claim in ["preferred_username", "nickname", "name"] {
-            claims.insert(claim.into(), json!(username));
-        }
+    Some(header["kid"].as_str().unwrap_or_default().to_string())
+}
+
+/// The claims of an ES256 JWT `key` signed, or `None`. Whether they still
+/// hold (`exp`, `aud`, `iss`) is the caller's to check.
+pub fn verify_with(key: &VerifyingKey, token: &str) -> Option<Map<String, Value>> {
+    let (input, signature) = token.rsplit_once('.')?;
+    let (header, payload) = input.split_once('.')?;
+    if decode_part(header)?["alg"] != "ES256" {
+        return None;
     }
-    claims
+    let signature = Signature::from_slice(&URL_SAFE_NO_PAD.decode(signature).ok()?).ok()?;
+    key.verify(input.as_bytes(), &signature).ok()?;
+    match decode_part(payload)? {
+        Value::Object(claims) => Some(claims),
+        _ => None,
+    }
+}
+
+/// The P-256 public key a JWK (as [`Keys::jwk`] makes one) holds.
+pub fn jwk_key(jwk: &Value) -> Option<VerifyingKey> {
+    if jwk["kty"] != "EC" || jwk["crv"] != "P-256" {
+        return None;
+    }
+    let coordinate = |name: &str| -> Option<p256::FieldBytes> {
+        let bytes = URL_SAFE_NO_PAD.decode(jwk[name].as_str()?).ok()?;
+        (bytes.len() == 32).then(|| *p256::FieldBytes::from_slice(&bytes))
+    };
+    let point =
+        p256::EncodedPoint::from_affine_coordinates(&coordinate("x")?, &coordinate("y")?, false);
+    VerifyingKey::from_encoded_point(&point).ok()
 }
 
 /// What an admin shell's ID tokens need besides owning the host (#167).
@@ -243,99 +184,6 @@ impl KubeTokens {
 /// What PKCE's S256 makes of a verifier.
 pub fn s256(verifier: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
-}
-
-/// A login on its way back to a client: what the code stands for.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Grant {
-    pub client_id: String,
-    pub user_id: Uuid,
-    pub redirect_uri: String,
-    pub scope: String,
-    pub nonce: Option<String>,
-    pub code_challenge: Option<String>,
-}
-
-impl Store {
-    /// A code for `grant`, good for [`CODE_SECONDS`] and one swap.
-    pub async fn start_oauth_code(&self, grant: &Grant) -> Result<String> {
-        let code = token_urlsafe();
-        let code_hash = hash(&code);
-        let pool = self.pool_for_key(schema::OAUTH_CODES, &code_hash).await?;
-        let now = Utc::now();
-        sqlx::query(
-            "INSERT INTO oauth_codes
-                 (code_hash, client_id, user_id, redirect_uri, scope, nonce, code_challenge,
-                  expires_at, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
-        )
-        .bind(&code_hash)
-        .bind(&grant.client_id)
-        .bind(grant.user_id)
-        .bind(&grant.redirect_uri)
-        .bind(&grant.scope)
-        .bind(&grant.nonce)
-        .bind(&grant.code_challenge)
-        .bind(now + chrono::Duration::seconds(CODE_SECONDS))
-        .bind(now)
-        .execute(&pool)
-        .await?;
-        if rand::rng().random_ratio(1, 20) {
-            sqlx::query("DELETE FROM oauth_codes WHERE expires_at < $1")
-                .bind(now)
-                .execute(&pool)
-                .await?;
-        }
-        Ok(code)
-    }
-
-    /// The grant behind `code`, used up: a second swap finds nothing.
-    pub async fn take_oauth_code(&self, code: &str) -> Result<Option<Grant>> {
-        if code.is_empty() {
-            return Ok(None);
-        }
-        let code_hash = hash(code);
-        let pool = self.pool_for_key(schema::OAUTH_CODES, &code_hash).await?;
-        type Row = (
-            String,
-            Uuid,
-            String,
-            String,
-            Option<String>,
-            Option<String>,
-            DateTime<Utc>,
-        );
-        let row: Option<Row> = sqlx::query_as(
-            "DELETE FROM oauth_codes WHERE code_hash = $1
-             RETURNING client_id, user_id, redirect_uri, scope, nonce, code_challenge, expires_at",
-        )
-        .bind(&code_hash)
-        .fetch_optional(&pool)
-        .await?;
-        Ok(row.and_then(
-            |(client_id, user_id, redirect_uri, scope, nonce, code_challenge, expires_at)| {
-                (expires_at > Utc::now()).then_some(Grant {
-                    client_id,
-                    user_id,
-                    redirect_uri,
-                    scope,
-                    nonce,
-                    code_challenge,
-                })
-            },
-        ))
-    }
-
-    /// Who `user_id` is, or `None` when there's no such user.
-    pub async fn who(&self, user_id: &Uuid) -> Result<Option<Who>> {
-        let users = self.pool_for_user(user_id).await?;
-        Ok(
-            sqlx::query_as("SELECT email, username FROM users WHERE id = $1")
-                .bind(user_id)
-                .fetch_optional(&users)
-                .await?,
-        )
-    }
 }
 
 #[cfg(test)]
@@ -399,47 +247,5 @@ mod tests {
             s256("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
             "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
         );
-    }
-
-    #[test]
-    fn a_client_id_is_a_file_name_and_nothing_more() {
-        let dir = std::env::temp_dir().join(format!("oidc-clients-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("forgejo"),
-            r#"{"secret": "s3cret", "redirect_uris": ["https://git.example.com/cb"],
-                "permission": "login.forgejo"}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join("unguarded"),
-            r#"{"secret": "s3cret", "redirect_uris": ["https://x.example.com/cb"]}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join("made-up"),
-            r#"{"secret": "s3cret", "redirect_uris": ["https://x.example.com/cb"],
-                "permission": "login.anything"}"#,
-        )
-        .unwrap();
-        let mut settings = Settings::from_env().unwrap();
-        settings.oidc_clients_dir = dir.display().to_string();
-        let forgejo = client(&settings, "forgejo").unwrap().unwrap();
-        assert!(forgejo.is_secret("s3cret"));
-        assert!(!forgejo.is_secret("s3cre"));
-        assert!(!forgejo.is_secret(""));
-        assert_eq!(forgejo.needs(), Some("login.forgejo"));
-        // Naming no permission, or one nobody can hold, lets nobody in.
-        for id in ["unguarded", "made-up"] {
-            assert_eq!(
-                client(&settings, id).unwrap().unwrap().needs(),
-                None,
-                "{id}"
-            );
-        }
-        for id in ["", "nobody", "..data", "../forgejo", "a/b"] {
-            assert!(client(&settings, id).unwrap().is_none(), "{id}");
-        }
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

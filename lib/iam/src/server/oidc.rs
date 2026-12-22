@@ -54,6 +54,47 @@ pub struct Client {
     /// What a person needs to log in to it.
     #[serde(default)]
     pub permission: Option<String>,
+    /// Anyone with an identity may log in to it, one holding nothing too:
+    /// for a site whose own pages say what's missing and how to get it,
+    /// as uzcode.ai's account page does (ADR-0003). Instead of
+    /// `permission`.
+    #[serde(default)]
+    pub anyone: bool,
+    /// A first login to it starts the identity's trial (once per
+    /// identity, as `iam::start_trial` has it): signing up through
+    /// uzcode.ai gives the 7 days (#165).
+    #[serde(default)]
+    pub starts_trial: bool,
+    /// It may ask what an identity holds now (`/oauth/subjects/{id}`): a
+    /// service that checks credentials of its own, like uz-agent-api's
+    /// API keys, without a token from the person at hand.
+    #[serde(default)]
+    pub subjects: bool,
+    /// Where IAM may send the browser once it has logged out there.
+    #[serde(default)]
+    pub post_logout_redirect_uris: Vec<String>,
+}
+
+/// Who may log in to a site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Needs {
+    /// It names no permission, or one lib/iam doesn't know.
+    Nobody,
+    /// Anyone with an identity.
+    Anyone,
+    /// Who holds this.
+    Permission(&'static str),
+}
+
+impl Needs {
+    /// Whether someone holding `held` may log in.
+    pub fn admits(&self, held: &iam::Permissions) -> bool {
+        match self {
+            Needs::Nobody => false,
+            Needs::Anyone => true,
+            Needs::Permission(p) => held.contains(*p),
+        }
+    }
 }
 
 impl Client {
@@ -62,11 +103,17 @@ impl Client {
         !self.secret.is_empty() && bool::from(self.secret.as_bytes().ct_eq(secret.as_bytes()))
     }
 
-    /// The permission a person needs to log in to it, as lib/iam knows it;
-    /// `None` when it names none, or one lib/iam doesn't know: then nobody
-    /// may.
-    pub fn needs(&self) -> Option<&'static str> {
-        iam::permission(self.permission.as_deref()?).map(|p| p.name)
+    /// Who may log in to it: `anyone`, else who holds its permission as
+    /// lib/iam knows it; nobody when it names none, or one lib/iam doesn't
+    /// know.
+    pub fn needs(&self) -> Needs {
+        if self.anyone {
+            return Needs::Anyone;
+        }
+        match self.permission.as_deref().and_then(iam::permission) {
+            Some(p) => Needs::Permission(p.name),
+            None => Needs::Nobody,
+        }
     }
 }
 
@@ -362,16 +409,26 @@ mod tests {
             r#"{"secret": "s3cret", "redirect_uris": ["https://x.example.com/cb"]}"#,
         )
         .unwrap();
+        std::fs::write(
+            dir.join("console"),
+            r#"{"secret": "s3cret", "redirect_uris": ["https://api.example.com/cb"],
+                "anyone": true}"#,
+        )
+        .unwrap();
         let mut settings = Settings::from_env().unwrap();
         settings.oidc_clients_dir = dir.display().to_string();
         let forgejo = client(&settings, "forgejo").unwrap().unwrap();
         assert!(forgejo.is_secret("s3cret"));
         assert!(!forgejo.is_secret(""));
-        assert_eq!(forgejo.needs(), Some("login.forgejo"));
+        assert_eq!(forgejo.needs(), Needs::Permission("login.forgejo"));
+        assert!(!forgejo.needs().admits(&iam::Permissions::new()));
         assert_eq!(
             client(&settings, "unguarded").unwrap().unwrap().needs(),
-            None
+            Needs::Nobody
         );
+        let console = client(&settings, "console").unwrap().unwrap();
+        assert_eq!(console.needs(), Needs::Anyone);
+        assert!(console.needs().admits(&iam::Permissions::new()));
         for id in ["", "nobody", "..data", "../forgejo", "a/b"] {
             assert!(client(&settings, id).unwrap().is_none(), "{id}");
         }

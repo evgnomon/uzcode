@@ -27,7 +27,7 @@ use std::fmt;
 
 use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -135,7 +135,7 @@ pub async fn permissions(pool: &PgPool, user_id: &Uuid) -> Result<Permissions> {
 }
 
 /// Which kind of membership a user has.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MembershipState {
     /// [`MEMBER`] until a time, not paid for: the trial, or a grant with
@@ -151,7 +151,7 @@ pub enum MembershipState {
 }
 
 /// A user's membership: what `GET /account` says.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MembershipStatus {
     pub state: MembershipState,
     /// When it ends (`Trial`, `Paid`) or ended (`None`, if it ever began).

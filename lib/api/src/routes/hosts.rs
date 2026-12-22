@@ -112,7 +112,7 @@ async fn create_enrollment(
 ) -> AppResult<Json<HostEnrollmentOut>> {
     let cluster = cluster_asked(payload.cluster.as_deref())?;
     let user_id = match (client, bearer(&headers)) {
-        (Some(client), _) => client.user_id,
+        (Some(client), _) => client.0.user_id,
         (None, Some(secret)) => {
             app.store
                 .host_by_secret(&secret)

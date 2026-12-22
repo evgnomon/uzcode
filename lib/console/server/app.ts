@@ -15,6 +15,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Config } from "./config.js";
 import { safeNext } from "../src/lib/safe-next.js";
+import { loginUrl } from "../src/lib/login.js";
 import { lockedPage, UPGRADE, type Membership } from "../src/lib/membership.js";
 
 /** The pages the app in src/ has; any other path gets it with a 404. */
@@ -119,11 +120,6 @@ export function createApp(config: Config, clientDir: string, fetchApi: Fetch = f
   // The pages. Vite names its bundles by their content, so they keep.
   app.get("/assets/*", serveStatic({ root: clientDir, onFound: (_, c) => c.header("cache-control", "public, max-age=31536000, immutable") }));
 
-  const sendTo = (where: string | ((c: Context) => string), when: boolean) => async (c: Context, next: () => Promise<void>) => {
-    const who = await whoIs(config, c.req.header("cookie"), fetchApi);
-    if (who?.user === when) return c.redirect(typeof where === "string" ? where : where(c));
-    await next();
-  };
   // Old links to the shells, the shells they named with them.
   app.get(OLD_SHELL, (c) => c.redirect(`${SHELL}${new URL(c.req.url).search}`, 301));
   for (const path of MEMBERS) {
@@ -138,10 +134,17 @@ export function createApp(config: Config, clientDir: string, fetchApi: Fetch = f
       await next();
     });
   }
-  // Someone logged in already goes on to where the login was for: a page
-  // here, or the API's login for another site (Forgejo), when it's safe.
-  const onwards = (c: Context) => safeNext(c.req.query("next"), "/account", new URL(config.apiUrl).origin);
-  for (const path of VISITORS) app.get(path, sendTo(onwards, true));
+  // Logging in, signing up and a forgotten password are IAM's: off to the
+  // API's login, which goes on to IAM and back to `next`. Someone logged in
+  // already goes straight on to `next`, when it's a page here.
+  for (const path of VISITORS) {
+    app.get(path, async (c, next) => {
+      const who = await whoIs(config, c.req.header("cookie"), fetchApi);
+      if (who?.user === true) return c.redirect(safeNext(c.req.query("next")));
+      if (who?.user === false) return c.redirect(loginUrl(config.apiUrl, c.req.query("next"), path === "/signup"));
+      await next();
+    });
+  }
 
   // A prerendered page if there is one, else the app renders it in the browser.
   const page = async (c: Context) => {

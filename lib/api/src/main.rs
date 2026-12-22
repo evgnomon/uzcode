@@ -3,16 +3,13 @@
 
 //! uz-agent-api: the HTTP backend for uzcode agent.
 
-mod accounts;
 mod billing;
 mod config;
 mod crypto;
 mod db;
 mod error;
 mod extract;
-mod iam_command;
-mod import;
-mod mail;
+mod identity;
 mod migrate;
 mod models;
 mod oidc;
@@ -49,9 +46,9 @@ pub struct App {
     pub settings: Settings,
     pub store: Store,
     pub cipher: crypto::Cipher,
-    pub mailer: mail::Mailer,
-    pub limits: accounts::Limits,
     pub http: reqwest::Client,
+    /// iam.clusterlean.com: who's logged in, and what they hold.
+    pub identity: identity::Identity,
     /// The hosts' relay sockets and the shells riding them, on this instance.
     pub relay: relay::Hub,
 }
@@ -104,24 +101,18 @@ async fn shutdown_signal() {
 }
 
 const USAGE_LINES: &str = "usage: uz-agent-api [serve]
-       uz-agent-api migrate [--status]
-       uz-agent-api import-console POSTGRES_URL";
+       uz-agent-api migrate [--status]";
 
 const HELP: &str = "  serve             migrate every database, then serve the API (the default)
   migrate           bring every database up to date and exit
   migrate --status  say what each database has applied and what is pending
-  import-console    copy the accounts, sessions and billing of the console's
-                    own database (before it used this API) into this one;
-                    running it again skips what is already here";
+
+Identities, roles and groups are IAM's (iam.clusterlean.com): see uz-iam.";
 
 const SETTINGS: &str = "Settings come from UZCODE_AGENT_* variables (and .env); see the README.";
 
 fn usage() -> String {
-    format!(
-        "{USAGE_LINES}\n{}\n\n{HELP}\n{}\n\n{SETTINGS}",
-        iam_command::USAGE,
-        iam_command::HELP
-    )
+    format!("{USAGE_LINES}\n\n{HELP}\n\n{SETTINGS}")
 }
 
 async fn run() -> Result<()> {
@@ -135,8 +126,6 @@ async fn run() -> Result<()> {
         [] | ["serve"] => serve(Settings::from_env()?).await,
         ["migrate"] => migrate::run(&Settings::from_env()?).await,
         ["migrate", "--status"] => migrate::status(&Settings::from_env()?).await,
-        ["import-console", source] => import::run(Settings::from_env()?, source).await,
-        ["iam", rest @ ..] => iam_command::run(&Settings::from_env()?, rest).await,
         ["-h" | "--help" | "help"] => {
             println!("{}", usage());
             Ok(())
@@ -162,8 +151,7 @@ async fn serve(settings: Settings) -> Result<()> {
         relay,
         cipher: crypto::Cipher::new(&settings.secret_key),
         store: Store::new(db.clone()),
-        mailer: mail::Mailer::from_settings(&settings),
-        limits: accounts::Limits::default(),
+        identity: identity::Identity::new(&settings, reqwest::Client::new()),
         http: reqwest::Client::new(),
         settings,
     });

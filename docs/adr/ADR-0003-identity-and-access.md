@@ -139,7 +139,8 @@ The first roles and groups:
 
 The roles are part of what the product is, so they come with the code
 (seeded by a migration). Who is in which group is data: it's set with the
-management command (`uz-agent-api iam ...`, #163), never in the code.
+management command (`uz-iam iam ...` at IAM; `uz-agent-api iam ...` until
+#171), never in the code.
 Every grant records who gave it and when, and `iam show EMAIL` says what a
 user has and why.
 
@@ -197,8 +198,11 @@ resource with a person or a group is a later decision.
   a site gets new ones with its refresh token (30 days unused, replaced
   at each use), and each refresh reads the permissions again and gives
   nothing to someone who no longer holds what the site needs. So taking
-  a grant away lands within ten minutes; until #171, in `uz-agent-api`,
-  permissions are read at every request and land at once.
+  a grant away lands within ten minutes. `uz-agent-api` keeps its own
+  browser sessions and API keys (#171): for those it asks IAM what the
+  identity holds now (`/oauth/subjects/{id}`, with its client's secret)
+  and keeps the answer a minute, so a grant taken away lands there within
+  a minute.
 
 ### The endpoint, not the systems
 

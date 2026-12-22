@@ -2,10 +2,10 @@
 # Copyright (C) The uzcode Authors (see AUTHORS)
 """
 A new user's whole journey in the console, on a fresh browser profile,
-against the real API built from this checkout (scripts/e2e.sh starts it
-with its database, and the console, and says where with CONSOLE, API,
-API_LOG and IAM): sign up and log in with the mailed codes (read from the
-API's log), find the hosts page open in their 7-day trial, get a host by
+against the real API and IAM built from this checkout (scripts/e2e.sh
+starts them with their databases, and the console, and says where with
+CONSOLE, API, IAM_URL, IAM_LOG and IAM): sign up and log in at IAM through
+the console with the mailed codes (read from IAM's log), find the hosts page open in their 7-day trial, get a host by
 its one command (fake_host.FakeHost runs it), which
 runs workspaces as the page asks by default and says so while its
 Kubernetes comes up, make a host at their cloud provider with their own
@@ -36,7 +36,8 @@ from fake_host import FakeHost
 
 CONSOLE = os.environ.get("CONSOLE", "http://localhost:8081")
 API = os.environ.get("API", "http://localhost:8001")
-API_LOG = os.environ["API_LOG"]
+IAM_URL = os.environ.get("IAM_URL", "http://localhost:8101")
+IAM_LOG = os.environ["IAM_LOG"]
 IAM = os.environ["IAM"]
 CTRL, SHIFT = 2, 8
 TAG = os.urandom(3).hex()
@@ -54,7 +55,7 @@ async def soon(fn, timeout=15):
 
 
 def iam(*args):
-    """`uz-agent-api iam ARGS...` on the API's database: what the account holds."""
+    """`uz-iam iam ARGS...` on IAM's database: what the account holds."""
     subprocess.run([IAM, *args], check=True, stdout=subprocess.DEVNULL)
 
 
@@ -69,11 +70,11 @@ def api(method, path, key):
 
 
 async def mailed(n):
-    """The `n`th code the API mailed EMAIL, from its log."""
+    """The `n`th code IAM mailed EMAIL, from its log."""
 
     async def codes():
-        with open(API_LOG, errors="replace") as f:
-            found = re.findall(re.escape(f"mail to {EMAIL}: ") + r"(\d+) is your uzcode\.ai code", f.read())
+        with open(IAM_LOG, errors="replace") as f:
+            found = re.findall(re.escape(f"mail to {EMAIL}: ") + r"(\d+) is your Clusterlean code", f.read())
         return found[n - 1] if len(found) >= n else None
 
     return await soon(codes, 10)
@@ -110,32 +111,40 @@ async def main():
             await cdp("Input.dispatchMouseEvent", type="mousePressed", x=700, y=450, button="left", clickCount=1)
             await cdp("Input.dispatchMouseEvent", type="mouseReleased", x=700, y=450, button="left", clickCount=1)
 
-        # Sign up: the code comes by mail, and it lands on the account page.
-        await fill("#username", USER)
-        await fill("#email", EMAIL)
-        await fill("#password", PASSWORD)
-        await button("Sign up")
+        # Sign up, at IAM: the console's sign up goes there, the code comes
+        # by mail, and it lands back on the console's account page.
+        at_iam = lambda section: cdp.js(f"location.origin === {IAM_URL!r} && !document.querySelector('#{section}')?.hidden")
+        check("the console's sign up is IAM's", await soon(lambda: at_iam("signup")), await cdp.js("location.href"))
+        await fill("#signup input[name=username]", USER)
+        await fill("#signup input[name=email]", EMAIL)
+        await fill("#signup input[name=password]", PASSWORD)
+        await button("Sign up", "document.querySelector('#signup')")
         code = await mailed(1)
         check("signing up mails a code", bool(code))
-        await fill("#code", code or "")
-        await button("Make my account")
-        check("the code makes the account", await soon(lambda: cdp.js("location.pathname === '/account'")), await page())
+        await soon(lambda: at_iam("code"))
+        await fill("#code input[name=code]", code or "")
+        await button("Go on", "document.querySelector('#code')")
+        on_console = lambda path: cdp.js(f"location.origin === {CONSOLE!r} && location.pathname === {path!r}")
+        check("the code makes the account, back on the console", await soon(lambda: on_console("/account")), await cdp.js("location.href"))
         check("the account page knows them", await soon(has(USER)))
         await no_uz("the account page")
 
-        # Log out from the menu, then back in.
+        # Log out from the menu (out of IAM too, and back to the console),
+        # then back in at IAM.
         await click('summary[aria-label="Menu"]')
         check("the menu logs out", await button("Log out", "document.querySelector('nav[aria-label=\"Site\"]')"))
-        await asyncio.sleep(1)
-        await goto("/login")
-        await fill("#email", EMAIL)
-        await fill("#password", PASSWORD)
-        await button("Log in")
+        check("out of IAM too, and back home", await soon(lambda: on_console("/")), await cdp.js("location.href"))
+        await cdp("Page.navigate", url=f"{CONSOLE}/login")
+        check("the console's login is IAM's", await soon(lambda: at_iam("login")), await cdp.js("location.href"))
+        await fill("#login input[name=email]", EMAIL)
+        await fill("#login input[name=password]", PASSWORD)
+        await button("Log in", "document.querySelector('#login')")
         code = await mailed(2)
         check("logging in mails a code", bool(code))
-        await fill("#code", code or "")
-        await button("Log in")
-        check("the code logs in", await soon(lambda: cdp.js("location.pathname === '/account'")), await page())
+        await soon(lambda: at_iam("code"))
+        await fill("#code input[name=code]", code or "")
+        await button("Go on", "document.querySelector('#code')")
+        check("the code logs in", await soon(lambda: on_console("/account")), await cdp.js("location.href"))
 
         # An API key for registering hosts (#166): it enrolls a host, and
         # does nothing else.
@@ -157,25 +166,19 @@ async def main():
         check("and gets 403 naming servers.list on the servers", status == 403 and body.get("missing") == "servers.list", f"{status} {body}")
 
         # Logging in to Forgejo needs login.forgejo (#167), which a trial
-        # doesn't give: the console says what's needed, and Forgejo gets no code.
+        # doesn't give: IAM says what's needed, and Forgejo gets no code.
         forgejo = "http://git.e2e.test/user/oauth2/uzcode/callback"
-        authorize = f"{API}/oauth/authorize?" + urllib.parse.urlencode({
+        authorize = f"{IAM_URL}/oauth/authorize?" + urllib.parse.urlencode({
             "response_type": "code", "client_id": "forgejo", "redirect_uri": forgejo,
             "scope": "openid email profile", "state": "e2e",
         })
         await cdp("Page.navigate", url=authorize)
-        check("logging in to Forgejo without login.forgejo lands on the access page",
-              await soon(lambda: cdp.js("location.pathname === '/access' && !!document.querySelector('[data-testid=access]')")), await page())
+        check("logging in to Forgejo without login.forgejo lands on IAM's access page",
+              await soon(lambda: at_iam("access")), await cdp.js("location.href"))
         check("which names what's needed and for where",
               await soon(lambda: cdp.js("document.body.innerText.includes('login.forgejo') && document.body.innerText.includes('git.e2e.test')")),
               await cdp.js("document.body.innerText.slice(0, 600)"))
-        check("and offers a way to ask", await cdp.js("!!document.querySelector('a[href^=\"mailto:\"][href*=\"login.forgejo\"]')"))
         await no_uz("the access page")
-        # Logged in already, the console's login goes on with Forgejo's
-        # round trip rather than to the account page.
-        await cdp("Page.navigate", url=f"{CONSOLE}/login?next=" + urllib.parse.quote(authorize, safe=""))
-        check("a logged-in login goes on to where it was for",
-              await soon(lambda: cdp.js("location.pathname === '/access' && document.readyState === 'complete'")), await page())
 
         # A new account is a member for its 7-day trial (#165): it gets a host.
         # Get a host: the hosts page gives one command, and the host it's run on shows up.

@@ -117,6 +117,23 @@ impl Store {
         )
     }
 
+    /// The trial: [`iam::MEMBER`] for [`iam::TRIAL_DAYS`] from the
+    /// identity's sign-up, unless it holds the role in any way already.
+    /// So it's once per identity, however late it first comes to a site
+    /// that gives it: logging in again never gives more than those days.
+    /// Whether it was given.
+    pub async fn start_trial(&self, user_id: &Uuid) -> Result<bool> {
+        let made: Option<DateTime<Utc>> =
+            sqlx::query_scalar("SELECT created_at FROM users WHERE id = $1")
+                .bind(user_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        match made {
+            Some(made) => iam::start_trial(&self.pool, user_id, made).await,
+            None => Ok(false),
+        }
+    }
+
     /// What `user_id` may do now (lib/iam).
     pub async fn permissions(&self, user_id: &Uuid) -> Result<iam::Permissions> {
         iam::permissions(&self.pool, user_id).await

@@ -6,7 +6,7 @@
 //! on one. Without that server they skip themselves.
 
 use std::env;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
@@ -17,9 +17,9 @@ use tower::ServiceExt;
 
 use crate::config::Settings;
 use crate::db::Db;
-use crate::mail::{Mailer, Sent};
+use crate::identity::Identity;
 use crate::store::Store;
-use crate::{App, accounts, crypto, migrate, routes};
+use crate::{App, crypto, migrate, routes};
 
 /// A new, empty database: its URL and its options.
 pub async fn fresh_database() -> Option<(String, PgConnectOptions)> {
@@ -41,10 +41,10 @@ pub async fn fresh_database() -> Option<(String, PgConnectOptions)> {
     Some((format!("{base}/{name}"), options.database(&name)))
 }
 
-/// The app on a fresh database, and what it mailed.
+/// The app on a fresh database, with a stand-in for IAM on the same one
+/// (see [`Identity::local`]).
 pub struct TestApp {
     pub app: Arc<App>,
-    pub mail: Arc<Mutex<Vec<Sent>>>,
     db: Arc<Db>,
 }
 
@@ -56,8 +56,7 @@ impl TestApp {
         Arc::new(App {
             cipher: crypto::Cipher::new(&settings.secret_key),
             store: Store::new(self.db.clone()),
-            mailer: Mailer::Memory(self.mail.clone()),
-            limits: accounts::Limits::default(),
+            identity: Identity::local(&settings),
             http: reqwest::Client::new(),
             relay: crate::relay::Hub::new(internal_url.into()),
             settings,
@@ -73,25 +72,24 @@ pub async fn app(change: impl FnOnce(&mut Settings)) -> Option<TestApp> {
     settings.shards.clear();
     settings.console_url = "http://localhost:8080".into();
     settings.cookie_domain = None;
-    settings.smtp = None;
     settings.stripe = None;
+    settings.iam_url = "http://iam.test".into();
+    settings.iam_client_id = "uzcode-console".into();
     change(&mut settings);
     migrate::run(&settings).await.unwrap();
     let db = Arc::new(Db::connect(&settings).await.unwrap());
     db.seed_shard_ranges().await.unwrap();
-    let mail = Arc::new(Mutex::new(Vec::new()));
     // As main does: the HTTP client below needs a TLS provider.
     let _ = rustls_graviola::default_provider().install_default();
     let app = Arc::new(App {
         cipher: crypto::Cipher::new(&settings.secret_key),
         store: Store::new(db.clone()),
-        mailer: Mailer::Memory(mail.clone()),
-        limits: accounts::Limits::default(),
+        identity: Identity::local(&settings),
         http: reqwest::Client::new(),
         relay: crate::relay::Hub::new("http://127.0.0.1:8000".into()),
         settings,
     });
-    Some(TestApp { app, mail, db })
+    Some(TestApp { app, db })
 }
 
 /// What came back from a request.
@@ -197,16 +195,34 @@ pub async fn request_app(app: &Arc<App>, request: Request<Body>) -> Answer {
     }
 }
 
-/// A new account, made as an email sign up makes one; its user id.
+/// A new identity with `email`, holding nothing, as IAM (the tests'
+/// stand-in, on this database) has it; its user id.
 pub async fn user(store: &Store, email: &str) -> uuid::Uuid {
-    match store
-        .create_email_user(email, None, "no-password", chrono::Utc::now())
-        .await
-        .unwrap()
-    {
-        accounts::Created::Made(id) => id,
-        _ => panic!("{email} is taken"),
-    }
+    let id = uuid::Uuid::new_v4();
+    store.mirror(&id, Some(email), None).await.unwrap();
+    id
+}
+
+/// `browser` logged in to `user_id` the way the console does: off to IAM
+/// and back with a code (which, at the stand-in, is the identity's id).
+pub async fn log_in(browser: &mut Browser, user_id: &uuid::Uuid) {
+    let answer = browser.get("/auth/login?next=/hosts").await;
+    assert!(answer.status.is_redirection(), "{}", answer.status);
+    let to = url::Url::parse(answer.headers[header::LOCATION].to_str().unwrap()).unwrap();
+    let state = to
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .map(|(_, v)| v.into_owned())
+        .unwrap();
+    // The cookie is for the callback's path; this browser sends them all.
+    let answer = browser
+        .get(&format!("/auth/callback?code={user_id}&state={state}"))
+        .await;
+    assert!(answer.status.is_redirection(), "{}", answer.body);
+    assert_eq!(
+        answer.headers[header::LOCATION],
+        "http://localhost:8080/hosts"
+    );
 }
 
 /// A browser session for `user_id`, carrying all of its permissions, as
@@ -237,14 +253,6 @@ pub async fn member(store: &Store, email: &str) -> uuid::Uuid {
 pub async fn grant(store: &Store, user_id: &uuid::Uuid, role: &str) {
     let pool = store.pool_for_user(user_id).await.unwrap();
     iam::grant_role(&pool, user_id, role, None, "test")
-        .await
-        .unwrap();
-}
-
-/// Put `user_id` in group `group`, as `uz-agent-api iam grant` does.
-pub async fn join(store: &Store, user_id: &uuid::Uuid, group: &str) {
-    let pool = store.pool_for_user(user_id).await.unwrap();
-    iam::join_group(&pool, user_id, group, "test")
         .await
         .unwrap();
 }

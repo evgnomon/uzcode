@@ -91,11 +91,12 @@
 //! password to. So is the key the
 //! API encrypts what it stores for users with, in console/api-secret.
 //!
-//! The sites that log in with uzcode.ai over OpenID Connect are the keys
-//! of console/oidc-clients, one per client, mounted into the API, which
-//! reads them on each login. This role doesn't make it: each site's role
-//! adds its own client (as [`forgejo`](super::forgejo) does with
-//! `forgejo_oidc`). The issuer is `https://api.<console_host>`.
+//! People log in to uzcode.ai at IAM (`https://<iam_host>`, the
+//! [`iam`](super::iam) role, #171): the API is the OpenID Connect client
+//! `uzcode-console` there, which anyone with an identity may log in to, and
+//! whose first login starts the trial. The role keeps the client in
+//! iam/oidc-clients and its secret in console/iam-client, which the API
+//! reads; the API asks IAM what each identity holds with it too.
 
 use crate::configure::ctx::Ctx;
 use crate::configure::engine::{Outcome, Plan, Task};
@@ -106,6 +107,7 @@ use crate::kube::roles::envoy_gateway::{self, ISSUER, Leftovers, Site, forget_tr
 use crate::kube::roles::forgejo::{bytes, check_resolves, dns, volume_workers};
 use crate::kube::roles::ha::{self, HOST_KEY, REGION_KEY};
 use crate::kube::roles::hcloud_csi::{ANY_CLASS, DRIVER, GENERIC_CLASS, PROVIDER, PROVIDER_KEY};
+use crate::kube::roles::iam::keep_client;
 use crate::kube::roles::registry::{AUTH_SECRET, NAMESPACE as REGISTRY_NAMESPACE};
 use crate::kube::{apply, get_json, kubectl, restricted_container, restricted_pod, unset, var};
 use crate::password::{self, Charset};
@@ -167,10 +169,9 @@ const API_PORT: u16 = 8000;
 const API_TLS_SECRET: &str = "api-tls";
 /// The key the API encrypts users' stored secrets with; made once.
 const API_SECRET: &str = "api-secret";
-/// The OpenID Connect clients, one key each; their roles add them.
-pub(super) const OIDC_CLIENTS: &str = "oidc-clients";
-/// Where the API finds them.
-const OIDC_CLIENTS_DIR: &str = "/etc/uzcode/oidc-clients";
+/// The client the API is at IAM, and the secret its secret is kept in.
+const IAM_CLIENT: &str = "uzcode-console";
+const IAM_CLIENT_SECRET: &str = "iam-client";
 const PORT: u16 = 8080;
 const DB_PORT: u16 = 5432;
 /// The environment variables that switch billing on, as the console reads them.
@@ -222,6 +223,8 @@ pub struct Settings {
     pub smtp_user: String,
     /// `SMTP_PASSWORD` from this run's environment.
     pub smtp_password: Option<String>,
+    /// IAM, where people log in: `https://<iam_host>`.
+    pub iam_url: String,
 }
 
 impl Settings {
@@ -291,6 +294,10 @@ impl Settings {
             smtp_password: std::env::var(SMTP_PASSWORD)
                 .ok()
                 .filter(|p| !p.trim().is_empty()),
+            iam_url: format!(
+                "https://{}",
+                name(var(vars, "iam_host")?).unwrap_or_else(|| "iam.clusterlean.com".into())
+            ),
         })
     }
 
@@ -541,20 +548,16 @@ impl Settings {
             json!({"name": "UZCODE_AGENT_CONSOLE_URL", "value": format!("https://{host}")}),
             json!({"name": "UZCODE_AGENT_COOKIE_DOMAIN", "value": host}),
             json!({"name": "UZCODE_AGENT_PUBLIC_URL", "value": format!("https://{}", self.api_host())}),
-            json!({"name": "UZCODE_AGENT_OIDC_CLIENTS_DIR", "value": OIDC_CLIENTS_DIR}),
+            json!({"name": "UZCODE_AGENT_IAM_URL", "value": self.iam_url}),
+            json!({"name": "UZCODE_AGENT_IAM_CLIENT_ID", "value": IAM_CLIENT}),
+            json!({"name": "UZCODE_AGENT_IAM_CLIENT_SECRET",
+                   "valueFrom": secret(IAM_CLIENT_SECRET, "secret", false)}),
             // Only the console's pages call it from a browser.
             json!({"name": "UZCODE_AGENT_CORS_ORIGINS", "value": "[]"}),
         ];
         env.extend(STRIPE_ENV.map(|key| {
             json!({"name": format!("UZCODE_AGENT_{key}"), "valueFrom": secret(STRIPE_SECRET, key, true)})
         }));
-        env.extend([
-            json!({"name": "UZCODE_AGENT_SMTP_HOST", "value": self.smtp_host}),
-            json!({"name": "UZCODE_AGENT_SMTP_PORT", "value": self.smtp_port.to_string()}),
-            json!({"name": "UZCODE_AGENT_SMTP_USER", "value": self.smtp_user}),
-            json!({"name": "UZCODE_AGENT_SMTP_PASSWORD",
-                   "valueFrom": secret(SMTP_SECRET, SMTP_PASSWORD, true)}),
-        ]);
         let probe = json!({"httpGet": {"path": "/health", "port": API_PORT}});
         json!({
             "apiVersion": "apps/v1",
@@ -584,15 +587,12 @@ impl Settings {
                         // No Kubernetes API token: the hosts come to the API
                         // (the daemons' outbound relay), never the other way.
                         "automountServiceAccountToken": false,
-                        // Optional: no site logs in with uzcode.ai until one adds itself.
-                        "volumes": [{"name": OIDC_CLIENTS, "secret": {"secretName": OIDC_CLIENTS, "optional": true}}],
                         "containers": [{
                             "name": API,
                             "image": self.api_image,
                             "imagePullPolicy": if self.api_image.ends_with(":latest") { "Always" } else { "IfNotPresent" },
                             "ports": [{"containerPort": API_PORT, "name": "http"}],
                             "env": env,
-                            "volumeMounts": [{"name": OIDC_CLIENTS, "mountPath": OIDC_CLIENTS_DIR, "readOnly": true}],
                             "readinessProbe": probe,
                             "livenessProbe": {
                                 "httpGet": {"path": "/health", "port": API_PORT},
@@ -868,6 +868,37 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()>
     let (c, s) = (cluster.clone(), settings.clone());
     plan.add(
         Task::new(
+            "console/iam-client",
+            "Keep the API's client at IAM (uzcode-console), its secret in console/iam-client",
+        )
+        .tags(&["console"])
+        .after(["console/namespace"])
+        .run(move |ctx| async move {
+            let host = s.host.as_deref().unwrap_or_default();
+            keep_client(
+                &ctx,
+                &c,
+                IAM_CLIENT,
+                NAMESPACE,
+                IAM_CLIENT_SECRET,
+                |secret| json!({"secret": secret}),
+                json!({
+                    "redirect_uris": [format!("https://{}/auth/callback", s.api_host())],
+                    "post_logout_redirect_uris": [format!("https://{host}/")],
+                    // A new identity sees its account and how to get access.
+                    "anyone": true,
+                    "starts_trial": true,
+                    // What a session or an API key may do is asked of IAM.
+                    "subjects": true,
+                }),
+            )
+            .await
+        }),
+    );
+
+    let (c, s) = (cluster.clone(), settings.clone());
+    plan.add(
+        Task::new(
             "console/pull-secret",
             "Keep the login to the cluster's registry in console/registry",
         )
@@ -916,6 +947,7 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()>
             "console/api-secret",
             "console/stripe",
             "console/smtp",
+            "console/iam-client",
             "console/pull-secret",
             // cert-manager asks Let's Encrypt as soon as the Gateway is
             // there, so the name has to resolve by then.
@@ -2074,6 +2106,7 @@ mod tests {
             smtp_port: 465,
             smtp_user: "no-reply@uzcode.ai".into(),
             smtp_password: None,
+            iam_url: "https://iam.clusterlean.com".into(),
         }
     }
 
@@ -2324,21 +2357,24 @@ mod tests {
             get("UZCODE_AGENT_PUBLIC_URL")["value"],
             "https://api.uzcode.ai"
         );
-        // The OpenID Connect clients, from the secret their roles fill.
-        let pod = &api["spec"]["template"]["spec"];
-        assert_eq!(pod["volumes"][0]["secret"]["secretName"], OIDC_CLIENTS);
-        assert_eq!(pod["volumes"][0]["secret"]["optional"], true);
+        // People log in at IAM, as the client this role keeps there.
         assert_eq!(
-            container["volumeMounts"][0]["mountPath"],
-            get("UZCODE_AGENT_OIDC_CLIENTS_DIR")["value"]
+            get("UZCODE_AGENT_IAM_URL")["value"],
+            "https://iam.clusterlean.com"
+        );
+        assert_eq!(get("UZCODE_AGENT_IAM_CLIENT_ID")["value"], IAM_CLIENT);
+        assert_eq!(
+            get("UZCODE_AGENT_IAM_CLIENT_SECRET")["valueFrom"]["secretKeyRef"]["name"],
+            IAM_CLIENT_SECRET
+        );
+        // Codes are IAM's to mail now.
+        assert!(
+            !env.iter()
+                .any(|e| e["name"] == "UZCODE_AGENT_SMTP_PASSWORD")
         );
         assert_eq!(
             get("UZCODE_AGENT_STRIPE_SECRET_KEY")["valueFrom"]["secretKeyRef"]["key"],
             "STRIPE_SECRET_KEY"
-        );
-        assert_eq!(
-            get("UZCODE_AGENT_SMTP_PASSWORD")["valueFrom"]["secretKeyRef"]["name"],
-            SMTP_SECRET
         );
         assert_eq!(
             get("UZCODE_AGENT_SECRET_KEY")["valueFrom"]["secretKeyRef"]["name"],

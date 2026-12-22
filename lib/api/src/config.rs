@@ -38,18 +38,25 @@ pub struct Settings {
     // The domain the session cookie is set for, e.g. `uzcode.ai`, so the
     // console's own server sees it too; unset, it stays with this host.
     pub cookie_domain: Option<String>,
-    // Where this API is for the world, e.g. https://api.uzcode.ai: the
-    // issuer of the OpenID Connect logins it gives other sites. Unset, it
-    // is `api.` in front of an https:// console's host.
+    // Where this API is for the world, e.g. https://api.uzcode.ai: where
+    // IAM sends a login back to, and the issuer of the admin shells' ID
+    // tokens for the clusters (#140). Unset, it is `api.` in front of an
+    // https:// console's host.
     pub public_url: String,
-    // The sites that log in with uzcode.ai, one file per client named by
-    // its id: `{"secret": "...", "redirect_uris": ["..."]}`. Read on each
-    // login, so a client added to the mounted secret works without a
-    // restart.
-    pub oidc_clients_dir: String,
-    // Mail for the sign up and log in codes; without it the codes go to the
-    // log on an http:// console, and can't go out at all on an https:// one.
-    pub smtp: Option<Smtp>,
+
+    // -- Identity ------------------------------------------------------------
+    // iam.clusterlean.com, where identities live and log in (#171, see
+    // `identity`). Unset, it is https://iam.clusterlean.com for an https://
+    // console, else `make -C lib/iam run`'s http://localhost:8100.
+    pub iam_url: String,
+    // The OpenID Connect client the console logs in as, and its secret (a
+    // key of IAM's iam/oidc-clients secret; the console's kube role keeps
+    // both).
+    pub iam_client_id: String,
+    pub iam_client_secret: String,
+    // How long what IAM says an identity holds is kept before it's asked
+    // again: how long a grant taken away may still count.
+    pub iam_cache_seconds: u64,
     // Billing is on once all three Stripe settings are there.
     pub stripe: Option<Stripe>,
     pub stripe_api_base: String,
@@ -76,16 +83,6 @@ pub struct Settings {
     // Change this in production and keep it stable, rotating it invalidates
     // every stored secret.
     pub secret_key: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct Smtp {
-    pub host: String,
-    pub port: u16,
-    pub user: String,
-    pub password: String,
-    // The From: of the mail, e.g. `uzcode.ai <no-reply@uzcode.ai>`.
-    pub from: String,
 }
 
 #[derive(Debug, Clone)]
@@ -146,16 +143,6 @@ impl Settings {
         // without one.
         let node_name = var("NODE_NAME").unwrap_or_default().trim().to_string();
 
-        let smtp_user = non_empty("SMTP_USER").unwrap_or_else(|| "no-reply@uzcode.ai".to_string());
-        let smtp = non_empty("SMTP_PASSWORD").map(|password| Smtp {
-            host: non_empty("SMTP_HOST").unwrap_or_else(|| "mail.clusterlean.net".to_string()),
-            port: non_empty("SMTP_PORT")
-                .and_then(|p| p.trim().parse().ok())
-                .unwrap_or(465),
-            from: non_empty("SMTP_FROM").unwrap_or_else(|| format!("uzcode.ai <{smtp_user}>")),
-            user: smtp_user,
-            password,
-        });
         let stripe = match (
             non_empty("STRIPE_SECRET_KEY"),
             non_empty("STRIPE_PRICE_ID"),
@@ -179,13 +166,26 @@ impl Settings {
                 Some(host) => format!("https://api.{host}"),
                 None => "http://localhost:8000".to_string(),
             });
+        let iam_url = non_empty("IAM_URL")
+            .map(|u| u.trim().trim_end_matches('/').to_string())
+            .unwrap_or_else(|| {
+                if console_url.starts_with("https://") {
+                    "https://iam.clusterlean.com".to_string()
+                } else {
+                    "http://localhost:8100".to_string()
+                }
+            });
         Ok(Self {
             console_url,
             public_url,
-            oidc_clients_dir: non_empty("OIDC_CLIENTS_DIR")
-                .unwrap_or_else(|| "/etc/uzcode/oidc-clients".to_string()),
+            iam_url,
+            iam_client_id: non_empty("IAM_CLIENT_ID")
+                .unwrap_or_else(|| "uzcode-console".to_string()),
+            iam_client_secret: var("IAM_CLIENT_SECRET").unwrap_or_default(),
+            iam_cache_seconds: non_empty("IAM_CACHE_SECONDS")
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(60),
             cookie_domain: non_empty("COOKIE_DOMAIN"),
-            smtp,
             stripe,
             stripe_api_base: non_empty("STRIPE_API_BASE")
                 .unwrap_or_else(|| "https://api.stripe.com/v1".to_string()),

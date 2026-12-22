@@ -24,6 +24,9 @@ use super::{App, accounts, import, routes};
 
 const CALLBACK: &str = "https://git.example.com/user/oauth2/clusterlean/callback";
 const SECRET: &str = "forgejo-secret";
+const CONSOLE_CALLBACK: &str = "https://api.example.com/auth/callback";
+const CONSOLE_SECRET: &str = "console-secret";
+const CONSOLE_HOME: &str = "https://example.com/";
 
 /// A new, empty database's URL.
 async fn fresh_database() -> Option<String> {
@@ -58,6 +61,19 @@ async fn app() -> Option<TestApp> {
         dir.join("forgejo"),
         json!({"secret": SECRET, "redirect_uris": [CALLBACK], "permission": "login.forgejo"})
             .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("console"),
+        json!({
+            "secret": CONSOLE_SECRET,
+            "redirect_uris": [CONSOLE_CALLBACK],
+            "anyone": true,
+            "starts_trial": true,
+            "subjects": true,
+            "post_logout_redirect_uris": [CONSOLE_HOME],
+        })
+        .to_string(),
     )
     .unwrap();
     let mut settings = Settings::from_env().unwrap();
@@ -185,15 +201,29 @@ fn claims(token: &str) -> Value {
 }
 
 async fn swap(t: &TestApp, form: String) -> Answer {
+    swap_as(t, "forgejo", SECRET, form).await
+}
+
+fn basic(client: &str, secret: &str) -> String {
+    format!("Basic {}", STANDARD.encode(format!("{client}:{secret}")))
+}
+
+async fn swap_as(t: &TestApp, client: &str, secret: &str, form: String) -> Answer {
     let request = Request::post("/oauth/token")
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-        .header(
-            header::AUTHORIZATION,
-            format!("Basic {}", STANDARD.encode(format!("forgejo:{SECRET}"))),
-        )
+        .header(header::AUTHORIZATION, basic(client, secret))
         .body(Body::from(form))
         .unwrap();
     request_app(&t.app, request).await
+}
+
+/// What `/oauth/subjects/{id}` says, asked as `client`.
+async fn subject(t: &TestApp, id: &str, client: Option<(&str, &str)>) -> Answer {
+    let mut request = Request::get(format!("/oauth/subjects/{id}"));
+    if let Some((client, secret)) = client {
+        request = request.header(header::AUTHORIZATION, basic(client, secret));
+    }
+    request_app(&t.app, request.body(Body::empty()).unwrap()).await
 }
 
 fn authorize_path() -> String {
@@ -587,4 +617,111 @@ async fn the_apis_accounts_come_over_with_their_ids() {
     );
     assert!(t.app.store.permissions(&hamed).await.unwrap().is_empty());
     api.close().await;
+}
+
+/// uzcode.ai's console: anyone with an identity logs in to it, a first
+/// login starts the trial, it may ask what an identity holds, and logging
+/// out at IAM sends the browser back to it.
+#[tokio::test]
+async fn the_console_logs_anyone_in_and_asks_what_they_hold() {
+    let Some(t) = app().await else {
+        return;
+    };
+    let callback: String =
+        url::form_urlencoded::byte_serialize(CONSOLE_CALLBACK.as_bytes()).collect();
+    let authorize = format!(
+        "/oauth/authorize?response_type=code&client_id=console&redirect_uri={callback}\
+         &scope=openid%20email%20profile&state=s"
+    );
+    let mut ada = Browser::new(&t);
+    // The console's "Sign up" lands on the sign-up page, and back after.
+    let answer = ada.get(&format!("{authorize}&prompt=create")).await;
+    assert!(
+        answer
+            .location()
+            .starts_with("/signup?next=%2Foauth%2Fauthorize"),
+        "{}",
+        answer.location()
+    );
+    sign_up(&t, &mut ada, "ada", "ada@example.com").await;
+    let id = t
+        .app
+        .store
+        .find_email_user("ada@example.com")
+        .await
+        .unwrap()
+        .unwrap()
+        .id
+        .to_string();
+    // Holding nothing, and asked about by a client that may: nothing.
+    let console = Some(("console", CONSOLE_SECRET));
+    let before = subject(&t, &id, console).await;
+    assert_eq!(before.status, StatusCode::OK, "{}", before.body);
+    assert_eq!(before.body["permissions"], json!([]));
+    assert_eq!(before.body["membership"]["state"], "none");
+
+    // Holding nothing still gets a code, and the swap starts the trial.
+    let answer = ada.get(&authorize).await;
+    let back = url::Url::parse(&answer.location()).unwrap();
+    assert!(back.as_str().starts_with(CONSOLE_CALLBACK), "{back}");
+    let code = back
+        .query_pairs()
+        .find(|(k, _)| k == "code")
+        .map(|(_, v)| v.into_owned())
+        .expect("a code");
+    let tokens = swap_as(
+        &t,
+        "console",
+        CONSOLE_SECRET,
+        format!("grant_type=authorization_code&code={code}&redirect_uri={callback}"),
+    )
+    .await;
+    assert_eq!(tokens.status, StatusCode::OK, "{}", tokens.body);
+    let id_token = claims(tokens.body["id_token"].as_str().unwrap());
+    assert_eq!(id_token["sub"], id);
+    assert_eq!(id_token["aud"], "console");
+    assert!(
+        id_token["permissions"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("hosts.list")),
+        "{id_token}"
+    );
+    let after = subject(&t, &id, console).await.body;
+    assert_eq!(after["membership"]["state"], "trial");
+    assert_eq!(after["email"], "ada@example.com");
+    assert_eq!(after["username"], "ada");
+    assert!(
+        after["permissions"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("hosts.enroll"))
+    );
+
+    // Only a client that may ask, with its secret, and only of someone.
+    let forgejo = subject(&t, &id, Some(("forgejo", SECRET))).await;
+    assert_eq!(forgejo.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        subject(&t, &id, None).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    let wrong = subject(&t, &id, Some(("console", "nope"))).await;
+    assert_eq!(wrong.status, StatusCode::UNAUTHORIZED);
+    let nobody = subject(&t, &uuid::Uuid::new_v4().to_string(), console).await;
+    assert_eq!(nobody.status, StatusCode::NOT_FOUND);
+
+    // Logging out at IAM goes back to the console, and only to an
+    // address it listed.
+    let home: String = url::form_urlencoded::byte_serialize(CONSOLE_HOME.as_bytes()).collect();
+    let answer = ada
+        .get(&format!(
+            "/oauth/logout?client_id=console&post_logout_redirect_uri={home}"
+        ))
+        .await;
+    assert_eq!(answer.location(), CONSOLE_HOME);
+    assert_eq!(ada.get("/account").await.body["user"], Value::Null);
+    let answer = Browser::new(&t)
+        .get("/oauth/logout?client_id=console&post_logout_redirect_uri=https%3A%2F%2Fevil.example")
+        .await;
+    assert_eq!(answer.location(), "/login");
 }

@@ -176,7 +176,10 @@ export function TopBar({
 }) {
   const { me, refresh } = useMe();
   const logout = useCallback(async () => {
-    await post("/auth/logout");
+    // Then out of IAM too, which sends the browser back here. Straight
+    // there: a page seeing nobody logged in would send it to log in again.
+    const { next } = await post<{ next?: string }>("/auth/logout");
+    if (next) return window.location.assign(next);
     await refresh();
     navigate("/");
   }, [refresh]);

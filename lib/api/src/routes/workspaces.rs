@@ -603,7 +603,11 @@ async fn shell(
         // An admin shell needs shell.admin, now and not only when its
         // ticket was made: its ID tokens are for the cluster's admins.
         if admin {
-            match app.store.user_permissions(&ticket.user_id).await {
+            match app
+                .store
+                .user_permissions(&app.identity, &ticket.user_id)
+                .await
+            {
                 Ok(held) if held.contains(KUBE_PERMISSION) => {}
                 Ok(_) => return AppError::missing(KUBE_PERMISSION).into_response(),
                 Err(err) => return AppError::from(err).into_response(),
@@ -799,7 +803,11 @@ async fn serve_shell(
     // The account's ID token for the cluster, while it holds shell.admin:
     // `None` once it doesn't, and the shell ends.
     let kube_token = async |kube: &crate::oidc::KubeTokens| -> Option<String> {
-        match app.store.user_permissions(&ticket.user_id).await {
+        match app
+            .store
+            .user_permissions(&app.identity, &ticket.user_id)
+            .await
+        {
             Ok(held) => kube.mint(&held),
             Err(err) => {
                 tracing::warn!(user = %ticket.user_id, "reading permissions for an admin shell: {err:#}");

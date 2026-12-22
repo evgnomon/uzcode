@@ -799,6 +799,119 @@ async fn verify(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
     Ok(Outcome::Ok)
 }
 
+/// Keeps a site's OpenID Connect client at IAM: its secret, made once at
+/// random and kept in the site's own `own_ns`/`own_secret` (with
+/// `own_data` making the secret's data from it), and its key in
+/// iam/oidc-clients: `client` (the addresses, the permission or `anyone`,
+/// ...) with the secret in it. Only that key changes; the other sites'
+/// stay as they are.
+pub(super) async fn keep_client(
+    ctx: &Ctx,
+    cluster: &Cluster,
+    client_id: &str,
+    own_ns: &str,
+    own_secret: &str,
+    own_data: impl Fn(&str) -> Value,
+    client: Value,
+) -> Result<Outcome> {
+    let iam_ns = kubectl(ctx, cluster)
+        .args(["get", "namespace", NAMESPACE, "-o", "name"])
+        .any_code()
+        .read_only()
+        .output()
+        .await?;
+    if !iam_ns.success() {
+        bail!(
+            "there is no {NAMESPACE} namespace for {client_id}'s client: \
+             set up IAM first (uz kube sync -t iam)"
+        );
+    }
+    let mut outcome = Outcome::Ok;
+    let secret = match secret_field(cluster, own_ns, own_secret, "secret").await {
+        Some(secret) => secret,
+        None => {
+            if ctx.check() {
+                return Ok(Outcome::Changed);
+            }
+            let secret = password::generate(
+                48,
+                Charset {
+                    letters: true,
+                    digits: true,
+                    symbols: false,
+                },
+            )?;
+            // `create`, not `apply`: the secret is never replaced.
+            let manifest = json!({
+                "apiVersion": "v1",
+                "kind": "Secret",
+                "metadata": {"name": own_secret, "namespace": own_ns},
+                "stringData": own_data(&secret),
+            });
+            kubectl(ctx, cluster)
+                .args(["create", "-f", "-"])
+                .stdin(manifest.to_string())
+                .output()
+                .await?;
+            ctx.log(&format!(
+                "made {client_id}'s client secret in {own_ns}/{own_secret}"
+            ));
+            outcome = Outcome::Changed;
+            secret
+        }
+    };
+    let mut want = client;
+    want["secret"] = json!(secret);
+    let have = secret_field(cluster, NAMESPACE, OIDC_CLIENTS, client_id)
+        .await
+        .and_then(|v| serde_json::from_str::<Value>(&v).ok());
+    if have.as_ref() == Some(&want) {
+        return Ok(outcome);
+    }
+    if ctx.check() {
+        return Ok(Outcome::Changed);
+    }
+    let clients = kubectl(ctx, cluster)
+        .args(["-n", NAMESPACE, "get", "secret", OIDC_CLIENTS, "-o", "name"])
+        .any_code()
+        .read_only()
+        .output()
+        .await?;
+    let data = json!({client_id: want.to_string()});
+    if clients.success() {
+        kubectl(ctx, cluster)
+            .args([
+                "-n",
+                NAMESPACE,
+                "patch",
+                "secret",
+                OIDC_CLIENTS,
+                "--type",
+                "merge",
+            ])
+            .args(["--patch-file", "/dev/stdin"])
+            .stdin(json!({"stringData": data}).to_string())
+            .output()
+            .await?;
+    } else {
+        let manifest = json!({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": {"name": OIDC_CLIENTS, "namespace": NAMESPACE},
+            "stringData": data,
+        });
+        kubectl(ctx, cluster)
+            .args(["create", "-f", "-"])
+            .stdin(manifest.to_string())
+            .output()
+            .await?;
+    }
+    ctx.log(&format!(
+        "{NAMESPACE}/{OIDC_CLIENTS} has the {client_id} client"
+    ));
+    Ok(Outcome::Changed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

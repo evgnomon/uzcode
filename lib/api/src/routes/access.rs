@@ -32,7 +32,7 @@ use axum::routing::{MethodFilter, MethodRouter, on};
 
 use crate::App;
 use crate::error::AppResult;
-use crate::extract::{Client, credential};
+use crate::extract::{Client, credential, iam_token};
 
 /// What a route needs from its caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,15 +71,12 @@ pub const PUBLIC: &[(&str, &str)] = &[
     ("GET", "/"),
     ("GET", "/health"),
     ("GET", "/hosts/install"),
-    ("POST", "/auth/email/signup"),
-    ("POST", "/auth/email/login"),
-    ("POST", "/auth/email/reset"),
-    ("POST", "/auth/email/verify"),
+    // Logging in at IAM, and back.
+    ("GET", "/auth/login"),
+    ("GET", "/auth/callback"),
+    // What the clusters check an admin shell's tokens with.
     ("GET", "/.well-known/openid-configuration"),
     ("GET", "/oauth/jwks"),
-    ("POST", "/oauth/token"),
-    ("GET", "/oauth/userinfo"),
-    ("POST", "/oauth/userinfo"),
     ("POST", "/stripe/webhook"),
     // A host, with its enrollment token or its own secret.
     ("POST", "/hosts/register"),
@@ -93,15 +90,10 @@ pub const PUBLIC: &[(&str, &str)] = &[
 /// The routes any account may call, with no permission, as `(method, path)`.
 pub const SIGNED_IN: &[(&str, &str)] = &[
     ("GET", "/account"),
-    ("POST", "/account/username"),
     ("GET", "/auth/me"),
     ("POST", "/auth/logout"),
     ("POST", "/billing/checkout"),
     ("POST", "/billing/portal"),
-    // Logging in to another site: each site names the permission it needs
-    // in its client file (`forgejo` needs `login.forgejo`), and the handler
-    // hands out no code without it (routes::oidc::authorize).
-    ("GET", "/oauth/authorize"),
 ];
 
 /// A route and what it needs.
@@ -239,7 +231,10 @@ async fn caller(app: &App, need: Need, headers: &HeaderMap) -> AppResult<Option<
     let Some(permission) = need.permission() else {
         return Ok(None);
     };
-    if matches!(need, Need::PermissionOrHost(_)) && credential(headers).is_none() {
+    if matches!(need, Need::PermissionOrHost(_))
+        && credential(headers).is_none()
+        && iam_token(headers).is_none()
+    {
         return Ok(None);
     }
     let client = Client::of(app, headers).await?;

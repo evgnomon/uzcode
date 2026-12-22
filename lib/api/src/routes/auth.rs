@@ -1,31 +1,187 @@
 // License-Identifier: HGL
 // Copyright (C) The uzcode Authors (see AUTHORS)
 
-//! /auth: the caller's identity, logging out, and API key management.
-//! Logging in is the console's email flow (`routes::account`).
+//! /auth: logging in and out through IAM, the caller's identity, and API
+//! key management.
+//!
+//! Logging in is OpenID Connect's code flow with IAM (iam.clusterlean.com),
+//! as the client `uzcode-console`, with PKCE:
+//!
+//! 1. The console sends the browser to `/auth/login?next=/hosts` (`&signup`
+//!    for its "Sign up"). It goes on to IAM's authorization endpoint, with
+//!    what the way back needs in a cookie on this host (`uz_login`).
+//! 2. IAM logs it in (signs it up, has it pick a username) and sends it to
+//!    `/auth/callback` with a code. The code is swapped for an ID token,
+//!    checked against IAM's keys, and the browser gets a session of the
+//!    API's own (`uz_session`, for the console's domain), and goes to `next`.
+//! 3. `/auth/logout` ends it, and says where the browser ends IAM's too.
 
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::response::{AppendHeaders, IntoResponse, Redirect, Response};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::Utc;
+use serde::Deserialize;
+use serde_json::json;
 
 use crate::App;
+use crate::config::Settings;
 use crate::error::{AppError, AppResult};
-use crate::extract::{Client, JsonBody, SESSION_COOKIE, credential};
+use crate::extract::{Client, JsonBody, SESSION_COOKIE, cookie, credential};
 use crate::models::{ApiKeyCreateIn, ApiKeyCreateOut, ApiKeyListOut, ApiKeyOut, MeOut};
+use crate::oidc::s256;
 use crate::routes::access::{Api, Need};
 use crate::routes::account::set_cookie;
-use crate::store::Carries;
+use crate::store::{Carries, token_urlsafe};
+
+/// Where IAM sends a login back to.
+pub const CALLBACK_PATH: &str = "/auth/callback";
+/// The cookie holding what a login on its way needs on the way back.
+pub const LOGIN_COOKIE: &str = "uz_login";
+/// How long a login may take at IAM.
+const LOGIN_MINUTES: i64 = 15;
+/// How long a browser's session lasts.
+pub const SESSION_DAYS: i64 = 30;
 
 pub fn routes(api: Api) -> Api {
-    api.get("/auth/me", Need::SignedIn, me)
+    api.get("/auth/login", Need::Public, login)
+        .get(CALLBACK_PATH, Need::Public, callback)
+        .get("/auth/me", Need::SignedIn, me)
         .post("/auth/logout", Need::SignedIn, logout)
         .post("/auth/api-keys", "api_keys.manage", create_api_key)
         .get("/auth/api-keys", "api_keys.manage", list_api_keys)
         .delete("/auth/api-keys/{key_id}", "api_keys.manage", revoke_api_key)
+}
+
+/// Where IAM sends this API's logins back to.
+fn redirect_uri(settings: &Settings) -> String {
+    format!("{}{CALLBACK_PATH}", settings.public_url)
+}
+
+/// `next` when it's a path on the console, else its account page: a
+/// login never sends anyone elsewhere.
+fn safe_next(next: Option<&str>) -> String {
+    match next {
+        Some(next)
+            if next.starts_with('/') && !next.starts_with("//") && !next.starts_with("/\\") =>
+        {
+            next.to_string()
+        }
+        _ => "/account".to_string(),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct LoginIn {
+    next: Option<String>,
+    /// The console's "Sign up": IAM's sign up page first.
+    signup: Option<String>,
+}
+
+/// Step one: off to IAM, with what the way back needs in a cookie.
+async fn login(State(app): State<Arc<App>>, Query(q): Query<LoginIn>) -> Response {
+    let (state, verifier, nonce) = (token_urlsafe(), token_urlsafe(), token_urlsafe());
+    let next = URL_SAFE_NO_PAD.encode(safe_next(q.next.as_deref()));
+    let started = set_cookie(
+        &app.settings,
+        LOGIN_COOKIE,
+        &format!("{state}.{verifier}.{nonce}.{next}"),
+        CALLBACK_PATH,
+        LOGIN_MINUTES * 60,
+        "Lax",
+        false,
+    );
+    let to = app.identity.authorize_url(
+        &redirect_uri(&app.settings),
+        &state,
+        &s256(&verifier),
+        &nonce,
+        q.signup.is_some(),
+    );
+    ([(header::SET_COOKIE, started)], Redirect::to(&to)).into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct CallbackIn {
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+    error_description: Option<String>,
+}
+
+/// Step two: IAM's code, swapped and checked, becomes a session.
+async fn callback(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Query(q): Query<CallbackIn>,
+) -> AppResult<Response> {
+    let settings = &app.settings;
+    let clear = set_cookie(settings, LOGIN_COOKIE, "", CALLBACK_PATH, 0, "Lax", false);
+    let failed = |why: &str| {
+        let text = format!(
+            "We couldn't log you in: {why}\n\nTry again: {}/login\n",
+            settings.console_url
+        );
+        (
+            StatusCode::BAD_REQUEST,
+            [(header::SET_COOKIE, clear.clone())],
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            text,
+        )
+            .into_response()
+    };
+    let started = cookie(&headers, LOGIN_COOKIE).unwrap_or_default();
+    let parts: Vec<&str> = started.split('.').collect();
+    let [state, verifier, nonce, next] = parts[..] else {
+        return Ok(failed(
+            "that login took too long, or began in another browser.",
+        ));
+    };
+    if q.state.as_deref() != Some(state) {
+        return Ok(failed("that login began in another tab or browser."));
+    }
+    if let Some(error) = &q.error {
+        let why = q.error_description.as_deref().unwrap_or(error);
+        return Ok(failed(&format!("{why}.")));
+    }
+    let code = q.code.as_deref().unwrap_or_default();
+    let Some(who) = app
+        .identity
+        .exchange(&app.store, code, verifier, &redirect_uri(settings), nonce)
+        .await?
+    else {
+        return Ok(failed("iam.clusterlean.com didn't vouch for that login."));
+    };
+    app.store
+        .mirror(&who.id, who.email.as_deref(), who.username.as_deref())
+        .await?;
+    // What they hold is read afresh: a login may have started a trial.
+    app.identity.forget(&who.id);
+    let expires = Utc::now() + chrono::Duration::days(SESSION_DAYS);
+    let session = app.store.issue_session(&who.id, expires).await?;
+    let session = set_cookie(
+        settings,
+        SESSION_COOKIE,
+        &session,
+        "/",
+        SESSION_DAYS * 24 * 3600,
+        "Lax",
+        true,
+    );
+    let next = URL_SAFE_NO_PAD
+        .decode(next)
+        .ok()
+        .and_then(|n| String::from_utf8(n).ok());
+    let to = format!("{}{}", settings.console_url, safe_next(next.as_deref()));
+    Ok((
+        AppendHeaders([(header::SET_COOKIE, clear), (header::SET_COOKIE, session)]),
+        Redirect::to(&to),
+    )
+        .into_response())
 }
 
 async fn me(Client(client, _): Client) -> Json<MeOut> {
@@ -37,13 +193,19 @@ async fn me(Client(client, _): Client) -> Json<MeOut> {
 }
 
 /// Revoke the caller's key, from the header or the session cookie, and
-/// clear the cookie.
+/// clear the cookie. `next` is where the browser ends its session at IAM
+/// too, and comes back to the console.
 async fn logout(State(app): State<Arc<App>>, headers: HeaderMap) -> AppResult<Response> {
     if let Some(api_key) = credential(&headers) {
         app.store.revoke_api_key(&api_key).await?;
     }
     let clear = set_cookie(&app.settings, SESSION_COOKIE, "", "/", 0, "Lax", true);
-    Ok((StatusCode::NO_CONTENT, [(header::SET_COOKIE, clear)]).into_response())
+    let back = format!("{}/", app.settings.console_url);
+    Ok((
+        [(header::SET_COOKIE, clear)],
+        Json(json!({"next": app.identity.logout_url(&back)})),
+    )
+        .into_response())
 }
 
 /// A key carrying the permissions asked for, each one the caller has now:
@@ -159,7 +321,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::testing::{self, Answer};
+    use crate::testing::{self, Answer, Browser};
 
     async fn call(
         app: &Arc<App>,
@@ -180,6 +342,129 @@ mod tests {
             None => Body::empty(),
         };
         testing::request_app(app, request.body(body).unwrap()).await
+    }
+
+    /// Logging in goes to IAM and back: the way back has to be the one
+    /// this browser set out on, `next` stays on the console, and logging
+    /// out says where IAM's session ends too.
+    #[tokio::test]
+    async fn logging_in_and_out_through_iam() {
+        let Some(t) = testing::app(|_| {}).await else {
+            return;
+        };
+        let app = &t.app;
+        let ada = testing::member(&app.store, "ada@example.com").await;
+        let mut browser = Browser::new(app);
+        let started = browser
+            .get("/auth/login?next=https%3A%2F%2Fevil.example&signup")
+            .await;
+        assert!(started.status.is_redirection());
+        assert!(started.cookie(LOGIN_COOKIE).is_some());
+        let to = url::Url::parse(started.headers[header::LOCATION].to_str().unwrap()).unwrap();
+        assert_eq!(to.host_str(), Some("iam.test"));
+        let q: std::collections::HashMap<String, String> = to.query_pairs().into_owned().collect();
+        assert_eq!(q["redirect_uri"], "http://localhost:8000/auth/callback");
+        assert_eq!(q["client_id"], "uzcode-console");
+        assert_eq!(q["prompt"], "create");
+        let state = &q["state"];
+
+        // Another browser can't finish it, nor can a code without a state.
+        let mut other = Browser::new(app);
+        let refused = other
+            .get(&format!("/auth/callback?code={ada}&state={state}"))
+            .await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+        assert_eq!(other.get("/account").await.body["user"], Value::Null);
+
+        let done = browser
+            .get(&format!("/auth/callback?code={ada}&state={state}"))
+            .await;
+        assert!(done.status.is_redirection(), "{}", done.status);
+        // Not off to another site.
+        assert_eq!(
+            done.headers[header::LOCATION],
+            "http://localhost:8080/account"
+        );
+        assert!(done.cookie(SESSION_COOKIE).is_some());
+        let me = browser.get("/account").await.body;
+        assert_eq!(me["user"]["email"], "ada@example.com");
+        assert_eq!(me["user"]["id"], ada.to_string());
+        assert_eq!(me["membership"]["state"], "waived", "{me}");
+        // The way back works once.
+        let again = browser
+            .get(&format!("/auth/callback?code={ada}&state={state}"))
+            .await;
+        assert_eq!(again.status, StatusCode::BAD_REQUEST);
+
+        // A code IAM won't swap, or IAM saying no, logs nobody in.
+        for back in [
+            "code=not-a-code".to_string(),
+            "error=access_denied&error_description=Nope".to_string(),
+        ] {
+            let mut bob = Browser::new(app);
+            let started = bob.get("/auth/login").await;
+            let to = url::Url::parse(started.headers[header::LOCATION].to_str().unwrap()).unwrap();
+            let state = to.query_pairs().find(|(k, _)| k == "state").unwrap().1;
+            let answer = bob
+                .get(&format!("/auth/callback?{back}&state={state}"))
+                .await;
+            assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{back}");
+            assert_eq!(bob.get("/account").await.body["user"], Value::Null);
+        }
+
+        let out = browser.post("/auth/logout", json!({})).await;
+        assert_eq!(out.status, StatusCode::OK, "{}", out.body);
+        assert_eq!(
+            out.body["next"],
+            "http://iam.test/oauth/logout?client_id=uzcode-console\
+             &post_logout_redirect_uri=http%3A%2F%2Flocalhost%3A8080%2F"
+        );
+        assert_eq!(browser.get("/account").await.body["user"], Value::Null);
+    }
+
+    /// An access token IAM made out to us does what it carries, and no
+    /// token from elsewhere does anything.
+    #[tokio::test]
+    async fn an_iam_access_token_does_what_it_carries() {
+        let Some(t) = testing::app(|_| {}).await else {
+            return;
+        };
+        let app = &t.app;
+        let ada = testing::member(&app.store, "ada@example.com").await;
+        let token = |key: &str, sub: uuid::Uuid| {
+            crate::oidc::Keys::new(key).sign(&json!({
+                "iss": "http://iam.test", "sub": sub.to_string(), "aud": "uzcode-console",
+                "token_use": "access", "permissions": ["hosts.list"],
+                "exp": Utc::now().timestamp() + 600,
+            }))
+        };
+        let get = |path: &'static str, token: String| {
+            let app = app.clone();
+            async move {
+                testing::request_app(
+                    &app,
+                    Request::get(path)
+                        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+            }
+        };
+        let iam = crate::identity::LOCAL_SECRET;
+        let hosts = get("/hosts", token(iam, ada)).await;
+        assert_eq!(hosts.status, StatusCode::OK, "{}", hosts.body);
+        let servers = get("/servers", token(iam, ada)).await;
+        assert_eq!(servers.status, StatusCode::FORBIDDEN);
+        assert_eq!(servers.body["missing"], "servers.list");
+        let me = get("/account", token(iam, ada)).await;
+        assert_eq!(me.body["user"]["email"], "ada@example.com");
+        assert_eq!(me.body["permissions"], json!(["hosts.list"]));
+        let forged = get("/hosts", token("not IAM's", ada)).await;
+        assert_eq!(forged.status, StatusCode::UNAUTHORIZED);
+        // Someone IAM doesn't have.
+        let nobody = get("/hosts", token(iam, uuid::Uuid::new_v4())).await;
+        assert_eq!(nobody.status, StatusCode::UNAUTHORIZED);
     }
 
     /// A key made with `hosts.enroll` alone enrolls a host, and gets a 403

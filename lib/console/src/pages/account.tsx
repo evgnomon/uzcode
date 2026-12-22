@@ -11,9 +11,7 @@ import { ErrorNote, Notice, problem, Section } from "@/components/layout";
 import { TEAM_PRICE } from "@/content";
 import { apiUrl, goTo, isMember, post, useMe, type Me } from "@/lib/api";
 import { daysLeft, locked, plural } from "@/lib/membership";
-import { safeNext } from "@/lib/safe-next";
 import { ApiKeys } from "@/pages/api-keys";
-import { UsernameField } from "@/pages/auth";
 import { Link, navigate, useLocation } from "@/lib/router";
 
 const date = (iso: string) =>
@@ -137,46 +135,6 @@ function Locked({ me }: { me: Me }) {
   );
 }
 
-/**
- * For an account from before usernames: it picks one, once. Sent here by a
- * login for another site, it goes on with it after (`next`).
- */
-function PickUsername({ refresh, next }: { refresh: () => Promise<void>; next: string | null }) {
-  const [username, setUsername] = useState("");
-  const [error, setError] = useState<ReactNode>("");
-  const [busy, setBusy] = useState(false);
-  const pick = async (e: FormEvent) => {
-    e.preventDefault();
-    setBusy(true);
-    setError("");
-    try {
-      await post("/account/username", { username });
-      await refresh();
-      if (next) navigate(safeNext(next, "/account", apiUrl()), { replace: true });
-    } catch (err) {
-      setError(problem(err));
-    }
-    setBusy(false);
-  };
-  return (
-    <Card className="mb-8 gap-0 rounded-lg py-5 shadow-none">
-      <CardContent className="px-5">
-        <h3 className="mb-3">Pick a username</h3>
-        <p className="mb-3 text-muted-foreground">
-          Your account doesn't have one yet. You'll need it to log in with uzcode.ai elsewhere, like our git.
-        </p>
-        {error ? <ErrorNote>{error}</ErrorNote> : null}
-        <form onSubmit={pick} className="grid max-w-[380px] gap-3">
-          <UsernameField value={username} onChange={setUsername} />
-          <Button type="submit" variant="outline" disabled={busy}>
-            Keep this username
-          </Button>
-        </form>
-      </CardContent>
-    </Card>
-  );
-}
-
 export function Account() {
   const { me, refresh } = useMe();
   const { query } = useLocation();
@@ -216,7 +174,6 @@ export function Account() {
           <Notice>Thanks! Your payment is being confirmed; this page catches up in a moment.</Notice>
         ) : null}
         {upgrade && out ? <Locked me={me} /> : null}
-        {me.user.username ? null : <PickUsername refresh={refresh} next={query.get("next")} />}
         <Card className="mb-8 gap-0 rounded-lg py-5 shadow-none" aria-label="Membership" data-membership={me.membership?.state}>
           <CardContent className="px-5">
             <h3 className="mb-3">Membership</h3>

@@ -105,10 +105,16 @@ The console (uzcode.ai) and its accounts:
   sends people back there. Cookies are `Secure` once it is `https://`.
 - `UZCODE_AGENT_COOKIE_DOMAIN` — the domain the session cookie is set for, e.g. `uzcode.ai`,
   so the console's own server sees it too.
-- `UZCODE_AGENT_SMTP_PASSWORD` — mail for the sign up and log in codes is on once it is set;
-  `_SMTP_HOST` (default `mail.clusterlean.net`), `_SMTP_PORT` (465, TLS; others STARTTLS),
-  `_SMTP_USER` (`no-reply@uzcode.ai`), `_SMTP_FROM`. Without it the codes go to the log on
-  an `http://` console, and can't go out on an `https://` one.
+- `UZCODE_AGENT_PUBLIC_URL` — where the API is for the world, e.g. `https://api.uzcode.ai`:
+  IAM sends logins back to its `/auth/callback`.
+- `UZCODE_AGENT_IAM_URL` — IAM, where identities live and log in: `https://iam.clusterlean.com`
+  for an `https://` console, else `http://localhost:8100` (`make -C lib/iam run`).
+- `UZCODE_AGENT_IAM_CLIENT_ID` (default `uzcode-console`), `_IAM_CLIENT_SECRET` — the OpenID
+  Connect client the API is at IAM. IAM's client file for it says `"anyone": true` (a new
+  identity sees its account), `"starts_trial": true`, `"subjects": true` (the API asks what
+  an identity holds) and the callback in `redirect_uris`. The console's kube role keeps both.
+- `UZCODE_AGENT_IAM_CACHE_SECONDS` — how long what IAM says an identity holds is kept, default
+  60: how long a grant taken away may still count here.
 - `UZCODE_AGENT_STRIPE_SECRET_KEY`, `_STRIPE_PRICE_ID`, `_STRIPE_WEBHOOK_SECRET` — billing is
   on once all three are set; Stripe's webhook goes to `/stripe/webhook`.
 
@@ -132,41 +138,43 @@ Horizontal scaling settings:
 
 ## The console's account API
 
+The API keeps no accounts: identities, passwords, roles and groups are IAM's
+(iam.clusterlean.com, `lib/iam`, ADR-0003). Each identity that logs in gets a row in `users`
+with its id, email and username as IAM says them, which is what every other row's `user_id`
+points at.
+
+- `GET /auth/login?next=/hosts` (`&signup=1` for IAM's sign up first) — off to IAM, as the
+  client `uzcode-console`, with PKCE.
+- `GET /auth/callback` — IAM's way back: the code is swapped for an ID token, checked against
+  IAM's keys, and the browser gets the `uz_session` cookie, a session good for 30 days, and
+  goes on to `next` on the console.
+- `POST /auth/logout` — ends the session; `{next}` is where the browser ends IAM's too.
 - `GET /account` — who's looking (`user` is null for nobody), their membership
-  (`{state: trial|paid|waived|none, until}`) and their billing.
-- `POST /auth/email/signup`, `/auth/email/login`, `/auth/email/reset` — `{email, password}`;
-  mails a six digit code and sets the `uz_otp` cookie.
-- `POST /auth/email/verify` — `{code}`; logs the browser in with the `uz_session` cookie, a
-  session API key good for 30 days. `X-API-Key` works everywhere the cookie does.
+  (`{state: trial|paid|waived|none, until}`, IAM's word) and their billing.
 - `POST /billing/checkout`, `/billing/portal` — `{url}` to send the browser to.
 - `POST /stripe/webhook` — Stripe's events, signed.
 
-An unsafe request with an `Origin` from a page the API doesn't know is turned away (403).
-`uz-agent-api import-console URL` copies the console's old database over.
+`X-API-Key` works everywhere the cookie does, and so does an access token IAM made out to
+`uzcode-console` (`Authorization: Bearer`), which may do what it carries. An unsafe request
+with an `Origin` from a page the API doesn't know is turned away (403).
 
 ## Who may do what
 
-A new account gets nothing by default. What it may do comes from roles, which it holds directly
+A new identity gets nothing by default. What it may do comes from roles, which it holds directly
 (maybe until a set time), and from groups it's in (ADR-0003, `lib/iam`). The roles and groups ship
 with the code: `member` is what a paying user needs for their own hosts, workspaces, servers,
 providers, tasks and API keys, and group `staff` holds `member` and `staff`. Who holds what is
-data, and you manage it from the API's own binary:
-
-```sh
-uz-agent-api iam show EMAIL                         # groups, roles, and each permission with its source
-uz-agent-api iam role | group                       # what there is
-uz-agent-api iam grant EMAIL group staff
-uz-agent-api iam grant EMAIL role member --until 2027-01-31
-uz-agent-api iam revoke EMAIL role|group NAME
-```
+data at IAM, and you manage it there (`uz-iam iam show EMAIL`, `grant`, `revoke`). What a
+session or an API key may do here is what IAM says the identity holds now
+(`/oauth/subjects/{id}`), kept for `UZCODE_AGENT_IAM_CACHE_SECONDS`; an API key carries no more
+than what was chosen for it.
 
 Every route names the permission it needs, next to its handler (`Api` in
 `src/routes/access.rs`), and is checked before the handler runs. A route naming none has to
 be on one of two short lists there, or the router won't build: `PUBLIC` (the health check,
-signing up and logging in, OpenID Connect's discovery, keys, token and userinfo, Stripe's
+logging in at IAM and back, the keys the clusters check admin shells' tokens with, Stripe's
 webhook, and what a host calls with its own secret, so hosts keep running whatever their
-owner holds) and `SIGNED_IN` (what any account may do: see it, pick a username, log out,
-pay). A test walks the route table to keep it that way. Permissions are always over your own
+owner holds) and `SIGNED_IN` (what any account may do: see it, log out, pay). A test walks the route table to keep it that way. Permissions are always over your own
 things: `hosts.delete` deletes your hosts. `POST /servers/sync` writes the catalog everyone
 shares, so it needs `catalog.sync`, which `member` hasn't got.
 
@@ -174,17 +182,20 @@ shares, so it needs `catalog.sync`, which `member` hasn't got.
 
 Membership is role `member`, held for a while:
 
-- **Trial:** a sign-up holds it for 7 days, once (a `user_roles` row with `until`, given by
-  `trial`).
+- **Trial:** 7 days from signing up at IAM, given by IAM at the identity's first login to
+  uzcode.ai (`starts_trial`), once.
 - **Paid:** each Stripe event for a subscription that's `active` or `trialing` moves `until` to
   the end of the period it paid for (given by `billing:stripe`); it never moves back. Paying
   during the trial starts the first period when the trial ends. Cancelling, or a renewal that
   doesn't pay, moves nothing, so it runs out where the last paid period ended.
 - **Waived:** `membership.waived` (role `staff`, so group `staff`) holds `member` with no end.
 
+Billing stays here until #174 moves it to IAM: until then a Stripe event moves `member` in the
+API's own tables, which grant nothing any more, so billing stays off.
+
 When it runs out nothing is deleted and hosts keep calling home on their own secret; only the
 routes behind `member`'s permissions answer 403, naming what's missing. To try that out on an
-account, move its end: `uz-agent-api iam grant EMAIL role member --until 2000-01-01`.
+account, move its end at IAM: `uz-iam iam grant EMAIL role member --until 2000-01-01`.
 
 ## Ship it
 
