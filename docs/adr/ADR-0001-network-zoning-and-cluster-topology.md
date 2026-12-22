@@ -103,6 +103,7 @@ Total: **11 VMs**. VMs are named after their role. If `system` later moves to it
 
 - Control plane and data plane are split: the gateway controller runs in `system`; the Envoy proxies on `ingress-1` and `ingress-2` receive config over xDS and have no Kubernetes API permissions and no service account tokens.
 - Nodes carry the label `node-restriction.kubernetes.io/zone=ingress` (which a kubelet cannot set on itself), a taint, and required node affinity. An admission policy rejects any other pod that tries to tolerate the taint.
+- No pod on the ingress nodes runs privileged, shares a host namespace, mounts a host path, adds a capability or holds a token the API server takes; their logs and metrics come from the host's daemon (#25, #26). `uz kube sync` fails, naming the pod, on any that does (`edge_pods/check`, #27), so a later role that is let onto the edge can't bring one back unnoticed. Only k3s's ServiceLB pods add a capability there (`NET_ADMIN`, in their own network namespace, to forward the node's ports to the Envoys' Service).
 - ingress-nginx is not used (retired upstream in March 2026).
 - The cloud load balancer accepts traffic from the WAF provider's ranges only on 80 and 443. The mail and DNS ports (25, 465, 587, 993, 995; 53 UDP and TCP) are open to anyone and go to the same Envoy proxies (Amendment 1).
 

@@ -1504,7 +1504,7 @@ fn scraped_nodes(answer: &str) -> std::collections::BTreeSet<String> {
 /// Whether `obs-agents` may run on the ingress nodes now: labelled for
 /// their zone, as a cluster from before #25 and #26 has it. A new one, or
 /// one that left them, may not, and doesn't go back.
-async fn agents_on_edge(ctx: &Ctx, cluster: &Cluster) -> Result<bool> {
+pub async fn agents_on_edge(ctx: &Ctx, cluster: &Cluster) -> Result<bool> {
     let out = kubectl(ctx, cluster)
         .args(["get", "namespace", AGENTS_NAMESPACE, "-o", "json"])
         .any_code()

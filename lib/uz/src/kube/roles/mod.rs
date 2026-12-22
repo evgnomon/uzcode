@@ -13,6 +13,7 @@ pub mod console;
 pub mod control_plane;
 pub mod controllers;
 pub mod dns;
+pub mod edge_pods;
 pub mod envoy_gateway;
 pub mod forgejo;
 pub mod ha;
