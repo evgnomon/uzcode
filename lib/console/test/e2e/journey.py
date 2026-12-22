@@ -313,6 +313,21 @@ async def main():
                 await no_uz("the provider token form")
                 await fill(f"{tokens} input[type=password]", CLOUD_TOKEN)
                 await button("Use this token", f"document.querySelector('{tokens}')")
+                # Staff powers come only after a passkey touch at IAM (#186):
+                # syncing the catalog sends them to add one and touch it, with
+                # Chromium's virtual authenticator for the security key, and
+                # back to the hosts page, whose provider token is kept.
+                await cdp("WebAuthn.enable")
+                await cdp("WebAuthn.addVirtualAuthenticator", options={
+                    "protocol": "ctap2", "transport": "usb", "hasResidentKey": False,
+                    "hasUserVerification": True, "isUserVerified": True, "automaticPresenceSimulation": True})
+                check("staff are sent to touch a passkey first", await soon(lambda: at_iam("passkey"), 20), await cdp.js("location.href"))
+                await click("#passkey-go")
+                check("they add one", await soon(lambda: cdp.js("document.querySelector('#passkey-go')?.innerText === 'Touch it'"), 15),
+                      await cdp.js("document.body.innerText.slice(0, 400)"))
+                await click("#passkey-go")
+                check("a touch brings them back to the hosts page", await soon(lambda: on_console("/hosts"), 20), await cdp.js("location.href"))
+                check("which offers a new host again", await soon(lambda: button("New host")))
                 form = 'form[aria-label="New host"]'
                 check("the token is taken and sizes offered", await soon(exists(f"{form} select[aria-label=Size]"), 20), await cdp.js("document.body.innerText.slice(0, 400)"))
                 size = await cdp.js(f"document.querySelector('{form} select[aria-label=Size]').selectedOptions[0]?.innerText")
