@@ -722,7 +722,7 @@ mod tests {
                 .any(|i| i["kind"] == "Certificate" && i["metadata"]["name"] == "mesh-caller-web")
         );
         // Stalwart's gate lets this identity in.
-        assert_eq!(mail::gate().callers, [identity_of_the_site()]);
+        assert_eq!(mail::gate(true).callers(), [identity_of_the_site()]);
 
         let own = Settings {
             smtp_host: "smtp.example.net".into(),

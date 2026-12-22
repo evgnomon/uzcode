@@ -1912,15 +1912,20 @@ pub async fn edge_addresses(ctx: &Ctx, cluster: &Cluster) -> Result<Vec<IpAddr>>
 pub struct Port<'a> {
     /// The listener's name, and its route's after the Gateway's.
     pub name: &'a str,
-    /// The port the edge answers on, and the backend Service's.
+    /// The port the edge answers on.
     pub port: u16,
+    /// The backend Service's port: `port`, or the door of the backend's
+    /// gate it comes in through ([`mesh::Door`]).
+    pub to: u16,
     pub udp: bool,
 }
 
 /// What a role puts on the edge for ports that aren't HTTP: mail, DNS,
 /// git over SSH. A Gateway of its own with a TCP or UDP listener for each
-/// port, and a `TCPRoute` or `UDPRoute` from it to the same port of
-/// `service`. Envoy passes the bytes through as they are, so TLS (mail's
+/// port, and a `TCPRoute` or `UDPRoute` from it to `service`'s port
+/// [`Port::to`]: the same, or a door of the backend's gate, where the
+/// Envoys present their certificate ([`mesh`]; the door's
+/// `BackendTLSPolicy` comes with the gate). Envoy passes the bytes through as they are, so TLS (mail's
 /// implicit and STARTTLS alike) ends at the backend, and no key of it sits
 /// in the ingress zone. With `proxy_protocol`, Envoy opens every TCP
 /// connection with a PROXY protocol v2 header, so the backend still sees
@@ -1972,7 +1977,7 @@ impl Passthrough<'_> {
                 "metadata": {"name": self.route_name(p), "namespace": self.namespace},
                 "spec": {
                     "parentRefs": [{"name": self.name, "sectionName": p.name}],
-                    "rules": [{"backendRefs": [{"name": self.service, "port": p.port}]}],
+                    "rules": [{"backendRefs": [{"name": self.service, "port": p.to}]}],
                 },
             })
         }));
@@ -2158,6 +2163,13 @@ pub fn with_backend_tls(manifest: &mut Value) {
 /// nothing from the edge but through a gate. Its own pods and `also` reach
 /// every port.
 pub fn edge_only_gated(namespace: &str, also: &[&str]) -> Value {
+    edge_only_through(namespace, also, &[mesh::PORT])
+}
+
+/// [`edge_only_gated`] with the Envoys on `ports`: the doors of the
+/// namespace's gates ([`mesh::Gate::edge_ports`]), and any port the Envoys
+/// still reach by address.
+pub fn edge_only_through(namespace: &str, also: &[&str], ports: &[u16]) -> Value {
     let mut policy = edge_only(namespace, also);
     let envoys = policy["spec"]["ingress"][0]["from"][0].take();
     if let Some(from) = policy["spec"]["ingress"][0]["from"].as_array_mut() {
@@ -2168,7 +2180,7 @@ pub fn edge_only_gated(namespace: &str, also: &[&str]) -> Value {
             0,
             json!({
                 "from": [envoys],
-                "ports": [{"port": mesh::PORT, "protocol": "TCP"}],
+                "ports": ports.iter().map(|p| json!({"port": p, "protocol": "TCP"})).collect::<Vec<_>>(),
             }),
         );
     }
@@ -2554,11 +2566,13 @@ mod tests {
             Port {
                 name: "dns",
                 port: 53,
+                to: 53,
                 udp: true,
             },
             Port {
                 name: "dns-tcp",
                 port: 53,
+                to: 53,
                 udp: false,
             },
         ];

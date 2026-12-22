@@ -510,6 +510,32 @@ and a gate in each backend's pods.**
   inside, and VictoriaMetrics' dashboards sidecar reaches RustFS's S3 API.
   The namespaces in `rustfs_clients` run pods uz doesn't make, so they
   still reach RustFS by address.
+- **The edge's TCP routes** (#193) take the same certificate: Envoy
+  Gateway applies a `BackendTLSPolicy` and the EnvoyProxy's client
+  certificate to a `TCPRoute`'s backend as to an `HTTPRoute`'s (1.10, the
+  one we run). Each mail port (25, 465, 587, 993, 995) goes to a door of
+  Stalwart's gate, and git over SSH to a door of Forgejo's. A gate can have
+  several doors, each a port of its own with its callers and its app port,
+  rather than names in the SNI: the Envoys send every port of a Service
+  the same SNI (the policy's hostname), and a PROXY protocol header comes
+  before any SNI. The Envoys write that header before their TLS; a mail
+  door takes it once the handshake has let them in and opens Stalwart's
+  connection with one naming the same client, and the contact form's door
+  writes one naming the form. Stalwart takes the header from the pod's
+  loopback alone, where only its gate connects from, so no pod can name a
+  client's address any more (before, any pod that reached Stalwart's mail
+  ports could). A gate opens the app's connection only once the handshake
+  is done, so a caller it turns away never reaches the app at all.
+- **What stays by address, and why.** DNS (53, UDP and TCP): UDP can't
+  carry TLS, its answers are public, and its TCP port answers the same as
+  UDP, so a certificate there would keep out nothing UDP lets in; the
+  NetworkPolicy keeps it to the Envoys. The registry's `TLSRoute` passes
+  its TLS through to the registry, so the Envoys have no connection of
+  their own to add a certificate to; the registry checks every push and
+  pull itself. Ending TLS at the Envoys and re-encrypting to a gate is
+  #196. Stalwart's web admin is still by address until its gate gets a
+  door for it (#195). `mesh/check` names every backend the Envoys reach by
+  address but DNS.
 - **The databases** keep CloudNativePG's own TLS, inside each namespace.
 
 The mesh control plane in `system` and the sidecars' xDS port are gone
@@ -531,8 +557,10 @@ from the zones: the gates' config is static, written by `uz kube sync`.
 - The gates are ours to keep: an Envoy pinned to the one Envoy Gateway
   runs, a config that `uz kube sync` writes, and `mesh/check` to say what
   isn't gated yet. A mesh would do it for us, at the price above.
-- DNS over UDP can't carry TLS and the registry's TLS is passed through,
-  so those stay by address until #193 decides them.
+- DNS stays by address for good, and the registry until #196 ends its
+  TLS at the Envoys. The TLS of mail and of git over SSH still ends in
+  the app, so no firewall looks inside it (Amendment 3); the gate only
+  says who may connect.
 
 ## In uzcode
 
@@ -680,12 +708,12 @@ What that sets up:
   own ServiceLB `LoadBalancer`. Envoy passes the bytes through, so TLS on
   every mail port ends at Stalwart and no mail key sits on `ingress`.
   A `BackendTrafficPolicy` has Envoy open each mail connection with the
-  PROXY protocol (v2), and `uz mail configure` has Stalwart's mail
-  listeners take it from the pod networks of the nodes the Envoys run on,
-  so Stalwart no longer has to sit on the node that answers. The mail
-  name then points at the ingress nodes, while reverse DNS and SPF stay
-  with the worker Stalwart sends from. Forgejo's SSH port, when it's on,
-  is a `TCPRoute` the same way.
+  PROXY protocol (v2), so Stalwart no longer has to sit on the node that
+  answers; since #193 the header reaches Stalwart through its gate
+  (Amendment 4), and its mail listeners take it from the pod's loopback
+  alone. The mail name then points at the ingress nodes, while reverse
+  DNS and SPF stay with the worker Stalwart sends from. Forgejo's SSH
+  port, when it's on, is a `TCPRoute` the same way.
 - Every role's pods run under restricted Pod Security, as numbered users
   with no capabilities and the runtime's seccomp profile: Stalwart,
   PowerDNS, the console (and its Postgres), Forgejo, the registry, RustFS
@@ -734,19 +762,29 @@ What that sets up:
 - Calls through the edge are mTLS (Amendment 4, #10): `uz kube sync`
   keeps the CA (`mesh/ca`: cert-manager's ClusterIssuer `uzcode-mesh`)
   and the Envoys' certificate, which the EnvoyProxy presents to the
-  backends. clusterlean.com's `web`, the console, its API and IAM (#190)
-  and Forgejo's web (#192) take them through their gates only: each
-  Service's port for the edge is the gate's (15443), a `BackendTLSPolicy`
-  has the Envoys check the gate's certificate, and the namespace's
-  `from-the-edge` lets the Envoys in on that port alone (and on Forgejo
-  SSH's, until #193 gates it). The API's Service keeps its own port 8000
+  backends. clusterlean.com's `web`, the console, its API and IAM (#190),
+  Forgejo's web (#192), and the mail ports and git over SSH (#193) take
+  them through their gates only: each Service's port for the edge is a
+  door of the gate (15443; Stalwart's 15025, 15465, 15587, 15993 and
+  15995, one for each mail port; Forgejo SSH's 15022, on `forgejo-http`),
+  a `BackendTLSPolicy` has the Envoys check the gate's certificate on
+  those ports, and the namespace's `from-the-edge` lets the Envoys in on
+  them alone (and on Stalwart's web admin, 8080, until #195 gates it).
+  The mail doors take the Envoys' PROXY protocol header and pass it on to
+  Stalwart, whose mail listeners trust 127.0.0.0/8 and nothing else; the
+  contact form's door writes the form's. `mail/install` sets the
+  listeners before the pod rolls for the new doors, so both change on
+  the same start. Each gate opens the app's connection only after the
+  handshake (Envoy's `upstream_connect_mode`), which SMTP and IMAP,
+  where the server speaks first, are fine with. The API's Service keeps its own port 8000
   for the console beside it, and `forgejo-http` its 3000, which only the
   namespace's own pods reach. Forgejo's chart takes no init containers of
   ours, so its gate is a plain container beside Forgejo rather than a
   native sidecar. A pod with no
   certificate, or a valid one for another service, fails the handshake.
   `mesh/check` checks the CA, the Envoys' certificate and every gate's
-  policy, and names each backend the Envoys still reach by address alone.
+  policy, and names each backend of an HTTP, TCP or TLS route the Envoys
+  still reach by address alone, but DNS, which stays so by design.
 - Runtime detection (#31): Falco, not Tetragon, on the host of every
   node, ingress nodes too, installed and kept running by the daemon (its
   `runtime` module): a host service, not a privileged pod, so the edge

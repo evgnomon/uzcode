@@ -124,12 +124,12 @@ impl Settings {
 
     /// RustFS's gate: obs, by its certificate, onto the S3 API (#191).
     pub fn gate(&self) -> mesh::Gate<'static> {
-        mesh::Gate {
-            namespace: NAMESPACE,
-            name: NAME,
-            app_port: PORT,
-            callers: vec![obs::dashboards_caller().identity()],
-        }
+        mesh::Gate::new(
+            NAMESPACE,
+            NAME,
+            PORT,
+            vec![obs::dashboards_caller().identity()],
+        )
     }
 
     /// Everything RustFS is, as one kubectl `List`, with the claim at
@@ -735,7 +735,7 @@ mod tests {
             obs::metrics_labels()
         );
         assert_eq!(
-            s.gate().callers,
+            s.gate().callers(),
             ["spiffe://cluster.local/ns/obs/svc/vmsingle"]
         );
         let items = m["items"].as_array().unwrap();

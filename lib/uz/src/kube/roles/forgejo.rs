@@ -239,6 +239,10 @@ const UID: u32 = 1000;
 const SSH_LISTEN_PORT: u16 = 2222;
 /// The chart's Service for git over SSH, and its Gateway on the edge.
 const SSH_SERVICE: &str = "forgejo-ssh";
+/// The gate's door for git over SSH (#193), and its port's name on the pod
+/// and on the web's Service, which the edge's SSH route goes to.
+const SSH_DOOR: u16 = 15022;
+const SSH_DOOR_NAME: &str = "mesh-ssh";
 /// The OpenID Connect login source: its name is in the callback's path and
 /// on the button.
 const OIDC_SOURCE: &str = "uzcode";
@@ -634,21 +638,28 @@ impl Settings {
         })
     }
 
-    /// The web UI's gate: the Envoys, by their certificate, and no one else.
+    /// Forgejo's gate: the Envoys, by their certificate, and no one else,
+    /// onto the web UI and, with git over SSH on, onto SSH through a door
+    /// of its own (#193). Forgejo sees SSH clients come from 127.0.0.1, as
+    /// it saw them come from an Envoy before: the edge never sent it their
+    /// address.
     pub fn gate(&self) -> mesh::Gate<'static> {
-        mesh::Gate::behind_the_edge(NAMESPACE, HTTP_SERVICE, HTTP_PORT)
+        let gate = mesh::Gate::behind_the_edge(NAMESPACE, HTTP_SERVICE, HTTP_PORT);
+        if self.ssh_port.is_none() {
+            return gate;
+        }
+        gate.with(mesh::Door::for_the_edge(
+            SSH_DOOR_NAME,
+            SSH_DOOR,
+            SSH_LISTEN_PORT,
+            mesh::Proxy::None,
+        ))
     }
 
     /// The namespace's policies: nothing comes in but the Envoys, on the
-    /// gate's port and, with git over SSH on the edge, on SSH's (#193 puts
-    /// that behind a gate too), and the namespace's own pods.
+    /// gate's doors, and the namespace's own pods.
     fn policies(&self) -> Vec<Value> {
-        let mut edge = envoy_gateway::edge_only_gated(NAMESPACE, &[]);
-        if self.ssh_port.is_some()
-            && let Some(ports) = edge["spec"]["ingress"][0]["ports"].as_array_mut()
-        {
-            ports.push(json!({"port": SSH_LISTEN_PORT, "protocol": "TCP"}));
-        }
+        let edge = envoy_gateway::edge_only_through(NAMESPACE, &[], &self.gate().edge_ports());
         vec![netpol::deny(NAMESPACE), edge]
     }
 
@@ -861,10 +872,11 @@ impl Settings {
             // The gate, beside Forgejo: the chart takes no init containers
             // of ours for a native sidecar.
             "extraContainers": [gate.container()],
-            // The edge comes in through the gate. The chart's own port
-            // (3000) stays for the namespace's own pods and port-forwards,
-            // which the Envoys don't reach (`policies`).
-            "service": {"http": {"extraPorts": [gate.service_port()]}},
+            // The edge comes in through the gate, git over SSH too. The
+            // chart's own ports (3000, and SSH's) stay for the namespace's
+            // own pods and port-forwards, which the Envoys don't reach
+            // (`policies`).
+            "service": {"http": {"extraPorts": gate.service_ports()}},
             "extraContainerVolumeMounts": [
                 {"name": "brand", "mountPath": BRAND_DIR, "readOnly": true},
                 {"name": "theme", "mountPath": THEME_DIR, "readOnly": true},
@@ -1749,17 +1761,19 @@ async fn traefik_middleware(ctx: &Ctx, cluster: &Cluster) -> Result<Outcome> {
     apply(ctx, cluster, &list.to_string()).await
 }
 
-/// git over SSH on the edge: `port` passed through to the chart's Service.
+/// git over SSH on the edge: `port` passed through to the gate's SSH door,
+/// on the web's Service, where the Envoys present their certificate.
 fn ssh_objects(port: u16) -> Vec<Value> {
     let ports = [Port {
         name: "ssh",
         port,
+        to: SSH_DOOR,
         udp: false,
     }];
     Passthrough {
         namespace: NAMESPACE,
         name: SSH_SERVICE,
-        service: SSH_SERVICE,
+        service: HTTP_SERVICE,
         ports: &ports,
         proxy_protocol: false,
     }
@@ -3064,7 +3078,7 @@ mod tests {
         let route = extra.iter().find(|o| o["kind"] == "TCPRoute").unwrap();
         assert_eq!(
             route["spec"]["rules"][0]["backendRefs"][0],
-            json!({"name": SSH_SERVICE, "port": 2222})
+            json!({"name": HTTP_SERVICE, "port": SSH_DOOR})
         );
         assert!(extra.iter().any(|o| o["kind"] == "NetworkPolicy"));
         // Its own LoadBalancer while Traefik runs.
@@ -3089,10 +3103,10 @@ mod tests {
             let extra = json!({"items": settings(ssh).values()["extraDeploy"]});
             assert_eq!(netpol::problems(&extra, &[NAMESPACE]), Vec::<String>::new());
             let edge = netpol::find(&extra, NAMESPACE, envoy_gateway::EDGE_ONLY).unwrap();
-            // The Envoys on the gate's port, and SSH's while it has no gate.
+            // The Envoys on the gate's doors only, SSH's too (#193).
             let mut ports = vec![json!({"port": mesh::PORT, "protocol": "TCP"})];
             if ssh.is_some() {
-                ports.push(json!({"port": SSH_LISTEN_PORT, "protocol": "TCP"}));
+                ports.push(json!({"port": SSH_DOOR, "protocol": "TCP"}));
             }
             assert_eq!(edge["spec"]["ingress"][0]["ports"], json!(ports));
         }
@@ -3118,12 +3132,20 @@ mod tests {
             .find(|o| o["kind"] == "BackendTLSPolicy")
             .unwrap();
         assert_eq!(policy["spec"]["targetRefs"][0]["name"], HTTP_SERVICE);
+        // SSH's door is the Envoys' too: they check the gate there as well.
+        assert_eq!(
+            policy["spec"]["targetRefs"][1]["sectionName"],
+            SSH_DOOR_NAME
+        );
         assert!(extra.iter().any(|o| o["kind"] == "Certificate"));
-        // The chart's Service gets the gate's port beside its own, and
-        // keeps the SSH settings.
+        // The chart's Service gets the gate's doors beside its own port,
+        // and keeps the SSH settings.
         assert_eq!(
             v["service"]["http"]["extraPorts"],
-            json!([{"name": mesh::PORT_NAME, "port": mesh::PORT, "targetPort": mesh::PORT_NAME}])
+            json!([
+                {"name": mesh::PORT_NAME, "port": mesh::PORT, "targetPort": mesh::PORT_NAME},
+                {"name": SSH_DOOR_NAME, "port": SSH_DOOR, "targetPort": SSH_DOOR_NAME},
+            ])
         );
         assert_eq!(v["service"]["ssh"]["port"], 2222);
         // The gate runs beside Forgejo, a plain container, with its files.

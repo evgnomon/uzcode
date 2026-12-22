@@ -42,8 +42,8 @@ use crate::kube::remote::{kubectl, kubectl_json};
 use crate::kube::roles::envoy_gateway;
 use crate::kube::roles::hcloud_csi::{LOCATION_LABEL, PROVIDER, PROVIDER_KEY, cluster_token};
 use crate::kube::roles::mail::{
-    MAIL_SERVICE, NAME, NAMESPACE, RESOLVER_PORT, TLS_SECRET, dns_resolver, edge_targets,
-    has_resolver, listener_networks, mail_port, proxy_networks, uses_resolver,
+    MAIL_SERVICE, NAME, NAMESPACE, RESOLVER_PORT, TLS_SECRET, cluster_networks, dns_resolver,
+    edge_targets, gated, has_resolver, listener_networks, mail_port, proxy_networks, uses_resolver,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
@@ -1074,12 +1074,14 @@ pub async fn run(opts: Options) -> Result<bool> {
             .as_object()
             .is_some_and(|b| b.keys().any(|a| a.ends_with(&format!(":{port}"))))
     };
-    // On the edge every mail connection comes from an Envoy, with the
-    // PROXY protocol.
-    let proxies = if edge {
-        proxy_networks(&cluster)
-    } else {
-        Vec::new()
+    // On the edge every mail connection comes from Stalwart's gate, with
+    // the PROXY protocol (#193); before `uz kube sync` gives the gate its
+    // doors, from an Envoy, in the pod network.
+    let deployment = kubectl_json(context, &["-n", NAMESPACE, "get", "deployment", NAME]).await?;
+    let proxies = match (edge, gated(&deployment)) {
+        (false, _) => Vec::new(),
+        (true, true) => proxy_networks(),
+        (true, false) => cluster_networks(&cluster),
     };
     let trusted: serde_json::Map<String, Value> =
         proxies.iter().map(|n| (n.clone(), json!(true))).collect();
@@ -1117,7 +1119,7 @@ pub async fn run(opts: Options) -> Result<bool> {
         }
         changes.push(Change::Stalwart {
             what: format!(
-                "{} on {port}: take the Envoys' PROXY protocol from the pod network ({})",
+                "{} on {port}: take the PROXY protocol from {}",
                 l["name"].as_str().unwrap_or("a listener"),
                 proxies.join(", ")
             ),
@@ -1131,8 +1133,6 @@ pub async fn run(opts: Options) -> Result<bool> {
     // asks them itself. Not before the pod has it, or nothing resolves.
     let resolver = stalwart.singleton("x:DnsResolver").await?;
     if !uses_resolver(&resolver) {
-        let deployment =
-            kubectl_json(context, &["-n", NAMESPACE, "get", "deployment", NAME]).await?;
         if has_resolver(&deployment) {
             changes.push(Change::Stalwart {
                 what: format!(

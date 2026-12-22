@@ -15,22 +15,27 @@
 //! certificate from its `letsencrypt` ClusterIssuer. The mail ports (25, 465, 587, 993,
 //! 995) are on the edge too (ADR-0001, Amendment 1): TCP listeners and
 //! `TCPRoute`s that pass the bytes through to Stalwart, so TLS ends there
-//! and no mail key sits in the ingress zone. Envoy opens each connection
-//! with the PROXY protocol (v2), so Stalwart still sees the senders' real
-//! addresses for SPF, DMARC and its spam checks. Stalwart's mail listeners
-//! take it from the cluster's pod network ([`proxy_networks`]), which
-//! stays when the ingress nodes are replaced: `mail/install` sets that
-//! right after the ports move, [`uz mail configure`](crate::mail::configure)
+//! and no mail key sits in the ingress zone. Each route goes to a door of
+//! Stalwart's gate ([`mesh`], [`MAIL_DOORS`], #193), where the Envoys
+//! present their certificate, as they do to the HTTP backends. Envoy opens
+//! each connection with the PROXY protocol (v2), before that TLS; the gate
+//! takes the header once the handshake has let the Envoys in, and opens
+//! Stalwart's connection with one naming the same client, so Stalwart
+//! still sees the senders' real addresses for SPF, DMARC and its spam
+//! checks. Stalwart's mail listeners take the header from the pod's
+//! loopback alone ([`proxy_networks`]), where only the gate connects from:
+//! no other pod can name a client's address. `mail/install` sets that as
+//! the gate gets its doors, [`uz mail configure`](crate::mail::configure)
 //! too, and `mail/verify` tells when they don't. The mail name points at the
 //! edge (its ingress Floating IPs when it has them, which outlive the
 //! nodes), while
 //! Stalwart sends from the worker it runs on, which keeps the reverse DNS
-//! and SPF. NetworkPolicies keep the namespace to the Envoys, and to
-//! clusterlean's contact form (#24), which comes through Stalwart's gate
-//! ([`mesh`], #191): by its certificate, onto submissions (465) and nothing
-//! else, from its own pods' loopback. The gate hands Stalwart the
-//! connection from 127.0.0.1, outside the PROXY protocol's networks, and
-//! the form's own TLS to Stalwart rides inside the gate's. Web
+//! and SPF. NetworkPolicies keep the namespace to the Envoys, on the gate's
+//! doors and the web admin's port (#195 gates that), and to clusterlean's
+//! contact form (#24), which comes through the gate too (#191): by its
+//! certificate, onto submissions (465) and nothing else, from its own pods'
+//! loopback. The gate opens that connection with a PROXY header naming the
+//! form's pod, and the form's own TLS to Stalwart rides inside the gate's. Web
 //! requests reach Stalwart from the Envoys themselves, so it takes the
 //! client's address from `X-Forwarded-For` (`useXForwarded`), which the
 //! edge writes itself and never takes from the client
@@ -144,15 +149,56 @@ fn senders() -> Vec<mesh::Caller<'static>> {
     vec![clusterlean::caller()]
 }
 
+/// The doors of Stalwart's gate for the Envoys, one for each mail port
+/// (#193): (its port's name, its port, the mail port).
+pub const MAIL_DOORS: [(&str, u16, u16); 5] = [
+    ("mesh-25", 15025, 25),
+    ("mesh-465", 15465, 465),
+    ("mesh-587", 15587, 587),
+    ("mesh-993", 15993, 993),
+    ("mesh-995", 15995, 995),
+];
+
 /// Stalwart's gate: the senders, by their certificate, onto submissions
-/// and nothing else (#191).
-pub fn gate() -> mesh::Gate<'static> {
-    mesh::Gate {
-        namespace: NAMESPACE,
-        name: NAME,
-        app_port: SUBMISSIONS_PORT,
-        callers: senders().iter().map(mesh::Caller::identity).collect(),
+/// and nothing else (#191); on the edge (`edge`), the Envoys too, by
+/// theirs, onto each mail port through a door of its own (#193). There the
+/// gate takes the Envoys' PROXY protocol header and opens Stalwart's
+/// connection with one naming the same client, and opens the senders'
+/// with one naming the sender: Stalwart takes the header from the pod's
+/// loopback alone ([`proxy_networks`]), so every connection from there has
+/// to start with one.
+pub fn gate(edge: bool) -> mesh::Gate<'static> {
+    let mut gate = mesh::Gate::new(
+        NAMESPACE,
+        NAME,
+        SUBMISSIONS_PORT,
+        senders().iter().map(mesh::Caller::identity).collect(),
+    );
+    if !edge {
+        return gate;
     }
+    gate.doors[0].proxy = mesh::Proxy::Send;
+    for (name, door, port) in MAIL_DOORS {
+        gate = gate.with(mesh::Door::for_the_edge(
+            name,
+            door,
+            port,
+            mesh::Proxy::Pass,
+        ));
+    }
+    gate
+}
+
+/// The namespace's policies on the edge (#24): nothing comes in but the
+/// Envoys, on the gate's doors and the web admin's port (by address until
+/// #195 gates it), and the namespace's own pods.
+fn edge_policies() -> Vec<Value> {
+    let mut ports = gate(true).edge_ports();
+    ports.push(HTTP_PORT);
+    vec![
+        netpol::deny(NAMESPACE),
+        envoy_gateway::edge_only_through(NAMESPACE, &[], &ports),
+    ]
 }
 
 /// The policy that lets the senders' namespaces in on the gate's port
@@ -280,12 +326,14 @@ impl Settings {
         })
     }
 
-    /// Where the mail ports answer on the edge, with the PROXY protocol.
+    /// Where the mail ports answer on the edge, with the PROXY protocol,
+    /// each going to its door of Stalwart's gate ([`MAIL_DOORS`]).
     pub fn passthrough(&self) -> Passthrough<'static> {
         const PORTS: [Port<'static>; 5] = {
             let mut ports = [Port {
                 name: "",
                 port: 0,
+                to: 0,
                 udp: false,
             }; 5];
             let mut i = 0;
@@ -293,6 +341,7 @@ impl Settings {
                 ports[i] = Port {
                     name: MAIL_PORTS[i].0,
                     port: MAIL_PORTS[i].1,
+                    to: MAIL_DOORS[i].1,
                     udp: false,
                 };
                 i += 1;
@@ -302,7 +351,7 @@ impl Settings {
         Passthrough {
             namespace: NAMESPACE,
             name: MAIL_SERVICE,
-            service: MAIL_SERVICE,
+            service: NAME,
             ports: &PORTS,
             proxy_protocol: true,
         }
@@ -448,19 +497,16 @@ impl Settings {
                 },
             },
         });
-        let gate = gate();
+        let gate = gate(self.edge);
         gate.add_to(&mut deployment);
+        let mut web_ports =
+            vec![json!({"name": "http", "port": HTTP_PORT, "targetPort": HTTP_PORT})];
+        web_ports.extend(gate.service_ports());
         let web = json!({
             "apiVersion": "v1",
             "kind": "Service",
             "metadata": meta(NAME),
-            "spec": {
-                "selector": {"app": NAME},
-                "ports": [
-                    {"name": "http", "port": HTTP_PORT, "targetPort": HTTP_PORT},
-                    gate.service_port(),
-                ],
-            },
+            "spec": {"selector": {"app": NAME}, "ports": web_ports},
         });
         let mut mail = json!({
             "apiVersion": "v1",
@@ -482,9 +528,11 @@ impl Settings {
         let mut items = vec![claim, resolver, deployment, web];
         items.extend(gate.objects());
         if self.edge {
+            // The mail ports' own Service stays, for the namespace's pods:
+            // the edge goes to the gate's doors on Stalwart's.
             items.push(mail);
             items.extend(self.passthrough().objects());
-            items.extend(envoy_gateway::edge_policies(NAMESPACE, &[]));
+            items.extend(edge_policies());
             items.push(senders_policy());
             // Stalwart goes by X-Forwarded-For, so only the edge writes it.
             items.push(envoy_gateway::client_address(NAMESPACE, NAME));
@@ -531,15 +579,30 @@ pub fn edge_targets(context: &str, answering: Vec<IpAddr>) -> Result<Vec<IpAddr>
 const K3S_CLUSTER_CIDR: [&str; 2] = ["10.42.0.0/16", "fd00:42::/56"];
 
 /// The networks Stalwart's mail listeners take the PROXY protocol from:
-/// the cluster's whole pod network ([`cluster_networks`]), which stays when
-/// nodes are replaced. Trusting the Envoys' nodes' own pod networks broke
-/// mail each time the ingress nodes were (#148): the new Envoys' got cut
-/// off mid-handshake. Who may connect is the NetworkPolicy's to say
-/// ([`envoy_gateway::edge_only`]): the Envoys and the namespace's own
-/// pods, so every connection from the pod network has to start with it.
-/// Empty when no node has a pod network yet.
-pub fn proxy_networks(cluster: &Cluster) -> Vec<String> {
-    cluster_networks(cluster)
+/// the pod's loopback, where its gate connects from ([`gate`], #193). The
+/// gate believes the Envoys' header only from a caller that passed its
+/// TLS with their certificate, and writes the senders' itself, so no pod
+/// can name a client's address any more. Before the gate, the listeners
+/// took it from the cluster's whole pod network ([`cluster_networks`]),
+/// and any pod that reached them could name any address.
+pub const PROXY_NETWORKS: [&str; 1] = ["127.0.0.0/8"];
+
+/// [`PROXY_NETWORKS`], as Stalwart's listeners list them.
+pub fn proxy_networks() -> Vec<String> {
+    PROXY_NETWORKS.iter().map(|n| n.to_string()).collect()
+}
+
+/// Whether Stalwart's deployment `deployment` has the gate's doors for the
+/// Envoys, so its mail listeners can take the PROXY protocol from the
+/// gate alone: before that, the Envoys connect from the pod network.
+pub fn gated(deployment: &Value) -> bool {
+    let door = MAIL_DOORS[0].0;
+    deployment["spec"]["template"]["spec"]["initContainers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|c| c["ports"].as_array().into_iter().flatten())
+        .any(|p| p["name"] == door)
 }
 
 /// The cluster's pod networks: k3s's `--cluster-cidr`, as a server's
@@ -1075,6 +1138,14 @@ async fn install(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> 
         moved = release_lb(ctx, cluster, NAMESPACE, MAIL_SERVICE).await?;
     }
     let moved = moved != Outcome::Ok;
+    // Stalwart reads its listeners when it starts. When the apply rolls the
+    // pod for a new gate, the listeners' new trust goes in first, so the
+    // pod starts with both and mail isn't cut off in between.
+    let mut trusted = Outcome::Ok;
+    if s.edge {
+        let rolls = gate_changes(ctx, cluster).await?;
+        trusted = trust_gate(ctx, cluster, moved, !rolls).await?;
+    }
     let outcome = Outcome::changed(moved).and(apply(ctx, cluster, &manifest).await?);
     if !ctx.check() && outcome != Outcome::Ok {
         // The first start attaches a new volume.
@@ -1091,7 +1162,7 @@ async fn install(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> 
     if !s.edge {
         return Ok(outcome);
     }
-    let trusted = trust_proxies(ctx, cluster, moved).await?;
+    let trusted = trusted.and(trust_proxies(ctx, cluster, moved).await?);
     if moved && !ctx.check() {
         ctx.note(
             "the mail ports moved to the edge: run `uz mail configure` now, so the mail \
@@ -1101,14 +1172,28 @@ async fn install(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> 
     Ok(outcome.and(trusted))
 }
 
-/// Has Stalwart's mail listeners take the Envoys' PROXY protocol
-/// ([`proxy_networks`]), and restarts it for them, and has its web side go
-/// by the client's address too ([`forward_clients`]). It runs after the mail
-/// ports moved to the edge, not before: until then ServiceLB may hand
-/// Stalwart connections from those very networks without the header.
-/// Moving them while Stalwart can't be asked fails the run, since mail
-/// fails until `uz mail configure` sets it.
-async fn trust_proxies(ctx: &Ctx, cluster: &Cluster, moved: bool) -> Result<Outcome> {
+/// Whether applying the manifest changes Stalwart's gate, which rolls its
+/// pod: the template's gate hash isn't the one [`gate`] makes.
+async fn gate_changes(ctx: &Ctx, cluster: &Cluster) -> Result<bool> {
+    let out = kubectl(ctx, cluster)
+        .args(["-n", NAMESPACE, "get", "deployment", NAME, "-o", "json"])
+        .any_code()
+        .read_only()
+        .output()
+        .await?;
+    if !out.success() {
+        return Ok(true);
+    }
+    let deployment: Value = serde_json::from_str(&out.stdout)?;
+    let (key, hash) = gate(true).annotation();
+    Ok(deployment["spec"]["template"]["metadata"]["annotations"][key] != json!(hash))
+}
+
+/// Stalwart's admin API, once its pod is ready and answers; `None` when it
+/// can't be asked yet, which `uz mail configure` sees to once it runs.
+/// Moving the mail ports while Stalwart can't be asked fails the run,
+/// since mail fails until `uz mail configure` sets its listeners.
+async fn stalwart(ctx: &Ctx, cluster: &Cluster, moved: bool) -> Result<Option<Stalwart>> {
     let ready = kubectl(ctx, cluster)
         .args(["-n", NAMESPACE, "get", "deployment", NAME])
         .args(["-o", "jsonpath={.status.readyReplicas}"])
@@ -1117,36 +1202,99 @@ async fn trust_proxies(ctx: &Ctx, cluster: &Cluster, moved: bool) -> Result<Outc
         .output()
         .await?;
     if !ready.success() || matches!(ready.stdout.trim(), "" | "0") {
-        // Nothing to ask yet; `uz mail configure` sees to it once it runs.
-        return Ok(Outcome::Ok);
+        return Ok(None);
     }
-    let want = proxy_networks(cluster);
-    if want.is_empty() {
-        ctx.note(
-            "no node has a pod network (spec.podCIDRs), so Stalwart can't be told to take \
-             the Envoys' PROXY protocol",
-        );
-        return Ok(Outcome::Ok);
-    }
-    let connected = async {
-        let stalwart = Stalwart::admin(&cluster.context).await?;
-        let listeners = stalwart.get("x:NetworkListener").await?;
-        anyhow::Ok((stalwart, listeners))
-    }
-    .await;
-    let (stalwart, listeners) = match connected {
-        Ok(found) => found,
+    match Stalwart::admin(&cluster.context).await {
+        Ok(stalwart) => Ok(Some(stalwart)),
         Err(err) if moved && !ctx.check() => bail!(
-            "the mail ports moved to the edge, but uz can't tell Stalwart to take the Envoys' \
-             PROXY protocol ({err:#}), so mail through the edge fails: run `uz mail configure`"
+            "the mail ports moved to the edge, but uz can't tell Stalwart to take the PROXY \
+             protocol from its gate ({err:#}), so mail through the edge fails: run `uz mail \
+             configure`"
         ),
         Err(err) => {
             ctx.note(&format!(
-                "can't ask Stalwart whether its mail listeners take the Envoys' PROXY \
-                 protocol ({err:#}); `uz mail configure` sees to it"
+                "can't ask Stalwart whether its mail listeners take the PROXY protocol from its \
+                 gate ({err:#}); `uz mail configure` sees to it"
             ));
-            return Ok(Outcome::Ok);
+            Ok(None)
         }
+    }
+}
+
+/// Has Stalwart's mail listeners take the PROXY protocol from its gate
+/// alone ([`proxy_networks`]). With `restart` it restarts Stalwart for new
+/// listeners; without, the caller's apply is about to roll the pod for the
+/// gate's new doors. Nothing but the gate connects from the pod's
+/// loopback, so this can go in before the doors do.
+async fn trust_gate(ctx: &Ctx, cluster: &Cluster, moved: bool, restart: bool) -> Result<Outcome> {
+    let Some(stalwart) = stalwart(ctx, cluster, moved).await? else {
+        return Ok(Outcome::Ok);
+    };
+    let want = proxy_networks();
+    let listeners = stalwart.get("x:NetworkListener").await?;
+    let trusted: serde_json::Map<String, Value> =
+        want.iter().map(|n| (n.clone(), json!(true))).collect();
+    let wrong: Vec<(&str, u16)> = listeners
+        .iter()
+        .filter_map(|l| {
+            let port = mail_port(l)?;
+            (listener_networks(l) != want).then(|| (l["id"].as_str().unwrap_or_default(), port))
+        })
+        .collect();
+    if wrong.is_empty() {
+        return Ok(Outcome::Ok);
+    }
+    ctx.log(&format!(
+        "Stalwart's listeners on {} take the PROXY protocol from its gate alone ({}){}",
+        wrong
+            .iter()
+            .map(|(_, p)| p.to_string())
+            .collect::<Vec<_>>()
+            .join(", "),
+        want.join(", "),
+        if restart {
+            ""
+        } else {
+            ", as the pod restarts for the gate's new doors"
+        }
+    ));
+    if ctx.check() {
+        return Ok(Outcome::Changed);
+    }
+    for (id, _) in &wrong {
+        stalwart
+            .update(
+                "x:NetworkListener",
+                id,
+                json!({"overrideProxyTrustedNetworks": trusted}),
+            )
+            .await?;
+    }
+    drop(stalwart);
+    if !restart {
+        return Ok(Outcome::Changed);
+    }
+    // Stalwart reads its listeners when it starts.
+    for args in [
+        vec!["rollout", "restart"],
+        vec!["rollout", "status", "--timeout=300s"],
+    ] {
+        kubectl(ctx, cluster)
+            .args(["-n", NAMESPACE])
+            .args(args)
+            .arg(format!("deployment/{NAME}"))
+            .output()
+            .await?;
+    }
+    Ok(Outcome::Changed)
+}
+
+/// Has Stalwart's web side go by the client's address ([`forward_clients`])
+/// once the edge writes it, after the manifest with the edge's policy is
+/// applied.
+async fn trust_proxies(ctx: &Ctx, cluster: &Cluster, moved: bool) -> Result<Outcome> {
+    let Some(stalwart) = stalwart(ctx, cluster, moved).await? else {
+        return Ok(Outcome::Ok);
     };
     let refused = client_address_refused(ctx, cluster).await?;
     if refused.is_some() && ctx.check() {
@@ -1162,65 +1310,16 @@ async fn trust_proxies(ctx: &Ctx, cluster: &Cluster, moved: bool) -> Result<Outc
             envoy_gateway::client_address_name(NAME)
         ));
     }
-    let allowed = forward_clients(
+    // The web side still sees the Envoys' own addresses, in the pod network.
+    let changed = forward_clients(
         ctx,
         &stalwart,
-        &want,
+        &cluster_networks(cluster),
         &pod_networks(cluster),
         refused.is_none(),
     )
     .await?;
-    let trusted: serde_json::Map<String, Value> =
-        want.iter().map(|n| (n.clone(), json!(true))).collect();
-    let wrong: Vec<(&str, u16)> = listeners
-        .iter()
-        .filter_map(|l| {
-            let port = mail_port(l)?;
-            (listener_networks(l) != want).then(|| (l["id"].as_str().unwrap_or_default(), port))
-        })
-        .collect();
-    if wrong.is_empty() {
-        return Ok(if allowed {
-            Outcome::Changed
-        } else {
-            Outcome::Ok
-        });
-    }
-    ctx.log(&format!(
-        "Stalwart's listeners on {} take the PROXY protocol from {}",
-        wrong
-            .iter()
-            .map(|(_, p)| p.to_string())
-            .collect::<Vec<_>>()
-            .join(", "),
-        want.join(", ")
-    ));
-    if ctx.check() {
-        return Ok(Outcome::Changed);
-    }
-    for (id, _) in &wrong {
-        stalwart
-            .update(
-                "x:NetworkListener",
-                id,
-                json!({"overrideProxyTrustedNetworks": trusted}),
-            )
-            .await?;
-    }
-    drop(stalwart);
-    // Stalwart reads its listeners when it starts.
-    for args in [
-        vec!["rollout", "restart"],
-        vec!["rollout", "status", "--timeout=300s"],
-    ] {
-        kubectl(ctx, cluster)
-            .args(["-n", NAMESPACE])
-            .args(args)
-            .arg(format!("deployment/{NAME}"))
-            .output()
-            .await?;
-    }
-    Ok(Outcome::Changed)
+    Ok(Outcome::changed(changed))
 }
 
 /// Why the edge doesn't write `X-Forwarded-For` for the mail name itself
@@ -1494,11 +1593,12 @@ async fn resolver_used(ctx: &Ctx, cluster: &Cluster) {
     }
 }
 
-/// What keeps Stalwart's mail listeners from taking the Envoys' PROXY
-/// protocol: a listener that doesn't trust their networks reads the
-/// header as the client's first words, and the connection fails.
+/// What keeps Stalwart's mail listeners from taking the PROXY protocol
+/// from its gate: a listener that doesn't trust the pod's loopback reads
+/// the header as the client's first words, and the connection fails; one
+/// that trusts more lets any pod there name any client.
 async fn proxy_trusted(ctx: &Ctx, cluster: &Cluster) -> Vec<String> {
-    let want = proxy_networks(cluster);
+    let want = proxy_networks();
     let asked = async {
         let stalwart = Stalwart::admin(&cluster.context).await?;
         anyhow::Ok((
@@ -1513,8 +1613,8 @@ async fn proxy_trusted(ctx: &Ctx, cluster: &Cluster) -> Vec<String> {
         Ok(found) => found,
         Err(err) => {
             ctx.note(&format!(
-                "can't ask Stalwart whether its mail listeners take the Envoys' PROXY \
-                 protocol ({err:#}); `uz mail configure` sees to it"
+                "can't ask Stalwart whether its mail listeners take the PROXY protocol from its \
+                 gate ({err:#}); `uz mail configure` sees to it"
             ));
             return Vec::new();
         }
@@ -1529,19 +1629,24 @@ async fn proxy_trusted(ctx: &Ctx, cluster: &Cluster) -> Vec<String> {
     let mut problems = Vec::new();
     if wrong.is_empty() {
         ctx.log(&format!(
-            "Stalwart takes the PROXY protocol from {}",
+            "Stalwart takes the PROXY protocol from its gate alone ({})",
             want.join(", ")
         ));
     } else {
         problems.push(format!(
-            "Stalwart's listeners on {} don't take the Envoys' PROXY protocol from the pod \
-             network ({}), \
-             so mail through the edge fails there: run `uz mail configure`",
+            "Stalwart's listeners on {} don't take the PROXY protocol from its gate alone \
+             ({}), so mail through the edge fails there, or any pod that reaches them can name \
+             any client: run `uz kube sync -t mail`",
             wrong.join(", "),
             want.join(", ")
         ));
     }
-    let (stale, banned) = proxy_bans(&want, &pod_networks(cluster), &allowed, &blocked);
+    let (stale, banned) = proxy_bans(
+        &cluster_networks(cluster),
+        &pod_networks(cluster),
+        &allowed,
+        &blocked,
+    );
     if !banned.is_empty() {
         problems.push(format!(
             "Stalwart has banned the Envoys at {}, so the mail name's web pages fail: run \
@@ -1719,19 +1824,30 @@ mod tests {
                 (995, "TCP")
             ]
         );
+        // Each mail port goes to its door of Stalwart's gate (#193).
         let routes = items(&m, "TCPRoute");
         assert_eq!(routes.len(), 5);
-        assert_eq!(
-            routes[0]["spec"]["rules"][0]["backendRefs"][0],
-            json!({"name": MAIL_SERVICE, "port": 25})
-        );
+        for (route, (_, door, _)) in routes.iter().zip(MAIL_DOORS) {
+            assert_eq!(
+                route["spec"]["rules"][0]["backendRefs"][0],
+                json!({"name": NAME, "port": door})
+            );
+        }
         let policy = item(&m, "BackendTrafficPolicy");
         assert_eq!(policy["spec"]["proxyProtocol"]["version"], "V2");
         assert_eq!(policy["spec"]["targetRefs"].as_array().unwrap().len(), 5);
-        // Nothing comes in but the edge, and clusterlean's contact form
-        // on the gate's port (#24, #191).
+        // Nothing comes in but the edge, on the gate's doors and the web
+        // admin's port, and clusterlean's contact form on the gate's port
+        // (#24, #191, #193).
         assert_eq!(netpol::problems(&m, &[NAMESPACE]), Vec::<String>::new());
-        assert!(netpol::find(&m, NAMESPACE, envoy_gateway::EDGE_ONLY).is_some());
+        let edge = netpol::find(&m, NAMESPACE, envoy_gateway::EDGE_ONLY).unwrap();
+        let ports: Vec<u64> = edge["spec"]["ingress"][0]["ports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["port"].as_u64().unwrap())
+            .collect();
+        assert_eq!(ports, [15025, 15465, 15587, 15993, 15995, HTTP_PORT as u64]);
         let senders = netpol::find(&m, NAMESPACE, "from-the-senders").unwrap();
         assert_eq!(
             senders["spec"]["podSelector"]["matchLabels"],
@@ -1746,21 +1862,46 @@ mod tests {
             json!([{"port": mesh::PORT, "protocol": "TCP"}])
         );
         // The gate lets the form in by its certificate, onto submissions
-        // only, and the edge doesn't reach it.
-        let gate = gate();
-        assert_eq!(gate.app_port, 465);
+        // only, and writes it a PROXY header; the Envoys come in on the
+        // other doors, by theirs, with their header passed on.
+        let g = gate(true);
+        assert_eq!(g.app_port(), 465);
         assert_eq!(
-            gate.callers,
+            g.callers(),
             ["spiffe://cluster.local/ns/clusterlean/svc/web"]
         );
-        assert!(items(&m, "BackendTLSPolicy").is_empty());
+        assert_eq!(g.doors[0].proxy, mesh::Proxy::Send);
+        assert!(g.doors[1..].iter().all(|d| d.proxy == mesh::Proxy::Pass));
+        let doors: Vec<u16> = g.doors[1..].iter().map(|d| d.app_port).collect();
+        assert_eq!(doors, MAIL_PORTS.map(|(_, p)| p));
+        // The Envoys check the gate on the mail doors, not on the web
+        // admin's port.
+        let policy = item(&m, "BackendTLSPolicy");
+        let sections: Vec<&str> = policy["spec"]["targetRefs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["sectionName"].as_str().unwrap())
+            .collect();
+        assert_eq!(sections, MAIL_DOORS.map(|(n, _, _)| n));
         let web = items(&m, "Service")
             .into_iter()
             .find(|svc| svc["metadata"]["name"] == NAME)
             .unwrap();
         assert_eq!(web["spec"]["ports"][1]["port"], mesh::PORT);
+        assert_eq!(web["spec"]["ports"].as_array().unwrap().len(), 7);
         let spec = &item(&m, "Deployment")["spec"]["template"]["spec"];
         assert_eq!(spec["initContainers"][1]["name"], "mesh-gate");
+        assert!(gated(item(&m, "Deployment")));
+        // While Traefik runs, the form's door is as it was: no header,
+        // and no doors for the edge.
+        let before = gate(false);
+        assert_eq!(before.doors.len(), 1);
+        assert_eq!(before.doors[0].proxy, mesh::Proxy::None);
+        assert!(!gated(item(
+            &settings().manifest("10Gi", None),
+            "Deployment"
+        )));
         let named = |m: &Value, name: &str| {
             items(m, "ClientTrafficPolicy")
                 .into_iter()
@@ -1792,7 +1933,11 @@ mod tests {
     }
 
     #[test]
-    fn stalwart_trusts_the_clusters_pod_network() {
+    fn stalwart_trusts_its_gate_alone_and_knows_the_pod_network() {
+        // Only the gate's loopback may name a client (#193).
+        assert_eq!(proxy_networks(), ["127.0.0.0/8"]);
+        // The pod network: where the Envoys' web requests come from, and
+        // whom the listeners trusted before the gate.
         use crate::kube::cluster::{Node, ZONE_INGRESS, ZONE_LABEL};
         let node = |name: &str, cidrs: &[&str], control: bool, zone: Option<&str>| Node {
             name: name.into(),
@@ -1811,10 +1956,10 @@ mod tests {
             ],
             ..Cluster::default()
         };
-        assert_eq!(proxy_networks(&cluster), ["10.42.0.0/16"]);
+        assert_eq!(cluster_networks(&cluster), ["10.42.0.0/16"]);
         // A replaced ingress node gets another pod network: still trusted.
         cluster.nodes[2] = node("ingress-2", &["10.42.20.0/24"], false, Some(ZONE_INGRESS));
-        assert_eq!(proxy_networks(&cluster), ["10.42.0.0/16"]);
+        assert_eq!(cluster_networks(&cluster), ["10.42.0.0/16"]);
         // Dual-stack pods: k3s's IPv6 default too.
         cluster.nodes[1] = node(
             "worker-1",
@@ -1822,7 +1967,7 @@ mod tests {
             false,
             None,
         );
-        assert_eq!(proxy_networks(&cluster), ["10.42.0.0/16", "fd00:42::/56"]);
+        assert_eq!(cluster_networks(&cluster), ["10.42.0.0/16", "fd00:42::/56"]);
         // The server's own --cluster-cidr wins, and a pod network outside
         // it is trusted on its own.
         cluster.nodes[0].annotations.insert(
@@ -1831,7 +1976,7 @@ mod tests {
                 .into(),
         );
         assert_eq!(
-            proxy_networks(&cluster),
+            cluster_networks(&cluster),
             ["10.42.0.0/20", "10.42.20.0/24", "fd00:42::/56"]
         );
         assert_eq!(
@@ -1839,7 +1984,7 @@ mod tests {
             Some(vec!["10.100.0.0/16".to_string()])
         );
         assert_eq!(cluster_cidr(r#"["agent","--node-name","w-1"]"#), None);
-        assert!(proxy_networks(&Cluster::default()).is_empty());
+        assert!(cluster_networks(&Cluster::default()).is_empty());
 
         let listener = json!({
             "bind": {"[::]:993": true},

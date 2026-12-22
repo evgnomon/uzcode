@@ -26,10 +26,16 @@
 //!   native sidecar, no capability, no token, no iptables: the Service
 //!   points at its port, [`PORT`]). It takes TLS 1.3 only, with a client
 //!   certificate from the CA whose identity is one of the gate's callers,
-//!   and passes the bytes on to the app on 127.0.0.1. Anything else fails
-//!   the handshake. It reloads its certificate when cert-manager renews it.
-//!   The namespace's `from-the-edge` NetworkPolicy then lets the Envoys in
-//!   on the gate's port only.
+//!   and passes the bytes on to the app on 127.0.0.1, opening that
+//!   connection only once the handshake is done. Anything else fails the
+//!   handshake and never reaches the app. It reloads its certificate when
+//!   cert-manager renews it. A gate can have several [`Door`]s, each a port
+//!   of its own with its callers and its app port: Stalwart's takes the
+//!   contact form onto 465 and the Envoys onto each mail port, Forgejo's
+//!   the Envoys onto the web and git over SSH. A door can take the Envoys'
+//!   PROXY protocol header and pass it on ([`Proxy`]), for the edge's
+//!   `TCPRoute`s to mail (#193). The namespace's `from-the-edge`
+//!   NetworkPolicy then lets the Envoys in on the doors only.
 //! * Between `worker` services (#191): the callee's gate lists the
 //!   caller's identity, and the caller gets a [`Caller`], an Envoy in its
 //!   own pods that takes plain bytes on 127.0.0.1 and opens mTLS to the
@@ -46,7 +52,8 @@
 //!   the Envoys the certificate once its Secret is there.
 //! * `mesh/check`: the CA is ready, the Envoys have their certificate, and
 //!   every gated Service's `BackendTLSPolicy` is accepted; the backends'
-//!   routes that still go to a plain port are named in a note.
+//!   HTTP, TCP and TLS routes that still go to a plain port are named in a
+//!   note, but the ones by address by design ([`BY_ADDRESS`]: DNS).
 
 use crate::configure::ctx::Ctx;
 use crate::configure::engine::{Outcome, Plan, Task};
@@ -85,6 +92,9 @@ pub const ENVOY_IMAGE: &str = "docker.io/envoyproxy/envoy:distroless-v1.40.2@sha
 const CONFIG_ANNOTATION: &str = "uzcode.ai/mesh-config";
 /// The same for a [`Caller`].
 const CALLER_CONFIG_ANNOTATION: &str = "uzcode.ai/mesh-caller-config";
+/// What a gate holds of a caller's bytes while it opens the app's
+/// connection, after the handshake.
+const EARLY_DATA: u32 = 65536;
 /// Where the gate finds its config and its certificate.
 const CONFIG_DIR: &str = "/etc/mesh/config";
 const TLS_DIR: &str = "/etc/mesh/tls";
@@ -168,29 +178,115 @@ pub fn edge_backend_tls() -> Value {
     }})
 }
 
-/// A service's gate: an Envoy in its pods that takes mTLS from `callers`
-/// only and passes it on to the app's `app_port`.
+/// What a [`Door`] does with the PROXY protocol, for an app that wants to
+/// know who connected (Stalwart's mail listeners).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Proxy {
+    /// Bytes in, bytes out.
+    None,
+    /// The gate opens each connection to the app with a PROXY protocol v2
+    /// header naming the caller's address.
+    Send,
+    /// The caller (the Envoys, for a `TCPRoute` with the PROXY protocol on)
+    /// opens with a header, before its TLS; the gate takes it and opens the
+    /// app's connection with one naming the same addresses. The header is
+    /// only believed once the TLS handshake has let the caller in: before
+    /// that nothing reaches the app.
+    Pass,
+}
+
+/// One of a [`Gate`]'s ports: who it lets in and which app port it goes to.
+/// A door is a port of its own rather than a name in the SNI: the Envoys
+/// send every port of a Service the same SNI (the `BackendTLSPolicy`'s
+/// hostname), and a PROXY protocol header comes before any SNI.
+#[derive(Debug, Clone)]
+pub struct Door<'a> {
+    /// Its port's name on the pod and the Service, at most 15 characters.
+    pub name: &'a str,
+    pub port: u16,
+    pub app_port: u16,
+    /// The identities let in ([`identity`], [`edge_identity`]).
+    pub callers: Vec<String>,
+    pub proxy: Proxy,
+}
+
+impl Door<'_> {
+    /// A door for the Envoys alone.
+    pub fn for_the_edge<'a>(name: &'a str, port: u16, app_port: u16, proxy: Proxy) -> Door<'a> {
+        Door {
+            name,
+            port,
+            app_port,
+            callers: vec![edge_identity()],
+            proxy,
+        }
+    }
+
+    pub fn takes_the_edge(&self) -> bool {
+        self.callers.contains(&edge_identity())
+    }
+}
+
+/// A service's gate: an Envoy in its pods with one or more [`Door`]s, each
+/// taking mTLS from its callers only and passing it on to its app port. The
+/// first door is on [`PORT`].
 #[derive(Debug, Clone)]
 pub struct Gate<'a> {
     pub namespace: &'a str,
     /// The Service's name, and the service's in its identity.
     pub name: &'a str,
-    pub app_port: u16,
-    /// The identities let in ([`identity`], [`edge_identity`]).
-    pub callers: Vec<String>,
+    pub doors: Vec<Door<'a>>,
 }
 
-impl Gate<'_> {
-    /// The gate behind the edge: the Envoys are its only caller.
-    pub fn behind_the_edge<'a>(namespace: &'a str, name: &'a str, app_port: u16) -> Gate<'a> {
+impl<'a> Gate<'a> {
+    /// A gate with one door, on [`PORT`], for `callers` onto `app_port`.
+    pub fn new(namespace: &'a str, name: &'a str, app_port: u16, callers: Vec<String>) -> Gate<'a> {
         Gate {
             namespace,
             name,
-            app_port,
-            callers: vec![edge_identity()],
+            doors: vec![Door {
+                name: PORT_NAME,
+                port: PORT,
+                app_port,
+                callers,
+                proxy: Proxy::None,
+            }],
         }
     }
 
+    /// The gate behind the edge: the Envoys are its only caller.
+    pub fn behind_the_edge(namespace: &'a str, name: &'a str, app_port: u16) -> Gate<'a> {
+        Gate::new(namespace, name, app_port, vec![edge_identity()])
+    }
+
+    /// The gate with another door.
+    pub fn with(mut self, door: Door<'a>) -> Gate<'a> {
+        self.doors.push(door);
+        self
+    }
+
+    /// The first door's, on [`PORT`].
+    pub fn app_port(&self) -> u16 {
+        self.doors[0].app_port
+    }
+
+    /// The first door's callers.
+    pub fn callers(&self) -> &[String] {
+        &self.doors[0].callers
+    }
+
+    /// The gate's ports the Envoys come in on, for the namespace's
+    /// NetworkPolicy ([`envoy_gateway::edge_only_through`]).
+    pub fn edge_ports(&self) -> Vec<u16> {
+        self.doors
+            .iter()
+            .filter(|d| d.takes_the_edge())
+            .map(|d| d.port)
+            .collect()
+    }
+}
+
+impl Gate<'_> {
     /// The Secret with its certificate, and its ConfigMap.
     fn object_name(&self) -> String {
         format!("mesh-{}", self.name)
@@ -204,19 +300,31 @@ impl Gate<'_> {
         ]
     }
 
-    /// The Envoy bootstrap: one listener on [`PORT`], TLS 1.3 with a
-    /// client certificate from the CA naming one of the callers, passed on
-    /// as bytes to the app. The certificate and the CA come over SDS from
-    /// files in the Secret's directory, so a renewal is picked up.
+    /// The Envoy bootstrap: a listener for each door, TLS 1.3 with a client
+    /// certificate from the CA naming one of the door's callers, passed on
+    /// as bytes to its app port (with the PROXY protocol, as the door says)
+    /// once the handshake is done. The certificate and the CA come over
+    /// SDS from files in the Secret's directory, so a renewal is picked up.
+    /// The first door keeps the names it had when it was the only one
+    /// (`gate`, `app`).
     fn envoy_config(&self) -> Value {
-        let callers: Vec<Value> = self.callers.iter().map(|c| uri(c)).collect();
-        json!({
-            "node": {"id": self.name, "cluster": self.namespace},
-            "overload_manager": overload_manager(),
-            "static_resources": {
-                "listeners": [{
-                    "name": "gate",
-                    "address": {"socket_address": {"address": "0.0.0.0", "port_value": PORT}},
+        let names = |i: usize, d: &Door| {
+            if i == 0 {
+                ("gate".to_string(), "app".to_string())
+            } else {
+                (format!("gate-{}", d.name), format!("app-{}", d.name))
+            }
+        };
+        let listeners: Vec<Value> = self
+            .doors
+            .iter()
+            .enumerate()
+            .map(|(i, d)| {
+                let (listener, cluster) = names(i, d);
+                let callers: Vec<Value> = d.callers.iter().map(|c| uri(c)).collect();
+                let mut l = json!({
+                    "name": listener,
+                    "address": {"socket_address": {"address": "0.0.0.0", "port_value": d.port}},
                     "filter_chains": [{
                         "transport_socket": {
                             "name": "envoy.transport_sockets.tls",
@@ -243,23 +351,74 @@ impl Gate<'_> {
                             "name": "envoy.filters.network.tcp_proxy",
                             "typed_config": {
                                 "@type": "type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy",
-                                "stat_prefix": "gate",
-                                "cluster": "app",
+                                "stat_prefix": listener,
+                                "cluster": cluster,
+                                // The app's connection opens once the
+                                // handshake let the caller in, not when the
+                                // caller connects: a caller turned away
+                                // never reaches the app, not even with a
+                                // PROXY header. A server that speaks first
+                                // (SMTP, IMAP) still does, right after it.
+                                "upstream_connect_mode": "ON_DOWNSTREAM_TLS_HANDSHAKE",
+                                "max_early_data_bytes": EARLY_DATA,
                             },
                         }],
                     }],
-                }],
-                "clusters": [{
-                    "name": "app",
+                });
+                if d.proxy == Proxy::Pass {
+                    // The header comes before the TLS, and without one the
+                    // connection is refused.
+                    l["listener_filters"] = json!([{
+                        "name": "envoy.filters.listener.proxy_protocol",
+                        "typed_config": {
+                            "@type": "type.googleapis.com/envoy.extensions.filters.listener.proxy_protocol.v3.ProxyProtocol",
+                        },
+                    }]);
+                }
+                l
+            })
+            .collect();
+        let clusters: Vec<Value> = self
+            .doors
+            .iter()
+            .enumerate()
+            .map(|(i, d)| {
+                let (_, cluster) = names(i, d);
+                let mut c = json!({
+                    "name": cluster,
                     "type": "STATIC",
                     "connect_timeout": "5s",
-                    "load_assignment": {"cluster_name": "app", "endpoints": [{"lb_endpoints": [{
+                    "load_assignment": {"cluster_name": cluster, "endpoints": [{"lb_endpoints": [{
                         "endpoint": {"address": {"socket_address": {
-                            "address": "127.0.0.1", "port_value": self.app_port,
+                            "address": "127.0.0.1", "port_value": d.app_port,
                         }}},
                     }]}]},
-                }],
-            },
+                });
+                if d.proxy != Proxy::None {
+                    // The header names the downstream connection's
+                    // addresses: the caller's, or the ones the caller's
+                    // own header named (Proxy::Pass).
+                    c["transport_socket"] = json!({
+                        "name": "envoy.transport_sockets.upstream_proxy_protocol",
+                        "typed_config": {
+                            "@type": "type.googleapis.com/envoy.extensions.transport_sockets.proxy_protocol.v3.ProxyProtocolUpstreamTransport",
+                            "config": {"version": "V2"},
+                            "transport_socket": {
+                                "name": "envoy.transport_sockets.raw_buffer",
+                                "typed_config": {
+                                    "@type": "type.googleapis.com/envoy.extensions.transport_sockets.raw_buffer.v3.RawBuffer",
+                                },
+                            },
+                        },
+                    });
+                }
+                c
+            })
+            .collect();
+        json!({
+            "node": {"id": self.name, "cluster": self.namespace},
+            "overload_manager": overload_manager(),
+            "static_resources": {"listeners": listeners, "clusters": clusters},
         })
     }
 
@@ -283,7 +442,16 @@ impl Gate<'_> {
             certificate(self.namespace, self.name, &name, &self.dns_names()),
             config_map(self.namespace, &name, self.config_data()),
         ];
-        if !self.callers.contains(&edge_identity()) {
+        // The Envoys' doors only: on another port of the Service they would
+        // talk TLS to a caller of the cluster's own, or to the app's plain
+        // port.
+        let targets: Vec<Value> = self
+            .doors
+            .iter()
+            .filter(|d| d.takes_the_edge())
+            .map(|d| json!({"group": "", "kind": "Service", "name": self.name, "sectionName": d.name}))
+            .collect();
+        if targets.is_empty() {
             return objects;
         }
         objects.push(json!({
@@ -291,9 +459,7 @@ impl Gate<'_> {
             "kind": "BackendTLSPolicy",
             "metadata": {"name": self.name, "namespace": self.namespace},
             "spec": {
-                "targetRefs": [{
-                    "group": "", "kind": "Service", "name": self.name, "sectionName": PORT_NAME,
-                }],
+                "targetRefs": targets,
                 "validation": {
                     // cert-manager puts the CA in every Secret it issues.
                     "caCertificateRefs": [{"group": "", "kind": "Secret", "name": name}],
@@ -305,9 +471,17 @@ impl Gate<'_> {
         objects
     }
 
-    /// The Service's port to the gate.
+    /// The Service's port to the gate's first door.
     pub fn service_port(&self) -> Value {
         json!({"name": PORT_NAME, "port": PORT, "targetPort": PORT_NAME})
+    }
+
+    /// The Service's ports to every door, each on its own port number.
+    pub fn service_ports(&self) -> Vec<Value> {
+        self.doors
+            .iter()
+            .map(|d| json!({"name": d.name, "port": d.port, "targetPort": d.name}))
+            .collect()
     }
 
     /// The annotation that rolls the pods on a new config, and its value.
@@ -319,7 +493,12 @@ impl Gate<'_> {
     /// after it, and the pod is ready once it listens.
     pub fn sidecar(&self) -> Value {
         let mut sidecar = sidecar("mesh-gate", "mesh");
-        sidecar["ports"] = json!([{"name": PORT_NAME, "containerPort": PORT}]);
+        let ports: Vec<Value> = self
+            .doors
+            .iter()
+            .map(|d| json!({"name": d.name, "containerPort": d.port}))
+            .collect();
+        sidecar["ports"] = json!(ports);
         sidecar["readinessProbe"] = json!({"tcpSocket": {"port": PORT_NAME}, "periodSeconds": 5});
         sidecar
     }
@@ -719,9 +898,24 @@ fn holds(status: &Value, kind: &str) -> bool {
         .any(|c| c["type"] == kind && c["status"] == "True")
 }
 
+/// The kinds of route the Envoys could carry a client certificate on:
+/// HTTP, TCP (mail, git over SSH, #193) and TLS passthrough, which can't
+/// (the registry, #196), so it is named. UDP can't carry TLS at all.
+const ROUTE_KINDS: [&str; 3] = ["httproute", "tcproute", "tlsroute"];
+
+/// The backends that stay by address by design, and why: [`check`] leaves
+/// them out of its notes. DNS answers what anyone on the internet may ask,
+/// over UDP, which can't carry TLS; its TCP port answers the same, so a
+/// certificate there would keep nothing out that UDP lets in. The
+/// NetworkPolicy keeps it to the Envoys.
+pub const BY_ADDRESS: [(&str, &str); 1] = [(
+    "dns",
+    "DNS: its answers are public, and UDP can't carry TLS (NetworkPolicy only)",
+)];
+
 /// What [`check`] finds in the routes and the policies: the gated
 /// Services whose policy isn't accepted (problems), and the backends'
-/// Services the Envoys reach without TLS (notes).
+/// Services the Envoys reach without TLS (notes), but [`BY_ADDRESS`].
 pub fn findings(routes: &Value, policies: &Value) -> (Vec<String>, Vec<String>) {
     let mut problems = Vec::new();
     let mut gated = BTreeSet::new();
@@ -746,7 +940,7 @@ pub fn findings(routes: &Value, policies: &Value) -> (Vec<String>, Vec<String>) 
     let mut plain = BTreeSet::new();
     for r in routes["items"].as_array().into_iter().flatten() {
         let ns = r["metadata"]["namespace"].as_str().unwrap_or_default();
-        if !netpol::BEHIND_THE_EDGE.contains(&ns) {
+        if !netpol::BEHIND_THE_EDGE.contains(&ns) || BY_ADDRESS.iter().any(|(n, _)| *n == ns) {
             continue;
         }
         let refs = r["spec"]["rules"]
@@ -806,12 +1000,20 @@ async fn check(ctx: &Ctx, cluster: &Cluster) -> Result<Outcome> {
             envoy_gateway::CLASS
         ));
     }
-    let routes = get_json(ctx, cluster, &["get", "httproute", "-A"]).await?;
+    let mut routes = Vec::new();
+    for kind in ROUTE_KINDS {
+        let list = get_json(ctx, cluster, &["get", kind, "-A"]).await?;
+        routes.extend(list["items"].as_array().cloned().unwrap_or_default());
+    }
+    let routes = json!({"items": routes});
     let policies = get_json(ctx, cluster, &["get", "backendtlspolicy", "-A"]).await?;
     let (found, notes) = findings(&routes, &policies);
     problems.extend(found);
     for note in &notes {
         ctx.note(note);
+    }
+    for (_, why) in BY_ADDRESS {
+        ctx.log(&format!("by address by design: {why}"));
     }
     if !problems.is_empty() {
         bail!("{}", problems.join("\n"));
@@ -902,7 +1104,7 @@ mod tests {
         assert_eq!(spec["volumes"].as_array().unwrap().len(), 2);
         let before = d["spec"]["template"]["metadata"]["annotations"][CONFIG_ANNOTATION].clone();
         let mut other = gate();
-        other.callers.push(identity("mail", "stalwart"));
+        other.doors[0].callers.push(identity("mail", "stalwart"));
         let mut d2 = json!({"spec": {"template": {"spec": {}}}});
         other.add_to(&mut d2);
         assert_ne!(
@@ -960,12 +1162,7 @@ mod tests {
 
     #[test]
     fn a_gate_of_the_clusters_own_callers_has_no_policy_for_the_edge() {
-        let gate = Gate {
-            namespace: "mail",
-            name: "stalwart",
-            app_port: 465,
-            callers: vec![caller().identity()],
-        };
+        let gate = Gate::new("mail", "stalwart", 465, vec![caller().identity()]);
         assert!(
             gate.objects()
                 .iter()
@@ -1001,6 +1198,131 @@ mod tests {
         let annotations = &d["spec"]["template"]["metadata"]["annotations"];
         assert!(annotations[CALLER_CONFIG_ANNOTATION].is_string());
         assert!(annotations[CONFIG_ANNOTATION].is_string());
+    }
+
+    fn mail_gate() -> Gate<'static> {
+        Gate::new("mail", "stalwart", 465, vec![caller().identity()]).with(Door::for_the_edge(
+            "mesh-25",
+            15025,
+            25,
+            Proxy::Pass,
+        ))
+    }
+
+    #[test]
+    fn a_gate_with_one_door_has_no_proxy_protocol() {
+        let config = gate().envoy_config();
+        let proxy = &config["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"];
+        assert_eq!(
+            proxy["upstream_connect_mode"],
+            "ON_DOWNSTREAM_TLS_HANDSHAKE"
+        );
+        assert_eq!(config["static_resources"]["listeners"][0]["name"], "gate");
+        assert!(
+            config["static_resources"]["listeners"][0]
+                .get("listener_filters")
+                .is_none()
+        );
+        assert_eq!(config["static_resources"]["clusters"][0]["name"], "app");
+        assert!(
+            config["static_resources"]["clusters"][0]
+                .get("transport_socket")
+                .is_none()
+        );
+        assert_eq!(gate().service_ports(), vec![gate().service_port()]);
+    }
+
+    #[test]
+    fn each_door_has_its_port_its_callers_and_its_app_port() {
+        let mut g = mail_gate();
+        g.doors[0].proxy = Proxy::Send;
+        let config = g.envoy_config();
+        let listeners = config["static_resources"]["listeners"].as_array().unwrap();
+        let clusters = config["static_resources"]["clusters"].as_array().unwrap();
+        assert_eq!(listeners.len(), 2);
+        assert_eq!(
+            listeners[1]["address"]["socket_address"]["port_value"],
+            15025
+        );
+        let san = |l: &Value| {
+            l["filter_chains"][0]["transport_socket"]["typed_config"]["common_tls_context"]
+                ["combined_validation_context"]["default_validation_context"]
+                ["match_typed_subject_alt_names"][0]["matcher"]["exact"]
+                .clone()
+        };
+        assert_eq!(san(&listeners[0]), json!(caller().identity()));
+        assert_eq!(san(&listeners[1]), json!(edge_identity()));
+        assert_eq!(
+            listeners[1]["filter_chains"][0]["filters"][0]["typed_config"]["cluster"],
+            clusters[1]["name"]
+        );
+        assert_eq!(
+            clusters[1]["load_assignment"]["endpoints"][0]["lb_endpoints"][0]["endpoint"]["address"]
+                ["socket_address"]["port_value"],
+            25
+        );
+        // Pass: the Envoys' header in, a header out; Send: a header out.
+        assert_eq!(
+            listeners[1]["listener_filters"][0]["name"],
+            "envoy.filters.listener.proxy_protocol"
+        );
+        assert!(listeners[0].get("listener_filters").is_none());
+        for c in clusters {
+            assert_eq!(
+                c["transport_socket"]["name"],
+                "envoy.transport_sockets.upstream_proxy_protocol"
+            );
+            assert_eq!(
+                c["transport_socket"]["typed_config"]["config"]["version"],
+                "V2"
+            );
+        }
+    }
+
+    #[test]
+    fn the_policy_names_the_edges_doors_only() {
+        let g = mail_gate();
+        let objects = g.objects();
+        let policy = objects
+            .iter()
+            .find(|o| o["kind"] == "BackendTLSPolicy")
+            .unwrap();
+        assert_eq!(
+            policy["spec"]["targetRefs"],
+            json!([{"group": "", "kind": "Service", "name": "stalwart", "sectionName": "mesh-25"}])
+        );
+        assert_eq!(g.edge_ports(), [15025]);
+        let ports = g.service_ports();
+        let names: Vec<&str> = ports.iter().map(|p| p["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["mesh", "mesh-25"]);
+        let ports = g.sidecar()["ports"].clone();
+        assert_eq!(ports[1], json!({"name": "mesh-25", "containerPort": 15025}));
+        for d in &g.doors {
+            assert!(d.name.len() <= 15, "{}", d.name);
+        }
+    }
+
+    #[test]
+    fn the_check_reads_tcp_and_tls_routes_but_not_dns() {
+        let routes = json!({"items": [
+            {"kind": "TCPRoute", "metadata": {"namespace": "mail"}, "spec": {"rules": [
+                {"backendRefs": [{"name": "stalwart", "port": 15025}]}]}},
+            {"kind": "TCPRoute", "metadata": {"namespace": "dns"}, "spec": {"rules": [
+                {"backendRefs": [{"name": "pdns", "port": 53}]}]}},
+            {"kind": "TLSRoute", "metadata": {"namespace": "registry"}, "spec": {"rules": [
+                {"backendRefs": [{"name": "registry", "port": 5000}]}]}},
+        ]});
+        let ok = json!({"type": "Accepted", "status": "True"});
+        let refs = json!({"type": "ResolvedRefs", "status": "True"});
+        let policies = json!({"items": [{
+            "metadata": {"namespace": "mail", "name": "stalwart"},
+            "spec": {"targetRefs": [{"name": "stalwart", "sectionName": "mesh-25"}]},
+            "status": {"ancestors": [{"conditions": [ok, refs]}]},
+        }]});
+        let (problems, notes) = findings(&routes, &policies);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].starts_with("registry/registry"));
     }
 
     #[test]

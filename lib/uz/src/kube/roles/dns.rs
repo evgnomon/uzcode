@@ -331,11 +331,13 @@ const EDGE_PORTS: [Port<'static>; 2] = [
     Port {
         name: "dns",
         port: 53,
+        to: 53,
         udp: true,
     },
     Port {
         name: "dns-tcp",
         port: 53,
+        to: 53,
         udp: false,
     },
 ];
