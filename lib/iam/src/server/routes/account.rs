@@ -1,0 +1,367 @@
+// License-Identifier: HGL
+// Copyright (C) The uzcode Authors (see AUTHORS)
+
+//! The account: sign up, log in and a forgotten password with an email, a
+//! password and a mailed code; who's looking; a username; log out. The
+//! same JSON as uz-agent-api's, so a page written for one works on the
+//! other.
+//!
+//! A sign up makes an identity that holds nothing: no trial, no role, no
+//! group. What it may do anywhere is given to it (ADR-0003).
+
+use std::sync::Arc;
+
+use axum::Json;
+use axum::Router;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{AppendHeaders, IntoResponse, Response};
+use axum::routing::{get, post};
+use chrono::Utc;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::{JsonBody, MaybeCaller, SESSION_COOKIE, cookie, set_cookie, sweep_now_and_then};
+use crate::server::App;
+use crate::server::accounts::{
+    self, CODE_MINUTES, Checked, Created, Pending, Picked, Purpose, normalize_email,
+    normalize_username, signup_problem, username_problem,
+};
+use crate::server::error::{AppError, AppResult};
+use crate::server::store::SESSION_DAYS;
+
+/// The cookie holding the token of the code waiting to be typed in.
+pub const OTP_COOKIE: &str = "iam_otp";
+pub const VERIFY_PATH: &str = "/auth/email/verify";
+
+pub fn routes() -> Router<Arc<App>> {
+    Router::new()
+        .route("/account", get(account))
+        .route("/account/username", post(pick_username))
+        .route("/auth/email/signup", post(signup))
+        .route("/auth/email/login", post(login))
+        .route("/auth/email/reset", post(reset))
+        .route(VERIFY_PATH, post(verify))
+        .route("/auth/logout", post(logout))
+}
+
+fn fail(status: StatusCode, message: &str) -> AppError {
+    AppError::new(status, message)
+}
+
+const ON_OUR_SIDE: &str = "Something went wrong on our side. Please try again in a moment.";
+const USERNAME_TAKEN: &str = "That username is taken. Try another.";
+
+/// Who's looking, their membership and what they may do.
+async fn account(
+    State(app): State<Arc<App>>,
+    MaybeCaller(caller): MaybeCaller,
+) -> AppResult<Response> {
+    let body = match caller {
+        None => json!({"user": null, "membership": null, "permissions": []}),
+        Some(caller) => {
+            let who = caller.0;
+            let grants = iam::grants(&app.store.pool, &who.id).await?;
+            let now = Utc::now();
+            let membership = grants.membership(now);
+            let permissions: Vec<String> = grants.permissions(now).into_keys().collect();
+            json!({
+                "user": {"id": who.id, "email": who.email, "username": who.username},
+                "membership": {
+                    "state": membership.state,
+                    "until": membership.until.map(|t| t.to_rfc3339()),
+                },
+                "permissions": permissions,
+            })
+        }
+    };
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response())
+}
+
+#[derive(Deserialize, Default)]
+struct Credentials {
+    #[serde(default)]
+    email: String,
+    #[serde(default)]
+    password: String,
+    /// Only a sign up picks one.
+    #[serde(default)]
+    username: String,
+}
+
+/// Mail a code for `pending` and keep its token in a cookie; the browser
+/// then posts the code to the verify endpoint.
+async fn challenge(app: &App, pending: Pending) -> AppResult<Response> {
+    if app.limits.mailed.blocked(&pending.email) {
+        return Err(fail(
+            StatusCode::TOO_MANY_REQUESTS,
+            "We've sent a few codes already. Check your inbox, or try again in a few minutes.",
+        ));
+    }
+    let (token, code) = app.store.start_code(&pending).await?;
+    let (subject, text) = accounts::message(pending.purpose, &code, &app.settings.brand);
+    // A reset for an address without an account: nothing to mail.
+    let nobody = pending.purpose == Purpose::Reset && pending.user_id.is_none();
+    if !nobody && let Err(err) = app.mailer.send(&pending.email, &subject, &text).await {
+        tracing::error!("mailing a code to {}: {err:#}", pending.email);
+        return Err(fail(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "We couldn't send you the code just now. Please try again in a moment.",
+        ));
+    }
+    app.limits.mailed.fail(&pending.email);
+    let otp = set_cookie(
+        &app.settings,
+        OTP_COOKIE,
+        &token,
+        VERIFY_PATH,
+        CODE_MINUTES * 60,
+        "Strict",
+    );
+    Ok((
+        StatusCode::ACCEPTED,
+        [(header::SET_COOKIE, otp)],
+        Json(json!({"code": true, "email": pending.email})),
+    )
+        .into_response())
+}
+
+/// Step one of a sign up: the email, password and username, then a code
+/// goes out.
+async fn signup(
+    State(app): State<Arc<App>>,
+    JsonBody(body): JsonBody<Credentials>,
+) -> AppResult<Response> {
+    let email = normalize_email(&body.email);
+    let username = normalize_username(&body.username);
+    if let Some(problem) =
+        username_problem(&username).or_else(|| signup_problem(&email, &body.password))
+    {
+        return Err(fail(StatusCode::UNPROCESSABLE_ENTITY, problem));
+    }
+    if app.store.find_email_user(&email).await?.is_some() {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "That email already has an account. Try logging in.",
+        ));
+    }
+    if app.store.find_username(&username).await?.is_some() {
+        return Err(fail(StatusCode::CONFLICT, USERNAME_TAKEN));
+    }
+    let password_hash = accounts::hash_password_async(body.password).await?;
+    challenge(
+        &app,
+        Pending {
+            purpose: Purpose::Signup,
+            email,
+            user_id: None,
+            password_hash: Some(password_hash),
+            username: Some(username),
+        },
+    )
+    .await
+}
+
+async fn login(
+    State(app): State<Arc<App>>,
+    JsonBody(body): JsonBody<Credentials>,
+) -> AppResult<Response> {
+    let email = normalize_email(&body.email);
+    if app.limits.login.blocked(&email) {
+        return Err(fail(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many tries. Take a break and try again in a few minutes.",
+        ));
+    }
+    let user = app.store.find_email_user(&email).await?;
+    let stored = user.as_ref().and_then(|u| u.password_hash.clone());
+    let right = accounts::verify_password_async(body.password, stored).await?;
+    let Some(user) = user.filter(|_| right) else {
+        app.limits.login.fail(&email);
+        return Err(fail(
+            StatusCode::UNAUTHORIZED,
+            "That email and password don't match.",
+        ));
+    };
+    challenge(
+        &app,
+        Pending {
+            purpose: Purpose::Login,
+            email: user.email,
+            user_id: Some(user.id),
+            password_hash: None,
+            username: None,
+        },
+    )
+    .await
+}
+
+/// A forgotten password: the address and a new password, then a code goes
+/// out. An unknown address gets the same answer and no mail, so this
+/// doesn't say who has an account.
+async fn reset(
+    State(app): State<Arc<App>>,
+    JsonBody(body): JsonBody<Credentials>,
+) -> AppResult<Response> {
+    let email = normalize_email(&body.email);
+    if let Some(problem) = signup_problem(&email, &body.password) {
+        return Err(fail(StatusCode::UNPROCESSABLE_ENTITY, problem));
+    }
+    let password_hash = accounts::hash_password_async(body.password).await?;
+    let user = app.store.find_email_user(&email).await?;
+    challenge(
+        &app,
+        Pending {
+            purpose: Purpose::Reset,
+            email,
+            user_id: user.map(|u| u.id),
+            password_hash: Some(password_hash),
+            username: None,
+        },
+    )
+    .await
+}
+
+#[derive(Deserialize, Default)]
+struct CodeIn {
+    #[serde(default)]
+    code: String,
+}
+
+/// Step two: the code from the mail. A right one logs the browser in.
+async fn verify(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    JsonBody(body): JsonBody<CodeIn>,
+) -> AppResult<Response> {
+    let settings = &app.settings;
+    let token = cookie(&headers, OTP_COOKIE).unwrap_or_default();
+    let clear_otp = set_cookie(settings, OTP_COOKIE, "", VERIFY_PATH, 0, "Strict");
+    let pending = match app.store.check_code(&token, &body.code).await? {
+        Checked::Wrong => {
+            return Err(fail(
+                StatusCode::UNAUTHORIZED,
+                "That code isn't right. Check the mail and try again.",
+            ));
+        }
+        Checked::Gone => {
+            let gone = fail(
+                StatusCode::GONE,
+                "That code has run out. Go back and we'll send you a new one.",
+            );
+            return Ok(([(header::SET_COOKIE, clear_otp)], gone).into_response());
+        }
+        Checked::Ok(pending) => pending,
+    };
+    let user_id: Uuid = match pending.purpose {
+        Purpose::Signup => {
+            let hash = pending.password_hash.as_deref().unwrap_or_default();
+            match app
+                .store
+                .create_email_user(
+                    &pending.email,
+                    pending.username.as_deref(),
+                    hash,
+                    Utc::now(),
+                )
+                .await?
+            {
+                // Nothing given: no trial, no role, no group.
+                Created::Made(id) => {
+                    tracing::info!(user = %id, "a new identity, holding nothing");
+                    id
+                }
+                Created::EmailTaken => {
+                    return Err(fail(
+                        StatusCode::CONFLICT,
+                        "That email already has an account. Try logging in.",
+                    ));
+                }
+                Created::UsernameTaken => {
+                    let taken = fail(
+                        StatusCode::GONE,
+                        "Someone just took that username. Go back and pick another.",
+                    );
+                    return Ok(([(header::SET_COOKIE, clear_otp)], taken).into_response());
+                }
+            }
+        }
+        Purpose::Login | Purpose::Reset => {
+            let id = pending
+                .user_id
+                .ok_or_else(|| fail(StatusCode::GONE, ON_OUR_SIDE))?;
+            if let (Purpose::Reset, Some(hash)) = (pending.purpose, &pending.password_hash) {
+                app.store.set_password(&id, hash).await?;
+            }
+            app.limits.login.clear(&pending.email);
+            id
+        }
+    };
+    app.limits.mailed.clear(&pending.email);
+    sweep_now_and_then(&app).await;
+    let session = app.store.issue_session(&user_id).await?;
+    let session = set_cookie(
+        settings,
+        SESSION_COOKIE,
+        &session,
+        "/",
+        SESSION_DAYS * 24 * 3600,
+        "Lax",
+    );
+    let status = if pending.purpose == Purpose::Signup {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((
+        status,
+        AppendHeaders([
+            (header::SET_COOKIE, clear_otp),
+            (header::SET_COOKIE, session),
+        ]),
+        Json(json!({"email": pending.email})),
+    )
+        .into_response())
+}
+
+#[derive(Deserialize, Default)]
+struct UsernameIn {
+    #[serde(default)]
+    username: String,
+}
+
+/// An account without a username (one carried over from before there
+/// were usernames) picks one, once.
+async fn pick_username(
+    State(app): State<Arc<App>>,
+    MaybeCaller(caller): MaybeCaller,
+    JsonBody(body): JsonBody<UsernameIn>,
+) -> AppResult<Json<Value>> {
+    let caller = caller.ok_or_else(|| AppError::unauthorized("Log in first."))?;
+    let username = normalize_username(&body.username);
+    if let Some(problem) = username_problem(&username) {
+        return Err(fail(StatusCode::UNPROCESSABLE_ENTITY, problem));
+    }
+    match app.store.pick_username(&caller.0.id, &username).await? {
+        Picked::Set => Ok(Json(json!({"username": username}))),
+        Picked::Taken => Err(fail(StatusCode::CONFLICT, USERNAME_TAKEN)),
+        Picked::HasOne => Err(fail(
+            StatusCode::CONFLICT,
+            "Your account has a username already, and it stays as it is.",
+        )),
+    }
+}
+
+/// Log this browser out.
+async fn logout(State(app): State<Arc<App>>, headers: HeaderMap) -> AppResult<Response> {
+    if let Some(token) = cookie(&headers, SESSION_COOKIE) {
+        app.store.end_session(&token).await?;
+    }
+    let clear = set_cookie(&app.settings, SESSION_COOKIE, "", "/", 0, "Lax");
+    Ok((
+        [(header::SET_COOKIE, clear)],
+        Json(json!({"logged_out": true})),
+    )
+        .into_response())
+}

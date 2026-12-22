@@ -1,0 +1,149 @@
+// License-Identifier: HGL
+// Copyright (C) The uzcode Authors (see AUTHORS)
+
+//! iam.clusterlean.com (#170, ADR-0003): one identity per person, for every
+//! component, on a database of its own.
+//!
+//! - Email sign-up, log in, password reset and the mailed codes that finish
+//!   them, and the browser's session (`routes/account.rs`, `accounts.rs`).
+//! - The OpenID Connect issuer (`routes/oidc.rs`, `oidc.rs`): discovery,
+//!   keys, the code flow with PKCE, refresh tokens, userinfo. Its tokens
+//!   carry the user's permissions, so a service checks a request without
+//!   calling IAM.
+//! - The management API, behind `iam.manage` (`routes/manage.rs`), and the
+//!   same on the database straight (`uz-iam iam ...`).
+//! - `uz-iam import-api`, the accounts of uz-agent-api's databases.
+//!
+//! A new identity holds nothing. Roles and groups come with the code (the
+//! migrations seed them, as the API's do); who holds which is data.
+
+mod accounts;
+mod command;
+mod config;
+mod error;
+mod import;
+mod mail;
+mod oidc;
+mod routes;
+mod store;
+#[cfg(test)]
+mod tests;
+
+use anyhow::{Context, Result};
+
+use config::Settings;
+use store::Store;
+
+/// Everything a request handler needs.
+pub struct App {
+    pub settings: Settings,
+    pub store: Store,
+    pub mailer: mail::Mailer,
+    pub limits: accounts::Limits,
+}
+
+const USAGE: &str = "usage: uz-iam [serve]
+       uz-iam migrate
+       uz-iam import-api POSTGRES_URL...";
+
+const HELP: &str = "  serve             migrate the database, then serve IAM (the default)
+  migrate           bring the database up to date and exit
+  import-api        copy the accounts of uz-agent-api's databases (its main
+                    one and each shard) into IAM's, keeping their ids; running
+                    it again brings what's here up to date";
+
+const SETTINGS: &str = "Settings come from UZ_IAM_* variables (and .env): DATABASE_URL, PUBLIC_URL,
+SECRET_KEY, BIND, COOKIE_DOMAIN, OIDC_CLIENTS_DIR, BRAND and SMTP_HOST, _PORT,
+_USER, _PASSWORD, _FROM.";
+
+fn usage() -> String {
+    format!(
+        "{USAGE}\n{}\n\n{HELP}\n{}\n\n{SETTINGS}",
+        command::USAGE,
+        command::HELP
+    )
+}
+
+pub async fn run() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    if args.iter().any(|arg| matches!(*arg, "-h" | "--help")) {
+        println!("{}", usage());
+        return Ok(());
+    }
+    match args.as_slice() {
+        [] | ["serve"] => serve(Settings::from_env()?).await,
+        ["migrate"] => {
+            let store = Store::connect(&Settings::from_env()?.database_url).await?;
+            store.migrate().await?;
+            println!("IAM's database is up to date");
+            Ok(())
+        }
+        ["import-api", sources @ ..] if !sources.is_empty() => {
+            let store = Store::connect(&Settings::from_env()?.database_url).await?;
+            store.migrate().await?;
+            print!("{}", import::run(&store, sources).await?);
+            Ok(())
+        }
+        ["iam", rest @ ..] => {
+            let command = command::parse(rest)?;
+            let store = Store::connect(&Settings::from_env()?.database_url).await?;
+            print!(
+                "{}",
+                command::execute(&store, &command, &command::operator()).await?
+            );
+            Ok(())
+        }
+        ["help"] => {
+            println!("{}", usage());
+            Ok(())
+        }
+        _ => {
+            eprintln!("{}", usage());
+            std::process::exit(2);
+        }
+    }
+}
+
+async fn serve(settings: Settings) -> Result<()> {
+    settings.check_serving()?;
+    let store = Store::connect(&settings.database_url).await?;
+    store.migrate().await?;
+    let app = std::sync::Arc::new(App {
+        mailer: mail::Mailer::from_settings(&settings),
+        limits: accounts::Limits::default(),
+        store,
+        settings,
+    });
+    let listener = tokio::net::TcpListener::bind(&app.settings.bind)
+        .await
+        .with_context(|| format!("binding {}", app.settings.bind))?;
+    tracing::info!(
+        "IAM for {} listening on http://{}",
+        app.settings.public_url,
+        listener.local_addr()?
+    );
+    axum::serve(listener, routes::router(app.clone()))
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    app.store.pool.close().await;
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(_) => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        () = ctrl_c => {},
+        () = terminate => {},
+    }
+}

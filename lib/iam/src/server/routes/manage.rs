@@ -1,0 +1,169 @@
+// License-Identifier: HGL
+// Copyright (C) The uzcode Authors (see AUTHORS)
+
+//! The management API: who holds which roles and groups, and why, and
+//! giving and taking them. Every route needs `iam.manage`, read at each
+//! request. `uz-iam iam ...` does the same on the database straight, which
+//! is also the way in before anyone holds it.
+
+use std::sync::Arc;
+
+use axum::extract::{Path, State};
+use axum::routing::{get, put};
+use axum::{Json, Router};
+use chrono::{DateTime, Utc};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::{Caller, JsonBody};
+use crate::server::App;
+use crate::server::accounts::normalize_email;
+use crate::server::error::{AppError, AppResult};
+use crate::server::store::Who;
+
+/// What every route here needs.
+const MANAGE: &str = "iam.manage";
+
+pub fn routes() -> Router<Arc<App>> {
+    Router::new()
+        .route("/iam/roles", get(roles))
+        .route("/iam/groups", get(groups))
+        .route("/iam/users/{email}", get(show))
+        .route(
+            "/iam/users/{email}/roles/{role}",
+            put(grant_role).delete(revoke_role),
+        )
+        .route(
+            "/iam/users/{email}/groups/{group}",
+            put(join_group).delete(leave_group),
+        )
+}
+
+/// The account with `email`, or a 404.
+async fn account(app: &App, email: &str) -> AppResult<Who> {
+    let email = normalize_email(email);
+    let user = app.store.find_email_user(&email).await?.ok_or_else(|| {
+        AppError::not_found(format!("There's no account with the email {email}."))
+    })?;
+    app.store
+        .who(&user.id)
+        .await?
+        .ok_or_else(|| AppError::not_found("That account is gone."))
+}
+
+/// Who a grant made here says gave it.
+fn granted_by(caller: &Caller) -> String {
+    format!("{} (iam api)", caller.0.email)
+}
+
+async fn roles(State(app): State<Arc<App>>, caller: Caller) -> AppResult<Json<Value>> {
+    caller.require(&app, MANAGE).await?;
+    Ok(Json(json!({"roles": iam::roles(&app.store.pool).await?})))
+}
+
+async fn groups(State(app): State<Arc<App>>, caller: Caller) -> AppResult<Json<Value>> {
+    caller.require(&app, MANAGE).await?;
+    Ok(Json(json!({"groups": iam::groups(&app.store.pool).await?})))
+}
+
+/// What an account holds, and why: `iam show`'s answer.
+async fn show(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Path(email): Path<String>,
+) -> AppResult<Json<Value>> {
+    caller.require(&app, MANAGE).await?;
+    let who = account(&app, &email).await?;
+    let grants = iam::grants(&app.store.pool, &who.id).await?;
+    let now = Utc::now();
+    let membership = grants.membership(now);
+    Ok(Json(json!({
+        "user": {"id": who.id, "email": who.email, "username": who.username},
+        "membership": membership,
+        "groups": grants.groups,
+        "roles": grants.roles,
+        "permissions": grants.permissions(now),
+    })))
+}
+
+#[derive(Deserialize, Default)]
+struct GrantIn {
+    /// When it ends; without it, when it's taken away.
+    until: Option<DateTime<Utc>>,
+}
+
+async fn grant_role(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Path((email, role)): Path<(String, String)>,
+    JsonBody(body): JsonBody<GrantIn>,
+) -> AppResult<Json<Value>> {
+    caller.require(&app, MANAGE).await?;
+    let who = account(&app, &email).await?;
+    if !iam::roles(&app.store.pool)
+        .await?
+        .iter()
+        .any(|r| r.name == role)
+    {
+        return Err(AppError::not_found(format!("There's no role {role:?}.")));
+    }
+    iam::grant_role(
+        &app.store.pool,
+        &who.id,
+        &role,
+        body.until,
+        &granted_by(&caller),
+    )
+    .await?;
+    tracing::info!(by = %caller.0.email, user = %who.id, role, until = ?body.until, "role given");
+    Ok(Json(
+        json!({"email": who.email, "role": role, "until": body.until}),
+    ))
+}
+
+async fn revoke_role(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Path((email, role)): Path<(String, String)>,
+) -> AppResult<Json<Value>> {
+    caller.require(&app, MANAGE).await?;
+    let who = account(&app, &email).await?;
+    let held = iam::revoke_role(&app.store.pool, &who.id, &role).await?;
+    tracing::info!(by = %caller.0.email, user = %who.id, role, held, "role taken away");
+    Ok(Json(
+        json!({"email": who.email, "role": role, "held": held}),
+    ))
+}
+
+async fn join_group(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Path((email, group)): Path<(String, String)>,
+) -> AppResult<Json<Value>> {
+    caller.require(&app, MANAGE).await?;
+    let who = account(&app, &email).await?;
+    if !iam::groups(&app.store.pool)
+        .await?
+        .iter()
+        .any(|g| g.name == group)
+    {
+        return Err(AppError::not_found(format!("There's no group {group:?}.")));
+    }
+    iam::join_group(&app.store.pool, &who.id, &group, &granted_by(&caller)).await?;
+    tracing::info!(by = %caller.0.email, user = %who.id, group, "put in a group");
+    Ok(Json(json!({"email": who.email, "group": group})))
+}
+
+async fn leave_group(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Path((email, group)): Path<(String, String)>,
+) -> AppResult<Json<Value>> {
+    caller.require(&app, MANAGE).await?;
+    let who = account(&app, &email).await?;
+    let was = iam::leave_group(&app.store.pool, &who.id, &group).await?;
+    tracing::info!(by = %caller.0.email, user = %who.id, group, was, "taken out of a group");
+    Ok(Json(
+        json!({"email": who.email, "group": group, "was_in": was}),
+    ))
+}

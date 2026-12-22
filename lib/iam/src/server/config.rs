@@ -1,0 +1,102 @@
+// License-Identifier: HGL
+// Copyright (C) The uzcode Authors (see AUTHORS)
+
+//! Settings, read from `UZ_IAM_*` environment variables (and a `.env` file
+//! in the working directory, which never overrides the environment).
+
+use std::env;
+
+use anyhow::{Result, bail};
+
+#[derive(Debug, Clone)]
+pub struct Settings {
+    /// Where the HTTP server listens.
+    pub bind: String,
+    /// Where IAM is for the world, e.g. https://iam.clusterlean.com: the
+    /// issuer of its tokens, and where its pages are.
+    pub public_url: String,
+    /// The domain the session cookie is set for; unset, it stays with
+    /// IAM's own host.
+    pub cookie_domain: Option<String>,
+    /// The sites that log in with IAM, one file per client named by its
+    /// id: `{"secret": "...", "redirect_uris": ["..."], "permission":
+    /// "login.forgejo"}`. Read on each login, so a client added to the
+    /// mounted secret works without a restart.
+    pub oidc_clients_dir: String,
+    /// Mail for the codes; without it they go to the log on an http://
+    /// IAM, and can't go out at all on an https:// one.
+    pub smtp: Option<Smtp>,
+    /// The name the mail and the pages go by, e.g. `Clusterlean`.
+    pub brand: String,
+    pub database_url: String,
+    /// What the token signing key is made from. Keep it stable: a new one
+    /// makes every token out there worthless.
+    pub secret_key: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Smtp {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub password: String,
+    /// The From: of the mail, e.g. `Clusterlean <no-reply@uzcode.ai>`.
+    pub from: String,
+}
+
+const PREFIX: &str = "UZ_IAM_";
+const DEV_SECRET: &str = "dev-insecure-secret-key-change-me";
+
+fn var(name: &str) -> Option<String> {
+    env::var(format!("{PREFIX}{name}"))
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+}
+
+impl Settings {
+    /// Cookies only travel over HTTPS once IAM is on it.
+    pub fn secure_cookies(&self) -> bool {
+        self.public_url.starts_with("https://")
+    }
+
+    /// The settings `migrate` and the commands need: the database.
+    pub fn from_env() -> Result<Self> {
+        let _ = dotenvy::from_filename(".env");
+        let public_url = var("PUBLIC_URL")
+            .unwrap_or_else(|| "http://localhost:8100".to_string())
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        let brand = var("BRAND").unwrap_or_else(|| "Clusterlean".to_string());
+        let smtp_user = var("SMTP_USER").unwrap_or_else(|| "no-reply@uzcode.ai".to_string());
+        let smtp = var("SMTP_PASSWORD").map(|password| Smtp {
+            host: var("SMTP_HOST").unwrap_or_else(|| "mail.clusterlean.net".to_string()),
+            port: var("SMTP_PORT")
+                .and_then(|p| p.trim().parse().ok())
+                .unwrap_or(465),
+            from: var("SMTP_FROM").unwrap_or_else(|| format!("{brand} <{smtp_user}>")),
+            user: smtp_user,
+            password,
+        });
+        Ok(Self {
+            bind: var("BIND").unwrap_or_else(|| "127.0.0.1:8100".to_string()),
+            cookie_domain: var("COOKIE_DOMAIN"),
+            oidc_clients_dir: var("OIDC_CLIENTS_DIR")
+                .unwrap_or_else(|| "/etc/uz-iam/oidc-clients".to_string()),
+            smtp,
+            brand,
+            database_url: var("DATABASE_URL")
+                .unwrap_or_else(|| "postgres://iam:iam@localhost:5432/iam".to_string()),
+            secret_key: var("SECRET_KEY").unwrap_or_else(|| DEV_SECRET.to_string()),
+            public_url,
+        })
+    }
+
+    /// What serving needs besides: a key of its own on a public IAM.
+    pub fn check_serving(&self) -> Result<()> {
+        if self.secure_cookies() && self.secret_key == DEV_SECRET {
+            bail!("set {PREFIX}SECRET_KEY: {} is public", self.public_url);
+        }
+        Ok(())
+    }
+}

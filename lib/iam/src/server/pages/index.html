@@ -1,0 +1,87 @@
+<!doctype html>
+<!--
+License-Identifier: HGL
+Copyright (C) The uzcode Authors (see AUTHORS)
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Clusterlean account</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <main>
+    <h1>Clusterlean</h1>
+
+    <section id="login" hidden>
+      <h2>Log in</h2>
+      <form data-post="/auth/email/login">
+        <label>Email <input name="email" type="email" autocomplete="email" required></label>
+        <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+        <button>Log in</button>
+      </form>
+      <p class="links"><a data-keep href="/signup">Make an account</a> · <a data-keep href="/reset">Forgot your password?</a></p>
+    </section>
+
+    <section id="signup" hidden>
+      <h2>Make an account</h2>
+      <p>One account for everything Clusterlean makes. We mail you a code to finish.</p>
+      <form data-post="/auth/email/signup">
+        <label>Username <input name="username" autocomplete="username" required minlength="2" maxlength="39"></label>
+        <label>Email <input name="email" type="email" autocomplete="email" required></label>
+        <label>Password <input name="password" type="password" autocomplete="new-password" required minlength="10"></label>
+        <button>Sign up</button>
+      </form>
+      <p class="links">Have an account? <a data-keep href="/login">Log in</a></p>
+    </section>
+
+    <section id="reset" hidden>
+      <h2>A new password</h2>
+      <p>Give your email and the password you'd like; we mail you a code to set it.</p>
+      <form data-post="/auth/email/reset">
+        <label>Email <input name="email" type="email" autocomplete="email" required></label>
+        <label>New password <input name="password" type="password" autocomplete="new-password" required minlength="10"></label>
+        <button>Send the code</button>
+      </form>
+      <p class="links"><a data-keep href="/login">Back to log in</a></p>
+    </section>
+
+    <section id="code" hidden>
+      <h2>Check your mail</h2>
+      <p>We sent a code to <strong data-field="email"></strong>.</p>
+      <form data-post="/auth/email/verify">
+        <label>Code <input name="code" inputmode="numeric" autocomplete="one-time-code" required></label>
+        <button>Go on</button>
+      </form>
+    </section>
+
+    <section id="account" hidden>
+      <h2>Your account</h2>
+      <dl>
+        <dt>Email</dt><dd data-field="email"></dd>
+        <dt>Username</dt><dd data-field="username"></dd>
+        <dt>Membership</dt><dd data-field="membership"></dd>
+      </dl>
+      <form id="username" data-post="/account/username" hidden>
+        <label>Pick a username; it stays as it is <input name="username" required minlength="2" maxlength="39"></label>
+        <button>Keep it</button>
+      </form>
+      <h3>What you may do</h3>
+      <ul data-field="permissions"></ul>
+      <p data-field="nothing" hidden>Nothing yet. A new account starts with no access at all: a membership gives it, or ask us for what you need.</p>
+      <p><button id="logout" class="quiet">Log out</button></p>
+    </section>
+
+    <section id="access" hidden>
+      <h2>You need access</h2>
+      <p>Your account hasn't got <code data-field="missing"></code>, which logging in to <strong data-field="site"></strong> takes.</p>
+      <p>Ask the people running it for access; once it's given, log in there again.</p>
+      <p class="links"><a href="/">Your account</a></p>
+    </section>
+
+    <p id="message" role="alert" hidden></p>
+  </main>
+</body>
+</html>

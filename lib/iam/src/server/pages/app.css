@@ -1,0 +1,87 @@
+/*
+License-Identifier: HGL
+Copyright (C) The uzcode Authors (see AUTHORS)
+*/
+
+:root {
+  color-scheme: light dark;
+  --fg: #1d1d1f;
+  --bg: #f6f6f4;
+  --card: #ffffff;
+  --muted: #6b6b70;
+  --accent: #1f6feb;
+  --error: #b42318;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --fg: #ececec;
+    --bg: #131314;
+    --card: #1e1e20;
+    --muted: #a0a0a6;
+    --accent: #58a6ff;
+    --error: #ff7b72;
+  }
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  background: var(--bg);
+  color: var(--fg);
+  font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+main {
+  width: min(26rem, 100% - 2rem);
+  margin: 2rem 0;
+  padding: 2rem;
+  background: var(--card);
+  border-radius: 12px;
+  box-shadow: 0 1px 3px rgb(0 0 0 / 12%);
+}
+
+h1 { margin: 0 0 1rem; font-size: 1.1rem; letter-spacing: 0.02em; color: var(--muted); }
+h2 { margin: 0 0 0.75rem; font-size: 1.5rem; }
+h3 { margin: 1.5rem 0 0.5rem; font-size: 1rem; }
+
+label { display: block; margin: 0 0 0.9rem; font-size: 0.9rem; color: var(--muted); }
+
+input {
+  display: block;
+  width: 100%;
+  margin-top: 0.25rem;
+  padding: 0.6rem 0.7rem;
+  font: inherit;
+  color: var(--fg);
+  background: transparent;
+  border: 1px solid color-mix(in srgb, var(--muted) 45%, transparent);
+  border-radius: 8px;
+}
+
+button {
+  width: 100%;
+  padding: 0.65rem;
+  font: inherit;
+  font-weight: 600;
+  color: #fff;
+  background: var(--accent);
+  border: 0;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+button:disabled { opacity: 0.6; cursor: wait; }
+button.quiet { width: auto; padding: 0.4rem 0.9rem; color: var(--fg); background: transparent; border: 1px solid var(--muted); }
+
+a { color: var(--accent); }
+.links { font-size: 0.9rem; color: var(--muted); }
+dl { display: grid; grid-template-columns: max-content 1fr; gap: 0.3rem 1rem; margin: 0; }
+dt { color: var(--muted); }
+dd { margin: 0; overflow-wrap: anywhere; }
+ul { padding-left: 1.2rem; }
+#message { margin: 1rem 0 0; color: var(--error); }

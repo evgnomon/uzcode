@@ -137,7 +137,7 @@ const API_AUDIENCES: [&str; 2] = ["https://kubernetes.default.svc.cluster.local"
 pub const READY: &str = "envoy_gateway/edge";
 /// The roles whose Gateways the WAF waits for, so a Gateway made in this
 /// run gets its policy in this run too.
-const SITE_ROLES: [&str; 4] = ["forgejo/*", "rustfs/*", "console/*", "mail/*"];
+const SITE_ROLES: [&str; 5] = ["forgejo/*", "rustfs/*", "console/*", "iam/*", "mail/*"];
 /// Where coraza-proxy-wasm is published, and its repository.
 const CORAZA_SOURCE: &str = "ghcr.io";
 const CORAZA_REPO: &str = "corazawaf/coraza-proxy-wasm";
@@ -284,6 +284,7 @@ impl Settings {
     fn waf_extra(&self, namespace: &str) -> Vec<String> {
         let builtin: &[&str] = match namespace {
             super::console::NAMESPACE => super::console::WAF_DIRECTIVES,
+            super::iam::NAMESPACE => super::iam::WAF_DIRECTIVES,
             super::mail::NAMESPACE => super::mail::WAF_DIRECTIVES,
             super::forgejo::NAMESPACE => super::forgejo::WAF_DIRECTIVES,
             _ => &[],
@@ -2103,7 +2104,10 @@ mod tests {
     #[test]
     fn the_envoys_answer_on_the_ingress_floating_ips_themselves() {
         let mut s = settings(true, false);
-        s.edge_ips = vec!["91.98.103.115".parse().unwrap(), "167.233.186.224".parse().unwrap()];
+        s.edge_ips = vec![
+            "91.98.103.115".parse().unwrap(),
+            "167.233.186.224".parse().unwrap(),
+        ];
         let m = s.manifest();
         let service = &item(&m, "EnvoyProxy")["spec"]["provider"]["kubernetes"]["envoyService"];
         assert_eq!(service["patch"]["type"], "StrategicMerge");

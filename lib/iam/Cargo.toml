@@ -5,7 +5,7 @@
 name = "iam"
 version = "0.1.0"
 edition.workspace = true
-description = "Identity and access for uzcode: groups, roles and permissions, with nothing allowed by default"
+description = "Identity and access for uzcode: groups, roles and permissions, with nothing allowed by default, and iam.clusterlean.com"
 license.workspace = true
 authors.workspace = true
 publish = false
@@ -14,9 +14,66 @@ publish = false
 name = "iam"
 path = "src/lib.rs"
 
+# iam.clusterlean.com: accounts, sessions, the OpenID Connect issuer and the
+# management API, on a database of its own (#170). Only with `server`, so
+# uz-agent-api links the library without any of it.
+[[bin]]
+name = "uz-iam"
+path = "src/main.rs"
+required-features = ["server"]
+
+[features]
+server = [
+    "dep:axum",
+    "dep:base64",
+    "dep:dotenvy",
+    "dep:hmac",
+    "dep:mail-send",
+    "dep:p256",
+    "dep:rand",
+    "dep:rustls-graviola",
+    "dep:scrypt",
+    "dep:serde_json",
+    "dep:sha2",
+    "dep:subtle",
+    "dep:tokio",
+    "dep:tracing",
+    "dep:tracing-subscriber",
+    "dep:unicode-normalization",
+    "dep:url",
+    "sqlx/runtime-tokio",
+    "sqlx/tls-rustls",
+    "sqlx/migrate",
+    "sqlx/macros",
+    "uuid/v4",
+    "uuid/serde",
+]
+
 [dependencies]
 anyhow.workspace = true
 chrono = { version = "0.4", features = ["serde"] }
 serde = { workspace = true, features = ["derive"] }
 sqlx = { version = "0.9", default-features = false, features = ["postgres", "uuid", "chrono", "derive"] }
 uuid.workspace = true
+
+axum = { workspace = true, optional = true, features = ["default", "macros"] }
+base64 = { version = "0.22", optional = true }
+dotenvy = { workspace = true, optional = true }
+hmac = { version = "0.12", optional = true }
+mail-send = { version = "0.6", optional = true, default-features = false, features = ["builder", "tls12"] }
+# ES256 for the OpenID Connect tokens, as uz-agent-api signs them.
+p256 = { version = "0.13", optional = true, features = ["ecdsa"] }
+rand = { version = "0.9", optional = true }
+rustls-graviola = { version = "0.4", optional = true }
+scrypt = { version = "0.11", optional = true, default-features = false }
+serde_json = { workspace = true, optional = true }
+sha2 = { version = "0.10", optional = true }
+subtle = { version = "2", optional = true }
+tokio = { workspace = true, optional = true, features = ["macros", "rt-multi-thread", "signal", "time"] }
+tracing = { version = "0.1", optional = true }
+tracing-subscriber = { version = "0.3", optional = true, features = ["env-filter"] }
+unicode-normalization = { version = "0.1", optional = true }
+url = { version = "2", optional = true }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

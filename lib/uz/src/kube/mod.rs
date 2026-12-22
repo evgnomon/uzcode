@@ -45,6 +45,7 @@ pub fn plan(cluster: &Arc<Cluster>, vars: &Vars) -> Result<Plan> {
     roles::rustfs::tasks(&mut plan, cluster, vars)?;
     roles::cnpg::tasks(&mut plan, cluster, vars)?;
     roles::console::tasks(&mut plan, cluster, vars)?;
+    roles::iam::tasks(&mut plan, cluster, vars)?;
     roles::mail::tasks(&mut plan, cluster, vars)?;
     roles::dns::tasks(&mut plan, cluster, vars, &layout)?;
     roles::obs::tasks(&mut plan, cluster, vars, &layout)?;

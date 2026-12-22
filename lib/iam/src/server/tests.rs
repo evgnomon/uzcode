@@ -1,0 +1,590 @@
+// License-Identifier: HGL
+// Copyright (C) The uzcode Authors (see AUTHORS)
+
+//! The whole service on a database of its own, on the Postgres at
+//! `UZ_IAM_TEST_DATABASE_URL` (`make -C lib/api test-db`). Without it they
+//! skip themselves.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use axum::body::Body;
+use axum::http::{HeaderMap, Method, Request, StatusCode, header};
+use base64::Engine;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use serde_json::{Value, json};
+use sqlx::postgres::{PgConnectOptions, PgConnection, PgPoolOptions};
+use sqlx::{Connection, PgPool};
+use tower::ServiceExt;
+
+use super::config::Settings;
+use super::mail::{Mailer, Sent};
+use super::store::Store;
+use super::{App, accounts, import, routes};
+
+const CALLBACK: &str = "https://git.example.com/user/oauth2/clusterlean/callback";
+const SECRET: &str = "forgejo-secret";
+
+/// A new, empty database's URL.
+async fn fresh_database() -> Option<String> {
+    let url = std::env::var("UZ_IAM_TEST_DATABASE_URL").ok()?;
+    let options: PgConnectOptions = url.parse().unwrap();
+    let mut admin = match PgConnection::connect_with(&options).await {
+        Ok(conn) => conn,
+        Err(err) => {
+            eprintln!("skipped, no test database: {err}");
+            return None;
+        }
+    };
+    let name = format!("iam_test_{}", uuid::Uuid::new_v4().simple());
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let (base, _) = url.rsplit_once('/').unwrap();
+    Some(format!("{base}/{name}"))
+}
+
+struct TestApp {
+    app: Arc<App>,
+    mail: Arc<Mutex<Vec<Sent>>>,
+}
+
+async fn app() -> Option<TestApp> {
+    let url = fresh_database().await?;
+    let dir = std::env::temp_dir().join(format!("iam-clients-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("forgejo"),
+        json!({"secret": SECRET, "redirect_uris": [CALLBACK], "permission": "login.forgejo"})
+            .to_string(),
+    )
+    .unwrap();
+    let mut settings = Settings::from_env().unwrap();
+    settings.database_url = url;
+    settings.public_url = "http://localhost:8100".into();
+    settings.cookie_domain = None;
+    settings.smtp = None;
+    settings.oidc_clients_dir = dir.display().to_string();
+    let store = Store::connect(&settings.database_url).await.unwrap();
+    store.migrate().await.unwrap();
+    let mail = Arc::new(Mutex::new(Vec::new()));
+    let app = Arc::new(App {
+        settings,
+        store,
+        mailer: Mailer::Memory(mail.clone()),
+        limits: accounts::Limits::default(),
+    });
+    Some(TestApp { app, mail })
+}
+
+impl TestApp {
+    fn last_code(&self, to: &str) -> String {
+        let mail = self.mail.lock().unwrap();
+        let sent = mail.iter().rev().find(|m| m.to == to).expect("a mail");
+        sent.subject[..6].to_string()
+    }
+}
+
+struct Answer {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Value,
+}
+
+impl Answer {
+    fn location(&self) -> String {
+        self.headers[header::LOCATION].to_str().unwrap().to_string()
+    }
+}
+
+/// A browser: it keeps the cookies it's given.
+struct Browser {
+    app: Arc<App>,
+    cookies: BTreeMap<String, String>,
+}
+
+impl Browser {
+    fn new(t: &TestApp) -> Self {
+        Browser {
+            app: t.app.clone(),
+            cookies: BTreeMap::new(),
+        }
+    }
+
+    async fn send(&mut self, request: axum::http::request::Builder, body: Body) -> Answer {
+        let cookie: Vec<String> = self
+            .cookies
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        let request = request
+            .header(header::COOKIE, cookie.join("; "))
+            .body(body)
+            .unwrap();
+        let answer = request_app(&self.app, request).await;
+        for value in answer.headers.get_all(header::SET_COOKIE) {
+            let value = value.to_str().unwrap();
+            let pair = value.split(';').next().unwrap();
+            let (name, v) = pair.split_once('=').unwrap();
+            if v.is_empty() || value.contains("Max-Age=0") {
+                self.cookies.remove(name);
+            } else {
+                self.cookies.insert(name.into(), v.into());
+            }
+        }
+        answer
+    }
+
+    async fn get(&mut self, path: &str) -> Answer {
+        self.send(Request::get(path), Body::empty()).await
+    }
+
+    async fn post(&mut self, path: &str, body: Value) -> Answer {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(path)
+            .header(header::CONTENT_TYPE, "application/json");
+        self.send(request, Body::from(body.to_string())).await
+    }
+}
+
+async fn request_app(app: &Arc<App>, request: Request<Body>) -> Answer {
+    let response = routes::router(app.clone()).oneshot(request).await.unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    Answer {
+        status,
+        headers,
+        body,
+    }
+}
+
+async fn sign_up(t: &TestApp, browser: &mut Browser, username: &str, email: &str) {
+    let answer = browser
+        .post(
+            "/auth/email/signup",
+            json!({"username": username, "email": email, "password": "0123456789"}),
+        )
+        .await;
+    assert_eq!(answer.status, StatusCode::ACCEPTED, "{}", answer.body);
+    let code = t.last_code(email);
+    let answer = browser
+        .post("/auth/email/verify", json!({"code": code}))
+        .await;
+    assert_eq!(answer.status, StatusCode::CREATED, "{}", answer.body);
+}
+
+fn claims(token: &str) -> Value {
+    let payload = token.split('.').nth(1).unwrap();
+    serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap()
+}
+
+async fn swap(t: &TestApp, form: String) -> Answer {
+    let request = Request::post("/oauth/token")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(
+            header::AUTHORIZATION,
+            format!("Basic {}", STANDARD.encode(format!("forgejo:{SECRET}"))),
+        )
+        .body(Body::from(form))
+        .unwrap();
+    request_app(&t.app, request).await
+}
+
+fn authorize_path() -> String {
+    let callback: String = url::form_urlencoded::byte_serialize(CALLBACK.as_bytes()).collect();
+    format!(
+        "/oauth/authorize?response_type=code&client_id=forgejo&redirect_uri={callback}\
+         &scope=openid%20email%20profile&state=xyz&nonce=n-1"
+    )
+}
+
+#[tokio::test]
+async fn a_sign_up_makes_an_identity_with_no_permissions() {
+    let Some(t) = app().await else {
+        return;
+    };
+    let mut ada = Browser::new(&t);
+    assert_eq!(ada.get("/account").await.body["user"], Value::Null);
+    sign_up(&t, &mut ada, "ada", "ada@example.com").await;
+    let me = ada.get("/account").await.body;
+    assert_eq!(me["user"]["email"], "ada@example.com");
+    assert_eq!(me["user"]["username"], "ada");
+    assert_eq!(me["permissions"], json!([]), "{me}");
+    assert_eq!(me["membership"]["state"], "none", "{me}");
+
+    // A log in elsewhere, then a reset that logs out everywhere.
+    let mut other = Browser::new(&t);
+    let answer = other
+        .post(
+            "/auth/email/login",
+            json!({"email": "ada@example.com", "password": "0123456789"}),
+        )
+        .await;
+    assert_eq!(answer.status, StatusCode::ACCEPTED);
+    let code = t.last_code("ada@example.com");
+    let answer = other
+        .post("/auth/email/verify", json!({"code": code}))
+        .await;
+    assert_eq!(answer.status, StatusCode::OK);
+    let mut forgot = Browser::new(&t);
+    forgot
+        .post(
+            "/auth/email/reset",
+            json!({"email": "ada@example.com", "password": "a new password"}),
+        )
+        .await;
+    let code = t.last_code("ada@example.com");
+    let answer = forgot
+        .post("/auth/email/verify", json!({"code": code}))
+        .await;
+    assert_eq!(answer.status, StatusCode::OK);
+    assert_eq!(ada.get("/account").await.body["user"], Value::Null);
+    assert_eq!(other.get("/account").await.body["user"], Value::Null);
+    assert_eq!(forgot.get("/account").await.body["user"]["username"], "ada");
+
+    // The same email or username can't sign up twice.
+    let mut copy = Browser::new(&t);
+    let answer = copy
+        .post(
+            "/auth/email/signup",
+            json!({"username": "ada", "email": "bob@example.com", "password": "0123456789"}),
+        )
+        .await;
+    assert_eq!(answer.status, StatusCode::CONFLICT);
+
+    // Logging out ends the session.
+    forgot.post("/auth/logout", json!({})).await;
+    assert_eq!(forgot.get("/account").await.body["user"], Value::Null);
+}
+
+#[tokio::test]
+async fn discovery_and_keys() {
+    let Some(t) = app().await else {
+        return;
+    };
+    let mut anyone = Browser::new(&t);
+    let discovery = anyone.get("/.well-known/openid-configuration").await;
+    assert_eq!(discovery.status, StatusCode::OK);
+    assert_eq!(discovery.body["issuer"], "http://localhost:8100");
+    assert_eq!(
+        discovery.body["jwks_uri"],
+        "http://localhost:8100/oauth/jwks"
+    );
+    let jwks = anyone.get("/oauth/jwks").await;
+    assert_eq!(jwks.body["keys"][0]["alg"], "ES256");
+    assert_eq!(anyone.get("/health").await.status, StatusCode::OK);
+    let page = anyone.get("/login").await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(
+        page.headers[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap()
+            .contains("frame-ancestors 'none'")
+    );
+}
+
+#[tokio::test]
+async fn a_site_gets_a_login_only_with_its_permission_and_tokens_carry_them() {
+    let Some(t) = app().await else {
+        return;
+    };
+    let mut ada = Browser::new(&t);
+    // Not logged in: off to log in, and back here after.
+    let answer = ada.get(&authorize_path()).await;
+    assert!(answer.status.is_redirection());
+    assert!(
+        answer
+            .location()
+            .starts_with("/login?next=%2Foauth%2Fauthorize")
+    );
+
+    sign_up(&t, &mut ada, "ada", "ada@example.com").await;
+    // Holding nothing: the "you need access" page, and no code.
+    let answer = ada.get(&authorize_path()).await;
+    assert_eq!(
+        answer.location(),
+        "/access?missing=login.forgejo&site=git.example.com"
+    );
+
+    let id = t
+        .app
+        .store
+        .find_email_user("ada@example.com")
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    iam::join_group(&t.app.store.pool, &id, "staff", "test")
+        .await
+        .unwrap();
+    let answer = ada.get(&authorize_path()).await;
+    let back = url::Url::parse(&answer.location()).unwrap();
+    assert!(back.as_str().starts_with(CALLBACK), "{back}");
+    let param = |name: &str| {
+        back.query_pairs()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.into_owned())
+    };
+    assert_eq!(param("state").as_deref(), Some("xyz"));
+    let code = param("code").expect("a code");
+
+    let redirect: String = url::form_urlencoded::byte_serialize(CALLBACK.as_bytes()).collect();
+    let tokens = swap(
+        &t,
+        format!("grant_type=authorization_code&code={code}&redirect_uri={redirect}"),
+    )
+    .await;
+    assert_eq!(tokens.status, StatusCode::OK, "{}", tokens.body);
+    let id_token = claims(tokens.body["id_token"].as_str().unwrap());
+    assert_eq!(id_token["sub"], id.to_string());
+    assert_eq!(id_token["aud"], "forgejo");
+    assert_eq!(id_token["nonce"], "n-1");
+    assert_eq!(id_token["preferred_username"], "ada");
+    let held = id_token["permissions"].as_array().unwrap();
+    assert!(held.contains(&json!("login.forgejo")), "{id_token}");
+    assert!(held.contains(&json!("iam.manage")), "{id_token}");
+    assert!(id_token["exp"].as_i64().unwrap() - id_token["iat"].as_i64().unwrap() <= 600);
+    // A code is good once.
+    let again = swap(
+        &t,
+        format!("grant_type=authorization_code&code={code}&redirect_uri={redirect}"),
+    )
+    .await;
+    assert_eq!(again.status, StatusCode::BAD_REQUEST);
+
+    // The access token reads userinfo, and calls IAM's own API.
+    let access = tokens.body["access_token"].as_str().unwrap();
+    let info = request_app(
+        &t.app,
+        Request::get("/oauth/userinfo")
+            .header(header::AUTHORIZATION, format!("Bearer {access}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(info.body["email"], "ada@example.com");
+    // An ID token isn't an access token.
+    let id_raw = tokens.body["id_token"].as_str().unwrap();
+    let info = request_app(
+        &t.app,
+        Request::get("/oauth/userinfo")
+            .header(header::AUTHORIZATION, format!("Bearer {id_raw}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(info.status, StatusCode::UNAUTHORIZED);
+
+    // A refresh gets new tokens, once; taking the grant away stops it.
+    let refresh = tokens.body["refresh_token"].as_str().unwrap().to_string();
+    let renewed = swap(
+        &t,
+        format!("grant_type=refresh_token&refresh_token={refresh}"),
+    )
+    .await;
+    assert_eq!(renewed.status, StatusCode::OK, "{}", renewed.body);
+    let used = swap(
+        &t,
+        format!("grant_type=refresh_token&refresh_token={refresh}"),
+    )
+    .await;
+    assert_eq!(used.status, StatusCode::BAD_REQUEST);
+    iam::leave_group(&t.app.store.pool, &id, "staff")
+        .await
+        .unwrap();
+    let next = renewed.body["refresh_token"].as_str().unwrap();
+    let denied = swap(&t, format!("grant_type=refresh_token&refresh_token={next}")).await;
+    assert_eq!(denied.status, StatusCode::BAD_REQUEST);
+    assert_eq!(denied.body["error"], "invalid_grant");
+}
+
+#[tokio::test]
+async fn managing_needs_iam_manage() {
+    let Some(t) = app().await else {
+        return;
+    };
+    let mut ada = Browser::new(&t);
+    sign_up(&t, &mut ada, "ada", "ada@example.com").await;
+    let mut bob = Browser::new(&t);
+    sign_up(&t, &mut bob, "bob", "bob@example.com").await;
+    let answer = bob.get("/iam/users/ada@example.com").await;
+    assert_eq!(answer.status, StatusCode::FORBIDDEN);
+    assert_eq!(answer.body["missing"], "iam.manage");
+
+    let ada_id = t
+        .app
+        .store
+        .find_email_user("ada@example.com")
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    iam::join_group(&t.app.store.pool, &ada_id, "staff", "test")
+        .await
+        .unwrap();
+    let request = |method: Method, path: &str| {
+        Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::CONTENT_TYPE, "application/json")
+    };
+    let answer = ada
+        .send(
+            request(Method::PUT, "/iam/users/bob@example.com/roles/member"),
+            Body::from(json!({"until": "2099-01-01T00:00:00Z"}).to_string()),
+        )
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+    let shown = ada.get("/iam/users/bob@example.com").await.body;
+    assert_eq!(shown["roles"][0]["role"], "member");
+    assert_eq!(shown["roles"][0]["granted_by"], "ada@example.com (iam api)");
+    assert!(shown["permissions"]["hosts.enroll"].is_array(), "{shown}");
+    let answer = ada
+        .send(
+            request(Method::DELETE, "/iam/users/bob@example.com/roles/member"),
+            Body::empty(),
+        )
+        .await;
+    assert_eq!(answer.body["held"], true);
+    let answer = ada
+        .send(
+            request(Method::PUT, "/iam/users/bob@example.com/roles/emperor"),
+            Body::empty(),
+        )
+        .await;
+    assert_eq!(answer.status, StatusCode::NOT_FOUND);
+    // Another site's page can't post with ada's cookie.
+    let answer = ada
+        .send(
+            request(Method::PUT, "/iam/users/bob@example.com/groups/staff")
+                .header(header::ORIGIN, "https://evil.example")
+                .header(header::HOST, "localhost:8100"),
+            Body::empty(),
+        )
+        .await;
+    assert_eq!(answer.status, StatusCode::FORBIDDEN);
+}
+
+/// The API's tables, as far as the import reads them.
+const API_TABLES: &str = "
+CREATE TABLE users (id UUID PRIMARY KEY, phone VARCHAR, email VARCHAR, username VARCHAR,
+                    password_hash VARCHAR, created_at TIMESTAMPTZ NOT NULL);
+CREATE TABLE user_roles (user_id UUID, role VARCHAR, until TIMESTAMPTZ, granted_by TEXT,
+                         granted_at TIMESTAMPTZ);
+CREATE TABLE group_members (user_id UUID, group_name VARCHAR, granted_by TEXT,
+                            granted_at TIMESTAMPTZ);
+CREATE TABLE subscriptions (user_id UUID PRIMARY KEY, stripe_customer_id VARCHAR NOT NULL,
+                            stripe_subscription_id VARCHAR, status VARCHAR NOT NULL,
+                            current_period_end TIMESTAMPTZ,
+                            cancel_at_period_end BOOLEAN NOT NULL, updated_at TIMESTAMPTZ NOT NULL);
+";
+
+#[tokio::test]
+async fn the_apis_accounts_come_over_with_their_ids() {
+    let Some(t) = app().await else {
+        return;
+    };
+    let Some(api_url) = fresh_database().await else {
+        return;
+    };
+    let api: PgPool = PgPoolOptions::new().connect(&api_url).await.unwrap();
+    sqlx::raw_sql(API_TABLES).execute(&api).await.unwrap();
+    let hamed = uuid::Uuid::new_v4();
+    let carol = uuid::Uuid::new_v4();
+    let phone = uuid::Uuid::new_v4();
+    let clash = uuid::Uuid::new_v4();
+    let hash = accounts::hash_password("correct horse battery").unwrap();
+    for (id, email, username) in [
+        (hamed, Some("hamed@example.com"), Some("hamed")),
+        (carol, Some("carol@example.com"), None),
+        (phone, None, None),
+        (clash, Some("ada@example.com"), Some("ada2")),
+    ] {
+        sqlx::query(
+            "INSERT INTO users (id, email, username, password_hash, created_at)
+             VALUES ($1, $2, $3, $4, now())",
+        )
+        .bind(id)
+        .bind(email)
+        .bind(username)
+        .bind(&hash)
+        .execute(&api)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO group_members VALUES ($1, 'staff', 'test', now());
+         ",
+    )
+    .bind(hamed)
+    .execute(&api)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO user_roles VALUES ($1, 'member', now() + interval '3 days', 'trial', now())",
+    )
+    .bind(carol)
+    .execute(&api)
+    .await
+    .unwrap();
+    // ada signed up at IAM first.
+    let mut ada = Browser::new(&t);
+    sign_up(&t, &mut ada, "ada", "ada@example.com").await;
+
+    let done = import::import(&t.app.store, &api).await.unwrap();
+    assert_eq!(done.new, 2);
+    assert_eq!(done.no_email, 1);
+    assert_eq!(done.conflicts, vec![format!("ada@example.com ({clash})")]);
+    let held = t.app.store.permissions(&hamed).await.unwrap();
+    assert!(held.contains("iam.manage"));
+    assert!(
+        t.app
+            .store
+            .permissions(&carol)
+            .await
+            .unwrap()
+            .contains("hosts.enroll")
+    );
+
+    // Its password logs in here.
+    let mut browser = Browser::new(&t);
+    let answer = browser
+        .post(
+            "/auth/email/login",
+            json!({"email": "hamed@example.com", "password": "correct horse battery"}),
+        )
+        .await;
+    assert_eq!(answer.status, StatusCode::ACCEPTED);
+
+    // Again: what changed on the API comes over, and nothing doubles.
+    sqlx::query("UPDATE users SET username = 'carol' WHERE id = $1")
+        .bind(carol)
+        .execute(&api)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM group_members")
+        .execute(&api)
+        .await
+        .unwrap();
+    let done = import::import(&t.app.store, &api).await.unwrap();
+    assert_eq!((done.new, done.updated), (0, 2));
+    assert_eq!(
+        t.app
+            .store
+            .who(&carol)
+            .await
+            .unwrap()
+            .unwrap()
+            .username
+            .as_deref(),
+        Some("carol")
+    );
+    assert!(t.app.store.permissions(&hamed).await.unwrap().is_empty());
+    api.close().await;
+}

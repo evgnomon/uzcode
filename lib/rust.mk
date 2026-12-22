@@ -8,7 +8,8 @@
 # the daemon's control-node tools), EXTRA_SOURCES, PREFIX and ALIASES
 # (other names install and link add as symlinks to BIN), and then
 # includes this file. CARGO_ARGS are added to cargo build, e.g. --bin to
-# leave out a binary that is built on its own.
+# leave out a binary that is built on its own. FEATURE_ARGS are added to
+# every cargo build, test and clippy, e.g. --features server.
 
 ROOT_DIR ?= $(abspath $(dir $(lastword $(MAKEFILE_LIST)))..)
 include $(ROOT_DIR)/lib/profile.mk
@@ -35,6 +36,7 @@ DEB_BINS := $(filter uz-%,$(BINS))
 # ships as an image) builds nothing for the deb.
 DEB_OUTPUTS := $(addprefix $(ROOT_DIR)/target/$(PROFILE)/,$(DEB_BINS))
 CARGO_ARGS ?=
+FEATURE_ARGS ?=
 
 .PHONY: all build check install uninstall link unlink deb-stage test lint fmt clean
 
@@ -43,7 +45,7 @@ all: build
 build: $(OUTPUTS)
 
 $(OUTPUTS) &: $(SOURCES)
-	@$(CARGO) build -p $(NAME) --profile $(PROFILE) $(CARGO_ARGS)
+	@$(CARGO) build -p $(NAME) --profile $(PROFILE) $(FEATURE_ARGS) $(CARGO_ARGS)
 	@touch $(OUTPUTS)
 
 install: $(INSTALL_BINS) $(INSTALL_ALIASES)
@@ -70,14 +72,14 @@ deb-stage:: $(DEB_OUTPUTS)
 
 check:
 	@cargo fmt -p $(NAME) --check
-	@$(CARGO) clippy -p $(NAME) --all-targets -- -D warnings
-	@$(CARGO) test -p $(NAME)
+	@$(CARGO) clippy -p $(NAME) $(FEATURE_ARGS) --all-targets -- -D warnings
+	@$(CARGO) test -p $(NAME) $(FEATURE_ARGS)
 
 test:
-	@$(CARGO) test -p $(NAME)
+	@$(CARGO) test -p $(NAME) $(FEATURE_ARGS)
 
 lint:
-	@$(CARGO) clippy -p $(NAME) --all-targets -- -D warnings
+	@$(CARGO) clippy -p $(NAME) $(FEATURE_ARGS) --all-targets -- -D warnings
 
 fmt:
 	@cargo fmt -p $(NAME)

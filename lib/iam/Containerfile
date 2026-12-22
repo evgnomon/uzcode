@@ -1,0 +1,28 @@
+# License-Identifier: HGL
+# Copyright (C) The uzcode Authors (see AUTHORS)
+
+FROM docker.io/library/rust:1-bookworm AS build
+
+# The build context is the repo root: cargo needs the whole workspace
+# (every member's manifest) to resolve, even though only uz-iam is built.
+WORKDIR /src
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY lib ./lib
+ARG PROFILE=local
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/src/target,sharing=locked \
+    cargo build -p iam --features server --bin uz-iam --profile "$PROFILE" --locked \
+    && cp "target/$PROFILE/uz-iam" /usr/local/bin/
+
+FROM docker.io/library/debian:trixie-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=build /usr/local/bin/uz-iam /usr/local/bin/uz-iam
+
+ENV UZ_IAM_BIND=0.0.0.0:8000
+EXPOSE 8000
+USER 65534
+
+CMD ["uz-iam"]
