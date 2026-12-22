@@ -12,7 +12,7 @@ PORT ?= 8080
 # The API the pages call; `make -C lib/api run` starts one here.
 API_URL ?= http://localhost:8000
 
-.PHONY: all build test e2e serve dev image push deploy rollout clean
+.PHONY: all build test e2e e2e-site e2e-daily serve dev image push deploy rollout clean
 
 all: build
 
@@ -35,6 +35,15 @@ test: node_modules
 # rootful podman container with k3s, which takes minutes.
 e2e: build
 	./scripts/e2e.sh
+
+# The journey on uzcode.ai itself, as the account kept for it, with a host
+# kept for it in podman on this machine; a failure opens an issue with its
+# screenshot. `make e2e-daily` has this machine walk it every day.
+e2e-site:
+	./scripts/e2e_site.sh run
+
+e2e-daily:
+	./scripts/e2e_site.sh install
 
 serve: build
 	API_URL=$(API_URL) PORT=$(PORT) PUBLIC_URL=http://localhost:$(PORT) node dist/server/main.js

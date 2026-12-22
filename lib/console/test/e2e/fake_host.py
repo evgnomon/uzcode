@@ -210,6 +210,7 @@ class FakeHost:
     groups = True  # it hands on node groups to rotate
     records = False  # it keeps session logs
     held = True  # its k3s comes up when come_up() says so
+    installs = True  # the hosts page's command runs on it
 
     def log(self):
         """What it was asked, to say why a check failed."""

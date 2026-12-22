@@ -43,6 +43,10 @@ class RealHost:
     groups = False
     records = True
     held = False
+    # The command runs on it; a kept host that's registered skips it.
+    installs = True
+    # How much of the daemon's journal from before the run to read.
+    history = "10"
 
     def __init__(self, api, name="e2e-box"):
         self.api, self.name = api.rstrip("/"), name
@@ -115,6 +119,11 @@ class RealHost:
         self.server = await asyncio.start_unix_server(self.forward, path=os.path.join(self.tmp, "api.sock"))
         os.chmod(os.path.join(self.tmp, "api.sock"), 0o777)
         await self.podman("rm", "-f", "-v", self.container, check=False)
+        await self.create("-v", f"{UZCODED}:/opt/uzcoded:ro", "-v", f"{self.tmp}:/mnt/e2e")
+        await self.boot()
+
+    async def create(self, *more):
+        """The host's container, with `more` arguments to podman run."""
         await self.podman(
             "run", "-d", "--name", self.container, "--hostname", self.name,
             "--privileged", "--systemd=always", "--cgroupns=private",
@@ -122,7 +131,11 @@ class RealHost:
             # images there, and the kubelet idmaps the workspaces' volumes
             # (they run in user namespaces), which overlayfs can't.
             "-v", "/var/lib/rancher", "-v", "/var/lib/kubelet", "-v", "/lib/modules:/lib/modules:ro",
-            "-v", f"{UZCODED}:/opt/uzcoded:ro", "-v", f"{self.tmp}:/mnt/e2e", IMAGE)
+            *more, IMAGE)
+
+    async def boot(self):
+        """Until its systemd is up; then it's made a bastion, and its
+        daemon's journal is followed."""
         for _ in range(100):
             state = (await self.sh("systemctl is-system-running")).strip()
             if state in ("running", "degraded"):
@@ -136,7 +149,7 @@ class RealHost:
     async def follow(self):
         """The daemon's journal, as it's written."""
         proc = await asyncio.create_subprocess_exec(
-            *PODMAN, "exec", self.container, "journalctl", "-u", "uzcode", "-f", "-o", "cat", "--no-pager",
+            *PODMAN, "exec", self.container, "journalctl", "-u", "uzcode", "-n", self.history, "-f", "-o", "cat", "--no-pager",
             stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
         try:
             while line := await proc.stdout.readline():
@@ -224,10 +237,68 @@ class RealHost:
         active = (await self.sh("systemctl is-active uzcode")).strip()
         if active != "active":
             return f"uzcode is {active}"
-        if "doesn't know this host any more" in self.journal:
-            return "the API forgot it"
         tail = self.journal.rsplit("relay: connected to ", 1)[-1]
+        if "doesn't know this host any more" in tail:
+            return "the API forgot it"
         if "relay: connected to " not in self.journal or "connecting again" in tail:
             return "its relay socket is down: " + tail[-300:]
         return "ok"
 
+
+
+class KeptHost(RealHost):
+    """The host the journey keeps on a live site (E2E_HOST=kept,
+    scripts/e2e_site.sh): the same container on this machine from one run
+    to the next, so it stays registered, and no server is made for a run.
+
+    The first run, or one after the container was lost, makes it and runs
+    the hosts page's command in it verbatim: the release's uzcoded, from
+    the site's API over the internet, as a user's machine gets it. Later
+    runs find it registered and only start it, should it be stopped; the
+    daemon keeps its k3s and calls home by itself. It's never removed.
+
+    Its journal goes back over earlier runs, so what the journey looks for
+    in it is named for this run (the workspace, the TAG in what's typed).
+    """
+
+    history = "all"
+
+    def __init__(self, api, name="e2e-box"):
+        super().__init__(api, name)
+        self.container = os.environ.get("E2E_HOST_CONTAINER") or "uz-e2e-kept"
+        # A new container needs the stale host of a lost one taken off the
+        # page first (journey.py does), as it's a new machine to the API.
+        self.made = False
+
+    async def ready(self):
+        """Starts the kept host, making it when there's none: whether the
+        command has to run on it."""
+        running = (await self.podman("inspect", "-f", "{{.State.Running}}", self.container, check=False)).strip()
+        if running == "false":
+            await self.podman("start", self.container)
+        elif running != "true":
+            await self.create("--restart=always")
+            self.made = True
+        await self.boot()
+        registered = (await self.sh("test -e /var/lib/uzcode/callhome.toml && echo yes")).strip() == "yes"
+        self.installs = not registered
+        self.events.append("made" if self.made else "registered" if registered else "not registered")
+        return self.installs
+
+    async def run(self, token):
+        """Runs the hosts page's command with `token`, when it has to, and
+        keeps the host until cancelled; it's left running."""
+        try:
+            if self.installs and token:
+                command = f"curl -fsSL {shlex.quote(self.api)}/hosts/install | sh -s {shlex.quote(token)}"
+                said = await self.podman("exec", self.container, "sh", "-c", command, check=False)
+                self.events.append("installed: " + " / ".join(said.strip().splitlines()[-3:]))
+            await asyncio.Event().wait()
+        except Exception as e:
+            self.error = e
+            raise
+        finally:
+            task = getattr(self, "follower", None)
+            if task:
+                task.cancel()
+            shutil.rmtree(self.tmp, ignore_errors=True)

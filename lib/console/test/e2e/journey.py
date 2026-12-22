@@ -21,6 +21,15 @@ the trial every page has a bar with the days left; once it's over, an
 open hosts page says it needs hosts.list, the locked pages send them to
 the account to upgrade, and their host still calls home. No page may
 tell them to run `uz`.
+
+On a live site (scripts/e2e_site.sh walks uzcode.ai every day) it's an
+account that's kept, not a new one: E2E_USER, E2E_EMAIL and E2E_PASSWORD
+say which, it signs up only with E2E_SIGNUP=1, and its codes are read from
+its mailbox over IMAP (mailbox.py: E2E_IMAP, E2E_MAIL_PASSWORD). The host is
+one kept for it on this machine (E2E_HOST=kept, real_host.KeptHost). What
+needs IAM's database or a stand-in cloud (an API key's 403, Forgejo's
+access page, a host made at a provider, the trial running out) is left out
+there.
 """
 import asyncio
 import json
@@ -35,19 +44,28 @@ import urllib.request
 from browser import browser, check, failures
 from fake_cloud import TOKEN as CLOUD_TOKEN, FakeCloud
 from fake_host import FakeHost
-from real_host import RealHost
+from mailbox import Mailbox
+from real_host import KeptHost, RealHost
 
 CONSOLE = os.environ.get("CONSOLE", "http://localhost:8081")
 API = os.environ.get("API", "http://localhost:8001")
 IAM_URL = os.environ.get("IAM_URL", "http://localhost:8101")
-IAM_LOG = os.environ["IAM_LOG"]
-IAM = os.environ["IAM"]
-# The host: fake_host.py's stand-in, or with "real" uzcoded from this
-# checkout in a container (real_host.py), which takes minutes.
+# On a live site: the account kept for it, and its mailbox.
+SITE = bool(os.environ.get("E2E_EMAIL"))
+SIGNUP = not SITE or os.environ.get("E2E_SIGNUP") == "1"
+IAM_LOG = os.environ.get("IAM_LOG", "")
+IAM = os.environ.get("IAM", "")
+# The host: fake_host.py's stand-in, with "real" uzcoded from this
+# checkout in a container (real_host.py), which takes minutes, or with
+# "kept" the one kept on this machine for a live site.
 HOST = os.environ.get("E2E_HOST", "fake")
 CTRL, SHIFT = 2, 8
 TAG = os.urandom(3).hex()
-USER, EMAIL, PASSWORD = f"e2e-{TAG}", f"e2e-{TAG}@example.com", f"a long password {TAG}"
+if SITE:
+    USER, EMAIL, PASSWORD = os.environ["E2E_USER"], os.environ["E2E_EMAIL"], os.environ["E2E_PASSWORD"]
+    MAILBOX = Mailbox(os.environ["E2E_IMAP"], EMAIL, os.environ["E2E_MAIL_PASSWORD"])
+else:
+    USER, EMAIL, PASSWORD = f"e2e-{TAG}", f"e2e-{TAG}@example.com", f"a long password {TAG}"
 
 
 async def soon(fn, timeout=15):
@@ -76,7 +94,17 @@ def api(method, path, key):
 
 
 async def mailed(n):
-    """The `n`th code IAM mailed EMAIL, from its log."""
+    """The `n`th code IAM mailed EMAIL, from its log, or on a live site from
+    its mailbox, which has to have it in the inbox."""
+    if SITE:
+        for _ in range(45):
+            found = await asyncio.to_thread(MAILBOX.codes)
+            if len(found) >= n:
+                code, folder = found[n - 1]
+                check("the code lands in the inbox", folder == "INBOX", folder)
+                return code
+            await asyncio.sleep(2)
+        return None
 
     async def codes():
         with open(IAM_LOG, errors="replace") as f:
@@ -87,7 +115,9 @@ async def mailed(n):
 
 
 async def main():
-    async with browser(f"{CONSOLE}/signup", 9340, cookie=False) as (cdp, _):
+    if SITE:
+        await asyncio.to_thread(MAILBOX.empty)
+    async with browser(f"{CONSOLE}/signup" if SIGNUP else f"{CONSOLE}/login", 9340, cookie=False) as (cdp, _):
         page = lambda: cdp.js("location.pathname")
         has = lambda s: (lambda: cdp.js(f"document.body.innerText.includes({s!r})"))
         exists = lambda sel: (lambda: cdp.js(f"!!document.querySelector({sel!r})"))
@@ -134,19 +164,38 @@ async def main():
 
         # Sign up, at IAM: the console's sign up goes there, the code comes
         # by mail, and it lands back on the console's account page.
-        at_iam = lambda section: cdp.js(f"location.origin === {IAM_URL!r} && !document.querySelector('#{section}')?.hidden")
-        check("the console's sign up is IAM's", await soon(lambda: at_iam("signup")), await cdp.js("location.href"))
-        await fill("#signup input[name=username]", USER)
-        await fill("#signup input[name=email]", EMAIL)
-        await fill("#signup input[name=password]", PASSWORD)
-        await button("Sign up", "document.querySelector('#signup')")
-        code = await mailed(1)
-        check("signing up mails a code", bool(code))
-        await soon(lambda: at_iam("code"))
-        await fill("#code input[name=code]", code or "")
-        await button("Go on", "document.querySelector('#code')")
+        # Once its page's script is there too, or a form would go out as a plain GET.
+        at_iam = lambda section: cdp.js(f"location.origin === {IAM_URL!r} && document.readyState === 'complete' && !document.querySelector('#{section}')?.hidden")
         on_console = lambda path: cdp.js(f"location.origin === {CONSOLE!r} && location.pathname === {path!r}")
-        check("the code makes the account, back on the console", await soon(lambda: on_console("/account")), await cdp.js("location.href"))
+
+        async def log_in(n):
+            """Logs in at IAM with the `n`th code mailed."""
+            await cdp("Page.navigate", url=f"{CONSOLE}/login")
+            check("the console's login is IAM's", await soon(lambda: at_iam("login"), 30 if SITE else 15), await cdp.js("location.href"))
+            await fill("#login input[name=email]", EMAIL)
+            await fill("#login input[name=password]", PASSWORD)
+            await button("Log in", "document.querySelector('#login')")
+            code = await mailed(n)
+            check("logging in mails a code", bool(code))
+            await soon(lambda: at_iam("code"))
+            await fill("#code input[name=code]", code or "")
+            await button("Go on", "document.querySelector('#code')")
+            check("the code logs in", await soon(lambda: on_console("/account"), 30 if SITE else 15), await cdp.js("location.href"))
+
+        if SIGNUP:
+            check("the console's sign up is IAM's", await soon(lambda: at_iam("signup"), 30 if SITE else 15), await cdp.js("location.href"))
+            await fill("#signup input[name=username]", USER)
+            await fill("#signup input[name=email]", EMAIL)
+            await fill("#signup input[name=password]", PASSWORD)
+            await button("Sign up", "document.querySelector('#signup')")
+            code = await mailed(1)
+            check("signing up mails a code", bool(code))
+            await soon(lambda: at_iam("code"))
+            await fill("#code input[name=code]", code or "")
+            await button("Go on", "document.querySelector('#code')")
+            check("the code makes the account, back on the console", await soon(lambda: on_console("/account"), 30 if SITE else 15), await cdp.js("location.href"))
+        else:
+            await log_in(1)
         check("the account page knows them", await soon(has(USER)))
         await no_uz("the account page")
 
@@ -155,61 +204,76 @@ async def main():
         await click('summary[aria-label="Menu"]')
         check("the menu logs out", await button("Log out", "document.querySelector('nav[aria-label=\"Site\"]')"))
         check("out of IAM too, and back home", await soon(lambda: on_console("/")), await cdp.js("location.href"))
-        await cdp("Page.navigate", url=f"{CONSOLE}/login")
-        check("the console's login is IAM's", await soon(lambda: at_iam("login")), await cdp.js("location.href"))
-        await fill("#login input[name=email]", EMAIL)
-        await fill("#login input[name=password]", PASSWORD)
-        await button("Log in", "document.querySelector('#login')")
-        code = await mailed(2)
-        check("logging in mails a code", bool(code))
-        await soon(lambda: at_iam("code"))
-        await fill("#code input[name=code]", code or "")
-        await button("Go on", "document.querySelector('#code')")
-        check("the code logs in", await soon(lambda: on_console("/account")), await cdp.js("location.href"))
+        await log_in(2)
 
-        # An API key for registering hosts (#166): it enrolls a host, and
-        # does nothing else.
-        await goto("/account")
-        keys = 'form[aria-label="New API key"]'
-        check("the account page makes API keys", await soon(exists(keys)), await cdp.js("document.body.innerText.slice(0, 600)"))
-        preset = await cdp.js("document.querySelector('#key-preset').value")
-        check("the key form picks registering hosts first", preset == "register", str(preset))
-        await fill("#key-label", "e2e laptop")
-        await button("Make a key", f"document.querySelector('{keys}')")
-        check("the new key is shown once", await soon(exists("[data-testid=new-api-key]")))
-        key = (await cdp.js("document.querySelector('[data-testid=new-api-key]')?.innerText") or "").strip()
-        check("and listed with what it may do", await soon(lambda: cdp.js(
-            "[...document.querySelectorAll('[data-testid=api-key]')].some(li => li.innerText.includes('e2e laptop') && li.innerText.includes('hosts.enroll'))")))
-        await no_uz("the account page")
-        status, _ = await asyncio.to_thread(api, "POST", "/hosts/enrollments", key)
-        check("the key enrolls a host", status == 200, str(status))
-        status, body = await asyncio.to_thread(api, "GET", "/servers", key)
-        check("and gets 403 naming servers.list on the servers", status == 403 and body.get("missing") == "servers.list", f"{status} {body}")
+        if not SITE:
+            # An API key for registering hosts (#166): it enrolls a host, and
+            # does nothing else.
+            await goto("/account")
+            keys = 'form[aria-label="New API key"]'
+            check("the account page makes API keys", await soon(exists(keys)), await cdp.js("document.body.innerText.slice(0, 600)"))
+            preset = await cdp.js("document.querySelector('#key-preset').value")
+            check("the key form picks registering hosts first", preset == "register", str(preset))
+            await fill("#key-label", "e2e laptop")
+            await button("Make a key", f"document.querySelector('{keys}')")
+            check("the new key is shown once", await soon(exists("[data-testid=new-api-key]")))
+            key = (await cdp.js("document.querySelector('[data-testid=new-api-key]')?.innerText") or "").strip()
+            check("and listed with what it may do", await soon(lambda: cdp.js(
+                "[...document.querySelectorAll('[data-testid=api-key]')].some(li => li.innerText.includes('e2e laptop') && li.innerText.includes('hosts.enroll'))")))
+            await no_uz("the account page")
+            status, _ = await asyncio.to_thread(api, "POST", "/hosts/enrollments", key)
+            check("the key enrolls a host", status == 200, str(status))
+            status, body = await asyncio.to_thread(api, "GET", "/servers", key)
+            check("and gets 403 naming servers.list on the servers", status == 403 and body.get("missing") == "servers.list", f"{status} {body}")
 
-        # Logging in to Forgejo needs login.forgejo (#167), which a trial
-        # doesn't give: IAM says what's needed, and Forgejo gets no code.
-        forgejo = "http://git.e2e.test/user/oauth2/uzcode/callback"
-        authorize = f"{IAM_URL}/oauth/authorize?" + urllib.parse.urlencode({
-            "response_type": "code", "client_id": "forgejo", "redirect_uri": forgejo,
-            "scope": "openid email profile", "state": "e2e",
-        })
-        await cdp("Page.navigate", url=authorize)
-        check("logging in to Forgejo without login.forgejo lands on IAM's access page",
-              await soon(lambda: at_iam("access")), await cdp.js("location.href"))
-        check("which names what's needed and for where",
-              await soon(lambda: cdp.js("document.body.innerText.includes('login.forgejo') && document.body.innerText.includes('git.e2e.test')")),
-              await cdp.js("document.body.innerText.slice(0, 600)"))
-        await no_uz("the access page")
+            # Logging in to Forgejo needs login.forgejo (#167), which a trial
+            # doesn't give: IAM says what's needed, and Forgejo gets no code.
+            forgejo = "http://git.e2e.test/user/oauth2/uzcode/callback"
+            authorize = f"{IAM_URL}/oauth/authorize?" + urllib.parse.urlencode({
+                "response_type": "code", "client_id": "forgejo", "redirect_uri": forgejo,
+                "scope": "openid email profile", "state": "e2e",
+            })
+            await cdp("Page.navigate", url=authorize)
+            check("logging in to Forgejo without login.forgejo lands on IAM's access page",
+                  await soon(lambda: at_iam("access")), await cdp.js("location.href"))
+            check("which names what's needed and for where",
+                  await soon(lambda: cdp.js("document.body.innerText.includes('login.forgejo') && document.body.innerText.includes('git.e2e.test')")),
+                  await cdp.js("document.body.innerText.slice(0, 600)"))
+            await no_uz("the access page")
 
         # A new account is a member for its 7-day trial (#165): it gets a host.
         # Get a host: the hosts page gives one command, and the host it's run on shows up.
+        # On a live site the host is kept from the runs before: the command
+        # only runs when it's new, and a new one's lost predecessor is
+        # removed from the page first.
         await goto("/hosts")
-        found = await soon(lambda: cdp.js(r"(document.body.innerText.match(/curl -fsSL (\S+)\/hosts\/install \| sh -s ([A-Za-z0-9._-]+)/) || []).slice(1)"))
-        check("the hosts page gives the command", bool(found) and found[0] == API, str(found))
-        await no_uz("the hosts page")
-        ticked = "document.querySelector('input[name=run-workspaces]')?.checked"
-        check("with no cluster yet, it runs workspaces by default", await cdp.js(ticked) is True, str(await cdp.js(ticked)))
-        host = RealHost(API) if HOST == "real" else FakeHost(API)
+        host = RealHost(API) if HOST == "real" else KeptHost(API) if HOST == "kept" else FakeHost(API)
+        if HOST == "kept":
+            await host.ready()
+        row = lambda name: f"[...document.querySelectorAll('li > button[aria-expanded]')].find(b => b.innerText.includes({name!r}))"
+        if getattr(host, "made", False):
+            await soon(lambda: cdp.js("!document.body.innerText.includes('Loading')"), 10)
+            lost = False
+            for _ in range(5):
+                if not await soon(lambda: cdp.js(f"!!{row('e2e-box')}"), 5):
+                    break
+                lost = True
+                await cdp.js(f"(() => {{ const b = {row('e2e-box')}; if (b.getAttribute('aria-expanded') !== 'true') b.click(); }})()")
+                check("the lost host before it offers Remove", await soon(lambda: button("Remove")))
+                check("and asks first", await soon(lambda: button("Remove it for good")))
+                await soon(lambda: cdp.js(f"!{row('e2e-box')}"), 20)
+            if lost:
+                check("the lost host before it is gone from the page", await cdp.js(f"!{row('e2e-box')}"))
+        found = None
+        if host.installs:
+            # With hosts there already, the command is behind "Add a machine of your own".
+            await soon(lambda: cdp.js("document.querySelectorAll('details, input[name=run-workspaces]').length > 0"), 20)
+            await cdp.js("[...document.querySelectorAll('details')].forEach(d => { if (d.querySelector('summary')?.innerText.includes('Add a machine of your own')) d.open = true; })")
+            found = await soon(lambda: cdp.js(r"(document.body.innerText.match(/curl -fsSL (\S+)\/hosts\/install \| sh -s ([A-Za-z0-9._-]+)/) || []).slice(1)"), 20)
+            check("the hosts page gives the command", bool(found) and found[0] == API, str(found))
+            await no_uz("the hosts page")
+            ticked = "document.querySelector('input[name=run-workspaces]')?.checked"
+            check("with no cluster yet, it runs workspaces by default", await cdp.js(ticked) is True, str(await cdp.js(ticked)))
         running = asyncio.create_task(host.run(found[1] if found else ""))
         # How long its quick parts may take, and its slow ones (k3s, a pod).
         quick, wait = 15 * host.slow, host.patience
@@ -225,51 +289,53 @@ async def main():
 
         shells = 0
 
-        check("the host registers with it and connects", await soon(lambda: host.saw("connected"), 4 * quick), host.log)
-        check("its token asks for a cluster of its own", await soon(lambda: host.saw("registered for a cluster"), quick), host.log)
+        if host.installs:
+            check("the host registers with it and connects", await soon(lambda: host.saw("connected"), 4 * quick), host.log)
+            check("its token asks for a cluster of its own", await soon(lambda: host.saw("registered for a cluster"), quick), host.log)
         check("the page lists it", await soon(has("e2e-box"), 20))
         # The real host's k3s may be up by now: it's quick on a fast line.
         kube = "[data-kube=coming]" if host.held else "[data-kube=coming], [data-kube=up]"
         check("and says its Kubernetes is coming up" + ("" if host.held else ", or up"), await soon(lambda: cdp.js(f"!!document.querySelector({kube!r})"), 20),
               await cdp.js("[...document.querySelectorAll('[data-kube]')].map(e => e.dataset.kube + ': ' + e.innerText).join('; ')"))
 
-        # A host made at their cloud provider, with their own token, then closed.
-        # The sizes and cities are a catalog everyone shares, empty on this new
-        # deployment, and filling it is staff's (catalog.sync): they're staff
-        # for this part, as Hamed is.
-        iam("grant", EMAIL, "group", "staff")
-        cloud = FakeCloud(API)
-        await cloud.start()
-        try:
-            check("the hosts page offers a new host", await soon(lambda: button("New host")))
-            tokens = 'form[aria-label="Your provider token"]'
-            check("it asks for their provider token", await soon(exists(tokens)))
-            await no_uz("the provider token form")
-            await fill(f"{tokens} input[type=password]", CLOUD_TOKEN)
-            await button("Use this token", f"document.querySelector('{tokens}')")
-            form = 'form[aria-label="New host"]'
-            check("the token is taken and sizes offered", await soon(exists(f"{form} select[aria-label=Size]"), 20), await cdp.js("document.body.innerText.slice(0, 400)"))
-            size = await cdp.js(f"document.querySelector('{form} select[aria-label=Size]').selectedOptions[0]?.innerText")
-            check("the smallest x86 size comes first", size == "2 vCPU · 4 GB · 40 GB disk", size)
-            box = await cdp.js(f"document.querySelector('{form} input').value")
-            check("the new host has a name", bool(box), box)
-            check("it runs workspaces by default, with no cluster yet", await cdp.js(f"document.querySelector('{form} input[name=run-workspaces]')?.checked") is True)
-            await cdp.js(f"[...document.querySelectorAll('{form} button')].find(b => b.innerText.startsWith('Make'))?.click()")
-            check("the provider makes a server that installs the daemon on its first boot",
-                  await soon(lambda: asyncio.sleep(0, f"create {box} cx22 fsn1 host" in cloud.events), 10), str(cloud.events))
-            row = f"[...document.querySelectorAll('li > button[aria-expanded]')].find(b => b.innerText.includes({box!r}))"
-            check("it calls home and is listed as a host", await soon(lambda: cdp.js(f"!!{row}"), 40), await cdp.js("document.body.innerText.slice(0, 600)"))
-            booted = cloud.booted.get(box)
-            check("its token asks for a cluster of its own", bool(booted) and "registered for a cluster" in booted.events, str(booted and booted.events))
-            await no_uz("the hosts page")
-            await cdp.js(f"{row}.click()")
-            check("it offers to close it", await soon(lambda: button("Close")))
-            check("and asks first", await soon(lambda: button(f"Close {box} for good")))
-            check("closing it deletes the server", await soon(lambda: asyncio.sleep(0, f"delete {box}" in cloud.events), 20), str(cloud.events))
-            check("and it's gone from the page", await soon(lambda: cdp.js(f"!{row} && !document.body.innerText.includes({box!r})"), 40))
-        finally:
-            await cloud.stop()
-            iam("revoke", EMAIL, "group", "staff")
+        if not SITE:
+            # A host made at their cloud provider, with their own token, then closed.
+            # The sizes and cities are a catalog everyone shares, empty on this new
+            # deployment, and filling it is staff's (catalog.sync): they're staff
+            # for this part, as Hamed is.
+            iam("grant", EMAIL, "group", "staff")
+            cloud = FakeCloud(API)
+            await cloud.start()
+            try:
+                check("the hosts page offers a new host", await soon(lambda: button("New host")))
+                tokens = 'form[aria-label="Your provider token"]'
+                check("it asks for their provider token", await soon(exists(tokens)))
+                await no_uz("the provider token form")
+                await fill(f"{tokens} input[type=password]", CLOUD_TOKEN)
+                await button("Use this token", f"document.querySelector('{tokens}')")
+                form = 'form[aria-label="New host"]'
+                check("the token is taken and sizes offered", await soon(exists(f"{form} select[aria-label=Size]"), 20), await cdp.js("document.body.innerText.slice(0, 400)"))
+                size = await cdp.js(f"document.querySelector('{form} select[aria-label=Size]').selectedOptions[0]?.innerText")
+                check("the smallest x86 size comes first", size == "2 vCPU · 4 GB · 40 GB disk", size)
+                box = await cdp.js(f"document.querySelector('{form} input').value")
+                check("the new host has a name", bool(box), box)
+                check("it runs workspaces by default, with no cluster yet", await cdp.js(f"document.querySelector('{form} input[name=run-workspaces]')?.checked") is True)
+                await cdp.js(f"[...document.querySelectorAll('{form} button')].find(b => b.innerText.startsWith('Make'))?.click()")
+                check("the provider makes a server that installs the daemon on its first boot",
+                      await soon(lambda: asyncio.sleep(0, f"create {box} cx22 fsn1 host" in cloud.events), 10), str(cloud.events))
+                row = f"[...document.querySelectorAll('li > button[aria-expanded]')].find(b => b.innerText.includes({box!r}))"
+                check("it calls home and is listed as a host", await soon(lambda: cdp.js(f"!!{row}"), 40), await cdp.js("document.body.innerText.slice(0, 600)"))
+                booted = cloud.booted.get(box)
+                check("its token asks for a cluster of its own", bool(booted) and "registered for a cluster" in booted.events, str(booted and booted.events))
+                await no_uz("the hosts page")
+                await cdp.js(f"{row}.click()")
+                check("it offers to close it", await soon(lambda: button("Close")))
+                check("and asks first", await soon(lambda: button(f"Close {box} for good")))
+                check("closing it deletes the server", await soon(lambda: asyncio.sleep(0, f"delete {box}" in cloud.events), 20), str(cloud.events))
+                check("and it's gone from the page", await soon(lambda: cdp.js(f"!{row} && !document.body.innerText.includes({box!r})"), 40))
+            finally:
+                await cloud.stop()
+                iam("revoke", EMAIL, "group", "staff")
 
         # The workspaces page waits for its cluster, and offers a workspace once it's there.
         await goto("/workspaces")
@@ -285,6 +351,18 @@ async def main():
         await no_uz("the empty workspaces page")
         await host.come_up()
         check("once k3s is up, a new workspace is offered by itself", await soon(offered, wait), host.log)
+
+        # Workspaces an earlier run left (it broke before closing its own)
+        # are closed first, so they don't pile up on the kept host.
+        if SITE:
+            left = await cdp.js("[...document.querySelectorAll('[aria-label^=\"Close the workspace \"]')].map(b => b.getAttribute('aria-label').slice(20))") or []
+            for old in left:
+                await click(f'[aria-label="Close the workspace {old}"]')
+                group = f"document.querySelector('[role=\"group\"][aria-label=\"Close {old}\"]')"
+                await soon(lambda: cdp.js(f"!!{group}"))
+                await button(f"Close {old}", group)
+                check(f"{old}, left by an earlier run, is closed",
+                      await soon(lambda: cdp.js(f"!document.querySelector('[aria-label=\"Close the workspace {old}\"]')"), 60))
 
         # The node groups: each node, what it costs, and a rotation. The
         # real host's one-node cluster has no group to show.
@@ -313,15 +391,15 @@ async def main():
         await soon(lambda: cdp.js("!document.body.innerText.includes('Loading the terminal')"))
         await asyncio.sleep(1 * host.slow)
         await focus_terminal()
-        await enter("echo e2e-$((6*7)) | tee -a ~/.e2e-$$")
-        first = await soon(lambda: ran(name, "e2e-42"), quick)
+        await enter(f"echo e2e-{TAG}-$((6*7)) | tee -a ~/.e2e-$$")
+        first = await soon(lambda: ran(name, f"e2e-{TAG}-42"), quick)
         check("what's typed runs in the workspace's shell", bool(first), str(await host.typed(name)))
         await cdp.key("KeyO", "O", CTRL | SHIFT)
         check("Ctrl+Shift+O splits it", await soon(lambda: cdp.js("document.querySelectorAll('.pane').length === 2")))
         check("the new pane opens a shell of its own", await soon(lambda: opened(name, 2), quick), lambda: f"{shells} shells; {host.log()}")
         await asyncio.sleep(1 * host.slow)
-        await enter("echo pane-$((1+1)) | tee -a ~/.e2e-$$")
-        second = await soon(lambda: ran(name, "pane-2"), quick)
+        await enter(f"echo pane-{TAG}-$((1+1)) | tee -a ~/.e2e-$$")
+        second = await soon(lambda: ran(name, f"pane-{TAG}-2"), quick)
         check("typing goes to the new pane's shell", bool(second), str(await host.typed(name)))
         check("and not the first's", second != first, f"{first} {second}")
         await enter("exit")
@@ -347,10 +425,10 @@ async def main():
         check("it opens on the host as you", await soon(lambda: host.saw("admin", EMAIL), quick), host.log)
         await asyncio.sleep(2)
         await focus_terminal()
-        await enter("echo admin-$((2+3)) | tee -a ~/.e2e-$$")
-        check("what's typed runs in the admin shell", await soon(lambda: ran("admin", "admin-5"), quick), str(await host.typed("admin")))
+        await enter(f"echo admin-{TAG}-$((2+3)) | tee -a ~/.e2e-$$")
+        check("what's typed runs in the admin shell", await soon(lambda: ran("admin", f"admin-{TAG}-5"), quick), str(await host.typed("admin")))
         if host.records:
-            check("and it's in the bastion's session logs, with who opened it", await soon(lambda: host.recorded(EMAIL, "admin-5"), quick), host.log)
+            check("and it's in the bastion's session logs, with who opened it", await soon(lambda: host.recorded(EMAIL, f"admin-{TAG}-5"), quick), host.log)
 
         # Close the workspace.
         await picker()
@@ -365,49 +443,50 @@ async def main():
         # In the trial, every page has the bar with the days left and Upgrade (#168).
         await goto("/hosts")
         check("leaving with the admin shell open asks first", "beforeunload" in cdp.dialogs, str(cdp.dialogs))
-        bar = "document.querySelector('[data-testid=trial-bar]')"
-        check("in the trial, the bar says the days left and offers Upgrade",
-              await soon(lambda: cdp.js(f"/7 days left in your trial/.test({bar}?.innerText ?? '') && !!{bar}.querySelector('a[href=\"/account?upgrade=1\"]')")),
-              str(await cdp.js(f"{bar}?.innerText")))
+        if not SITE:
+            bar = "document.querySelector('[data-testid=trial-bar]')"
+            check("in the trial, the bar says the days left and offers Upgrade",
+                  await soon(lambda: cdp.js(f"/7 days left in your trial/.test({bar}?.innerText ?? '') && !!{bar}.querySelector('a[href=\"/account?upgrade=1\"]')")),
+                  str(await cdp.js(f"{bar}?.innerText")))
 
-        # The trial is over (moved to the past): a page still open says what's
-        # missing, the locked pages send to the account to upgrade, and the
-        # host still calls home and holds its relay socket.
-        iam("grant", EMAIL, "role", "member", "--until", "2000-01-01")
-        await fill('input[aria-label="Search hosts"]', "e2e")
-        check("once the trial is over, the open hosts page says it needs hosts.list",
-              await soon(lambda: cdp.js("!!document.querySelector('[data-missing=\"hosts.list\"]')")),
-              await cdp.js("document.body.innerText.slice(0, 400)"))
-        await cdp("Page.navigate", url=CONSOLE + "/hosts")
-        check("and the hosts page sends to the account to upgrade",
-              await soon(lambda: cdp.js("location.pathname + location.search === '/account?upgrade=1' && !!document.querySelector('[data-testid=locked]')")),
-              await page())
-        check("which says what happened and that the hosts keep running",
-              await soon(has("your hosts keep running")), await cdp.js("document.body.innerText.slice(0, 600)"))
-        check("with no trial bar, and the way to upgrade",
-              await cdp.js(f"!{bar} && document.querySelector('[data-membership]')?.dataset.membership === 'none'"))
-        check("the menu shows the hosts locked",
-              await cdp.js("!!document.querySelector('nav[aria-label=Site] a[data-locked][href=\"/account?upgrade=1\"]')"))
-        for path in ("/groups", "/workspaces"):
-            await cdp("Page.navigate", url=CONSOLE + path)
-            check(f"{path} sends to the account too",
-                  await soon(lambda: cdp.js("location.pathname + location.search === '/account?upgrade=1' && document.readyState === 'complete'")),
+            # The trial is over (moved to the past): a page still open says what's
+            # missing, the locked pages send to the account to upgrade, and the
+            # host still calls home and holds its relay socket.
+            iam("grant", EMAIL, "role", "member", "--until", "2000-01-01")
+            await fill('input[aria-label="Search hosts"]', "e2e")
+            check("once the trial is over, the open hosts page says it needs hosts.list",
+                  await soon(lambda: cdp.js("!!document.querySelector('[data-missing=\"hosts.list\"]')")),
+                  await cdp.js("document.body.innerText.slice(0, 400)"))
+            await cdp("Page.navigate", url=CONSOLE + "/hosts")
+            check("and the hosts page sends to the account to upgrade",
+                  await soon(lambda: cdp.js("location.pathname + location.search === '/account?upgrade=1' && !!document.querySelector('[data-testid=locked]')")),
                   await page())
-        # Upgrading is at clusterlean.com, IAM's membership page (#172): it
-        # says where the account stands and how to pay or ask, and goes back.
-        check("the upgrade goes to the membership page at IAM",
-              await soon(lambda: cdp.js("!!document.querySelector('[data-testid=upgrade]')")), await page())
-        await cdp.js("document.querySelector('[data-testid=upgrade]').click()")
-        check("which says the account isn't a member, and how to become one",
-              await soon(lambda: cdp.js(f"location.origin === {IAM_URL!r} && !document.querySelector('#membership')?.hidden"
-                                        " && /not a member yet/.test(document.querySelector('#membership').innerText)"
-                                        " && (!document.querySelector('#pay').hidden"
-                                        " || !document.querySelector('#membership [data-field=\"pay-soon\"]').hidden)")),
-              await cdp.js("location.href + ' ' + document.body.innerText.slice(0, 400)"))
-        await cdp.js("document.querySelector('#membership [data-field=\"back\"]').click()")
-        check("and back to the account on the console",
-              await soon(lambda: cdp.js(f"location.origin === {CONSOLE!r} && location.pathname === '/account'")),
-              await cdp.js("location.href"))
+            check("which says what happened and that the hosts keep running",
+                  await soon(has("your hosts keep running")), await cdp.js("document.body.innerText.slice(0, 600)"))
+            check("with no trial bar, and the way to upgrade",
+                  await cdp.js(f"!{bar} && document.querySelector('[data-membership]')?.dataset.membership === 'none'"))
+            check("the menu shows the hosts locked",
+                  await cdp.js("!!document.querySelector('nav[aria-label=Site] a[data-locked][href=\"/account?upgrade=1\"]')"))
+            for path in ("/groups", "/workspaces"):
+                await cdp("Page.navigate", url=CONSOLE + path)
+                check(f"{path} sends to the account too",
+                      await soon(lambda: cdp.js("location.pathname + location.search === '/account?upgrade=1' && document.readyState === 'complete'")),
+                      await page())
+            # Upgrading is at clusterlean.com, IAM's membership page (#172): it
+            # says where the account stands and how to pay or ask, and goes back.
+            check("the upgrade goes to the membership page at IAM",
+                  await soon(lambda: cdp.js("!!document.querySelector('[data-testid=upgrade]')")), await page())
+            await cdp.js("document.querySelector('[data-testid=upgrade]').click()")
+            check("which says the account isn't a member, and how to become one",
+                  await soon(lambda: cdp.js(f"location.origin === {IAM_URL!r} && !document.querySelector('#membership')?.hidden"
+                                            " && /not a member yet/.test(document.querySelector('#membership').innerText)"
+                                            " && (!document.querySelector('#pay').hidden"
+                                            " || !document.querySelector('#membership [data-field=\"pay-soon\"]').hidden)")),
+                  await cdp.js("location.href + ' ' + document.body.innerText.slice(0, 400)"))
+            await cdp.js("document.querySelector('#membership [data-field=\"back\"]').click()")
+            check("and back to the account on the console",
+                  await soon(lambda: cdp.js(f"location.origin === {CONSOLE!r} && location.pathname === '/account'")),
+                  await cdp.js("location.href"))
         beat = await host.calls_home()
         check("and the host still calls home and holds its relay socket", beat == "ok" and not running.done(), beat)
 
