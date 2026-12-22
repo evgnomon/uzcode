@@ -143,7 +143,7 @@ If the cluster runs on k3s, these defaults must change:
 - `--node-taint` on servers so only `system` pods run there.
 - `--flannel-backend=wireguard-native` (or Cilium) for encrypted node traffic.
 - Embedded etcd across `cp-1`–`cp-3`.
-- Verify with kube-bench (k3s profile).
+- Verify with kube-bench (k3s profile). Every node does, every 6 hours (#32, see below).
 
 ## Consequences
 
@@ -667,6 +667,40 @@ What that sets up:
   node, rule and pod with events in the last minute, to the same
   webhook. `obs/verify` names any node Falco's heartbeat (every 15
   minutes) hasn't come from.
+- kube-bench (#32): every node runs it on its host every 6 hours, from
+  the daemon's `bench` module, not as kube-bench's Job, which needs the
+  host's PID namespace and files and so couldn't run on the edge. The
+  package is kube-bench's own (0.17.0), pinned by SHA-256 in the daemon;
+  the profile is the newest k3s one, `k3s-cis-1.11`, at the lowest CPU
+  and I/O priority (about 2 minutes on a controller, a second on a
+  worker). A controller checks master, etcd, controlplane, node and
+  policies, a worker its node. Each result is a journal entry
+  (`kube-bench`, fields `BENCH_*`), sent to VictoriaLogs with Falco's
+  events as `bench.*`. A check that fails where it passed before on that
+  node is `bench.regressed`, and `vmalert-logs` fires
+  `KubeBenchRegression` while a node's latest result for it is one;
+  `obs/verify` names a node with no run in 6h30m. The k3s profile reads
+  the components' flags from k3s's `Running kube-apiserver ...` log line,
+  so a run once the journal has dropped it can't tell, and none of its
+  failures count as regressed. What the first run on core found (core
+  was founded without hardening):
+  - 1.2.1 FAIL, a real one: with an `authentication-config` (our OIDC
+    login) k3s leaves out its own `--anonymous-auth=false`, so the API
+    server took anonymous requests (`/version`, `/readyz` answered
+    anyone who reached it). Fixed: the daemon passes the flag with the
+    config. 4.2.1 passes with it too (the k3s profile reads the API
+    server's line for the kubelet's check; the kubelets' own config
+    already had anonymous off).
+  - 4.2.4 FAIL, kube-bench's mistake: it reads `--read-only-port=0"` from
+    k3s's log line with the closing quote, and `0"` isn't 0. The kubelets
+    run with the port off. Marked known in the daemon (`KNOWN`), so it's
+    counted apart and never alerts.
+  - 1.2.30 FAIL on core only: `service-account-extend-token-expiration`
+    is turned off by hardening, which core was founded without. That,
+    and no Secrets encryption, Pod Security default or audit log on core
+    (1.2.16-1.2.19, 1.2.27, 1.2.28 come back WARN), is #189.
+  - The other WARNs are checks kube-bench leaves to a person (most of
+    section 5, the policies), and none of the 14 INFOs is a finding.
 - The `staff` zone (Amendment 3, #185): what only staff do, IAM's
   management API (`/iam/*`, `iam.manage`) and the API's
   `POST /servers/sync` (`catalog.sync`), isn't on the internet. On the

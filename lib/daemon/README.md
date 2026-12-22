@@ -253,6 +253,28 @@ webhook as the others. To see them:
 uz kube logs --since 1h 'journal.identifier:=falco' 'falco.rule:*'
 ```
 
+### kube-bench, every few hours
+
+Hardening that held on the day you set it up can quietly stop holding: a
+flag dropped in an upgrade, a file that got the wrong mode. So every node
+checks itself against the CIS benchmark of k3s with kube-bench, on the
+host, every 6 hours. The daemon installs kube-bench's own package (a
+pinned version, checked against its SHA-256) and runs it at the lowest
+CPU and I/O priority: a controller checks its control plane, etcd, node
+and policies, a worker its node. Each check's result goes to the journal
+(`journalctl -t kube-bench`), and with `obs` on, to VictoriaLogs.
+
+A check that fails where it passed before is a regression, and
+`vmalert-logs` fires `KubeBenchRegression` for it, to the same webhook,
+until a run finds it passing again. A check that never passed (something
+your cluster doesn't do) shows in every run without alerting. To see the
+last runs, and what failed:
+
+```sh
+uz kube logs --since 7h 'journal.identifier:=kube-bench' 'bench.summary:=true'
+uz kube logs --since 7h 'journal.identifier:=kube-bench' 'bench.status:=FAIL' --json
+```
+
 ### Calling home
 
 Got a handful of hosts and want to see them all in one place? Have them

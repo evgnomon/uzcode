@@ -222,10 +222,15 @@ impl Runtime {
     }
 }
 
-/// The version of the package installed, if it is.
+/// The version of Falco's package installed, if it is.
 fn installed() -> Option<String> {
+    installed_version("falco")
+}
+
+/// The version of `package` installed, if it is.
+pub(super) fn installed_version(package: &str) -> Option<String> {
     let out = Command::new("dpkg-query")
-        .args(["-W", "-f=${Status} ${Version}", "falco"])
+        .args(["-W", "-f=${Status} ${Version}", package])
         .output()
         .ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
@@ -233,7 +238,7 @@ fn installed() -> Option<String> {
     Some(version.trim().to_string())
 }
 
-fn download(url: &str) -> Result<Vec<u8>> {
+pub(super) fn download(url: &str) -> Result<Vec<u8>> {
     crate::tls::install();
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(15))

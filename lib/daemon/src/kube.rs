@@ -1509,6 +1509,12 @@ pub fn k3s_config(settings: &Settings, cfg: &Config) -> Result<String> {
         }
     }
     if !settings.agent && settings.oidc.is_some() {
+        // k3s leaves out its own anonymous-auth=false once an
+        // authentication config is given, and the API server's default is
+        // true: without this, anyone who reaches it is system:anonymous
+        // (kube-bench 1.2.1, #32). The flag goes with a config that has no
+        // `anonymous` of its own, as ours hasn't.
+        apiserver.push("anonymous-auth=false".into());
         apiserver.push(format!("authentication-config={AUTHN_CONFIG_PATH}"));
     }
     if !apiserver.is_empty() {
@@ -1930,9 +1936,13 @@ mod tests {
             .collect();
         // Beside the hardened controller's own.
         assert!(args.contains(&"audit-log-maxage=30"), "{args:?}");
+        // k3s drops its anonymous-auth=false with a config of ours.
         assert_eq!(
-            args.last(),
-            Some(&"authentication-config=/etc/rancher/k3s/authentication.yaml")
+            args[args.len() - 2..],
+            [
+                "anonymous-auth=false",
+                "authentication-config=/etc/rancher/k3s/authentication.yaml"
+            ]
         );
         let plain = Settings {
             hardened: false,
@@ -1943,7 +1953,7 @@ mod tests {
         assert_eq!(
             yaml["kube-apiserver-arg"],
             serde_yaml::from_str::<serde_yaml::Value>(
-                "[authentication-config=/etc/rancher/k3s/authentication.yaml]"
+                "[anonymous-auth=false, authentication-config=/etc/rancher/k3s/authentication.yaml]"
             )
             .unwrap()
         );

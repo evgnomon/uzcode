@@ -71,6 +71,15 @@
 //! heartbeat ("Falco internal: metrics snapshot", every 15 minutes) is how
 //! `obs/verify` sees every node is watched.
 //!
+//! Every node checks itself with kube-bench's k3s profile every 6 hours
+//! (#32, `uzcoded`'s bench module), and its results come the same way: a
+//! line per check with `journal.identifier: kube-bench` and `bench.id`,
+//! `bench.status`, ..., and a summary line (`bench.summary: true`) per run.
+//! `vmalert-logs` fires `KubeBenchRegression` for every check whose latest
+//! result on a node fails where it passed before (`bench.regressed`), until
+//! a run finds it passing again; `obs/verify` names a node with no summary in the last
+//! [`BENCH_WINDOW`].
+//!
 //! Neither namespace takes a connection but what its pods need (#24,
 //! [`netpol`]): VictoriaLogs takes vl-collector's writes and every node's
 //! host's ([`netpol::hosts`]), the stores and both vmalerts take the API
@@ -171,6 +180,10 @@ pub const RUNTIME_ANNOTATION: &str = "uzcode.ai/runtime-events";
 const LOG_ALERTS: &str = "vmalert-logs";
 /// Falco's heartbeat rule: not something it detected.
 const FALCO_HEARTBEAT: &str = "Falco internal: metrics snapshot";
+/// How far back kube-bench's results are looked for: a node's daemon runs
+/// it every 6 hours (`uz_daemon::daemon::bench::INTERVAL`), and a run on a
+/// controller takes a few minutes.
+const BENCH_WINDOW: &str = "6h30m";
 const NODE_EXPORTER: &str = "node-exporter";
 /// On VictoriaMetrics' Service: the zones whose nodes serve their node
 /// metrics from the host, read by the daemon's metrics module there
@@ -248,7 +261,7 @@ pub const RELEASES: &[Release] = &[
         chart: "vm/victoria-metrics-alert",
         version: "0.50.0",
         step: "log-alerts",
-        title: "Run vmalert against VictoriaLogs: alerts on Falco's events",
+        title: "Run vmalert against VictoriaLogs: alerts on Falco's events and kube-bench's regressions",
         daemon: false,
     },
     Release {
@@ -581,7 +594,7 @@ impl Settings {
                     "remoteRead": {"url": metrics_url},
                     "extraArgs": {"rule.defaultRuleType": "vlogs"},
                     "service": {"annotations": scrape(ALERTS_PORT)},
-                    "config": {"alerts": {"groups": [runtime_rules()]}},
+                    "config": {"alerts": {"groups": [runtime_rules(), bench_rules()]}},
                     // On the workers, with VictoriaLogs: not the controllers.
                     "podSecurityContext": pod_sc,
                     "securityContext": container_sc,
@@ -739,6 +752,38 @@ pub fn runtime_rules() -> Value {
                     ({{ $value }} times in a minute)",
                 "description": "uz kube logs --since 15m 'journal.identifier:=falco' \
                     'falco.rule:=\"{{ $labels.rule }}\"' --json shows what ran",
+            },
+        }],
+    })
+}
+
+/// `vmalert-logs`' group for kube-bench (#32): `KubeBenchRegression` for
+/// every check whose latest result on a node, in the last
+/// [`BENCH_WINDOW`], is a failure where it passed in a run before (the
+/// daemon says so with `bench.regressed`), one alert per node and check.
+/// It fires until a run finds the check passing again, and goes on the
+/// next evaluation after that run.
+pub fn bench_rules() -> Value {
+    let expr = format!(
+        "_time:{BENCH_WINDOW} journal.identifier:=kube-bench bench.id:* \
+         | stats by (host, bench.id) row_max(_time, bench.regressed, bench.text) as latest \
+         | unpack_json from latest | filter bench.regressed:=true \
+         | stats by (host, bench.id, bench.text) count() as regressed \
+         | rename bench.id as check, bench.text as text"
+    );
+    json!({
+        "name": "kube-bench",
+        "type": "vlogs",
+        "interval": "5m",
+        "rules": [{
+            "alert": "KubeBenchRegression",
+            "expr": expr,
+            "labels": {"severity": "warning"},
+            "annotations": {
+                "summary": "kube-bench on {{ $labels.host }}: {{ $labels.check }} fails, \
+                    and passed there before: {{ $labels.text }}",
+                "description": "uz kube logs --since 7h 'journal.identifier:=kube-bench' \
+                    'bench.id:={{ $labels.check }}' --json shows what it found and what to do",
             },
         }],
     })
@@ -1581,6 +1626,32 @@ async fn not_watched(ctx: &Ctx, cluster: &Cluster) -> Result<Vec<String>> {
         .collect())
 }
 
+/// What finds the nodes kube-bench checked lately: the hosts a run's
+/// summary came from in the last [`BENCH_WINDOW`].
+const BENCHED_QUERY: &str = "/select/logsql/query?query=_time%3A6h30m%20journal.identifier%3A%3Dkube-bench%20bench.summary%3A%3Dtrue%20%7C%20uniq%20by%20(host)";
+
+/// The nodes no kube-bench summary came from lately (#32): every one of
+/// them when VictoriaLogs can't be asked.
+async fn not_benched(ctx: &Ctx, cluster: &Cluster) -> Result<Vec<String>> {
+    let out = kubectl(ctx, cluster)
+        .args(["get", "--raw", &proxy(LOGS, LOGS_PORT, BENCHED_QUERY)])
+        .any_code()
+        .read_only()
+        .output()
+        .await?;
+    let benched = if out.success() {
+        shipping_hosts(&out.stdout)
+    } else {
+        Default::default()
+    };
+    Ok(cluster
+        .nodes
+        .iter()
+        .map(|n| n.name.clone())
+        .filter(|n| !benched.contains(n))
+        .collect())
+}
+
 /// The ingress nodes and where VictoriaMetrics scrapes their host's node
 /// metrics (#26): the first address of each one's pod range, flannel's
 /// own, which only the cluster routes to, at [`HOST_METRICS_PORT`]. An
@@ -1908,6 +1979,17 @@ async fn verify(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
              says why (its runtime and logs modules), `journalctl -u {}` what Falco says",
             unwatched.join(", "),
             "falco-modern-bpf"
+        ));
+    }
+
+    let unbenched = not_benched(ctx, cluster).await?;
+    if unbenched.is_empty() {
+        ctx.log("kube-bench checks every node (uzcoded's bench module), a regression alerts through vmalert-logs");
+    } else {
+        ctx.note(&format!(
+            "no kube-bench run reported from {} in the last {BENCH_WINDOW} (a node's first waits for k3s \
+             to run 10 minutes): `journalctl -u uzcode` there says why (its bench and logs modules)",
+            unbenched.join(", ")
         ));
     }
 
@@ -2295,6 +2377,42 @@ mod tests {
             "*"
         );
         assert!(WATCHED_QUERY.contains("metrics%20snapshot"));
+    }
+
+    #[test]
+    fn a_kube_bench_regression_alerts_through_victoria_logs() {
+        let v = settings(Some("http://agent:8080")).values(release(LOG_ALERTS));
+        let group = &v["server"]["config"]["alerts"]["groups"][1];
+        assert_eq!(group["name"], "kube-bench");
+        assert_eq!(group["type"], "vlogs");
+        let rule = &group["rules"][0];
+        assert_eq!(rule["alert"], "KubeBenchRegression");
+        let expr = rule["expr"].as_str().unwrap();
+        assert!(
+            expr.starts_with(&format!(
+                "_time:{BENCH_WINDOW} journal.identifier:=kube-bench bench.id:* "
+            )),
+            "{expr}"
+        );
+        // A node's latest result for each check, regressed or not.
+        assert!(
+            expr.contains("| stats by (host, bench.id) row_max(_time, bench.regressed, "),
+            "{expr}"
+        );
+        assert!(
+            expr.contains(
+                "| filter bench.regressed:=true | stats by (host, bench.id, bench.text) "
+            ),
+            "{expr}"
+        );
+        assert!(
+            rule["annotations"]["summary"]
+                .as_str()
+                .unwrap()
+                .contains("{{ $labels.check }}")
+        );
+        assert!(BENCHED_QUERY.contains(&format!("_time%3A{}", BENCH_WINDOW)));
+        assert!(BENCHED_QUERY.contains("bench.summary%3A%3Dtrue"));
     }
 
     #[test]

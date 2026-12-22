@@ -82,6 +82,10 @@ pub const RUNTIME_ANNOTATION: &str = "uzcode.ai/runtime-events";
 /// the runtime module).
 pub const RUNTIME_IDENTIFIER: &str = "falco";
 
+/// What every node sends under [`RUNTIME_ANNOTATION`]: Falco's events and
+/// kube-bench's results (the bench module, #32).
+const RUNTIME_IDENTIFIERS: &[&str] = &[RUNTIME_IDENTIFIER, super::bench::IDENTIFIER];
+
 /// Where the kubelet keeps the containers' logs.
 pub const PODS_DIR: &str = "/var/log/pods";
 
@@ -381,7 +385,7 @@ fn ship_loop(shared: &Shared) {
         }
         journal.only(match target.scope {
             Scope::All => None,
-            Scope::Runtime => Some(RUNTIME_IDENTIFIER),
+            Scope::Runtime => Some(RUNTIME_IDENTIFIERS),
         });
         if let Err(e) = journal.read(&mut batch) {
             problem.get_or_insert(e);
@@ -874,8 +878,8 @@ struct Journal {
     in_flight: usize,
     follower: Option<(Child, Receiver<String>)>,
     dirty: bool,
-    /// Only this identifier's entries, or all of them.
-    only: Option<&'static str>,
+    /// Only these identifiers' entries, or all of them.
+    only: Option<&'static [&'static str]>,
 }
 
 impl Journal {
@@ -891,11 +895,11 @@ impl Journal {
         }
     }
 
-    /// Follow only `identifier`'s entries from now on, or all of them.
-    fn only(&mut self, identifier: Option<&'static str>) {
-        if self.only != identifier {
+    /// Follow only `identifiers`' entries from now on, or all of them.
+    fn only(&mut self, identifiers: Option<&'static [&'static str]>) {
+        if self.only != identifiers {
             self.pause();
-            self.only = identifier;
+            self.only = identifiers;
         }
     }
 
@@ -914,7 +918,8 @@ impl Journal {
             Some(c) => cmd.arg(format!("--after-cursor={c}")),
             None => cmd.arg(format!("--lines={FIRST_JOURNAL}")),
         };
-        if let Some(id) = self.only {
+        // Matches of one field are or-ed.
+        for id in self.only.unwrap_or_default() {
             cmd.arg(format!("SYSLOG_IDENTIFIER={id}"));
         }
         let mut child = cmd
@@ -1052,7 +1057,23 @@ fn journal_record(entry: &Value) -> Option<(String, Map<String, Value>)> {
     if entry["SYSLOG_IDENTIFIER"] == RUNTIME_IDENTIFIER {
         falco_fields(&message, &mut r);
     }
+    if entry["SYSLOG_IDENTIFIER"] == super::bench::IDENTIFIER {
+        bench_fields(entry, &mut r);
+    }
     Some((cursor, r))
+}
+
+/// A kube-bench result's own journal fields (`BENCH_ID`, `BENCH_STATUS`,
+/// ..., written by the bench module) as `bench.id`, `bench.status`, ...
+fn bench_fields(entry: &Value, r: &mut Map<String, Value>) {
+    let Some(fields) = entry.as_object() else {
+        return;
+    };
+    for (name, value) in fields {
+        if let (Some(rest), Some(value)) = (name.strip_prefix("BENCH_"), value.as_str()) {
+            r.insert(format!("bench.{}", rest.to_lowercase()), json!(value));
+        }
+    }
 }
 
 /// A Falco event (one JSON object, [`RUNTIME_IDENTIFIER`]'s line) taken
@@ -1432,6 +1453,31 @@ mod tests {
         let other = json!({"__CURSOR": "c", "__REALTIME_TIMESTAMP": "0",
             "MESSAGE": event.to_string(), "SYSLOG_IDENTIFIER": "k3s"});
         assert!(!journal_record(&other).unwrap().1.contains_key("falco.rule"));
+    }
+
+    #[test]
+    fn a_kube_bench_result_becomes_fields() {
+        let entry = json!({
+            "__CURSOR": "c",
+            "__REALTIME_TIMESTAMP": "1767225600123456",
+            "MESSAGE": "FAIL 1.2.1 Ensure that the --anonymous-auth argument is set to false (Automated)",
+            "SYSLOG_IDENTIFIER": "kube-bench",
+            "PRIORITY": "3",
+            "BENCH_ID": "1.2.1",
+            "BENCH_STATUS": "FAIL",
+            "BENCH_REGRESSED": "true",
+        });
+        let (_, r) = journal_record(&entry).unwrap();
+        assert_eq!(r["bench.id"], "1.2.1");
+        assert_eq!(r["bench.status"], "FAIL");
+        assert_eq!(r["bench.regressed"], "true");
+        assert_eq!(r["level"], "error");
+        assert!(r["_time"].is_string());
+        // Only kube-bench's own.
+        let mut other = entry.clone();
+        other["SYSLOG_IDENTIFIER"] = json!("k3s");
+        assert!(!journal_record(&other).unwrap().1.contains_key("bench.id"));
+        assert!(RUNTIME_IDENTIFIERS.contains(&"kube-bench"));
     }
 
     #[test]
