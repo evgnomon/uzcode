@@ -1125,7 +1125,8 @@ pub fn groups_from_config(config: &Value) -> Result<Groups> {
     }
 }
 
-/// The autoscaler's namespace, under Pod Security `restricted`.
+/// The autoscaler's namespace, under Pod Security `restricted`, let onto
+/// the controllers (#151), where it runs.
 pub fn namespace() -> Value {
     json!({
         "apiVersion": "v1",
@@ -1133,6 +1134,7 @@ pub fn namespace() -> Value {
         "metadata": {"name": NAMESPACE, "labels": {
             "pod-security.kubernetes.io/enforce": "restricted",
             "pod-security.kubernetes.io/enforce-version": "latest",
+            crate::kube::roles::controllers::NAMESPACE_LABEL: "true",
         }},
     })
 }

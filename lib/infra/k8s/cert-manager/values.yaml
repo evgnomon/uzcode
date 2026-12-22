@@ -8,6 +8,20 @@ config:
   apiVersion: controller.config.cert-manager.io/v1alpha1
   kind: ControllerConfiguration
   enableGatewayAPI: true
+# It reads and writes every certificate's Secret, so it runs where every
+# Secret is anyway: the controllers, which are tainted
+# uzcode.ai/zone=controllers for everything else (#151). Two, never on one
+# controller (the spread below).
+nodeSelector:
+  node-role.kubernetes.io/control-plane: "true"
+tolerations:
+  - key: uzcode.ai/zone
+    operator: Equal
+    value: controllers
+    effect: NoExecute
+  # A hardened controller.
+  - key: CriticalAddonsOnly
+    operator: Exists
 # Two of each, never on one node, across locations where they can be,
 # and a drain takes one at a time (#107). One leads; the other takes over.
 replicaCount: 2
@@ -38,6 +52,20 @@ resources:
   limits:
     memory: 256Mi
 webhook:
+  # It reads and writes every certificate's Secret, so it runs where every
+  # Secret is anyway: the controllers, which are tainted
+  # uzcode.ai/zone=controllers for everything else (#151). Two, never on one
+  # controller (the spread below).
+  nodeSelector:
+    node-role.kubernetes.io/control-plane: "true"
+  tolerations:
+    - key: uzcode.ai/zone
+      operator: Equal
+      value: controllers
+      effect: NoExecute
+    # A hardened controller.
+    - key: CriticalAddonsOnly
+      operator: Exists
   replicaCount: 2
   podDisruptionBudget:
     enabled: true
@@ -66,6 +94,20 @@ webhook:
     limits:
       memory: 128Mi
 cainjector:
+  # It reads and writes every certificate's Secret, so it runs where every
+  # Secret is anyway: the controllers, which are tainted
+  # uzcode.ai/zone=controllers for everything else (#151). Two, never on one
+  # controller (the spread below).
+  nodeSelector:
+    node-role.kubernetes.io/control-plane: "true"
+  tolerations:
+    - key: uzcode.ai/zone
+      operator: Equal
+      value: controllers
+      effect: NoExecute
+    # A hardened controller.
+    - key: CriticalAddonsOnly
+      operator: Exists
   replicaCount: 2
   podDisruptionBudget:
     enabled: true

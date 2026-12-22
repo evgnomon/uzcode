@@ -19,9 +19,9 @@
 
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use uz::kube::groups::{Group, ZONE_LABEL};
+use uz::kube::groups::{Group, Role, ZONE_LABEL};
 use uz::kube::join;
-use uz::kube::roles::hcloud_csi;
+use uz::kube::roles::{controllers, hcloud_csi};
 
 /// A node's labels.
 pub type Labels = BTreeMap<String, String>;
@@ -292,11 +292,16 @@ pub fn selects(pod: &Value, labels: &Labels) -> bool {
 
 /// Whether a pod that isn't on a node yet would go on a node of `group`
 /// with `labels`: its node selector and required node affinity match, and
-/// it tolerates the zone's taint.
+/// it tolerates the zone's taint (a controller's, for the controllers).
 pub fn fits(pod: &Value, group: &Group, labels: &Labels) -> bool {
     let spec = &pod["spec"];
-    let tolerated = match group.zone.as_deref() {
-        Some(zone) if TAINTED_ZONES.contains(&zone) => list(&spec["tolerations"]).iter().any(|t| {
+    let zone = match group.role {
+        // Their daemons taint them once a worker can take the apps (#151).
+        Role::Controller => Some(controllers::ZONE),
+        _ => group.zone.as_deref().filter(|z| TAINTED_ZONES.contains(z)),
+    };
+    let tolerated = match zone {
+        Some(zone) => list(&spec["tolerations"]).iter().any(|t| {
             let key = t["key"].as_str().unwrap_or_default();
             let exists = t["operator"] == "Exists";
             (key.is_empty() && exists) || (key == ZONE_TAINT_KEY && (exists || t["value"] == zone))
@@ -639,5 +644,14 @@ mod tests {
         assert!(!fits(&untolerated, &ci, &labels));
         let g = group();
         assert!(fits(&web, &g, &labels_at("workers", &g, "hetzner", "nbg1")));
+        // An app doesn't go on a controller; what tolerates them does.
+        let mut controllers = group();
+        controllers.role = Role::Controller;
+        let at = labels_at("controllers", &controllers, "hetzner", "nbg1");
+        assert!(!fits(&json!({"spec": {}}), &controllers, &at));
+        let cert_manager = json!({"spec": {"tolerations": [
+            {"key": ZONE_TAINT_KEY, "operator": "Equal", "value": "controllers", "effect": "NoExecute"},
+        ]}});
+        assert!(fits(&cert_manager, &controllers, &at));
     }
 }

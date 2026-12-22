@@ -121,6 +121,14 @@ pub struct Kube {
     /// On a controller with etcd: the watch on its quorum, which resets
     /// the cluster when this is the only controller left (#104).
     quorum: quorum::Watch,
+    /// When a controller last put the zones' policy on the cluster
+    /// ([`guard_controllers`]); `None` until it has.
+    zones_kept: Option<Instant>,
+    /// When a controller last found its node tainted into the
+    /// controllers' zone; `None` while it isn't.
+    tainted: Option<Instant>,
+    /// What tainting it last waited for, to say it once.
+    taint_wait: Option<String>,
 }
 
 /// How often a controller writes again what a new controller joins with,
@@ -259,6 +267,7 @@ impl Module for Kube {
                     }
                 }
             }
+            self.guard_controllers();
         }
         Ok(())
     }
@@ -266,6 +275,91 @@ impl Module for Kube {
     fn stop(&mut self) -> Result<()> {
         // k3s is its own unit and outlives the daemon on purpose.
         Ok(())
+    }
+}
+
+impl Kube {
+    /// On a controller (#151): keep the zones' admission policy on the
+    /// cluster ([`kube::zones_policy`]; a hardened one has it from k3s's
+    /// manifests), which lets only the namespaces labelled for it tolerate
+    /// the controllers' taint, and taint this controller into its zone
+    /// ([`kube::controller_taint_step`]) once that's safe, one controller
+    /// at a time. Each wait is said once; nothing here fails the module.
+    fn guard_controllers(&mut self) {
+        let admin = |args: &[&str]| kubectl(kube::KUBECONFIG_PATH, args);
+        if !self.settings.hardened && self.zones_kept.is_none_or(|at| at.elapsed() > KEEP_EVERY) {
+            let policy = kube::zones_policy();
+            match kubectl_input(kube::KUBECONFIG_PATH, &["apply", "-f", "-"], &policy) {
+                Ok(_) => self.zones_kept = Some(Instant::now()),
+                Err(e) => {
+                    self.say_wait(format!("can't put the zones' policy on the cluster ({e})"))
+                }
+            }
+        }
+        if self.tainted.is_some_and(|at| at.elapsed() < KEEP_EVERY) {
+            return;
+        }
+        let read = |args: &[&str]| -> Result<serde_json::Value> {
+            serde_json::from_str(&admin(args)?).ctx("parse kubectl's answer")
+        };
+        let field = format!("spec.nodeName={}", self.node);
+        let step = read(&["get", "nodes", "-o", "json"]).and_then(|nodes| {
+            let pods = read(&[
+                "get",
+                "pods",
+                "-A",
+                "--field-selector",
+                &field,
+                "-o",
+                "json",
+            ])?;
+            Ok(kube::controller_taint_step(
+                &nodes,
+                &pods,
+                &self.node,
+                now(),
+            ))
+        });
+        match step {
+            Ok(kube::ControllerTaint::Tainted) => {
+                self.tainted = Some(Instant::now());
+                self.taint_wait = None;
+            }
+            Ok(kube::ControllerTaint::Wait(why)) => {
+                self.tainted = None;
+                self.say_wait(format!("keeping {} untainted for now: {why}", self.node));
+            }
+            Ok(kube::ControllerTaint::Taint) => {
+                self.tainted = None;
+                let taint = kube::controller_zone_taint();
+                let at = format!("{}={}", kube::TAINTED_AT_ANNOTATION, now());
+                let done = admin(&["annotate", "--overwrite", "node", &self.node, &at])
+                    .and_then(|_| admin(&["taint", "node", &self.node, &taint, "--overwrite"]));
+                match done {
+                    Ok(_) => {
+                        eprintln!(
+                            "kube: tainted {} {taint}: only the control plane and what reads \
+                             every Secret runs here now",
+                            self.node
+                        );
+                        self.tainted = Some(Instant::now());
+                        self.taint_wait = None;
+                    }
+                    Err(e) => self.say_wait(format!("can't taint {} yet ({e})", self.node)),
+                }
+            }
+            Err(e) => self.say_wait(format!(
+                "can't read the cluster to taint {} ({e})",
+                self.node
+            )),
+        }
+    }
+
+    fn say_wait(&mut self, why: String) {
+        if self.taint_wait.as_ref() != Some(&why) {
+            eprintln!("kube: {why}");
+        }
+        self.taint_wait = Some(why);
     }
 }
 

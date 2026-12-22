@@ -715,6 +715,191 @@ pub const ZONE_TAINT_KEY: &str = "uzcode.ai/zone";
 /// pods (which tolerate it) run next to etcd.
 pub const CONTROLLER_TAINT: &str = "CriticalAddonsOnly=true:NoExecute";
 
+/// The controllers' zone (#151). Root on a controller reads every Secret
+/// already (etcd and its key are on its disk), so the controllers run the
+/// control plane and what reads every Secret, and nothing else: each
+/// controller's daemon taints its node [`ZONE_TAINT_KEY`]`=controllers`
+/// ([`controller_taint_step`]), a taint the zones' policy guards like the
+/// [`TAINTED_ZONES`]' (unlike `CriticalAddonsOnly`, which any pod may
+/// tolerate). Not a zone a worker can be put in.
+pub const ZONE_CONTROLLERS: &str = "controllers";
+
+/// The namespace label that lets a namespace's pods tolerate a zone besides
+/// its own ([`ZONE_TAINT_KEY`]): `uzcode.ai/zone-<zone>=true`. The edge's
+/// namespace is in the ingress zone and runs its controller on the
+/// controllers, so one label isn't enough.
+pub const ALSO_ZONE_PREFIX: &str = "uzcode.ai/zone-";
+
+/// When a controller's daemon tainted its node (seconds since the epoch),
+/// so the next controller waits for the pods it threw out to land.
+pub const TAINTED_AT_ANNOTATION: &str = "uzcode.ai/tainted-at";
+
+/// How long a controller waits after another one was tainted before it
+/// taints itself: one controller's pods move at a time.
+pub const CONTROLLERS_SETTLE: u64 = 300;
+
+/// What a controller's node is tainted with ([`ZONE_CONTROLLERS`]).
+pub fn controller_zone_taint() -> String {
+    format!("{ZONE_TAINT_KEY}={ZONE_CONTROLLERS}:NoExecute")
+}
+
+/// What a controller's daemon does about its node's taint
+/// ([`controller_taint_step`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControllerTaint {
+    /// The node has it.
+    Tainted,
+    /// Not yet, for this reason.
+    Wait(String),
+    /// Taint it now.
+    Taint,
+}
+
+/// Whether the node is tainted into the controllers' zone.
+fn has_controller_taint(node: &serde_json::Value) -> bool {
+    node["spec"]["taints"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|t| t["key"] == ZONE_TAINT_KEY && t["value"] == ZONE_CONTROLLERS)
+}
+
+fn node_ready(node: &serde_json::Value) -> bool {
+    node["status"]["conditions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|c| c["type"] == "Ready" && c["status"] == "True")
+}
+
+/// Whether `pod` may only run on a controller: its node selector or its
+/// required node affinity asks for [`CONTROL_PLANE_LABEL`].
+fn pinned_to_controllers(pod: &serde_json::Value) -> bool {
+    let spec = &pod["spec"];
+    if spec["nodeSelector"][CONTROL_PLANE_LABEL].is_string() {
+        return true;
+    }
+    spec["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]
+        ["nodeSelectorTerms"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|t| t["matchExpressions"].as_array().cloned().unwrap_or_default())
+        .any(|e| {
+            e["key"] == CONTROL_PLANE_LABEL && matches!(e["operator"].as_str(), Some("In" | "Exists"))
+        })
+}
+
+/// Whether `pod` tolerates [`controller_zone_taint`].
+pub fn tolerates_controllers(pod: &serde_json::Value) -> bool {
+    pod["spec"]["tolerations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|t| {
+            let key = t["key"].as_str().unwrap_or_default();
+            let exists = t["operator"] == "Exists";
+            let effect = t["effect"].as_str().unwrap_or_default();
+            let matches = (key.is_empty() && exists)
+                || (key == ZONE_TAINT_KEY && (exists || t["value"] == ZONE_CONTROLLERS));
+            matches && (effect.is_empty() || effect == "NoExecute")
+        })
+}
+
+/// What the controller `own` does about its taint ([`ZONE_CONTROLLERS`]),
+/// given `kubectl get nodes -o json`, the pods on its node, at `now`. It
+/// taints itself once:
+/// - a worker without a zone's taint is Ready to take what runs here (a
+///   cluster of controllers alone keeps running everything on them);
+/// - every pod here that may only run on a controller tolerates the taint
+///   (`uz kube sync` gives them the toleration), so none is thrown out
+///   with nowhere to go;
+/// - it's its turn: the first, by name, of the Ready controllers not yet
+///   tainted, [`CONTROLLERS_SETTLE`] after the last one was, so one
+///   controller's pods move at a time.
+pub fn controller_taint_step(
+    nodes: &serde_json::Value,
+    own_pods: &serde_json::Value,
+    own: &str,
+    now: u64,
+) -> ControllerTaint {
+    let items = nodes["items"].as_array().cloned().unwrap_or_default();
+    let name = |n: &serde_json::Value| {
+        n["metadata"]["name"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+    let controller = |n: &serde_json::Value| n["metadata"]["labels"][CONTROL_PLANE_LABEL] == "true";
+    let Some(node) = items.iter().find(|n| name(n) == own) else {
+        return ControllerTaint::Wait(format!("node {own} isn't registered yet"));
+    };
+    if has_controller_taint(node) {
+        return ControllerTaint::Tainted;
+    }
+    let worker = items.iter().any(|n| {
+        let blocking = n["spec"]["taints"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|t| matches!(t["effect"].as_str(), Some("NoSchedule" | "NoExecute")));
+        !controller(n) && node_ready(n) && n["spec"]["unschedulable"] != true && !blocking
+    });
+    if !worker {
+        return ControllerTaint::Wait(
+            "no Ready worker without a zone's taint to take what runs on the controllers".into(),
+        );
+    }
+    let kept: Vec<String> = own_pods["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| !matches!(p["status"]["phase"].as_str(), Some("Succeeded" | "Failed")))
+        .filter(|p| pinned_to_controllers(p) && !tolerates_controllers(p))
+        .map(|p| {
+            format!(
+                "{}/{}",
+                p["metadata"]["namespace"].as_str().unwrap_or_default(),
+                p["metadata"]["name"].as_str().unwrap_or_default()
+            )
+        })
+        .collect();
+    if !kept.is_empty() {
+        return ControllerTaint::Wait(format!(
+            "{} only run on the controllers and don't tolerate {} yet (`uz kube sync` gives them \
+             the toleration)",
+            kept.join(", "),
+            controller_zone_taint()
+        ));
+    }
+    let mut waiting: Vec<String> = items
+        .iter()
+        .filter(|n| controller(n) && node_ready(n) && !has_controller_taint(n))
+        .map(name)
+        .collect();
+    waiting.sort();
+    if let Some(first) = waiting.first().filter(|f| *f != own) {
+        return ControllerTaint::Wait(format!("{first} is tainted first"));
+    }
+    let last = items
+        .iter()
+        .filter(|n| controller(n) && has_controller_taint(n))
+        .filter_map(|n| {
+            n["metadata"]["annotations"][TAINTED_AT_ANNOTATION]
+                .as_str()?
+                .parse::<u64>()
+                .ok()
+        })
+        .max();
+    if let Some(at) = last.filter(|at| now < at + CONTROLLERS_SETTLE) {
+        return ControllerTaint::Wait(format!(
+            "another controller was tainted {}s ago; its pods land first",
+            now.saturating_sub(at)
+        ));
+    }
+    ControllerTaint::Taint
+}
+
 /// The kernel settings a kubelet with `protect-kernel-defaults` insists
 /// on, and where the daemon puts them.
 pub const SYSCTL_PATH: &str = "/etc/sysctl.d/90-kubelet.conf";
@@ -780,7 +965,9 @@ pub const ZONES_POLICY: &str = "uzcode-zones";
 /// Which tolerations a pod may have, as a CEL expression over one
 /// toleration `t` of a pod in namespace `namespaceObject`: one that can't
 /// match a `NoExecute` taint, or one of a key other than the zones', or
-/// the zone taint of the namespace's own zone, by value. Never every
+/// the zone taint of the namespace's own zone, by value: the zone its
+/// `uzcode.ai/zone` label says, or one it's let into besides
+/// (`uzcode.ai/zone-<zone>=true`, [`ALSO_ZONE_PREFIX`]). Never every
 /// taint, nor every zone.
 pub const ZONE_TOLERATION_CEL: &str =
     "has(t.effect) && t.effect != '' && t.effect != 'NoExecute' ||
@@ -788,8 +975,10 @@ has(t.key) && t.key != '' && t.key != 'uzcode.ai/zone' ||
 has(t.key) && t.key == 'uzcode.ai/zone' &&
   (!has(t.operator) || t.operator == '' || t.operator == 'Equal') && has(t.value) &&
   has(namespaceObject.metadata.labels) &&
-  'uzcode.ai/zone' in namespaceObject.metadata.labels &&
-  namespaceObject.metadata.labels['uzcode.ai/zone'] == t.value";
+  ('uzcode.ai/zone' in namespaceObject.metadata.labels &&
+    namespaceObject.metadata.labels['uzcode.ai/zone'] == t.value ||
+   ('uzcode.ai/zone-' + t.value) in namespaceObject.metadata.labels &&
+    namespaceObject.metadata.labels['uzcode.ai/zone-' + t.value] == 'true')";
 
 /// The admission policy that keeps every zone ([`TAINTED_ZONES`]) to its
 /// own pods: a pod tolerates a zone's taint only in a namespace labelled
@@ -801,7 +990,8 @@ pub fn zones_policy() -> String {
     let cel = ZONE_TOLERATION_CEL.replace('\n', "\n        ");
     format!(
         "# Written by uz kube: a pod tolerates a zone's taint ({ZONE_TAINT_KEY}=<zone>)
-# only in a namespace labelled {ZONE_TAINT_KEY}=<zone>, and never every taint.
+# only in a namespace labelled {ZONE_TAINT_KEY}=<zone> or {ALSO_ZONE_PREFIX}<zone>=true,
+# and never every taint.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -821,7 +1011,8 @@ spec:
         {cel})
     message: >-
       a pod may tolerate only the zone of its namespace (label {ZONE_TAINT_KEY}=<zone>,
-      toleration {ZONE_TAINT_KEY}=<zone> by value), and never every taint
+      or {ALSO_ZONE_PREFIX}<zone>=true; toleration {ZONE_TAINT_KEY}=<zone> by value),
+      and never every taint
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
@@ -1620,7 +1811,8 @@ mod tests {
                 .contains("kube-apiserver-arg")
         );
 
-        let config: serde_yaml::Value = serde_yaml::from_str(&oidc.authentication_config()).unwrap();
+        let config: serde_yaml::Value =
+            serde_yaml::from_str(&oidc.authentication_config()).unwrap();
         assert_eq!(config["kind"], "AuthenticationConfiguration");
         let jwt = &config["jwt"][0];
         assert_eq!(jwt["issuer"]["url"], "https://api.uzcode.ai");
@@ -2499,6 +2691,148 @@ mod tests {
             ])
         ));
         assert!(ZONE_TOLERATION_CEL.contains(&format!("'{ZONE_TAINT_KEY}'")));
+    }
+
+    #[test]
+    fn a_namespace_let_into_the_controllers_tolerates_their_taint_too() {
+        use serde_json::json;
+        let tolerate = |z: &str| json!([{"key": ZONE_TAINT_KEY, "operator": "Equal", "value": z, "effect": "NoExecute"}]);
+        let both = json!({ZONE_TAINT_KEY: ZONE_INGRESS, "uzcode.ai/zone-controllers": "true"});
+        assert!(admitted(both.clone(), tolerate(ZONE_CONTROLLERS)));
+        assert!(admitted(both.clone(), tolerate(ZONE_INGRESS)));
+        assert!(!admitted(both, tolerate(ZONE_CI)));
+        // Only `true` lets it in, and only into that zone.
+        assert!(!admitted(
+            json!({"uzcode.ai/zone-controllers": "false"}),
+            tolerate(ZONE_CONTROLLERS)
+        ));
+        assert!(!admitted(
+            json!({"uzcode.ai/zone-ci": "true"}),
+            tolerate(ZONE_CONTROLLERS)
+        ));
+        // An app's namespace doesn't get in.
+        assert!(!admitted(json!({"app": "web"}), tolerate(ZONE_CONTROLLERS)));
+        assert!(!admitted(
+            json!({"uzcode.ai/zone-controllers": "true"}),
+            json!([{"key": ZONE_TAINT_KEY, "operator": "Exists"}])
+        ));
+    }
+
+    fn cluster_nodes(nodes: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({"items": nodes})
+    }
+
+    fn ctl_node(
+        name: &str,
+        controller: bool,
+        taints: serde_json::Value,
+        at: Option<u64>,
+    ) -> serde_json::Value {
+        let mut n = serde_json::json!({
+            "metadata": {"name": name, "labels": {}, "annotations": {}},
+            "spec": {"taints": taints},
+            "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+        });
+        if controller {
+            n["metadata"]["labels"][CONTROL_PLANE_LABEL] = "true".into();
+        }
+        if let Some(at) = at {
+            n["metadata"]["annotations"][TAINTED_AT_ANNOTATION] = at.to_string().into();
+        }
+        n
+    }
+
+    #[test]
+    fn controllers_are_tainted_one_at_a_time_once_a_worker_takes_the_apps() {
+        use serde_json::json;
+        let zone =
+            json!([{"key": ZONE_TAINT_KEY, "value": ZONE_CONTROLLERS, "effect": "NoExecute"}]);
+        let ci = json!([{"key": ZONE_TAINT_KEY, "value": ZONE_CI, "effect": "NoExecute"}]);
+        let none = json!({"items": []});
+        let now = 10_000;
+
+        // Controllers alone, or with tainted workers only: nowhere for the
+        // apps to go.
+        let alone = cluster_nodes(json!([
+            ctl_node("c1", true, json!([]), None),
+            ctl_node("ci1", false, ci, None)
+        ]));
+        assert!(matches!(
+            controller_taint_step(&alone, &none, "c1", now),
+            ControllerTaint::Wait(_)
+        ));
+
+        let nodes = cluster_nodes(json!([
+            ctl_node("c2", true, json!([]), None),
+            ctl_node("c1", true, json!([]), None),
+            ctl_node("w1", false, json!([]), None),
+        ]));
+        // The first by name goes first.
+        assert_eq!(
+            controller_taint_step(&nodes, &none, "c1", now),
+            ControllerTaint::Taint
+        );
+        assert!(
+            matches!(controller_taint_step(&nodes, &none, "c2", now), ControllerTaint::Wait(w) if w.contains("c1"))
+        );
+
+        // A pod that only runs here and doesn't tolerate it holds it back.
+        let pinned = json!({"items": [{
+            "metadata": {"namespace": "uz-autoscaler", "name": "uz-autoscaler-x"},
+            "spec": {"nodeSelector": {CONTROL_PLANE_LABEL: "true"}},
+            "status": {"phase": "Running"},
+        }]});
+        assert!(matches!(
+            controller_taint_step(&nodes, &pinned, "c1", now),
+            ControllerTaint::Wait(w) if w.contains("uz-autoscaler/uz-autoscaler-x")
+        ));
+        let mut tolerant = pinned.clone();
+        tolerant["items"][0]["spec"]["tolerations"] = json!([{"key": ZONE_TAINT_KEY, "operator": "Equal", "value": ZONE_CONTROLLERS, "effect": "NoExecute"}]);
+        assert_eq!(
+            controller_taint_step(&nodes, &tolerant, "c1", now),
+            ControllerTaint::Taint
+        );
+        // An app that can go elsewhere doesn't.
+        let app =
+            json!({"items": [{"metadata": {"namespace": "web", "name": "web-1"}, "spec": {}}]});
+        assert_eq!(
+            controller_taint_step(&nodes, &app, "c1", now),
+            ControllerTaint::Taint
+        );
+
+        // The next waits for the last one's pods to land.
+        let nodes = cluster_nodes(json!([
+            ctl_node("c1", true, zone.clone(), Some(now - 60)),
+            ctl_node("c2", true, json!([]), None),
+            ctl_node("w1", false, json!([]), None),
+        ]));
+        assert_eq!(
+            controller_taint_step(&nodes, &none, "c1", now),
+            ControllerTaint::Tainted
+        );
+        assert!(
+            matches!(controller_taint_step(&nodes, &none, "c2", now), ControllerTaint::Wait(w) if w.contains("60s"))
+        );
+        assert_eq!(
+            controller_taint_step(&nodes, &none, "c2", now - 60 + CONTROLLERS_SETTLE),
+            ControllerTaint::Taint
+        );
+        // A controller that isn't Ready doesn't hold the others back.
+        let mut down = ctl_node("c0", true, json!([]), None);
+        down["status"]["conditions"][0]["status"] = "False".into();
+        let nodes = cluster_nodes(json!([
+            down,
+            ctl_node("c1", true, json!([]), None),
+            ctl_node("w1", false, json!([]), None)
+        ]));
+        assert_eq!(
+            controller_taint_step(&nodes, &none, "c1", now),
+            ControllerTaint::Taint
+        );
+        assert_eq!(
+            controller_zone_taint(),
+            "uzcode.ai/zone=controllers:NoExecute"
+        );
     }
 
     #[test]

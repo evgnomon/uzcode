@@ -18,6 +18,7 @@
 use crate::configure::ctx::Ctx;
 use crate::configure::engine::{Outcome, Plan, Task};
 use crate::kube::cluster::Cluster;
+use crate::kube::roles::controllers;
 use crate::kube::{apply, apply_server_side, get_json};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
@@ -78,8 +79,10 @@ fn coredns_labels() -> Value {
     json!({"k8s-app": "kube-dns"})
 }
 
-/// The fields of k3s's CoreDNS Deployment that are ours: its replicas and
-/// the spread by location. k3s's manifest has neither.
+/// The fields of k3s's CoreDNS Deployment that are ours: its replicas,
+/// the spread by location (k3s's manifest has neither), and its
+/// tolerations, k3s's and the controllers' taint (#151), so DNS answers
+/// on the controllers while the workers are gone.
 fn coredns() -> Value {
     let region = &spread(&coredns_labels())[1];
     json!({
@@ -88,7 +91,10 @@ fn coredns() -> Value {
         "metadata": {"name": COREDNS, "namespace": KUBE_SYSTEM},
         "spec": {
             "replicas": COREDNS_REPLICAS,
-            "template": {"spec": {"topologySpreadConstraints": [region]}},
+            "template": {"spec": {
+                "topologySpreadConstraints": [region],
+                "tolerations": controllers::k3s_tolerations(),
+            }},
         },
     })
 }

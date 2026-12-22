@@ -385,6 +385,18 @@ What that sets up:
   5-minute streaming timeout, Traefik off, embedded etcd across
   the controllers, and the controllers tainted `CriticalAddonsOnly=true:NoExecute`
   so only `system` pods run next to etcd.
+- On every cluster, hardened or not, the controllers run the control plane
+  and what reads every Secret, and nothing else (#151): root on a controller
+  reads every Secret already, so that's where something that reads them all
+  exposes nothing more. Once a worker can take the apps, each controller's
+  daemon taints its node `uzcode.ai/zone=controllers:NoExecute`, one at a
+  time, five minutes apart, after the pods kept on the controllers tolerate
+  it. `uzcode-zones` lets only a namespace labelled
+  `uzcode.ai/zone-controllers=true` tolerate it (cert-manager, cnpg-system,
+  envoy-gateway-system, uz-autoscaler, obs, obs-agents; kube-system isn't
+  checked). `uz kube sync -t controllers` fails while another pod runs on a
+  controller, or a pod whose ServiceAccount reads Secrets in every
+  namespace runs anywhere else.
 - Pod Security `restricted` is the default in every namespace but
   `kube-system` (`/etc/rancher/k3s/psa.yaml`); a namespace that needs less
   says so with the `pod-security.kubernetes.io/enforce` label.
@@ -473,7 +485,8 @@ What that sets up:
   6443 aren't probed from there: from a mesh member they go through the
   bastion. `uz ws check` runs the workspace half on its own.
 - `uz kube sync` runs the edge first (`envoy_gateway`): Envoy Gateway's
-  controller on the controllers, with a toleration for `CriticalAddonsOnly`;
+  controller on the controllers, with tolerations for `CriticalAddonsOnly` and
+  `uzcode.ai/zone=controllers`;
   one `GatewayClass` (`uzcode`) whose `EnvoyProxy` merges every Gateway onto
   one fleet of Envoys, a DaemonSet on the ingress nodes (on the workers when
   there are none) in `envoy-gateway-system`, labelled

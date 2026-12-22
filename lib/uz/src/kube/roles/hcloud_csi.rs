@@ -42,6 +42,7 @@ use crate::configure::engine::{Outcome, Plan, Task};
 use crate::configure::modules::copy;
 use crate::configure::vars::Vars;
 use crate::kube::cluster::{Cluster, DEFAULT_CLASS, Node, Taint, ZONE_INGRESS, ZONE_LABEL};
+use crate::kube::roles::controllers;
 use crate::kube::roles::ha::REGION_KEY;
 use crate::kube::{apply, files_dir, get_json, helm, helm_repo, kubectl, var};
 use crate::vm::{self, HetznerServer};
@@ -401,7 +402,7 @@ impl Layout {
             .iter()
             .flat_map(|n| n.taints.iter().filter(blocking))
             .collect();
-        let node: Vec<Value> = taints
+        let mut node: Vec<Value> = taints
             .iter()
             .map(|t| match &t.value {
                 Some(v) => {
@@ -410,8 +411,21 @@ impl Layout {
                 None => json!({"key": t.key, "operator": "Exists", "effect": t.effect}),
             })
             .collect();
+        // The controllers taint themselves after this was set (#151): the
+        // node plugin stays to unmount the volumes of the pods thrown out,
+        // or they hang in Terminating.
+        let on_controllers = controllers::toleration();
+        if nodes.iter().any(|n| n.control_plane) && !node.contains(&on_controllers) {
+            node.push(on_controllers);
+        }
         let free = nodes.iter().any(|n| !n.taints.iter().any(|t| blocking(&t)));
-        let controller = if free { Vec::new() } else { node.clone() };
+        let mut controller = if free { Vec::new() } else { node.clone() };
+        // It holds the Hetzner Cloud token, which can delete every server:
+        // it may keep it on the controllers (#151).
+        let toleration = controllers::toleration();
+        if !controller.contains(&toleration) {
+            controller.push(toleration);
+        }
         (node, controller)
     }
 
@@ -437,9 +451,7 @@ impl Layout {
             // there (the daemon's pod guard), so it asks from the host.
             "hostNetwork": true,
         });
-        if !controller_tolerations.is_empty() {
-            controller["tolerations"] = Value::Array(controller_tolerations);
-        }
+        controller["tolerations"] = Value::Array(controller_tolerations);
         if !node_tolerations.is_empty() {
             node["tolerations"] = Value::Array(node_tolerations);
         }
@@ -1596,7 +1608,11 @@ mod tests {
         ]);
         let v = Layout::new(&c, Settings::default(), no_api).values();
         assert_eq!(v["controller"]["nodeSelector"][PROVIDER_KEY], PROVIDER);
-        assert!(v["controller"].get("tolerations").is_none());
+        // With a Hetzner node free of taints, the controllers' alone.
+        assert_eq!(
+            v["controller"]["tolerations"],
+            json!([crate::kube::roles::controllers::toleration()])
+        );
         assert_eq!(v["node"]["tolerations"][0]["value"], "db");
         let terms = &v["node"]["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]
             ["nodeSelectorTerms"][0]["matchExpressions"];

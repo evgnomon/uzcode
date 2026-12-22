@@ -75,6 +75,7 @@ use crate::configure::vars::Vars;
 use crate::fs::{self, Store};
 use crate::kube::cluster::{CONTROL_PLANE, Cluster, ZONE_INGRESS, ZONE_TAINT_KEY};
 use crate::kube::remote::{kubectl_json, port_forward};
+use crate::kube::roles::controllers;
 use crate::kube::roles::forgejo::bytes;
 use crate::kube::roles::hcloud_csi::{
     self, DRIVER, GENERIC_CLASS, Layout, PROVIDER, PROVIDER_KEY, TOPOLOGY_KEY,
@@ -402,6 +403,13 @@ impl Settings {
             "kube-state-metrics" => json!({
                 "fullnameOverride": release.name,
                 "service": {"annotations": port(8080)},
+                // Nothing here reads its Secret metrics, and without them its
+                // ClusterRole reads no Secret either (#151): the chart builds
+                // both --resources and the role from this list.
+                "collectorsExclude": ["secrets"],
+                // It may stay on the controllers, to say what's off while the
+                // workers are.
+                "tolerations": [controllers::toleration()],
             }),
             METRICS => {
                 let mut server = json!({
@@ -440,6 +448,9 @@ impl Settings {
                     "remoteRead": {"url": metrics_url},
                     "service": {"annotations": scrape(ALERTS_PORT)},
                     "config": {"alerts": {"groups": self.rule_groups()}},
+                    // It may stay on the controllers, to alert when the
+                    // workers are gone (#151).
+                    "tolerations": [controllers::toleration()],
                     "podSecurityContext": pod_sc,
                     "securityContext": container_sc,
                     "resources": {
@@ -720,19 +731,26 @@ fn collector_tolerations() -> Value {
         {"operator": "Exists", "effect": "NoSchedule"},
         // A hardened controller.
         {"key": "CriticalAddonsOnly", "operator": "Exists"},
+        // Every controller's metrics and logs (#151).
+        controllers::toleration(),
         {"key": ZONE_TAINT_KEY, "operator": "Equal", "value": ZONE_INGRESS, "effect": "NoExecute"},
     ])
 }
 
 /// `obs`, restricted like every namespace of a hardened cluster, and
 /// `obs-agents`, where the collectors may use the host and run on the
-/// ingress nodes.
+/// ingress nodes. Both are let onto the controllers (#151): the
+/// collectors, kube-state-metrics and vmalert run there too.
 fn namespaces() -> Value {
     json!({
         "apiVersion": "v1",
         "kind": "List",
         "items": [
-            {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": NAMESPACE}},
+            {
+                "apiVersion": "v1",
+                "kind": "Namespace",
+                "metadata": {"name": NAMESPACE, "labels": {controllers::NAMESPACE_LABEL: "true"}},
+            },
             {
                 "apiVersion": "v1",
                 "kind": "Namespace",
@@ -741,6 +759,7 @@ fn namespaces() -> Value {
                     "labels": {
                         "pod-security.kubernetes.io/enforce": "privileged",
                         ZONE_TAINT_KEY: ZONE_INGRESS,
+                        controllers::NAMESPACE_LABEL: "true",
                     },
                 },
             },
@@ -1562,12 +1581,33 @@ mod tests {
             assert_eq!(tolerations, collector_tolerations(), "{}", r.name);
             for t in tolerations.as_array().unwrap() {
                 // Nothing that tolerates every NoExecute taint, nor a
-                // zone but ingress.
+                // zone but ingress and the controllers.
                 assert!(t["key"].is_string() || t["effect"] == "NoSchedule", "{t}");
                 if t["key"] == ZONE_TAINT_KEY {
-                    assert_eq!(t["value"], ZONE_INGRESS);
+                    assert!(
+                        t["value"] == ZONE_INGRESS || t["value"] == controllers::ZONE,
+                        "{t}"
+                    );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn kube_state_metrics_reads_no_secret() {
+        let ksm = settings(None).values(release("kube-state-metrics"));
+        assert_eq!(ksm["collectorsExclude"], json!(["secrets"]));
+        assert_eq!(ksm["tolerations"], json!([controllers::toleration()]));
+        let alerts = settings(None).values(release("vmalert"));
+        assert_eq!(
+            alerts["server"]["tolerations"],
+            json!([controllers::toleration()])
+        );
+        for ns in namespaces()["items"].as_array().unwrap() {
+            assert_eq!(
+                ns["metadata"]["labels"][controllers::NAMESPACE_LABEL],
+                "true"
+            );
         }
     }
 

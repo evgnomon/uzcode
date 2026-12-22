@@ -11,6 +11,7 @@ pub mod clusterlean;
 pub mod cnpg;
 pub mod console;
 pub mod control_plane;
+pub mod controllers;
 pub mod dns;
 pub mod envoy_gateway;
 pub mod forgejo;

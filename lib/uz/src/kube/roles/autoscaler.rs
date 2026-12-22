@@ -45,6 +45,7 @@ use crate::kube::groups::{
 };
 use crate::kube::join::PUBLISHED;
 use crate::kube::roles::console::registry_login;
+use crate::kube::roles::controllers;
 use crate::kube::{apply, kubectl, restricted_container, restricted_pod, var};
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -238,6 +239,9 @@ pub fn manifest(s: &Settings, image: &str) -> Value {
         // it's gone.
         "tolerations": [
             {"key": CONTROLLER_TAINT_KEY, "operator": "Exists"},
+            // It replaces nodes, controllers too, with what a new controller
+            // joins with: the controllers' own business (#151).
+            controllers::toleration(),
             {"key": "node.kubernetes.io/unschedulable", "operator": "Exists", "effect": "NoSchedule"},
         ],
         "priorityClassName": "system-cluster-critical",
@@ -309,6 +313,7 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()>
 
     let c = cluster.clone();
     let rbac = rbac().to_string();
+    let namespace = crate::kube::groups::namespace().to_string();
     plan.add(
         Task::new(
             "autoscaler/rbac",
@@ -322,7 +327,10 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()>
                     "no node groups on this cluster (uz kube group apply)".into(),
                 ));
             }
-            apply(&ctx, &c, &rbac).await
+            // Its labels change too: the namespace is let onto the
+            // controllers (#151).
+            let labelled = apply(&ctx, &c, &namespace).await?;
+            Ok(labelled.and(apply(&ctx, &c, &rbac).await?))
         }),
     );
 

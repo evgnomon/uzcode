@@ -93,7 +93,7 @@ use crate::kube::cluster::{
 };
 use crate::kube::groups;
 use crate::kube::oci::Repo;
-use crate::kube::roles::ha;
+use crate::kube::roles::{controllers, ha};
 use crate::kube::{apply, files_dir, get_json, helm, kubectl, var};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -422,7 +422,12 @@ impl Settings {
                 "replicas": 2,
                 "pod": {
                     "nodeSelector": {CONTROL_PLANE: "true"},
-                    "tolerations": [{"key": CRITICAL_ADDONS, "operator": "Exists"}],
+                    // It reads every Secret (the Gateways' certificates), so it
+                    // runs where they are anyway: the controllers (#151).
+                    "tolerations": [
+                        {"key": CRITICAL_ADDONS, "operator": "Exists"},
+                        controllers::toleration(),
+                    ],
                     "topologySpreadConstraints": ha::spread(&labels),
                 },
             },
@@ -556,12 +561,16 @@ impl Settings {
     }
 }
 
-/// The namespace the Envoys run in, labelled into the ingress zone.
+/// The namespace the Envoys run in, labelled into the ingress zone, and
+/// let onto the controllers for the controller (#151).
 fn namespace() -> Value {
     json!({
         "apiVersion": "v1",
         "kind": "Namespace",
-        "metadata": {"name": NAMESPACE, "labels": {ZONE_TAINT_KEY: ZONE_INGRESS}},
+        "metadata": {"name": NAMESPACE, "labels": {
+            ZONE_TAINT_KEY: ZONE_INGRESS,
+            controllers::NAMESPACE_LABEL: "true",
+        }},
     })
 }
 

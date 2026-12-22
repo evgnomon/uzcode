@@ -25,7 +25,7 @@ use crate::configure::ctx::Ctx;
 use crate::configure::engine::{Outcome, Plan, Task};
 use crate::configure::vars::Vars;
 use crate::kube::cluster::{CONTROL_PLANE, Cluster};
-use crate::kube::roles::ha;
+use crate::kube::roles::{controllers, ha};
 use crate::kube::{apply, helm, kubectl, unset, var};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
@@ -56,10 +56,12 @@ pub fn values() -> Value {
                 {"key": CONTROL_PLANE, "operator": "Exists"},
             ]}]
         }}},
-        // Where the controllers keep other pods off.
+        // Where the controllers keep other pods off. It reads every Secret
+        // (each database's credentials), so it runs where they are (#151).
         "tolerations": [
             {"key": CONTROL_PLANE, "operator": "Exists", "effect": "NoSchedule"},
             {"key": "CriticalAddonsOnly", "operator": "Exists"},
+            controllers::toleration(),
         ],
         "topologySpreadConstraints": ha::spread(&labels()),
         "resources": {
@@ -76,10 +78,11 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()>
     let version: String = var(vars, "cnpg_version")?.unwrap_or_else(|| CHART_VERSION.into());
 
     let c = cluster.clone();
+    // The operator runs on the controllers (#151).
     let namespace = json!({
         "apiVersion": "v1",
         "kind": "Namespace",
-        "metadata": {"name": NAMESPACE},
+        "metadata": {"name": NAMESPACE, "labels": {controllers::NAMESPACE_LABEL: "true"}},
     })
     .to_string();
     plan.add(
@@ -178,8 +181,8 @@ mod tests {
 
     #[test]
     fn the_operator_runs_on_the_controllers() {
-        let terms = &values()["affinity"]["nodeAffinity"]
-            ["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"];
+        let terms = &values()["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]
+            ["nodeSelectorTerms"];
         assert_eq!(
             terms[0]["matchExpressions"][0],
             json!({"key": CONTROL_PLANE, "operator": "Exists"})

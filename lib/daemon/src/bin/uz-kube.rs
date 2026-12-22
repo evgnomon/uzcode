@@ -55,7 +55,13 @@ starts it, and keeps it running.
                               the cluster with the first zone). workspace
                               and ci nodes reach the others on the API and
                               flannel only. ServiceLB answers on the
-                              ingress nodes only
+                              ingress nodes only. Once a worker can take
+                              the apps, each controller taints itself
+                              uzcode.ai/zone=controllers:NoExecute, one
+                              at a time: the controllers run the control
+                              plane and what reads every Secret, the
+                              namespaces labelled uzcode.ai/zone-
+                              controllers=true
       Workers join with a one-hour bootstrap token, never the cluster's
       server token (which is admin to the whole cluster).
   enable HOST [HOST...] --control
