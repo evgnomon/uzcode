@@ -2531,20 +2531,26 @@ fn all_tools() -> Value {
             "Hand big work to a subagent: a model of its own, faster and cheaper, does it in \
              a conversation of its own and gives back only its answer, so what it read and \
              ran doesn't fill your context. A simple task is yours to do; don't hand it \
-             off. explore finds things out on this machine with src, read_file, grep and \
+             off. Hand it off when this conversation doesn't matter for it, a short brief \
+             would do, and its steps (dead ends, retries, long output) are noise for you. \
+             explore finds things out on this machine with src, read_file, grep and \
              glob; research on the web with web_search and fetch_url; run runs commands in \
              your shell (a build, the tests) and gives back the outcome and the errors that \
-             matter; edit is only for several large changes side by side, on files that \
-             don't overlap: each is made in your own tree, in place, and left uncommitted \
-             for you to look at with git diff. explore, research and edit calls in \
-             one reply run side by side; run goes one at a time. It sees nothing of this \
-             conversation, so say all it needs, and ask for exact paths and line numbers. \
-             If it fails, do the work yourself.",
+             matter; try is trial and error (fixing a build or a test by trying ways, a \
+             tool's right flags, bisecting, shrinking a repro) in a scratch worktree of \
+             your tree as it is now, thrown away after: it gives back what worked, a line \
+             on each way that didn't, and its change as a patch for you to apply; edit is \
+             only for several large changes side by side, on files that don't overlap: \
+             each is made in your own tree, in place, and left uncommitted for you to look \
+             at with git diff. explore, research, try and edit calls in one reply run side \
+             by side; run goes one at a time. It sees nothing of this conversation, so \
+             write a brief with what it needs, not a dump of the conversation, and ask for \
+             exact paths and line numbers. If it fails, do the work yourself.",
             json!({
                 "prompt": string("the task, with all it needs to know, and what to give back"),
                 "kind": {
                     "type": "string",
-                    "enum": ["explore", "research", "run", "edit"],
+                    "enum": ["explore", "research", "run", "try", "edit"],
                     "description": "what it does, explore if left out",
                 },
                 "model": string("fast, balanced, strong or same (yours), or a model's name as \
@@ -6452,9 +6458,11 @@ pub(crate) async fn agent_model(args: &[OsString]) -> Result<()> {
         println!("subagent_model:. fast, balanced and strong are taken on the first");
         println!("provider that has one: by provider_order:, then the session's, then the");
         println!("rest; same is the session's own model; default is each kind's own (fast");
-        println!("to explore and run, balanced to research and edit). UZ_SUBAGENT_MODEL (or");
+        println!("to explore and run, balanced to research, edit and try). UZ_SUBAGENT_MODEL (or");
         println!("--subagent-model) wins over it.");
-        println!("With --sub KIND=MODEL: one kind's own (explore, research, run or edit), over");
+        println!(
+            "With --sub KIND=MODEL: one kind's own (explore, research, run, edit or try), over"
+        );
         println!("the one for all, saved under subagent_models:; KIND=default takes it out.");
         println!("UZ_SUBAGENT_MODEL_<KIND> (or --subagent-model-<kind>) wins over it.");
         println!("A model more than one provider serves comes from the provider named after");
