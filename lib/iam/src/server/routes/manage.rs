@@ -135,6 +135,7 @@ async fn show(
         "groups": grants.groups,
         "roles": grants.roles,
         "permissions": grants.permissions(now),
+        "break_glass": crate::server::break_glass::of_user(&app.store.pool, &who.id).await?,
     })))
 }
 

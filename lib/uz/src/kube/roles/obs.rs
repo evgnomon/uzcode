@@ -80,6 +80,10 @@
 //! a run finds it passing again; `obs/verify` names a node with no summary in the last
 //! [`BENCH_WINDOW`].
 //!
+//! `vmalert-logs` also fires `BreakGlass` for every change made on IAM's
+//! database through `kubectl exec` (`uz-iam iam`, #207), which IAM's
+//! server writes in its audit log ([`break_glass_rules`]).
+//!
 //! Neither namespace takes a connection but what its pods need (#24,
 //! [`netpol`]): VictoriaLogs takes vl-collector's writes and every node's
 //! host's ([`netpol::hosts`]), the stores and both vmalerts take the API
@@ -603,7 +607,7 @@ impl Settings {
                     "remoteRead": {"url": metrics_url},
                     "extraArgs": {"rule.defaultRuleType": "vlogs"},
                     "service": {"annotations": scrape(ALERTS_PORT)},
-                    "config": {"alerts": {"groups": [runtime_rules(), bench_rules()]}},
+                    "config": {"alerts": {"groups": [runtime_rules(), bench_rules(), break_glass_rules()]}},
                     // On the workers, with VictoriaLogs: not the controllers.
                     "podSecurityContext": pod_sc,
                     "securityContext": container_sc,
@@ -793,6 +797,42 @@ pub fn bench_rules() -> Value {
                     and passed there before: {{ $labels.text }}",
                 "description": "uz kube logs --since 7h 'journal.identifier:=kube-bench' \
                     'bench.id:={{ $labels.check }}' --json shows what it found and what to do",
+            },
+        }],
+    })
+}
+
+/// What IAM's server logs for every change made through `uz-iam iam` on
+/// its database, the bootstrap and break-glass way (#207): `WARN audit:
+/// break-glass who=... what=...` (`lib/iam/src/server/break_glass.rs`).
+const BREAK_GLASS_LINE: &str = "audit: break-glass";
+
+/// `vmalert-logs`' group for IAM (ADR-0004, #207): `BreakGlass` for every
+/// change made on IAM's database through `kubectl exec`, which should be
+/// rare, one alert per pod that logged it. It fires on the next
+/// evaluation after the line and goes once a minute passes without
+/// another; a cluster with no IAM never fires it.
+pub fn break_glass_rules() -> Value {
+    let expr = format!(
+        "kubernetes.pod_namespace:={} \"{BREAK_GLASS_LINE}\" \
+         | stats by (kubernetes.pod_name) count() as changes \
+         | rename kubernetes.pod_name as pod",
+        super::iam::NAMESPACE
+    );
+    json!({
+        "name": "iam",
+        "type": "vlogs",
+        "interval": "1m",
+        "rules": [{
+            "alert": "BreakGlass",
+            "expr": expr,
+            "labels": {"severity": "warning"},
+            "annotations": {
+                "summary": "IAM changed on its database, the break-glass way \
+                    ({{ $value }} changes in a minute, logged by {{ $labels.pod }})",
+                "description": "uz kube logs --since 1h 'kubernetes.pod_namespace:=iam' \
+                    '\"audit: break-glass\"' shows who changed what; uz iam show EMAIL \
+                    lists it for the account",
             },
         }],
     })
@@ -2408,6 +2448,21 @@ mod tests {
             "*"
         );
         assert!(WATCHED_QUERY.contains("metrics%20snapshot"));
+    }
+
+    #[test]
+    fn a_break_glass_change_alerts_through_victoria_logs() {
+        let v = settings(Some("http://agent:8080")).values(release(LOG_ALERTS));
+        let group = &v["server"]["config"]["alerts"]["groups"][2];
+        assert_eq!(group["name"], "iam");
+        assert_eq!(group["type"], "vlogs");
+        let rule = &group["rules"][0];
+        assert_eq!(rule["alert"], "BreakGlass");
+        let expr = rule["expr"].as_str().unwrap();
+        assert!(
+            expr.starts_with("kubernetes.pod_namespace:=iam \"audit: break-glass\" | stats by "),
+            "{expr}"
+        );
     }
 
     #[test]

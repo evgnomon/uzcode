@@ -614,6 +614,22 @@ fn show_text(answer: &Value) -> String {
         }
         _ => out += "permissions: none\n",
     }
+    let trace = answer["break_glass"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    if !trace.is_empty() {
+        out += "changed on the database (break-glass):\n";
+        for e in &trace {
+            out += &format!(
+                "  {} {}, by {}: {}\n",
+                day(&e["at"]),
+                text(&e["what"]),
+                text(&e["who"]),
+                text(&e["outcome"])
+            );
+        }
+    }
     out
 }
 

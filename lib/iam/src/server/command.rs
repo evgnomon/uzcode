@@ -7,6 +7,8 @@
 //! owner is made: with no caller to weigh, it stands above the tiers the
 //! management API keeps (`iam::may_change`, #206), so it's the bootstrap
 //! and break-glass way, run only through `kubectl exec` into the iam pod.
+//! Every change it makes, or tries, is in the audit log all the same
+//! (`break_glass`, #207), and an alert.
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, NaiveDate, Utc};
@@ -34,7 +36,8 @@ pub const HELP: &str = "  iam show          what an account holds: its groups, i
                     of; remove ID takes one away (a lost key, or one that
                     isn't theirs)
                   On the database these stand above the tiers: they make
-                  the first owner and get back in. Through the management
+                  the first owner and get back in, and each change is in
+                  the audit log and raises an alert. Through the management
                   API (uz iam) only an owner gives or takes away staff and
                   owner, and nobody gives more than they hold.";
 
@@ -115,21 +118,64 @@ fn parse_until(text: &str) -> Result<DateTime<Utc>> {
         .with_context(|| format!("--until {text:?}: give YYYY-MM-DD or an RFC 3339 time"))
 }
 
-/// Who a grant made here says gave it: whoever runs the command, where.
+/// Who a change made here says made it, in `granted_by` and the audit log:
+/// this way in, the OS user running it and the pod (the host) it runs in.
 pub fn operator() -> String {
-    let who = ["USER", "LOGNAME"]
+    let user = ["USER", "LOGNAME"]
         .iter()
-        .find_map(|name| std::env::var(name).ok().filter(|v| !v.trim().is_empty()));
-    let host = std::env::var("HOSTNAME")
+        .find_map(|name| std::env::var(name).ok().filter(|v| !v.trim().is_empty()))
+        .or_else(|| uid().map(|uid| format!("uid {uid}")));
+    let pod = std::env::var("HOSTNAME")
         .ok()
         .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
         .map(|h| h.trim().to_string())
         .filter(|h| !h.is_empty());
-    match (who, host) {
-        (Some(who), Some(host)) => format!("{who}@{host} (uz-iam iam)"),
-        (None, Some(host)) => format!("{host} (uz-iam iam)"),
-        (Some(who), None) => format!("{who} (uz-iam iam)"),
-        (None, None) => "uz-iam iam".to_string(),
+    operator_of(user.as_deref(), pod.as_deref())
+}
+
+fn operator_of(user: Option<&str>, pod: Option<&str>) -> String {
+    let mut who = "uz-iam (kubectl exec)".to_string();
+    if let Some(user) = user {
+        who += &format!(" as {user}");
+    }
+    if let Some(pod) = pod {
+        who += &format!(" in pod {pod}");
+    }
+    who
+}
+
+/// The real user id of this process, from /proc (a container's user often
+/// has no name).
+fn uid() -> Option<u32> {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()?
+        .lines()
+        .find_map(|l| l.strip_prefix("Uid:"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+impl Command {
+    /// What a command changes, as the audit log says it, and on whose
+    /// account; `None` for one that only reads.
+    fn change(&self) -> Option<(String, &str)> {
+        Some(match self {
+            Command::GrantRole { email, role, until } => {
+                let until = until
+                    .map(|t| format!(" until {}", day(t)))
+                    .unwrap_or_default();
+                (format!("grant role {role}{until}"), email)
+            }
+            Command::JoinGroup { email, group } => (format!("grant group {group}"), email),
+            Command::RevokeRole { email, role } => (format!("revoke role {role}"), email),
+            Command::LeaveGroup { email, group } => (format!("revoke group {group}"), email),
+            Command::RemovePasskey { email, id } => (format!("remove passkey {id}"), email),
+            Command::Show(_) | Command::Roles(_) | Command::Groups(_) | Command::Passkeys(_) => {
+                return None;
+            }
+        })
     }
 }
 
@@ -145,8 +191,35 @@ fn day(t: DateTime<Utc>) -> String {
     t.format("%Y-%m-%d %H:%M UTC").to_string()
 }
 
-/// Do `command`, and what to print.
+/// Do `command`, and what to print. Each change, made or refused, goes in
+/// the break-glass trace first thing after (`break_glass`), so it's in
+/// the audit log like the management API's.
 pub async fn execute(store: &Store, command: &Command, operator: &str) -> Result<String> {
+    let Some((what, email)) = command.change() else {
+        return run(store, command, operator).await;
+    };
+    let done = run(store, command, operator).await;
+    let outcome = match &done {
+        Ok(out) => out.trim().to_string(),
+        Err(err) => format!("failed: {err:#}"),
+    };
+    let email = normalize_email(email);
+    let user = store
+        .find_email_user(&email)
+        .await
+        .ok()
+        .flatten()
+        .map(|u| u.id);
+    super::break_glass::record(&store.pool, operator, &what, &email, user, &outcome)
+        .await
+        .context(match done {
+            Ok(_) => "the change is made, but it isn't in the audit log",
+            Err(_) => "it didn't go, and that isn't in the audit log",
+        })?;
+    done
+}
+
+async fn run(store: &Store, command: &Command, operator: &str) -> Result<String> {
     let pool = &store.pool;
     match command {
         Command::Show(email) => show(store, email).await,
@@ -239,7 +312,6 @@ pub async fn execute(store: &Store, command: &Command, operator: &str) -> Result
             if !store.remove_passkey(&id, key).await? {
                 bail!("{email} has no passkey {key}");
             }
-            tracing::info!(target: iam::AUDIT, who = operator, user = %id, passkey = %key, "passkey removed");
             Ok(format!("{email} no longer has passkey {key}\n"))
         }
         Command::LeaveGroup { email, group } => {
@@ -323,12 +395,39 @@ async fn show(store: &Store, email: &str) -> Result<String> {
             out += &format!("  {permission:<22} {}\n", why.join("; "));
         }
     }
+    let trace = super::break_glass::of_user(&store.pool, &id).await?;
+    if !trace.is_empty() {
+        out += "changed on the database (break-glass):\n";
+        for e in &trace {
+            out += &format!("  {} {}, by {}: {}\n", day(e.at), e.what, e.who, e.outcome);
+        }
+    }
     Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_operator_says_the_way_the_user_and_the_pod() {
+        assert_eq!(
+            operator_of(Some("uid 65532"), Some("iam-7d9f-x2")),
+            "uz-iam (kubectl exec) as uid 65532 in pod iam-7d9f-x2"
+        );
+        assert_eq!(operator_of(None, None), "uz-iam (kubectl exec)");
+        assert!(uid().is_some());
+    }
+
+    #[test]
+    fn only_changes_go_in_the_trace() {
+        let grant = parse(&["grant", "a@b.c", "role", "owner"]).unwrap();
+        assert_eq!(grant.change(), Some(("grant role owner".into(), "a@b.c")));
+        let remove = parse(&["passkey", "a@b.c", "remove", "k1"]).unwrap();
+        assert_eq!(remove.change(), Some(("remove passkey k1".into(), "a@b.c")));
+        assert_eq!(parse(&["show", "a@b.c"]).unwrap().change(), None);
+        assert_eq!(parse(&["passkey", "a@b.c"]).unwrap().change(), None);
+    }
 
     #[test]
     fn commands_parse() {

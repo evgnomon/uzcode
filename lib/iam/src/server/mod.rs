@@ -11,7 +11,8 @@
 //!   carry the user's permissions, so a service checks a request without
 //!   calling IAM.
 //! - The management API, behind `iam.manage` (`routes/manage.rs`), and the
-//!   same on the database straight (`uz-iam iam ...`).
+//!   same on the database straight (`uz-iam iam ...`), whose every change
+//!   the server writes in the audit log (`break_glass.rs`).
 //! - `uz-iam import-api`, the accounts of uz-agent-api's databases.
 //! - Paying for membership (`routes/billing.rs`, `billing.rs`): Stripe's
 //!   checkout and portal, and its webhook moving `member`'s end.
@@ -21,6 +22,7 @@
 
 mod accounts;
 mod billing;
+mod break_glass;
 #[cfg(feature = "cli")]
 mod cli;
 mod command;
@@ -127,6 +129,7 @@ async fn serve(settings: Settings) -> Result<()> {
     settings.check_serving()?;
     let store = Store::connect(&settings.database_url).await?;
     store.migrate().await?;
+    break_glass::spawn(store.pool.clone());
     let app = std::sync::Arc::new(App {
         mailer: mail::Mailer::from_settings(&settings),
         limits: accounts::Limits::default(),

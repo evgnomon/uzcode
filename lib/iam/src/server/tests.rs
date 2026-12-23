@@ -21,7 +21,7 @@ use super::config::Settings;
 use super::mail::{Mailer, Sent};
 use super::passkey::{self, soft::Authenticator};
 use super::store::Store;
-use super::{App, accounts, import, routes};
+use super::{App, accounts, break_glass, command, import, routes};
 
 const CALLBACK: &str = "https://git.example.com/user/oauth2/clusterlean/callback";
 const SECRET: &str = "forgejo-secret";
@@ -1359,4 +1359,61 @@ async fn staff_tokens_need_a_passkey_touch() {
         .get(&uz_authorize(40124, &challenge).replace("callback", "other"))
         .await;
     assert_eq!(elsewhere.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn the_break_glass_way_leaves_a_trace() {
+    let Some(t) = app().await else {
+        return;
+    };
+    let store = &t.app.store;
+    let pool = &store.pool;
+    let mut ada = Browser::new(&t);
+    sign_up(&t, &mut ada, "ada", "ada@example.com").await;
+    sign_up(&t, &mut Browser::new(&t), "bob", "bob@example.com").await;
+    let who = "uz-iam (kubectl exec) as uid 65532 in pod iam-0";
+
+    // The first owner, made on the database.
+    let grant = command::parse(&["grant", "ada@example.com", "role", "owner"]).unwrap();
+    let out = command::execute(store, &grant, who).await.unwrap();
+    assert!(out.contains("break-glass"), "{out}");
+    // One that can't go is in the trace too.
+    let wrong = command::parse(&["grant", "nobody@example.com", "group", "staff"]).unwrap();
+    assert!(command::execute(store, &wrong, who).await.is_err());
+    // Reading isn't a change.
+    let show = command::parse(&["show", "ada@example.com"]).unwrap();
+    let shown = command::execute(store, &show, who).await.unwrap();
+    assert!(shown.contains("owner, given "), "{shown}");
+    assert!(shown.contains(&format!("by {who}")), "{shown}");
+    assert!(
+        shown.contains(&format!(
+            "grant role owner, by {who}: ada@example.com holds role owner"
+        )),
+        "{shown}"
+    );
+
+    let rows: Vec<(String, String, Option<uuid::Uuid>, String)> =
+        sqlx::query_as("SELECT who, what, user_id, outcome FROM break_glass ORDER BY id")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0].0, who);
+    assert_eq!(rows[0].1, "grant role owner");
+    assert_eq!(rows[0].2, Some(user_id(&t, "ada@example.com").await));
+    assert_eq!(rows[1].1, "grant group staff");
+    assert_eq!(rows[1].2, None);
+    assert!(rows[1].3.starts_with("failed: "), "{}", rows[1].3);
+
+    // The server logs each row once.
+    assert_eq!(break_glass::log_pending(pool).await.unwrap(), 2);
+    assert_eq!(break_glass::log_pending(pool).await.unwrap(), 0);
+
+    // The management API shows it with the account.
+    let mut key = add_passkey(&t, &mut ada).await;
+    touch(&t, &mut ada, &mut key).await;
+    let answer = ada.get("/iam/users/ada@example.com").await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+    assert_eq!(answer.body["break_glass"][0]["what"], "grant role owner");
+    assert_eq!(answer.body["break_glass"][0]["who"], who);
 }
