@@ -65,12 +65,32 @@ export const PLANS = {
 export const STORY = {
   hero: {
     title: "Ship real products from a prompt.",
-    owned: "Sovereign by design. You have the source and the key.",
-    sub:
-      "The fastest win, and nothing stays fast without sovereignty. Your data " +
-      "stays with you, and so does the source of everything that builds and " +
-      "runs your product. Everything you build keeps running, with or " +
-      "without us.",
+    owned: "Unstoppable.",
+    // Each thing you can lose, and why it doesn't stop you. The stars point at the notes.
+    losses: [
+      ["Lose your laptop.", "You don’t need more than a web browser."],
+      ["Lose your cloud provider.", "You and your agent don’t need more than virtual machines anywhere, anytime."],
+      ["Lose power.", "Coding sessions run on a self-healing Kubernetes cluster. Use solar power."],
+      ["Lose your LLM.", "You and your agent switch to a new one."],
+      ["Lose your expert.", "You have an RSI** agent."],
+      ["Lose your data.", "You and your agent have multiple plug-and-play copies."],
+      ["Lose your bank.", "You and your agent can also pay*** with Bitcoin and Lightning."],
+      ["Lose us.", "You and your agent have free source under HGL*."],
+      ["Lose your prompt.", "Don’t! Don’t!"],
+    ],
+    start: "Start building",
+    inside: "See what’s inside",
+    notes: [
+      "* HGL General License. You can use, modify and distribute the software " +
+        "without restriction, as long as you license your derivative work " +
+        "under HGL upon distribution.",
+      "** Recursive self-improvement. When a tool is missing, the agent can " +
+        "add it, and it stays for next time. You and your agent continuously " +
+        "improve, use and share it.",
+      "*** Some workflows need endpoints. Set up your own with the free " +
+        "source, or use uzcode’s to save time. Bitcoin is all it takes to pay " +
+        "for them.",
+    ],
   },
   problem: {
     title: "AI builds it. Then what?",

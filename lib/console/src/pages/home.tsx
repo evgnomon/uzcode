@@ -6,7 +6,7 @@
 // without any (src/components/sketches.tsx), all of them one story: your
 // studio's booking page, on a server of yours. The one accent colour
 // (primary) is only for what's yours: your machines, your page's booked
-// slots and "Sovereign by design."
+// slots and "Unstoppable."
 
 import { useEffect, useRef, type ReactNode } from "react";
 import { ChevronDown } from "lucide-react";
@@ -100,38 +100,53 @@ function Cta() {
 }
 
 /**
- * The first screen, a screen tall everywhere: the cheetah over the words
- * across the middle 80% of the page, centred, and the
- * buttons in its bottom eighth.
+ * The first screen, a screen tall everywhere: the words on the left and the
+ * cheetah, over half the page wide, on the right; the notes the stars point
+ * at in three columns along the bottom. Everything is sized in vw, so the
+ * screen keeps its look at any width; below lg the cheetah goes on top and
+ * it all stacks.
  */
 function Hero() {
   const { hero } = STORY;
+  const { me } = useMe();
   return (
-    <section data-screen className="flex min-h-[calc(100svh-2.25rem)] flex-col">
-      <div className="mx-auto flex w-[80%] flex-1 flex-col justify-center py-12 text-center">
+    <section
+      data-screen
+      className="flex min-h-[calc(100svh-2.25rem)] flex-col overflow-x-clip px-[max(1rem,2.3vw)] pb-[max(1rem,0.6vw)] text-[clamp(16px,1.28vw,48px)] leading-[1.55]"
+    >
+      <div className="grid flex-1 items-start gap-8 lg:grid-cols-[minmax(0,1fr)_54vw] lg:gap-0">
         <img
           src="/cheetah.svg"
           alt="uzcode"
           width={2152}
           height={1888}
-          className="mx-auto mb-[clamp(16px,2.5vw,48px)] h-[clamp(140px,30svh,440px)] w-auto"
+          className="mx-auto mt-6 h-auto w-full max-w-md lg:order-last lg:mt-0 lg:max-w-none lg:translate-x-[2.8vw]"
         />
-        <h1 className="text-[clamp(26px,3.8vw,108px)] leading-[1.1] font-semibold tracking-[-0.02em]">
-          {hero.title} <span className="block text-primary">{hero.owned}</span>
-        </h1>
-        <p className="mt-6 text-[clamp(16px,1.5vw,26px)] text-muted-foreground">{hero.sub}</p>
+        <div className="lg:pt-[2vw]">
+          <h1 className="max-w-[9em] font-sans text-[2.2em] leading-[1.1] font-semibold tracking-[-0.02em]">
+            {hero.title} <span className="block text-primary">{hero.owned}</span>
+          </h1>
+          <ul className="mt-[0.97em] max-w-[25.4em]">
+            {hero.losses.map(([lose, then]) => (
+              <li key={lose} className="text-[color-mix(in_srgb,var(--foreground)_40%,var(--muted-foreground))]">
+                <span className="font-semibold text-foreground">{lose}</span> {then}
+              </li>
+            ))}
+          </ul>
+          <div className="mt-[1.63em] flex flex-wrap items-center gap-x-[0.1em] gap-y-2">
+            <Button asChild className="h-[2.7em] rounded-none px-[1.375em] text-[length:inherit] font-normal tracking-[-0.02em]" aria-keyshortcuts={me?.user ? "a" : "s"}>
+              <Link href={me?.user ? "/account" : "/signup"}>{me?.user ? "Go to your account" : hero.start}</Link>
+            </Button>
+            <Button asChild variant="ghost" className="h-[2.7em] rounded-none px-[1.375em] text-[length:inherit] font-normal tracking-[-0.02em]">
+              <a href={REPO_URL}>{hero.inside}</a>
+            </Button>
+          </div>
+        </div>
       </div>
-      <div className="flex min-h-[calc((100svh-2.25rem)/8)] flex-wrap items-center justify-center gap-3 px-4 pb-4">
-        <Cta />
-        <Button asChild variant="outline" aria-keyshortcuts="p">
-          <Link href="/pricing">
-            See pricing
-            <KeyLegend k="p" />
-          </Link>
-        </Button>
-        <Button asChild variant="outline">
-          <a href={REPO_URL}>Modify the code</a>
-        </Button>
+      <div className="mt-10 grid gap-4 text-[max(12px,0.73em)] leading-[1.5] text-[color-mix(in_srgb,var(--foreground)_15%,var(--muted-foreground))] lg:mt-[1.5vw] lg:-mr-[2vw] lg:grid-cols-3 lg:gap-x-[2.8vw]">
+        {hero.notes.map((n) => (
+          <p key={n}>{n}</p>
+        ))}
       </div>
     </section>
   );
