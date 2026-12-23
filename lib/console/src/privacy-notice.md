@@ -3,15 +3,17 @@ License-Identifier: HGL
 Copyright (C) The uzcode Authors (see AUTHORS)
 -->
 
-# Privacy notice for uzcode.ai (draft)
+<!--
+Served on uzcode.ai at /privacy (src/pages/privacy.tsx builds it into the
+console), linked from IAM's sign-up page and the console's footer. The
+retention it states for bootstrap data is applied by `uz-agent-api`
+(`Store::apply_retention`, hourly); its rows about a deleted account go the
+next time IAM is asked about it, and within a day at the latest
+(`Identity::sweep`, #210). Change one, change the other. The page knows
+headings, paragraphs, "- " lists, **bold**, `code` and bare https:// links.
+-->
 
-> Draft for #208. It goes on uzcode.ai (`/privacy`), linked from IAM's
-> sign-up page and the console's footer, once the controller's details
-> below are filled in (#211). The lines marked **[fill in]** wait on that. The
-> retention it states for bootstrap data is applied by `uz-agent-api`
-> (`Store::apply_retention`, hourly); its rows about a deleted account go
-> the next time IAM is asked about it, and within a day at the latest
-> (`Identity::sweep`, #210).
+# Privacy notice for uzcode.ai
 
 ## Who we are
 

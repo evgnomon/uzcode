@@ -59,6 +59,35 @@ import {
   ticketPath,
   type Workspace,
 } from "../src/lib/workspaces.js";
+import { blocks } from "../src/lib/markdown.js";
+import { readFileSync } from "node:fs";
+
+test("the privacy notice's Markdown comes out as headings, paragraphs and lists", () => {
+  const md = "<!--\nnote\n-->\n# Title\n\nSee **us** at `/x`,\nhttps://www.imy.se.\n\n- one\n  goes on\n- two\n";
+  assert.deepEqual(blocks(md), [
+    { kind: "heading", level: 1, spans: [{ kind: "text", text: "Title" }] },
+    {
+      kind: "paragraph",
+      spans: [
+        { kind: "text", text: "See " },
+        { kind: "bold", text: "us" },
+        { kind: "text", text: " at " },
+        { kind: "code", text: "/x" },
+        { kind: "text", text: ", " },
+        { kind: "link", text: "https://www.imy.se" },
+        { kind: "text", text: "." },
+      ],
+    },
+    { kind: "list", items: [[{ kind: "text", text: "one goes on" }], [{ kind: "text", text: "two" }]] },
+  ]);
+});
+
+// GDPR art. 13: the notice names the controller and how to reach it, and
+// says since when it holds: a gap left in it fails here.
+test("the privacy notice has nothing left to fill in", () => {
+  const notice = readFileSync(new URL("../../src/privacy-notice.md", import.meta.url), "utf8");
+  assert.doesNotMatch(notice, /fill in/i);
+});
 
 test("a shell splits on Ghostty's keys and leaves Ctrl+D to the shell", () => {
   const k = (code: string, mods: { ctrl?: boolean; shift?: boolean; alt?: boolean; meta?: boolean } = {}) => ({

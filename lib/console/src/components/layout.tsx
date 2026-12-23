@@ -294,9 +294,14 @@ function Footer() {
       ) : null}
       <div className="wrap flex flex-wrap justify-between gap-4">
         <span className="text-muted-foreground">uzcode, intelligence without overhead</span>
-        <a href={REPO_URL} className="-my-1 inline-block py-1 text-primary-text hover:underline">
-          Source on git.clusterlean.com
-        </a>
+        <span className="flex flex-wrap gap-x-4">
+          <Link href="/privacy" className="-my-1 inline-block py-1 text-primary-text hover:underline">
+            Privacy
+          </Link>
+          <a href={REPO_URL} className="-my-1 inline-block py-1 text-primary-text hover:underline">
+            Source on git.clusterlean.com
+          </a>
+        </span>
       </div>
       {/* The keys, listed on the bottom of the page where they'll be looked for. */}
       <div className="wrap mt-3 flex flex-wrap gap-x-4 gap-y-1">

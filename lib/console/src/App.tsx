@@ -13,6 +13,7 @@ import { Hosts } from "@/pages/hosts";
 import { GoLogIn } from "@/pages/login";
 import { NotFound } from "@/pages/not-found";
 import { Pricing } from "@/pages/pricing";
+import { Privacy } from "@/pages/privacy";
 import { Why } from "@/pages/why";
 import { Work } from "@/pages/work";
 import { Workspaces } from "@/pages/workspaces";
@@ -35,6 +36,7 @@ export const PAGES: Record<string, Page> = {
   "/pricing": { title: "Pricing · uzcode.ai", render: () => <Pricing />, prerender: true },
   "/why": { title: "Use Code and/or Make AGI. · uzcode.ai", render: () => <Why />, prerender: true },
   "/docs": { title: "Under the hood · uzcode.ai", render: () => <Docs />, prerender: true },
+  "/privacy": { title: "Privacy · uzcode.ai", render: () => <Privacy />, prerender: true },
   // IAM's: off to its pages (src/pages/login.tsx), and back.
   "/login": { title: "Log in · uzcode.ai", render: () => <GoLogIn key="login" /> },
   "/signup": { title: "Sign up · uzcode.ai", render: () => <GoLogIn key="signup" signup /> },

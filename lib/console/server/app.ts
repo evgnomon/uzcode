@@ -19,7 +19,7 @@ import { loginUrl } from "../src/lib/login.js";
 import { lockedPage, UPGRADE, type Membership } from "../src/lib/membership.js";
 
 /** The pages the app in src/ has; any other path gets it with a 404. */
-export const PAGES = ["/", "/pricing", "/why", "/docs", "/login", "/signup", "/forgot", "/account", "/hosts", "/groups", "/workspaces", "/work", "/access"];
+export const PAGES = ["/", "/pricing", "/why", "/docs", "/privacy", "/login", "/signup", "/forgot", "/account", "/hosts", "/groups", "/workspaces", "/work", "/access"];
 
 /**
  * Pages for the logged in, and the ones for the logged out. Of the first,
