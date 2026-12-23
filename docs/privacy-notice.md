@@ -1,0 +1,105 @@
+<!--
+License-Identifier: HGL
+Copyright (C) The uzcode Authors (see AUTHORS)
+-->
+
+# Privacy notice for uzcode.ai (draft)
+
+> Draft for #208. It goes on uzcode.ai (`/privacy`), linked from IAM's
+> sign-up page and the console's footer, once the controller's details
+> below are filled in. The lines marked **[fill in]** wait on that. The
+> retention it states for bootstrap data is applied by `uz-agent-api`
+> (`Store::apply_retention`, hourly); the API's own rows going with a
+> deleted account is #210.
+
+## Who we are
+
+uzcode.ai is run by **Clusterlean AB** **[fill in: org number, registered
+address]**, which decides what is kept about you here and why: in GDPR
+terms, the controller. To ask about your data, or to have it corrected,
+sent to you or deleted, reach us at **[fill in: privacy contact]**.
+
+We keep as little as we can. uzcode.ai helps you get a cluster of your
+own running; once it runs, your people and your data live on your hosts
+and in your own IAM, not with us.
+
+## What we keep, why, and for how long
+
+**Your account**: your email address, your username, when you joined, the
+roles and groups you hold, and your passkeys (their public half only; the
+private half never leaves your device). We need it to let you in and to
+know what you may do. It stays while your account does.
+
+**Sessions**: a cookie that keeps you logged in, and a record of it on our
+side. A session lasts at most 30 days. The one-time codes we mail you work
+for 10 minutes, and passkey challenges for 5.
+
+**API keys**: the hash of each key you make (never the key itself), its
+name and its permissions. They stay until you revoke them or delete your
+account.
+
+**Billing**: your membership, your trial and your subscription's state.
+Stripe holds your payment details and invoices; we never see your card.
+Invoices are kept for seven years, as the Swedish Bookkeeping Act
+(bokföringslagen) requires.
+
+**What you give us to bootstrap your cluster**:
+
+- your cloud provider keys (Hetzner, UpCloud), encrypted. We use them only
+  to make and close the servers you ask for. A key stays while it has work
+  to do: servers made with it through uzcode.ai, which closing a host
+  deletes with the same key, or a host still coming up on one. Once none
+  is left and it hasn't been used for 30 days, the bootstrap is done or
+  was abandoned, and we delete it. You can delete it yourself at any time.
+- the hosts you enrol: their name, machine id, operating system, uzcoded
+  version, uptime and the address they last called from. A host's
+  enrolment token works once, for a short while; we delete it once it is
+  used or runs out. A host stays until you close it or delete your account.
+
+**Logs**: our services log requests (address, time, what was asked) to keep
+them running and safe. **[fill in: how long the cluster keeps logs]**
+
+The legal basis for all of the above is the contract between us (art.
+6(1)(b) GDPR): we can't run uzcode.ai for you without it. Invoices are
+kept because the law says so (art. 6(1)(c)); request logs and the audit
+log because keeping the service safe is our legitimate interest
+(art. 6(1)(f)).
+
+## Who else handles it
+
+- **Stripe** takes payments and keeps the invoices.
+- **[fill in: the provider that sends our mail, if not our own server]**
+  delivers the codes we mail you.
+- **[fill in: hosting provider and where]** runs the servers uzcode.ai is
+  on, in the EU.
+
+We don't sell your data, share it for advertising, or track you across
+other sites.
+
+## Seeing, downloading and deleting your account
+
+At IAM, your account page shows what we hold about you,
+`/account/export` downloads it, and `/delete` deletes your account. When
+you delete it:
+
+- your subscription at Stripe is cancelled at once, with no refund of the
+  running period;
+- invoices of what you paid stay with Stripe for seven years (Swedish
+  Bookkeeping Act);
+- the audit log keeps that the account was deleted, and when; changes our
+  staff made on your account are kept as an audit trail;
+- your provider keys, hosts, servers and API keys at uzcode.ai go too.
+
+## Your rights
+
+You can ask to see, correct, download or delete what we hold about you,
+or object to how we use it. If you think we got it wrong, you can
+complain to the Swedish Authority for Privacy Protection
+(Integritetsskyddsmyndigheten, https://www.imy.se).
+
+## Changes
+
+When this notice changes, the date below changes too, and we'll tell you
+by mail if it's something that matters to you.
+
+**[fill in: date it goes live]**

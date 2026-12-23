@@ -584,6 +584,22 @@ impl Db {
             None => bail!("Unknown partition key {key:?}"),
         }
     }
+
+    /// A pool for every database this deployment has, main first: for the
+    /// few jobs that go over every instance's rows, like retention.
+    pub async fn every_pool(&self) -> Result<Vec<PgPool>> {
+        self.refresh_shard_map().await?;
+        let mut pools = vec![self.main.clone()];
+        pools.extend(
+            self.map
+                .read()
+                .unwrap()
+                .shards
+                .values()
+                .map(|shard| shard.pool.clone()),
+        );
+        Ok(pools)
+    }
 }
 
 #[cfg(test)]

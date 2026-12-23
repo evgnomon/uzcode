@@ -800,11 +800,12 @@ impl Store {
         let now = Utc::now();
         sqlx::query(
             "INSERT INTO provider_credentials
-                 (user_id, provider, credentials_encrypted, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $4)
+                 (user_id, provider, credentials_encrypted, created_at, updated_at, last_used_at)
+             VALUES ($1, $2, $3, $4, $4, $4)
              ON CONFLICT (user_id, provider) DO UPDATE SET
                  credentials_encrypted = EXCLUDED.credentials_encrypted,
-                 updated_at = EXCLUDED.updated_at",
+                 updated_at = EXCLUDED.updated_at,
+                 last_used_at = EXCLUDED.last_used_at",
         )
         .bind(user_id)
         .bind(provider)
@@ -830,6 +831,28 @@ impl Store {
         .bind(provider)
         .fetch_optional(&pool)
         .await?)
+    }
+
+    /// Note that a provider key was read to talk to the provider, which is
+    /// what keeps it from retention (see [`Store::apply_retention`]). At
+    /// most one write an hour, so listing servers doesn't write each time.
+    pub async fn touch_provider_credentials(
+        &self,
+        partition: &Partition,
+        user_id: &Uuid,
+        provider: &str,
+    ) -> Result<()> {
+        let pool = self.db.pool(partition).await?;
+        sqlx::query(
+            "UPDATE provider_credentials SET last_used_at = $3
+             WHERE user_id = $1 AND provider = $2 AND last_used_at < $3 - INTERVAL '1 hour'",
+        )
+        .bind(user_id)
+        .bind(provider)
+        .bind(Utc::now())
+        .execute(&pool)
+        .await?;
+        Ok(())
     }
 
     pub async fn delete_provider_credentials(
@@ -1837,6 +1860,55 @@ impl Store {
             .context("deleting a finished task")?;
         Ok(())
     }
+
+    // -- Retention (#208) ---------------------------------------------------
+    // What people give us to bootstrap a cluster goes once the bootstrap is
+    // done or abandoned; the privacy notice on uzcode.ai says the same.
+
+    /// Delete, on every database, the bootstrap data whose time is up:
+    /// enrolment tokens that ran out, and provider keys with nothing left to
+    /// do (no server made with them, no host still coming up on one) that
+    /// haven't been used for [`PROVIDER_KEY_IDLE_DAYS`].
+    pub async fn apply_retention(&self, now: DateTime<Utc>) -> Result<Retained> {
+        let idle_since = now - chrono::Duration::days(PROVIDER_KEY_IDLE_DAYS);
+        let mut retained = Retained::default();
+        for pool in self.db.every_pool().await? {
+            retained.enrolments +=
+                sqlx::query("DELETE FROM host_enrollments WHERE expires_at <= $1")
+                    .bind(now)
+                    .execute(&pool)
+                    .await
+                    .context("deleting enrolment tokens that ran out")?
+                    .rows_affected();
+            retained.provider_keys += sqlx::query(
+                "DELETE FROM provider_credentials c
+                 WHERE c.last_used_at <= $1
+                   AND NOT EXISTS (SELECT 1 FROM servers s
+                                   WHERE s.user_id = c.user_id AND s.provider = c.provider)
+                   AND NOT EXISTS (SELECT 1 FROM host_enrollments e
+                                   WHERE e.user_id = c.user_id AND e.provider = c.provider
+                                     AND e.expires_at > $2)",
+            )
+            .bind(idle_since)
+            .bind(now)
+            .execute(&pool)
+            .await
+            .context("deleting provider keys that have nothing left to do")?
+            .rows_affected();
+        }
+        Ok(retained)
+    }
+}
+
+/// How long a provider key with nothing left to do is kept after it was
+/// last used: time to come back to a bootstrap left halfway.
+pub const PROVIDER_KEY_IDLE_DAYS: i64 = 30;
+
+/// What one retention pass deleted.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Retained {
+    pub enrolments: u64,
+    pub provider_keys: u64,
 }
 
 #[cfg(test)]
@@ -1852,6 +1924,74 @@ mod tests {
         assert_eq!(session_token_bucket("legacy-token-without-prefix"), None);
         assert_eq!(session_token_bucket("zzzz.secret"), None);
         assert_eq!(session_token_bucket("12345.secret"), None);
+    }
+
+    /// Bootstrap data goes once the bootstrap is done or abandoned, and
+    /// not before: a key with a server to close, or that was used lately,
+    /// stays.
+    #[tokio::test]
+    async fn retention_deletes_bootstrap_data_whose_time_is_up() {
+        let Some(t) = crate::testing::app(|_| {}).await else {
+            return;
+        };
+        let store = &t.app.store;
+        let (busy, idle, fresh) = (
+            crate::testing::user(store, "busy@example.com").await,
+            crate::testing::user(store, "idle@example.com").await,
+            crate::testing::user(store, "fresh@example.com").await,
+        );
+        for user in [&busy, &idle, &fresh] {
+            let partition = store.db.partition_for_user(user).await.unwrap();
+            store
+                .set_provider_credentials(&partition, user, "hetzner", "sealed")
+                .await
+                .unwrap();
+            store
+                .issue_host_enrollment(user, Utc::now() - chrono::Duration::minutes(1), None)
+                .await
+                .unwrap();
+        }
+        let partition = store.db.partition_for_user(&busy).await.unwrap();
+        let server = NewServer {
+            provider: "hetzner",
+            provider_server_id: "42",
+            r#type: "x1-fsn",
+            name: "edge",
+            status: "running",
+            public_ip4: None,
+            public_ip6: None,
+        };
+        store
+            .create_server(&partition, &busy, server)
+            .await
+            .unwrap();
+
+        let later = Utc::now() + chrono::Duration::days(PROVIDER_KEY_IDLE_DAYS + 1);
+        let fresh_partition = store.db.partition_for_user(&fresh).await.unwrap();
+        let pool = store.db.pool(&fresh_partition).await.unwrap();
+        sqlx::query("UPDATE provider_credentials SET last_used_at = $2 WHERE user_id = $1")
+            .bind(fresh)
+            .bind(later - chrono::Duration::days(1))
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let retained = store.apply_retention(later).await.unwrap();
+        assert_eq!(
+            retained,
+            Retained {
+                enrolments: 3,
+                provider_keys: 1
+            }
+        );
+        for (user, kept) in [(&busy, true), (&idle, false), (&fresh, true)] {
+            let partition = store.db.partition_for_user(user).await.unwrap();
+            let key = store
+                .get_provider_credentials(&partition, user, "hetzner")
+                .await
+                .unwrap();
+            assert_eq!(key.is_some(), kept, "{user}");
+        }
     }
 
     #[test]

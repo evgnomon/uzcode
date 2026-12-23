@@ -66,6 +66,11 @@ impl App {
             .store
             .get_provider_credentials(partition, user_id, provider)
             .await?;
+        if encrypted.is_some() {
+            self.store
+                .touch_provider_credentials(partition, user_id, provider)
+                .await?;
+        }
         encrypted
             .map(|token| self.cipher.decrypt_json(&token))
             .transpose()
@@ -78,6 +83,24 @@ async fn sweep_tasks_forever(app: Arc<App>) {
         if let Err(err) = tasks::sweep(&app).await {
             tracing::error!("Task sweep failed: {err:#}");
         }
+    }
+}
+
+/// How often bootstrap data whose time is up is deleted (#208). Every
+/// instance does it; deleting what's already gone is nothing.
+const RETENTION_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+async fn apply_retention_forever(app: Arc<App>) {
+    loop {
+        match app.store.apply_retention(chrono::Utc::now()).await {
+            Ok(retained) => tracing::info!(
+                enrolments = retained.enrolments,
+                provider_keys = retained.provider_keys,
+                "Retention: deleted bootstrap data whose time is up"
+            ),
+            Err(err) => tracing::error!("Retention failed: {err:#}"),
+        }
+        tokio::time::sleep(RETENTION_INTERVAL).await;
     }
 }
 
@@ -156,6 +179,7 @@ async fn serve(settings: Settings) -> Result<()> {
     });
 
     let sweeper = tokio::spawn(sweep_tasks_forever(app.clone()));
+    let retention = tokio::spawn(apply_retention_forever(app.clone()));
     let listener = tokio::net::TcpListener::bind(&app.settings.bind)
         .await
         .with_context(|| format!("binding {}", app.settings.bind))?;
@@ -165,6 +189,7 @@ async fn serve(settings: Settings) -> Result<()> {
         .await?;
 
     sweeper.abort();
+    retention.abort();
     db.close().await;
     Ok(())
 }
