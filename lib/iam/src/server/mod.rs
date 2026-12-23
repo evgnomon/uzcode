@@ -14,6 +14,8 @@
 //! - The management API, behind `iam.manage` (`routes/manage.rs`), and the
 //!   same on the database straight (`uz-iam iam ...`), whose every change
 //!   the server writes in the audit log (`break_glass.rs`).
+//! - The first owner of a new IAM, the person it's for, made through the
+//!   same audited path (`first_owner.rs`, #205).
 //! - What IAM holds on a user, for the user to see, export and erase
 //!   (`held.rs`, GDPR, #209).
 //! - `uz-iam import-api`, the accounts of uz-agent-api's databases.
@@ -32,6 +34,7 @@ mod cli;
 mod command;
 mod config;
 mod error;
+mod first_owner;
 mod held;
 mod import;
 mod mail;
@@ -70,7 +73,8 @@ const HELP: &str = "  serve             migrate the database, then serve IAM
 const SETTINGS: &str = "Settings come from UZ_IAM_* variables (and .env): DATABASE_URL, PUBLIC_URL,
 SECRET_KEY, BIND, COOKIE_DOMAIN, OIDC_CLIENTS_DIR, BRAND, HOME_URL, SMTP_HOST,
 _PORT, _USER, _PASSWORD, _FROM, CAPTCHA_MAX_NUMBER (how hard sign up's bot
-check is), and STRIPE_SECRET_KEY, _PRICE_ID and
+check is), FIRST_OWNER (the email made owner while nobody is, the person a
+new IAM is for), and STRIPE_SECRET_KEY, _PRICE_ID and
 _WEBHOOK_SECRET, which switch paying on (Stripe's webhook goes to
 <PUBLIC_URL>/stripe/webhook).";
 
@@ -136,6 +140,7 @@ async fn serve(settings: Settings) -> Result<()> {
     let store = Store::connect(&settings.database_url).await?;
     store.migrate().await?;
     break_glass::spawn(store.pool.clone());
+    first_owner::settle(&store, settings.first_owner.as_deref()).await;
     let app = std::sync::Arc::new(App {
         mailer: mail::Mailer::from_settings(&settings),
         limits: accounts::Limits::default(),

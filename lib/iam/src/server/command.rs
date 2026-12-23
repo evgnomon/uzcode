@@ -125,12 +125,16 @@ pub fn operator() -> String {
         .iter()
         .find_map(|name| std::env::var(name).ok().filter(|v| !v.trim().is_empty()))
         .or_else(|| uid().map(|uid| format!("uid {uid}")));
-    let pod = std::env::var("HOSTNAME")
+    operator_of(user.as_deref(), pod().as_deref())
+}
+
+/// The pod (the host) this runs in.
+pub fn pod() -> Option<String> {
+    std::env::var("HOSTNAME")
         .ok()
         .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
         .map(|h| h.trim().to_string())
-        .filter(|h| !h.is_empty());
-    operator_of(user.as_deref(), pod.as_deref())
+        .filter(|h| !h.is_empty())
 }
 
 fn operator_of(user: Option<&str>, pod: Option<&str>) -> String {

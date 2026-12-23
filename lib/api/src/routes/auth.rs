@@ -193,7 +193,10 @@ async fn callback(
         .exchange(&app.store, code, verifier, &redirect_uri(settings), nonce)
         .await?
     else {
-        return Ok(failed("iam.clusterlean.com didn't vouch for that login."));
+        return Ok(failed(&format!(
+            "{} didn't vouch for that login.",
+            settings.iam_url.split("://").nth(1).unwrap_or(&settings.iam_url)
+        )));
     };
     app.store
         .mirror(&who.id, who.email.as_deref(), who.username.as_deref())

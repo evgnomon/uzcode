@@ -42,6 +42,10 @@ pub struct Settings {
     /// How hard sign up's bot check is: the highest number a browser may
     /// have to try (`captcha::MAX_NUMBER` unless set).
     pub captcha_max_number: u64,
+    /// The person a new IAM is for (`FIRST_OWNER`, an email): while nobody
+    /// holds `owner`, their account is made owner as soon as it's there,
+    /// through the audited `uz-iam iam` path (`first_owner.rs`, #205).
+    pub first_owner: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -131,6 +135,7 @@ impl Settings {
             captcha_max_number: var("CAPTCHA_MAX_NUMBER")
                 .and_then(|n| n.trim().parse().ok())
                 .unwrap_or(crate::server::captcha::MAX_NUMBER),
+            first_owner: var("FIRST_OWNER").map(|e| e.trim().to_string()),
             public_url,
         })
     }

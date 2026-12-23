@@ -32,7 +32,7 @@ use crate::server::accounts::{
 };
 use crate::server::error::{AppError, AppResult};
 use crate::server::store::SESSION_DAYS;
-use crate::server::{App, billing, captcha, held};
+use crate::server::{App, billing, captcha, first_owner, held};
 
 /// The cookie holding the token of the code waiting to be typed in.
 pub const OTP_COOKIE: &str = "iam_otp";
@@ -540,6 +540,12 @@ async fn verify(
                 // Nothing given: no trial, no role, no group.
                 Created::Made(id) => {
                     tracing::info!(user = %id, "a new identity, holding nothing");
+                    // Unless it's the person this IAM is for, and nobody
+                    // owns it yet (#205).
+                    let first = settings.first_owner.as_deref();
+                    if first.is_some_and(|e| normalize_email(e) == pending.email) {
+                        first_owner::settle(&app.store, first).await;
+                    }
                     id
                 }
                 Created::EmailTaken => {

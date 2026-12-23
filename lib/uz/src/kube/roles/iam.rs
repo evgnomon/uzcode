@@ -1,8 +1,10 @@
 // License-Identifier: HGL
 // Copyright (C) The uzcode Authors (see AUTHORS)
 
-//! `iam`: iam.clusterlean.com, identity and access for every Clusterlean
-//! component (`lib/iam`, ADR-0003, #170), with its own Postgres.
+//! `iam`: a cluster's own IAM, identity and access for every component on
+//! it (`lib/iam`, ADR-0003, #170), with its own Postgres: iam.clusterlean.com
+//! on Clusterlean's, `iam.<their domain>` on each cluster uzcode.ai
+//! bootstraps, so no customer depends on ours (ADR-0004, #205).
 //!
 //! IAM holds the accounts, their sessions, the OpenID Connect issuer and who
 //! holds which roles and groups. It runs as the StatefulSet `iam` in its
@@ -32,6 +34,13 @@
 //! * `iam_smtp_host`, `iam_smtp_port`, `iam_smtp_user`: where the codes are
 //!   mailed from (defaults: `mail_host`, else `mail.clusterlean.net`; 465;
 //!   `no-reply@<iam_dns_zone>`).
+//! * `iam_owner`: the email of the person this IAM is for, who answers for
+//!   it: on a cluster uzcode.ai bootstraps, the person who asked for it
+//!   (#205). While nobody holds `owner`, their account is made owner as
+//!   soon as they sign up, through the audited `uz-iam iam` path
+//!   (`UZ_IAM_FIRST_OWNER`, `lib/iam/src/server/first_owner.rs`).
+//! * `iam_brand`: the name IAM's pages and mail go by (default: IAM's own,
+//!   `Clusterlean`); a company's IAM goes by the company's.
 //! * `iam_home`: the brand's own site, where the pages' logo goes and a
 //!   place they may send a browser back to (default: `https://<iam_dns_zone>`,
 //!   clusterlean.com, from the [`clusterlean`](super::clusterlean) role).
@@ -161,6 +170,10 @@ pub struct Settings {
     pub dns_target: Option<String>,
     pub dns_zone: String,
     pub home: String,
+    /// `iam_owner`: who is made owner while nobody is.
+    pub owner: Option<String>,
+    /// `iam_brand`: the name the pages and mail go by.
+    pub brand: Option<String>,
     pub smtp_host: String,
     pub smtp_port: u16,
     pub smtp_user: String,
@@ -213,8 +226,21 @@ impl Settings {
             .map(|h| h.trim().trim_end_matches('/').to_string())
             .filter(|h| !h.is_empty())
             .unwrap_or_else(|| format!("https://{dns_zone}"));
+        let owner = var::<String>(vars, "iam_owner")?
+            .map(|o| o.trim().to_lowercase())
+            .filter(|o| !o.is_empty());
+        if let Some(owner) = &owner
+            && !owner.contains('@')
+        {
+            bail!("iam_owner is an email: {owner:?} isn't one");
+        }
+        let brand = var::<String>(vars, "iam_brand")?
+            .map(|b| b.trim().to_string())
+            .filter(|b| !b.is_empty());
         Ok(Settings {
             host,
+            owner,
+            brand,
             image,
             registry,
             replicas,
@@ -402,6 +428,12 @@ impl Settings {
             json!({"name": "UZ_IAM_SMTP_USER", "value": self.smtp_user}),
             json!({"name": "UZ_IAM_SMTP_PASSWORD", "valueFrom": secret(SMTP_SECRET, SMTP_PASSWORD, true)}),
         ];
+        if let Some(owner) = &self.owner {
+            env.push(json!({"name": "UZ_IAM_FIRST_OWNER", "value": owner}));
+        }
+        if let Some(brand) = &self.brand {
+            env.push(json!({"name": "UZ_IAM_BRAND", "value": brand}));
+        }
         // Optional: paying is off until a run has Stripe's key.
         env.extend(STRIPE_ENV.map(|key| {
             json!({"name": format!("UZ_IAM_{key}"), "valueFrom": secret(STRIPE_SECRET, key, true)})
@@ -668,6 +700,12 @@ async fn report(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
         "codes mailed from {} through {}:{}",
         s.smtp_user, s.smtp_host, s.smtp_port
     ));
+    if let Some(owner) = &s.owner {
+        ctx.note(&format!(
+            "{owner} is made owner once they sign up at https://{}, while nobody is",
+            s.host()
+        ));
+    }
     let class_known = cluster.storage_classes.iter().any(|c| c.name == s.class);
     if !class_known && s.class != GENERIC_CLASS && s.class != ANY_CLASS {
         bail!("the storage class {} does not exist", s.class);
@@ -1156,6 +1194,8 @@ mod tests {
             dns_target: None,
             dns_zone: "example.com".into(),
             home: "https://example.com".into(),
+            owner: None,
+            brand: None,
             smtp_host: "mail.example.com".into(),
             smtp_port: 465,
             smtp_user: "no-reply@example.com".into(),
@@ -1242,6 +1282,10 @@ mod tests {
             settings().webhook_url(),
             "https://iam.example.com/stripe/webhook"
         );
+        // Without iam_owner and iam_brand, IAM's own defaults.
+        for name in ["UZ_IAM_FIRST_OWNER", "UZ_IAM_BRAND"] {
+            assert!(!env.iter().any(|e| e["name"] == name), "{name}");
+        }
         let db = items.iter().find(|i| i["kind"] == "Cluster").unwrap();
         assert_eq!(db["spec"]["bootstrap"]["initdb"]["database"], "iam");
         assert_eq!(db["spec"]["instances"], 2);
@@ -1258,6 +1302,32 @@ mod tests {
         );
         assert!(items.iter().any(|i| i["kind"] == "BackendTLSPolicy"));
         assert_eq!(spec["initContainers"][0]["name"], "mesh-gate");
+    }
+
+    /// A company's own IAM (#205): the person it's for is its first owner,
+    /// and it goes by the company's name.
+    #[test]
+    fn a_companys_iam_has_its_first_owner_and_its_name() {
+        let s = Settings {
+            host: Some("iam.mycompany.com".into()),
+            owner: Some("ada@mycompany.com".into()),
+            brand: Some("My Company".into()),
+            ..settings()
+        };
+        let manifest = s.manifest(None, None);
+        let sts = manifest["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["kind"] == "StatefulSet")
+            .unwrap();
+        let env = sts["spec"]["template"]["spec"]["containers"][0]["env"]
+            .as_array()
+            .unwrap();
+        let value = |name: &str| env.iter().find(|e| e["name"] == name).unwrap()["value"].clone();
+        assert_eq!(value("UZ_IAM_PUBLIC_URL"), "https://iam.mycompany.com");
+        assert_eq!(value("UZ_IAM_FIRST_OWNER"), "ada@mycompany.com");
+        assert_eq!(value("UZ_IAM_BRAND"), "My Company");
     }
 
     #[test]

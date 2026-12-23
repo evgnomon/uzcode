@@ -81,6 +81,24 @@ pub struct Settings {
     pub secret_key: String,
 }
 
+/// The IAM a console logs in at when `IAM_URL` doesn't say: its own
+/// company's, next to it on its domain (`https://iam.<domain>`), never
+/// iam.clusterlean.com by default (ADR-0004, #205); a local IAM for a
+/// console on http://.
+fn default_iam_url(console_url: &str) -> String {
+    match console_url.strip_prefix("https://") {
+        Some(host) => {
+            let host = host.split(['/', ':']).next().unwrap_or(host);
+            let domain = match host.matches('.').count() {
+                0 | 1 => host,
+                _ => host.split_once('.').map_or(host, |(_, d)| d),
+            };
+            format!("https://iam.{domain}")
+        }
+        None => "http://localhost:8100".to_string(),
+    }
+}
+
 impl Settings {
     /// Cookies only travel over HTTPS once the console is on it.
     pub fn secure_cookies(&self) -> bool {
@@ -143,13 +161,7 @@ impl Settings {
             });
         let iam_url = non_empty("IAM_URL")
             .map(|u| u.trim().trim_end_matches('/').to_string())
-            .unwrap_or_else(|| {
-                if console_url.starts_with("https://") {
-                    "https://iam.clusterlean.com".to_string()
-                } else {
-                    "http://localhost:8100".to_string()
-                }
-            });
+            .unwrap_or_else(|| default_iam_url(&console_url));
         Ok(Self {
             console_url,
             public_url,
@@ -178,5 +190,22 @@ impl Settings {
             secret_key: var("SECRET_KEY")
                 .unwrap_or_else(|| "dev-insecure-secret-key-change-me".to_string()),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::default_iam_url;
+
+    /// A console logs in at its own company's IAM, never at ours by
+    /// default (#205).
+    #[test]
+    fn the_default_iam_is_the_consoles_own() {
+        assert_eq!(default_iam_url("https://uzcode.ai"), "https://iam.uzcode.ai");
+        assert_eq!(
+            default_iam_url("https://console.mycompany.com"),
+            "https://iam.mycompany.com"
+        );
+        assert_eq!(default_iam_url("http://localhost:8080"), "http://localhost:8100");
     }
 }

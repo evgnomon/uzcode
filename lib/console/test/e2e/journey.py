@@ -4,7 +4,8 @@
 A new user's whole journey in the console, on a fresh browser profile,
 against the real API and IAM built from this checkout (scripts/e2e.sh
 starts them with their databases, and the console, and says where with
-CONSOLE, API, IAM_URL, IAM_LOG and IAM): sign up and log in at IAM through
+CONSOLE, API, IAM_URL, IAM_LOG and IAM): see the console's own IAM answer
+and the API send logins to it, sign up and log in at IAM through
 the console with the mailed codes (read from IAM's log), find the hosts page open in their 7-day trial, get a host by
 its one command (fake_host.FakeHost runs it, or with E2E_HOST=real the
 uzcoded of this checkout in a container, real_host.RealHost), which
@@ -114,9 +115,38 @@ async def mailed(n):
     return await soon(codes, 10)
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def first_hop(url):
+    """Where `url` sends a browser, without going there: the status and the
+    Location."""
+    try:
+        with urllib.request.build_opener(NoRedirect).open(url, timeout=10) as answer:
+            return answer.status, answer.headers.get("location", "")
+    except urllib.error.HTTPError as e:
+        return e.code, e.headers.get("location", "")
+
+
+def own_iam():
+    """The cluster's own IAM answers (#205): it's an issuer on its own name,
+    and the API sends logins there, not to some other company's IAM."""
+    try:
+        with urllib.request.urlopen(f"{IAM_URL}/.well-known/openid-configuration", timeout=10) as answer:
+            issuer = json.loads(answer.read()).get("issuer")
+    except (urllib.error.URLError, ValueError) as e:
+        issuer = repr(e)
+    check("the cluster's own IAM answers, as the issuer on its own name", issuer == IAM_URL, lambda: f"{issuer} != {IAM_URL}")
+    status, to = first_hop(f"{API}/auth/login")
+    check("and the API sends logins to it", status in (302, 303, 307) and to.startswith(f"{IAM_URL}/oauth/authorize?"), lambda: f"{status} {to}")
+
+
 async def main():
     if SITE:
         await asyncio.to_thread(MAILBOX.empty)
+    await asyncio.to_thread(own_iam)
     async with browser(f"{CONSOLE}/signup" if SIGNUP else f"{CONSOLE}/login", 9340, cookie=False) as (cdp, _):
         page = lambda: cdp.js("location.pathname")
         has = lambda s: (lambda: cdp.js(f"document.body.innerText.includes({s!r})"))

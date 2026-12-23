@@ -21,7 +21,7 @@ use super::config::Settings;
 use super::mail::{Mailer, Sent};
 use super::passkey::{self, soft::Authenticator};
 use super::store::Store;
-use super::{App, accounts, break_glass, captcha, command, import, routes};
+use super::{App, accounts, break_glass, captcha, command, first_owner, import, routes};
 
 const CALLBACK: &str = "https://git.example.com/user/oauth2/clusterlean/callback";
 const SECRET: &str = "forgejo-secret";
@@ -1709,6 +1709,64 @@ async fn the_break_glass_way_leaves_a_trace() {
     assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
     assert_eq!(answer.body["break_glass"][0]["what"], "grant role owner");
     assert_eq!(answer.body["break_glass"][0]["who"], who);
+}
+
+/// Whether `email` holds `owner` directly.
+async fn owns(t: &TestApp, email: &str) -> bool {
+    let id = user_id(t, email).await;
+    iam::grants(&t.app.store.pool, &id)
+        .await
+        .unwrap()
+        .roles
+        .iter()
+        .any(|r| r.role == first_owner::ROLE)
+}
+
+#[tokio::test]
+async fn a_new_iams_first_owner_is_the_person_it_is_for() {
+    let Some(t) = app_with(|s| s.first_owner = Some(" Ada@Example.com ".into())).await else {
+        return;
+    };
+    let store = &t.app.store;
+    let pool = &store.pool;
+
+    // Someone else signing up first gets nothing.
+    sign_up(&t, &mut Browser::new(&t), "bob", "bob@example.com").await;
+    assert!(!owns(&t, "bob@example.com").await);
+    // Their sign up makes them owner, through the audited path.
+    sign_up(&t, &mut Browser::new(&t), "ada", "ada@example.com").await;
+    assert!(owns(&t, "ada@example.com").await);
+    let rows: Vec<(String, String, String)> =
+        sqlx::query_as("SELECT who, what, email FROM break_glass ORDER BY id")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0].0.starts_with("uz-iam first owner"), "{rows:?}");
+    assert_eq!(rows[0].1, "grant role owner");
+    assert_eq!(rows[0].2, "ada@example.com");
+
+    // Once someone owns it, the setting does nothing: not at the next start,
+    // and not for anyone else it might name later.
+    let who = first_owner::operator();
+    assert_eq!(first_owner::make(store, "ada@example.com", &who).await.unwrap(), None);
+    assert_eq!(first_owner::make(store, "bob@example.com", &who).await.unwrap(), None);
+    assert!(!owns(&t, "bob@example.com").await);
+    // An account that was there before is made owner at the start, when
+    // nobody is.
+    let ada = user_id(&t, "ada@example.com").await;
+    assert!(iam::revoke_role(pool, &ada, first_owner::ROLE).await.unwrap());
+    let done = first_owner::make(store, "bob@example.com", &who).await.unwrap();
+    assert!(done.unwrap().contains("bob@example.com holds role owner"));
+    assert!(owns(&t, "bob@example.com").await);
+    // Nobody with that email yet: nothing to do, and nothing in the trace.
+    sqlx::query("DELETE FROM user_roles").execute(pool).await.unwrap();
+    assert_eq!(first_owner::make(store, "carol@example.com", &who).await.unwrap(), None);
+    let traced: i64 = sqlx::query_scalar("SELECT count(*) FROM break_glass")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(traced, 2);
 }
 
 /// The console's login for `browser`: its tokens (an access token, and a

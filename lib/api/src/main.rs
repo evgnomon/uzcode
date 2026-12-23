@@ -148,7 +148,7 @@ const HELP: &str = "  serve             migrate every database, then serve the A
   migrate           bring every database up to date and exit
   migrate --status  say what each database has applied and what is pending
 
-Identities, roles and groups are IAM's (iam.clusterlean.com): see uz-iam.";
+Identities, roles and groups are the company's own IAM's (IAM_URL): see uz-iam.";
 
 const SETTINGS: &str = "Settings come from UZCODE_AGENT_* variables (and .env); see the README.";
 

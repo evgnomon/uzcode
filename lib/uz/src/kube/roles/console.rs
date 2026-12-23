@@ -91,8 +91,11 @@
 //! password to. So is the key the
 //! API encrypts what it stores for users with, in console/api-secret.
 //!
-//! People log in to uzcode.ai at IAM (`https://<iam_host>`, the
-//! [`iam`](super::iam) role, #171): the API is the OpenID Connect client
+//! People log in to the console at the cluster's own IAM
+//! (`https://<iam_host>`, the [`iam`](super::iam) role, #171), so a
+//! console needs `iam_host` too: there's no falling back to
+//! iam.clusterlean.com, as no customer's cluster may depend on ours
+//! (ADR-0004, #205). The API is the OpenID Connect client
 //! `uzcode-console` there, which anyone with an identity may log in to, and
 //! whose first login starts the trial. The role keeps the client in
 //! iam/oidc-clients and its secret in console/iam-client, which the API
@@ -229,6 +232,21 @@ pub struct Settings {
 /// #185).
 pub const API_STAFF_PATHS: &[StaffPath] = &[StaffPath::Exact("/servers/sync")];
 
+/// Where the console's people log in: the cluster's own IAM, `iam_host`
+/// (ADR-0004, #205). Never someone else's by default: a console without
+/// `iam_host` would quietly send its people to iam.clusterlean.com.
+fn iam_url(console_host: Option<&str>, iam_host: Option<&str>) -> Result<String> {
+    match (console_host, iam_host) {
+        (_, Some(iam)) => Ok(format!("https://{iam}")),
+        (None, None) => Ok(String::new()),
+        (Some(console), None) => bail!(
+            "console_host is {console}, but iam_host isn't set: the console logs \
+             in at the cluster's own IAM, so set iam_host too (e.g. iam.{})",
+            zone_of(console)
+        ),
+    }
+}
+
 impl Settings {
     pub fn load(vars: &Vars) -> Result<Settings> {
         let name = |v: Option<String>| {
@@ -272,6 +290,7 @@ impl Settings {
         });
         let smtp_user =
             name(var(vars, "console_smtp_user")?).unwrap_or_else(|| format!("no-reply@{dns_zone}"));
+        let iam_url = iam_url(host.as_deref(), name(var(vars, "iam_host")?).as_deref())?;
         Ok(Settings {
             host,
             old_hosts,
@@ -295,10 +314,7 @@ impl Settings {
             smtp_password: std::env::var(SMTP_PASSWORD)
                 .ok()
                 .filter(|p| !p.trim().is_empty()),
-            iam_url: format!(
-                "https://{}",
-                name(var(vars, "iam_host")?).unwrap_or_else(|| "iam.clusterlean.com".into())
-            ),
+            iam_url,
             staff_from: Vec::new(),
         })
     }
@@ -2080,6 +2096,21 @@ mod tests {
             .iter()
             .find(|i| i["kind"] == kind && i["metadata"]["name"] == name)
             .unwrap()
+    }
+
+    /// A console logs in at its own cluster's IAM, never at ours by
+    /// default (#205).
+    #[test]
+    fn the_console_logs_in_at_its_own_iam() {
+        assert_eq!(
+            iam_url(Some("console.mycompany.com"), Some("iam.mycompany.com")).unwrap(),
+            "https://iam.mycompany.com"
+        );
+        let err = iam_url(Some("console.mycompany.com"), None).unwrap_err();
+        assert!(err.to_string().contains("iam.mycompany.com"), "{err}");
+        assert!(!err.to_string().contains("clusterlean"), "{err}");
+        // No console, nothing to point.
+        assert_eq!(iam_url(None, None).unwrap(), "");
     }
 
     #[test]

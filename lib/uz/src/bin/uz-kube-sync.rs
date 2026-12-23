@@ -114,7 +114,10 @@ both:
       rustfs_host: s3.example.com          S3 object storage on a Hetzner Volume
       mail_host: mail.example.com          Stalwart mail on a Hetzner Volume
       obs_enabled: true                    metrics, logs and alerts
-      console_host: uzcode.ai              the uzcode.ai console and its Postgres
+      console_host: console.example.com    the console, the API and their Postgres
+      iam_host: iam.example.com            the cluster's own IAM, where the
+                                           console's people log in
+      iam_owner: ada@example.com           made IAM's owner once they sign up
 
 `-t smoke` makes a 10Gi test volume (-t failover moves it, -t smoke-clean
 deletes it).

@@ -89,8 +89,7 @@ iam.clusterlean.com hosts no other company's tenant.
 An identity on uzcode.ai (at iam.clusterlean.com) is what lets us
 bootstrap someone's cluster: they make an account, add their hosts and
 their Hetzner or UpCloud keys, and we bring their cluster up on their own
-domain (or on a starter name we give them, when they have none yet). The
-identity says who asked and who answers for it.
+domain. The identity says who asked and who answers for it.
 
 It is not their cluster's identity. Once bootstrapped, their cluster
 doesn't need uzcode.ai at all.
@@ -104,10 +103,23 @@ doesn't need uzcode.ai at all.
   API, set from `iam_host` by the console role. The console names the
   IAM it was given, not iam.clusterlean.com.
 - A cluster uzcode.ai bootstraps gets its own IAM from day one (#205):
-  the `iam` kube role on the customer's domain, with the person who asked
-  for the cluster as its first owner, made by the audited `uz-iam` path
-  (below). Moving to their own domain later changes the endpoint, and no
-  data passes through us.
+  the `iam` kube role on the customer's domain (`iam_host`), with the
+  person who asked for the cluster as its first owner (`iam_owner`): IAM
+  makes them owner as soon as they sign up, while nobody is, through the
+  same audited path as `uz-iam iam grant` (below). A console needs its
+  cluster's `iam_host`; there's no falling back to iam.clusterlean.com,
+  and the API's `IAM_URL` defaults to `https://iam.<the console's domain>`,
+  never to ours. Moving to another domain later changes the endpoint, and
+  no data passes through us.
+
+### Customers bring their own domain
+
+Everything customer-specific, their domain first, is a value they give us
+(the cluster's variables), not something we lend them. We don't hand out
+starter names under a domain of ours: a name we lend is a debt, since
+their passkeys, links and certificates get bound to it and moving off it
+later is hard. Exceptions that make a setup easier are made explicitly,
+one by one, when they come up (#205).
 
 ### No tenancy until someone needs it
 

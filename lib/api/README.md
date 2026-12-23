@@ -106,8 +106,10 @@ The console (uzcode.ai) and its accounts:
   so the console's own server sees it too.
 - `UZCODE_AGENT_PUBLIC_URL` — where the API is for the world, e.g. `https://api.uzcode.ai`:
   IAM sends logins back to its `/auth/callback`.
-- `UZCODE_AGENT_IAM_URL` — IAM, where identities live and log in: `https://iam.clusterlean.com`
-  for an `https://` console, else `http://localhost:8100` (`make -C lib/iam run`).
+- `UZCODE_AGENT_IAM_URL` — the company's own IAM, where identities live and log in, e.g.
+  `https://iam.clusterlean.com` for uzcode.ai (the console's kube role sets it from `iam_host`).
+  Unset, it's `https://iam.<the console's domain>` for an `https://` console, never ours,
+  else `http://localhost:8100` (`make -C lib/iam run`).
 - `UZCODE_AGENT_IAM_CLIENT_ID` (default `uzcode-console`), `_IAM_CLIENT_SECRET` — the OpenID
   Connect client the API is at IAM. IAM's client file for it says `"anyone": true` (a new
   identity sees its account), `"starts_trial": true`, `"subjects": true` (the API asks what
