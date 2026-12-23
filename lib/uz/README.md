@@ -171,8 +171,14 @@ the newest of that family any of your providers serves: `opus` and
 reached, yesterday's list still works.
 
 `uz` hands work to subagents: `explore` and `run` on a fast model,
-`research` and `edit` on a balanced one. `uz agent model --sub opus` puts
-them all on one, and each kind can have its own:
+`research`, `edit` and `try` on a balanced one. `try` is for trial and
+error, the kind of work that fills a context with dead ends: it gets a
+short brief, iterates in a throwaway git worktree of your tree (dated in
+your `uz try` directory), and brings back only what worked, a line on what
+didn't, and the change as a patch the agent applies. Your session stays
+small and sharp, and you pay for the attempts once instead of on every turn
+after. `uz agent model --sub opus` puts them all on one, and each kind can
+have its own:
 
 ```sh
 uz agent model --sub edit=opus explore=haiku  # saved as subagent_models: in agent.yaml
