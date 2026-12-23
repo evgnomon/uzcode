@@ -95,3 +95,11 @@ split-debuginfo = "unpacked"
 
 [profile.fast.package."*"]
 debug = false
+
+# scrypt is slow on purpose, and unoptimized some hundred times slower:
+# IAM's tests hash dozens of passwords.
+[profile.dev.package.scrypt]
+opt-level = 3
+
+[profile.dev.package.salsa20]
+opt-level = 3

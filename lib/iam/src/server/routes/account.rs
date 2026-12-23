@@ -262,7 +262,7 @@ async fn signup_door(
     body: &Credentials,
     email: &str,
 ) -> AppResult<()> {
-    let from = iam::forwarded_for(headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()));
+    let from = caller_address(headers);
     let busy = from.is_some_and(|ip| app.limits.signup_ip.blocked(ip))
         || app.limits.signup_email.blocked(email);
     if busy {
@@ -290,27 +290,59 @@ async fn signup_door(
     Ok(())
 }
 
+/// The caller's address, as the edge saw it.
+fn caller_address(headers: &HeaderMap) -> Option<&str> {
+    iam::forwarded_for(headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()))
+}
+
+/// The codes mailed for `purpose` are counted here: resets apart, as
+/// anyone can ask for one (#215).
+fn mailed(app: &App, purpose: Purpose) -> &accounts::Limiter {
+    match purpose {
+        Purpose::Reset => &app.limits.reset_mailed,
+        Purpose::Signup | Purpose::Login => &app.limits.mailed,
+    }
+}
+
+fn sent_a_few() -> AppError {
+    fail(
+        StatusCode::TOO_MANY_REQUESTS,
+        "We've sent a few codes already. Check your inbox, or try again in a few minutes.",
+    )
+}
+
+fn too_many_tries() -> AppError {
+    fail(
+        StatusCode::TOO_MANY_REQUESTS,
+        "Too many tries. Take a break and try again in a few minutes.",
+    )
+}
+
 /// Mail a code for `pending` and keep its token in a cookie; the browser
 /// then posts the code to the verify endpoint.
 async fn challenge(app: &App, pending: Pending) -> AppResult<Response> {
-    if app.limits.mailed.blocked(&pending.email) {
-        return Err(fail(
-            StatusCode::TOO_MANY_REQUESTS,
-            "We've sent a few codes already. Check your inbox, or try again in a few minutes.",
-        ));
+    let limit = mailed(app, pending.purpose);
+    if limit.blocked(&pending.email) {
+        return Err(sent_a_few());
     }
-    let (token, code) = app.store.start_code(&pending).await?;
-    let (subject, text) = accounts::message(pending.purpose, &code, &app.settings.brand);
-    // A reset for an address without an account: nothing to mail.
+    // A reset for an address without an account: no row and nothing to
+    // mail, the same answer.
     let nobody = pending.purpose == Purpose::Reset && pending.user_id.is_none();
-    if !nobody && let Err(err) = app.mailer.send(&pending.email, &subject, &text).await {
-        tracing::error!("mailing a code to {}: {err:#}", pending.email);
-        return Err(fail(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "We couldn't send you the code just now. Please try again in a moment.",
-        ));
-    }
-    app.limits.mailed.fail(&pending.email);
+    let token = if nobody {
+        accounts::decoy_token(&app.settings.secret_key, Utc::now())
+    } else {
+        let (token, code) = app.store.start_code(&pending).await?;
+        let (subject, text) = accounts::message(pending.purpose, &code, &app.settings.brand);
+        if let Err(err) = app.mailer.send(&pending.email, &subject, &text).await {
+            tracing::error!("mailing a code to {}: {err:#}", pending.email);
+            return Err(fail(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "We couldn't send you the code just now. Please try again in a moment.",
+            ));
+        }
+        token
+    };
+    limit.fail(&pending.email);
     let otp = set_cookie(
         &app.settings,
         OTP_COOKIE,
@@ -351,6 +383,7 @@ async fn signup(
     if app.store.find_username(&username).await?.is_some() {
         return Err(fail(StatusCode::CONFLICT, USERNAME_TAKEN));
     }
+    app.limits.hashing();
     let password_hash = accounts::hash_password_async(body.password).await?;
     challenge(
         &app,
@@ -365,22 +398,36 @@ async fn signup(
     .await
 }
 
+/// Step one of a log in: the email and password, then a code goes out.
+/// Every limit comes before the password is checked: a few tries per
+/// caller's address, failures per email and address (so a stranger's
+/// don't lock the owner out), and a much higher ceiling per email against
+/// a guess spread over many addresses (#215).
 async fn login(
     State(app): State<Arc<App>>,
+    headers: HeaderMap,
     JsonBody(body): JsonBody<Credentials>,
 ) -> AppResult<Response> {
     let email = normalize_email(&body.email);
-    if app.limits.login.blocked(&email) {
-        return Err(fail(
-            StatusCode::TOO_MANY_REQUESTS,
-            "Too many tries. Take a break and try again in a few minutes.",
-        ));
+    let from = caller_address(&headers);
+    let limits = &app.limits;
+    let key = accounts::login_key(&email, from);
+    let busy = from.is_some_and(|ip| limits.login_ip.blocked(ip))
+        || limits.login.blocked(&key)
+        || limits.login_email.blocked(&email);
+    if busy {
+        return Err(too_many_tries());
+    }
+    if let Some(ip) = from {
+        limits.login_ip.fail(ip);
     }
     let user = app.store.find_email_user(&email).await?;
     let stored = user.as_ref().and_then(|u| u.password_hash.clone());
+    limits.hashing();
     let right = accounts::verify_password_async(body.password, stored).await?;
     let Some(user) = user.filter(|_| right) else {
-        app.limits.login.fail(&email);
+        limits.login.fail(&key);
+        limits.login_email.fail(&email);
         return Err(fail(
             StatusCode::UNAUTHORIZED,
             "That email and password don't match.",
@@ -400,16 +447,30 @@ async fn login(
 }
 
 /// A forgotten password: the address and a new password, then a code goes
-/// out. An unknown address gets the same answer and no mail, so this
-/// doesn't say who has an account.
+/// out. An unknown address gets the same answer, no mail and no row, so
+/// this doesn't say who has an account. Its codes are counted apart from
+/// login's, so resets someone else asks for don't stop the owner logging
+/// in; and every limit comes before the new password is hashed (#215).
 async fn reset(
     State(app): State<Arc<App>>,
+    headers: HeaderMap,
     JsonBody(body): JsonBody<Credentials>,
 ) -> AppResult<Response> {
     let email = normalize_email(&body.email);
+    let from = caller_address(&headers);
+    if from.is_some_and(|ip| app.limits.reset_ip.blocked(ip)) {
+        return Err(too_many_tries());
+    }
     if let Some(problem) = signup_problem(&email, &body.password) {
         return Err(fail(StatusCode::UNPROCESSABLE_ENTITY, problem));
     }
+    if app.limits.reset_mailed.blocked(&email) {
+        return Err(sent_a_few());
+    }
+    if let Some(ip) = from {
+        app.limits.reset_ip.fail(ip);
+    }
+    app.limits.hashing();
     let password_hash = accounts::hash_password_async(body.password).await?;
     let user = app.store.find_email_user(&email).await?;
     challenge(
@@ -440,7 +501,14 @@ async fn verify(
     let settings = &app.settings;
     let token = cookie(&headers, OTP_COOKIE).unwrap_or_default();
     let clear_otp = set_cookie(settings, OTP_COOKIE, "", VERIFY_PATH, 0, "Strict");
-    let pending = match app.store.check_code(&token, &body.code).await? {
+    let mut checked = app.store.check_code(&token, &body.code).await?;
+    // A reset for an address without an account, answered as a live code.
+    if matches!(checked, Checked::Gone)
+        && accounts::live_decoy(&settings.secret_key, &token, Utc::now())
+    {
+        checked = Checked::Wrong;
+    }
+    let pending = match checked {
         Checked::Wrong => {
             return Err(fail(
                 StatusCode::UNAUTHORIZED,
@@ -496,11 +564,15 @@ async fn verify(
             if let (Purpose::Reset, Some(hash)) = (pending.purpose, &pending.password_hash) {
                 app.store.set_password(&id, hash).await?;
             }
-            app.limits.login.clear(&pending.email);
+            let from = caller_address(&headers);
+            app.limits
+                .login
+                .clear(&accounts::login_key(&pending.email, from));
+            app.limits.login_email.clear(&pending.email);
             id
         }
     };
-    app.limits.mailed.clear(&pending.email);
+    mailed(&app, pending.purpose).clear(&pending.email);
     sweep_now_and_then(&app).await;
     let session = app.store.issue_session(&user_id).await?;
     let session = set_cookie(

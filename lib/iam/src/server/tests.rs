@@ -501,6 +501,131 @@ async fn signup_is_limited() {
     );
 }
 
+/// A post as if from `from`, the caller's address as the edge saw it.
+async fn post_from(browser: &mut Browser, path: &str, from: &str, body: Value) -> Answer {
+    let request = Request::post(path)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-forwarded-for", from);
+    browser.send(request, Body::from(body.to_string())).await
+}
+
+/// Nothing a stranger sends keeps the owner from logging in: not wrong
+/// passwords for their address, nor resets for it; and a reset for an
+/// address without an account keeps no row, with the same answers (#215).
+#[tokio::test]
+async fn a_stranger_cannot_lock_the_owner_out() {
+    let Some(t) = app().await else {
+        return;
+    };
+    let mut ada = Browser::new(&t);
+    sign_up(&t, &mut ada, "ada", "ada@example.com").await;
+    let mut eve = Browser::new(&t);
+    let wrong = json!({"email": "ada@example.com", "password": "not her password"});
+    for n in 0..10 {
+        let answer = post_from(&mut eve, "/auth/email/login", "10.0.0.66", wrong.clone()).await;
+        assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "try {n}");
+    }
+    let answer = post_from(&mut eve, "/auth/email/login", "10.0.0.66", wrong.clone()).await;
+    assert_eq!(answer.status, StatusCode::TOO_MANY_REQUESTS);
+
+    // Ada, from her own address, still gets in.
+    let right = json!({"email": "ada@example.com", "password": "0123456789"});
+    let login = async |browser: &mut Browser| {
+        let answer = post_from(browser, "/auth/email/login", "10.0.0.1", right.clone()).await;
+        assert_eq!(answer.status, StatusCode::ACCEPTED, "{}", answer.body);
+        let code = t.last_code("ada@example.com");
+        let answer = post_from(browser, VERIFY, "10.0.0.1", json!({"code": code})).await;
+        assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+    };
+    login(&mut Browser::new(&t)).await;
+
+    // Five resets for her address: a sixth waits, but her login doesn't.
+    let reset = json!({"email": "ada@example.com", "password": "eve's new password"});
+    for n in 0..5 {
+        let answer = post_from(&mut eve, "/auth/email/reset", "10.0.0.66", reset.clone()).await;
+        assert_eq!(
+            answer.status,
+            StatusCode::ACCEPTED,
+            "reset {n}: {}",
+            answer.body
+        );
+    }
+    let answer = post_from(&mut eve, "/auth/email/reset", "10.0.0.67", reset).await;
+    assert_eq!(answer.status, StatusCode::TOO_MANY_REQUESTS);
+    login(&mut Browser::new(&t)).await;
+
+    // A reset for nobody: the same answer, no mail, no row, and its code
+    // page says wrong as a live one would.
+    let mailed = t.mail.lock().unwrap().len();
+    let mut nobody = Browser::new(&t);
+    let answer = post_from(
+        &mut nobody,
+        "/auth/email/reset",
+        "10.0.0.2",
+        json!({"email": "nobody@example.com", "password": "a new password"}),
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::ACCEPTED, "{}", answer.body);
+    assert_eq!(answer.body["email"], "nobody@example.com");
+    assert!(nobody.cookies.contains_key("iam_otp"));
+    assert_eq!(t.mail.lock().unwrap().len(), mailed, "no mail");
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM email_codes WHERE email = $1")
+        .bind("nobody@example.com")
+        .fetch_one(&t.app.store.pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0, "no row");
+    let answer = post_from(&mut nobody, VERIFY, "10.0.0.2", json!({"code": "000000"})).await;
+    assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{}", answer.body);
+}
+
+const VERIFY: &str = "/auth/email/verify";
+
+/// Login and reset from one address meet a limit before any password is
+/// hashed or checked, whatever the emails (#215).
+#[tokio::test]
+async fn login_and_reset_are_limited_per_address_before_hashing() {
+    let Some(t) = app().await else {
+        return;
+    };
+    let mut bot = Browser::new(&t);
+    let limits = &t.app.limits;
+    for n in 0..30 {
+        let body = json!({"email": format!("user{n}@example.com"), "password": "a guess at it"});
+        let answer = post_from(&mut bot, "/auth/email/login", "10.0.0.9", body).await;
+        assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "login {n}");
+    }
+    let hashed = limits.hashed();
+    let body = json!({"email": "eve@example.com", "password": "a guess at it"});
+    let answer = post_from(&mut bot, "/auth/email/login", "10.0.0.9", body.clone()).await;
+    assert_eq!(answer.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        limits.hashed(),
+        hashed,
+        "refused before checking a password"
+    );
+    let answer = post_from(&mut bot, "/auth/email/login", "10.0.0.10", body).await;
+    assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "another address");
+
+    for n in 0..10 {
+        let body = json!({"email": format!("user{n}@example.com"), "password": "a new password"});
+        let answer = post_from(&mut bot, "/auth/email/reset", "10.0.0.9", body).await;
+        assert_eq!(
+            answer.status,
+            StatusCode::ACCEPTED,
+            "reset {n}: {}",
+            answer.body
+        );
+    }
+    let hashed = limits.hashed();
+    let body = json!({"email": "eve@example.com", "password": "a new password"});
+    let answer = post_from(&mut bot, "/auth/email/reset", "10.0.0.9", body.clone()).await;
+    assert_eq!(answer.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(limits.hashed(), hashed, "refused before hashing a password");
+    let answer = post_from(&mut bot, "/auth/email/reset", "10.0.0.10", body).await;
+    assert_eq!(answer.status, StatusCode::ACCEPTED, "another address");
+}
+
 #[tokio::test]
 async fn discovery_and_keys() {
     let Some(t) = app().await else {

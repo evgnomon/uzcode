@@ -8,12 +8,14 @@
 //! digit code mailed to the address, good for [`CODE_MINUTES`] and
 //! [`MAX_TRIES`] guesses. The account is only made once the code is right.
 //! A reset takes the address and a new password, then the code; an address
-//! without an account gets the same answers and no mail.
+//! without an account gets the same answers, no mail and no row
+//! ([`decoy_token`]).
 //!
 //! Passwords are scrypt hashes in the `scrypt$N$r$p$salt$hash` form the
 //! console and uz-agent-api use, so their accounts carry over as they are.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -330,11 +332,14 @@ pub fn message(purpose: Purpose, code: &str, brand: &str) -> (String, String) {
 }
 
 /// Counts per key in a sliding window, so a password can't be guessed at
-/// speed, nor an inbox flooded with codes. Per instance.
+/// speed, nor an inbox flooded with codes. Per instance. Keys whose hits
+/// have all run out are dropped once a window, so a script with random
+/// emails can't grow it for good.
 pub struct Limiter {
     max: usize,
     window: Duration,
     hits: Mutex<HashMap<String, Vec<Instant>>>,
+    swept: Mutex<Instant>,
 }
 
 impl Limiter {
@@ -343,6 +348,7 @@ impl Limiter {
             max,
             window,
             hits: Mutex::new(HashMap::new()),
+            swept: Mutex::new(Instant::now()),
         }
     }
 
@@ -369,29 +375,75 @@ impl Limiter {
     }
 
     pub fn fail(&self, key: &str) {
-        self.hits
-            .lock()
-            .unwrap()
-            .entry(key.to_string())
-            .or_default()
-            .push(Instant::now());
+        let now = Instant::now();
+        let mut hits = self.hits.lock().unwrap();
+        hits.entry(key.to_string()).or_default().push(now);
+        let mut swept = self.swept.lock().unwrap();
+        if now.duration_since(*swept) >= self.window {
+            hits.retain(|_, times| times.iter().any(|t| now.duration_since(*t) < self.window));
+            *swept = now;
+        }
     }
 
     pub fn clear(&self, key: &str) {
         self.hits.lock().unwrap().remove(key);
     }
+
+    /// How many keys it holds now.
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.hits.lock().unwrap().len()
+    }
 }
 
-/// The limits the account endpoints keep.
+/// The key login failures are counted under: the email and the caller's
+/// address together, so a stranger's wrong passwords don't lock the owner
+/// out (#215).
+pub fn login_key(email: &str, from: Option<&str>) -> String {
+    format!("{email}\0{}", from.unwrap_or("-"))
+}
+
+/// The limits the account endpoints keep. The caller's address is the one
+/// the edge saw (`iam::forwarded_for`). Every per-address limit is checked
+/// before a password is hashed, so a script can't make IAM hash at scale.
 pub struct Limits {
-    /// Failed logins per email.
+    /// Failed logins per email and caller's address ([`login_key`]).
     pub login: Limiter,
-    /// Codes mailed per address.
+    /// Failed logins per email, from anywhere: a much higher ceiling,
+    /// against a guess spread over many addresses.
+    pub login_email: Limiter,
+    /// Logins per caller's address, right or wrong.
+    pub login_ip: Limiter,
+    /// Sign up and login codes mailed per address. Only the right password
+    /// (or a sign up, for an address without an account) mails one, so
+    /// nobody else can use these up.
     pub mailed: Limiter,
+    /// Reset codes mailed per address, counted apart from [`Self::mailed`]:
+    /// anyone can ask for a reset, and that mustn't stop the owner's login
+    /// code.
+    pub reset_mailed: Limiter,
+    /// Resets per caller's address.
+    pub reset_ip: Limiter,
     /// Sign ups per address of the caller, as the edge saw it (#202).
     pub signup_ip: Limiter,
     /// Sign ups per email.
     pub signup_email: Limiter,
+    /// Passwords hashed or checked here, so a test can tell a limit came
+    /// before the hashing.
+    hashed: AtomicUsize,
+}
+
+impl Limits {
+    /// Counts a password hash or check about to run.
+    pub fn hashing(&self) {
+        self.hashed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Passwords hashed or checked so far.
+    #[cfg(test)]
+    pub fn hashed(&self) -> usize {
+        self.hashed.load(Ordering::Relaxed)
+    }
 }
 
 impl Default for Limits {
@@ -399,11 +451,57 @@ impl Default for Limits {
         let window = Duration::from_secs(15 * 60);
         Self {
             login: Limiter::new(10, window),
+            login_email: Limiter::new(100, window),
+            login_ip: Limiter::new(30, window),
             mailed: Limiter::new(5, window),
+            reset_mailed: Limiter::new(5, window),
+            reset_ip: Limiter::new(10, window),
             signup_ip: Limiter::new(20, Duration::from_secs(3600)),
             signup_email: Limiter::new(3, Duration::from_secs(3600)),
+            hashed: AtomicUsize::new(0),
         }
     }
+}
+
+/// A reset for an address without an account keeps no row: its token is
+/// made from the secret key and the minute it was asked for, so the code
+/// page answers it as it would a live code (wrong, then run out after
+/// [`CODE_MINUTES`]) and the caller can't tell, while a script asking for
+/// resets to random addresses fills no table (#215).
+pub fn decoy_token(secret_key: &str, now: DateTime<Utc>) -> String {
+    let mut bytes = [0u8; 32];
+    rand::rng().fill_bytes(&mut bytes[..16]);
+    let tag = decoy_tag(secret_key, &bytes[..16], now.timestamp() / 60);
+    bytes[16..].copy_from_slice(&tag);
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// Whether `token` is a [`decoy_token`] that hasn't run out.
+pub fn live_decoy(secret_key: &str, token: &str, now: DateTime<Utc>) -> bool {
+    let Ok(bytes) = URL_SAFE_NO_PAD.decode(token) else {
+        return false;
+    };
+    if bytes.len() != 32 {
+        return false;
+    }
+    let minute = now.timestamp() / 60;
+    // Asked for within the last CODE_MINUTES, and not past the minute it
+    // runs out in.
+    (minute - CODE_MINUTES + 1..=minute)
+        .any(|m| bool::from(decoy_tag(secret_key, &bytes[..16], m).ct_eq(&bytes[16..])))
+}
+
+fn decoy_tag(secret_key: &str, nonce: &[u8], minute: i64) -> [u8; 16] {
+    use hmac::{Hmac, Mac};
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret_key.as_bytes())
+        .expect("HMAC takes a key of any length");
+    mac.update(b"iam reset decoy\0");
+    mac.update(nonce);
+    mac.update(&minute.to_be_bytes());
+    let full = mac.finalize().into_bytes();
+    let mut tag = [0u8; 16];
+    tag.copy_from_slice(&full[..16]);
+    tag
 }
 /// An email account, as logging in needs it.
 #[derive(Debug, Clone)]
@@ -726,5 +824,37 @@ mod tests {
         assert!(!limiter.blocked("b"));
         limiter.clear("a");
         assert!(!limiter.blocked("a"));
+    }
+
+    #[test]
+    fn the_limiter_forgets_old_keys() {
+        let limiter = Limiter::new(2, Duration::from_millis(20));
+        for n in 0..100 {
+            limiter.fail(&format!("user{n}@example.com"));
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        limiter.fail("ada@example.com");
+        assert_eq!(limiter.len(), 1);
+    }
+
+    #[test]
+    fn a_decoy_lives_as_long_as_a_code() {
+        let now = Utc::now();
+        let token = decoy_token("key", now);
+        assert_eq!(token.len(), token_urlsafe().len());
+        assert!(live_decoy("key", &token, now));
+        assert!(live_decoy(
+            "key",
+            &token,
+            now + chrono::Duration::minutes(CODE_MINUTES - 1)
+        ));
+        assert!(!live_decoy(
+            "key",
+            &token,
+            now + chrono::Duration::minutes(CODE_MINUTES)
+        ));
+        assert!(!live_decoy("another key", &token, now));
+        assert!(!live_decoy("key", &token_urlsafe(), now));
+        assert!(!live_decoy("key", "", now));
     }
 }
