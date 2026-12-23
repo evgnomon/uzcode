@@ -91,7 +91,17 @@ async fn sweep_tasks_forever(app: Arc<App>) {
 /// Every instance does it; deleting what's already gone is nothing.
 const RETENTION_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
+/// Retention goes live together with the privacy notice that announces
+/// it (#211): its first pass deletes the idle provider keys stored now,
+/// which can't be undone. Until the notice is out, an API deploy for
+/// anything else leaves the stored data alone.
+const RETENTION_ON: bool = false;
+
 async fn apply_retention_forever(app: Arc<App>) {
+    if !RETENTION_ON {
+        tracing::info!("Retention: off until the privacy notice is live (#211)");
+        return;
+    }
     loop {
         match app.store.apply_retention(chrono::Utc::now()).await {
             Ok(retained) => tracing::info!(
