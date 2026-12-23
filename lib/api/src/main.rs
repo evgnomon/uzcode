@@ -86,8 +86,9 @@ async fn sweep_tasks_forever(app: Arc<App>) {
     }
 }
 
-/// How often bootstrap data whose time is up is deleted (#208). Every
-/// instance does it; deleting what's already gone is nothing.
+/// How often bootstrap data whose time is up is deleted (#208), and IAM
+/// is asked about the identities it hasn't vouched for lately (#210).
+/// Every instance does it; deleting what's already gone is nothing.
 const RETENTION_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 async fn apply_retention_forever(app: Arc<App>) {
@@ -99,6 +100,14 @@ async fn apply_retention_forever(app: Arc<App>) {
                 "Retention: deleted bootstrap data whose time is up"
             ),
             Err(err) => tracing::error!("Retention failed: {err:#}"),
+        }
+        match app.identity.sweep(&app.store, chrono::Utc::now()).await {
+            Ok(swept) => tracing::info!(
+                there = swept.there,
+                gone = swept.gone,
+                "Retention: asked IAM about identities it hadn't vouched for lately"
+            ),
+            Err(err) => tracing::error!("Sweeping identities failed: {err:#}"),
         }
         tokio::time::sleep(RETENTION_INTERVAL).await;
     }

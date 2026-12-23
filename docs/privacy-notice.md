@@ -9,8 +9,9 @@ Copyright (C) The uzcode Authors (see AUTHORS)
 > sign-up page and the console's footer, once the controller's details
 > below are filled in (#211). The lines marked **[fill in]** wait on that. The
 > retention it states for bootstrap data is applied by `uz-agent-api`
-> (`Store::apply_retention`, hourly); the API's own rows going with a
-> deleted account is #210.
+> (`Store::apply_retention`, hourly); its rows about a deleted account go
+> the next time IAM is asked about it, and within a day at the latest
+> (`Identity::sweep`, #210).
 
 ## Who we are
 
@@ -92,7 +93,10 @@ you delete it:
   Bookkeeping Act);
 - the audit log keeps that the account was deleted, and when; changes our
   staff made on your account are kept as an audit trail;
-- your provider keys, hosts, servers and API keys at uzcode.ai go too.
+- your provider keys, hosts, servers and API keys at uzcode.ai go too,
+  within a day. Servers uzcode.ai made for you at your cloud provider are
+  yours: they keep running there, billed to you, so close the ones you
+  don't need first.
 
 ## Your rights
 

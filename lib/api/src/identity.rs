@@ -77,6 +77,9 @@ pub struct Identity {
     client_id: String,
     ttl: Duration,
     subjects: Mutex<HashMap<Uuid, (Instant, Option<Subject>)>>,
+    /// For the tests: the identities deleted at the stand-in IAM.
+    #[cfg(test)]
+    deleted: Mutex<std::collections::HashSet<Uuid>>,
 }
 
 enum Source {
@@ -115,6 +118,8 @@ impl Identity {
             client_id: settings.iam_client_id.clone(),
             ttl: Duration::from_secs(settings.iam_cache_seconds),
             subjects: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            deleted: Mutex::default(),
         }
     }
 
@@ -127,7 +132,15 @@ impl Identity {
             client_id: settings.iam_client_id.clone(),
             ttl: Duration::ZERO,
             subjects: Mutex::new(HashMap::new()),
+            deleted: Mutex::default(),
         }
+    }
+
+    /// Delete `id` at the tests' stand-in IAM: from now on it has no such
+    /// identity, as after `POST /account/delete`.
+    #[cfg(test)]
+    pub fn delete_at_iam(&self, id: &Uuid) {
+        self.deleted.lock().unwrap().insert(*id);
     }
 
     /// Where a browser logs in: IAM's authorization endpoint, coming back
@@ -257,7 +270,9 @@ impl Identity {
     }
 
     /// What IAM says `id` is and holds now, or `None` when it has no such
-    /// identity: kept for a while, so not every request asks.
+    /// identity: kept for a while, so not every request asks. Each answer
+    /// IAM gives is noted on the identity's row ([`Store::vouched`]), and
+    /// an identity IAM no longer has is erased here ([`Store::erase_identity`]).
     pub async fn subject(&self, store: &Store, id: &Uuid) -> Result<Option<Subject>> {
         if !self.ttl.is_zero()
             && let Some((at, subject)) = self.subjects.lock().unwrap().get(id)
@@ -268,9 +283,15 @@ impl Identity {
         let subject = match &self.source {
             Source::Iam(iam) => self.ask(iam, id).await?,
             #[cfg(test)]
-            Source::Local => local_subject(store, id).await?,
+            Source::Local => {
+                let deleted = self.deleted.lock().unwrap().contains(id);
+                match deleted {
+                    true => None,
+                    false => local_subject(store, id).await?,
+                }
+            }
         };
-        let _ = store;
+        self.heard(store, id, subject.as_ref()).await;
         if !self.ttl.is_zero() {
             let mut subjects = self.subjects.lock().unwrap();
             subjects.retain(|_, (at, _)| at.elapsed() < self.ttl);
@@ -289,7 +310,20 @@ impl Identity {
             .await
             .context("asking IAM what an identity holds")?;
         match answer.status() {
-            reqwest::StatusCode::NOT_FOUND => Ok(None),
+            // Only IAM's own answer, its JSON `detail`, says it has no such
+            // identity: a 404 from something else in front of it (a wrong
+            // `iam_url`, a proxy) is an error, since an identity gone at
+            // IAM is erased here.
+            reqwest::StatusCode::NOT_FOUND => {
+                let body = answer.text().await.unwrap_or_default();
+                match serde_json::from_str::<Value>(&body) {
+                    Ok(said) if said.get("detail").is_some() => Ok(None),
+                    _ => bail!(
+                        "{}/oauth/subjects answered 404 but not as IAM: {body}",
+                        self.issuer
+                    ),
+                }
+            }
             status if status.is_success() => Ok(Some(
                 answer.json().await.context("IAM's word on an identity")?,
             )),
@@ -447,6 +481,77 @@ async fn local_subject(store: &Store, id: &Uuid) -> Result<Option<Subject>> {
     }))
 }
 
+/// How long since IAM last vouched for an identity before the sweep asks
+/// about it again: at most this, and an hour of [`Identity::sweep`]'s
+/// round, after an account is deleted at IAM, its rows here go too.
+pub const UNSEEN_FOR: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How many identities one sweep asks IAM about, at most, per database.
+const SWEEP_BATCH: i64 = 500;
+
+/// The tables with a `user_id` that don't go with the `users` row by its
+/// foreign keys: the ones hashed on a key of their own, so on any
+/// database. Erasing an identity deletes its rows in them on every one.
+/// Most only old builds wrote (accounts, mail codes and billing were the
+/// API's before IAM, #171); a test checks no table is left out.
+const HASHED_WITH_USER_ID: &[&str] = &[
+    crate::schema::API_KEYS,
+    crate::schema::TASKS,
+    crate::schema::EMAIL_DIRECTORY,
+    crate::schema::EMAIL_CODES,
+    crate::schema::USERNAME_DIRECTORY,
+    crate::schema::OAUTH_CODES,
+    crate::schema::STRIPE_CUSTOMERS,
+];
+
+/// What one sweep found.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Swept {
+    /// Identities IAM still has.
+    pub there: u64,
+    /// Identities IAM no longer has, whose rows went.
+    pub gone: u64,
+}
+
+impl Identity {
+    /// Ask IAM about the identities it hasn't vouched for since
+    /// [`UNSEEN_FOR`] before `now`: the ones it still has are noted as
+    /// seen, the rows of the ones it no longer has are erased (see
+    /// [`Identity::subject`]). Stops at the first question IAM doesn't
+    /// answer, for the next round.
+    pub async fn sweep(&self, store: &Store, now: chrono::DateTime<Utc>) -> Result<Swept> {
+        let since = now - chrono::Duration::from_std(UNSEEN_FOR)?;
+        let mut swept = Swept::default();
+        for id in store.unseen_since(since, SWEEP_BATCH).await? {
+            self.forget(&id);
+            match self.subject(store, &id).await? {
+                Some(_) => swept.there += 1,
+                None => swept.gone += 1,
+            }
+        }
+        Ok(swept)
+    }
+
+    /// Note what IAM said of `id`, asked just now: the identity's row
+    /// keeps its email and username and when IAM last vouched for it, and
+    /// an identity IAM no longer has is erased here too. Neither fails the
+    /// request asking: a sweep comes back to it.
+    async fn heard(&self, store: &Store, id: &Uuid, subject: Option<&Subject>) {
+        match subject {
+            Some(who) => {
+                if let Err(err) = store.vouched(who).await {
+                    tracing::warn!(%id, "Noting that IAM vouched for an identity: {err:#}");
+                }
+            }
+            None => match store.erase_identity(id).await {
+                Ok(0) => {}
+                Ok(rows) => tracing::info!(%id, rows, "Erased an identity IAM no longer has"),
+                Err(err) => tracing::error!(%id, "Erasing an identity IAM no longer has: {err:#}"),
+            },
+        }
+    }
+}
+
 impl Store {
     /// The row in `users` for an identity IAM vouched for: made the first
     /// time, and its email and username kept as IAM says them.
@@ -458,10 +563,13 @@ impl Store {
     ) -> Result<()> {
         let users = self.pool_for_user(id).await?;
         sqlx::query(
-            "INSERT INTO users (id, email, username, created_at) VALUES ($1, $2, $3, now())
-             ON CONFLICT (id) DO UPDATE SET email = EXCLUDED.email, username = EXCLUDED.username
+            "INSERT INTO users (id, email, username, created_at, seen_at)
+             VALUES ($1, $2, $3, now(), now())
+             ON CONFLICT (id) DO UPDATE SET email = EXCLUDED.email, username = EXCLUDED.username,
+                                            seen_at = EXCLUDED.seen_at
               WHERE users.email IS DISTINCT FROM EXCLUDED.email
-                 OR users.username IS DISTINCT FROM EXCLUDED.username",
+                 OR users.username IS DISTINCT FROM EXCLUDED.username
+                 OR users.seen_at < EXCLUDED.seen_at - INTERVAL '1 hour'",
         )
         .bind(id)
         .bind(email)
@@ -470,6 +578,81 @@ impl Store {
         .await
         .with_context(|| format!("keeping {id}'s row in users"))?;
         Ok(())
+    }
+
+    /// Note that IAM vouched for `who` just now, on its row in `users` if
+    /// it has one: its email and username as IAM says them, and when. At
+    /// most one write an hour when nothing changed.
+    pub async fn vouched(&self, who: &Subject) -> Result<()> {
+        let users = self.pool_for_user(&who.id).await?;
+        sqlx::query(
+            "UPDATE users SET email = $2, username = $3, seen_at = now()
+              WHERE id = $1
+                AND (email IS DISTINCT FROM $2 OR username IS DISTINCT FROM $3
+                     OR seen_at < now() - INTERVAL '1 hour')",
+        )
+        .bind(who.id)
+        .bind(&who.email)
+        .bind(&who.username)
+        .execute(&users)
+        .await
+        .with_context(|| format!("noting IAM vouched for {}", who.id))?;
+        Ok(())
+    }
+
+    /// Up to `limit` identities per database IAM hasn't vouched for since
+    /// `since`, the longest unseen first.
+    pub async fn unseen_since(
+        &self,
+        since: chrono::DateTime<Utc>,
+        limit: i64,
+    ) -> Result<Vec<Uuid>> {
+        let mut ids = Vec::new();
+        for pool in self.db().every_pool().await? {
+            let found: Vec<Uuid> = sqlx::query_scalar(
+                "SELECT id FROM users WHERE seen_at < $1 ORDER BY seen_at LIMIT $2",
+            )
+            .bind(since)
+            .bind(limit)
+            .fetch_all(&pool)
+            .await
+            .context("finding identities IAM hasn't vouched for lately")?;
+            ids.extend(found);
+        }
+        // The main database can be one of the shards too.
+        ids.sort_unstable();
+        ids.dedup();
+        Ok(ids)
+    }
+
+    /// Delete every row about `id`, an identity IAM no longer has: its rows
+    /// in the tables hashed on their own key, on every database, then its
+    /// row in `users`, which takes what hangs off it (its keys' index,
+    /// provider keys, servers, hosts, enrolments, tasks' index, grants).
+    /// `users` goes last, so one stopped halfway is still found and done
+    /// again. How many rows it deleted, not counting what went with them.
+    pub async fn erase_identity(&self, id: &Uuid) -> Result<u64> {
+        let mut rows = 0;
+        for pool in self.db().every_pool().await? {
+            for table in HASHED_WITH_USER_ID {
+                rows += sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "DELETE FROM {table} WHERE user_id = $1"
+                )))
+                .bind(id)
+                .execute(&pool)
+                .await
+                .with_context(|| format!("erasing {id}'s rows in {table}"))?
+                .rows_affected();
+            }
+        }
+        let users = self.pool_for_user(id).await?;
+        rows += sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(id)
+            .execute(&users)
+            .await
+            .with_context(|| format!("erasing {id}'s row in users"))?
+            .rows_affected();
+        Ok(rows)
     }
 }
 
@@ -520,6 +703,203 @@ mod tests {
         }));
         assert!(iam.access(&forged).await.unwrap().is_none());
         assert!(iam.access("not a token").await.unwrap().is_none());
+    }
+
+    /// How many rows on every database are about `id`: its row in `users`
+    /// and every row with its `user_id`, in any table.
+    async fn rows_about(store: &Store, id: &Uuid) -> i64 {
+        let mut rows = 0;
+        for pool in store.db().every_pool().await.unwrap() {
+            let tables: Vec<String> = sqlx::query_scalar(
+                "SELECT table_name::text FROM information_schema.columns
+                  WHERE table_schema = current_schema() AND column_name = 'user_id'",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            for table in tables {
+                let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                    "SELECT count(*) FROM {table} WHERE user_id = $1"
+                )))
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                rows += n;
+            }
+            let n: i64 = sqlx::query_scalar("SELECT count(*) FROM users WHERE id = $1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            rows += n;
+        }
+        rows
+    }
+
+    /// An identity with a bit of everything: a key, a provider key, a
+    /// server, a host coming up, a task, a grant, and a row an old build
+    /// wrote in a directory; its key.
+    async fn busy(store: &Store, id: &Uuid) -> String {
+        crate::testing::grant(store, id, "member").await;
+        let key = crate::testing::key(store, id, &["hosts.list"]).await;
+        crate::testing::session(store, id).await;
+        let partition = store.db().partition_for_user(id).await.unwrap();
+        store
+            .set_provider_credentials(&partition, id, "hetzner", "sealed")
+            .await
+            .unwrap();
+        let server_id = id.simple().to_string();
+        let server = crate::store::NewServer {
+            provider: "hetzner",
+            provider_server_id: &server_id,
+            r#type: "x1-fsn",
+            name: "edge",
+            status: "running",
+            public_ip4: None,
+            public_ip6: None,
+        };
+        store.create_server(&partition, id, server).await.unwrap();
+        store
+            .issue_host_enrollment(id, Utc::now() + chrono::Duration::hours(1), None)
+            .await
+            .unwrap();
+        store
+            .create_task(
+                id,
+                "delete_server",
+                "test",
+                "requested",
+                &json!({}),
+                &json!({}),
+            )
+            .await
+            .unwrap();
+        let email = format!("{id}@example.com");
+        let directory = store
+            .pool_for_key(crate::schema::EMAIL_DIRECTORY, &email)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO email_directory (email, user_id, created_at) VALUES ($1, $2, now())",
+        )
+        .bind(email)
+        .bind(id)
+        .execute(&directory)
+        .await
+        .unwrap();
+        key
+    }
+
+    /// Deleting an account at IAM leaves no row about it here: the first
+    /// time its key is used after, IAM's 404 erases it, and someone
+    /// else's rows stay.
+    #[tokio::test]
+    async fn an_identity_deleted_at_iam_is_erased_when_next_used() {
+        let Some(t) = crate::testing::app(|_| {}).await else {
+            return;
+        };
+        let (app, store) = (&t.app, &t.app.store);
+        let ada = crate::testing::user(store, "ada@example.com").await;
+        let bob = crate::testing::user(store, "bob@example.com").await;
+        let ada_key = busy(store, &ada).await;
+        let bob_key = busy(store, &bob).await;
+        let bobs = rows_about(store, &bob).await;
+        assert!(rows_about(store, &ada).await >= 10);
+
+        app.identity.delete_at_iam(&ada);
+        let caller = crate::extract::Client::authenticate(app, &ada_key)
+            .await
+            .unwrap();
+        assert!(caller.is_none(), "a deleted identity's key works no more");
+        assert_eq!(rows_about(store, &ada).await, 0);
+
+        let caller = crate::extract::Client::authenticate(app, &bob_key)
+            .await
+            .unwrap();
+        assert!(caller.is_some());
+        assert_eq!(rows_about(store, &bob).await, bobs);
+    }
+
+    /// An account deleted while nobody calls goes too: the sweep asks IAM
+    /// about the identities it hasn't vouched for lately, and notes the
+    /// ones still there as seen.
+    #[tokio::test]
+    async fn the_sweep_erases_identities_iam_no_longer_has() {
+        let Some(t) = crate::testing::app(|_| {}).await else {
+            return;
+        };
+        let (app, store) = (&t.app, &t.app.store);
+        let gone = crate::testing::user(store, "gone@example.com").await;
+        let there = crate::testing::user(store, "there@example.com").await;
+        let fresh = crate::testing::user(store, "fresh@example.com").await;
+        busy(store, &gone).await;
+        app.identity.delete_at_iam(&gone);
+        app.identity.delete_at_iam(&fresh);
+
+        // Just seen: not asked about yet, even though IAM no longer has it.
+        assert_eq!(
+            app.identity.sweep(store, Utc::now()).await.unwrap(),
+            Swept::default()
+        );
+
+        let long_ago = Utc::now() - chrono::Duration::from_std(UNSEEN_FOR).unwrap();
+        for id in [&gone, &there] {
+            let pool = store.pool_for_user(id).await.unwrap();
+            sqlx::query("UPDATE users SET seen_at = $2 WHERE id = $1")
+                .bind(id)
+                .bind(long_ago - chrono::Duration::hours(1))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let swept = app.identity.sweep(store, Utc::now()).await.unwrap();
+        assert_eq!(swept, Swept { there: 1, gone: 1 });
+        assert_eq!(rows_about(store, &gone).await, 0);
+        assert_eq!(rows_about(store, &fresh).await, 1, "not asked about yet");
+        let pool = store.pool_for_user(&there).await.unwrap();
+        let seen: chrono::DateTime<Utc> =
+            sqlx::query_scalar("SELECT seen_at FROM users WHERE id = $1")
+                .bind(there)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(
+            Utc::now() - seen < chrono::Duration::minutes(1),
+            "noted as seen"
+        );
+        assert_eq!(
+            app.identity.sweep(store, Utc::now()).await.unwrap(),
+            Swept::default()
+        );
+    }
+
+    /// Every table with a `user_id` either goes with the `users` row by a
+    /// foreign key that cascades, or is one erasing deletes from itself.
+    #[tokio::test]
+    async fn erasing_reaches_every_table_with_a_user_id() {
+        let Some(t) = crate::testing::app(|_| {}).await else {
+            return;
+        };
+        let pool = t.app.store.db().every_pool().await.unwrap().remove(0);
+        let left_out: Vec<String> = sqlx::query_scalar(
+            "SELECT c.table_name::text FROM information_schema.columns c
+              WHERE c.table_schema = current_schema() AND c.column_name = 'user_id'
+                AND NOT EXISTS (
+                    SELECT 1 FROM pg_constraint k
+                      JOIN pg_class t ON t.oid = k.conrelid
+                      JOIN pg_class p ON p.oid = k.confrelid
+                      JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(k.conkey)
+                     WHERE k.contype = 'f' AND k.confdeltype = 'c' AND t.relname = c.table_name
+                       AND p.relname = 'users' AND a.attname = 'user_id')
+              ORDER BY 1",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let mut ours: Vec<&str> = HASHED_WITH_USER_ID.to_vec();
+        ours.sort_unstable();
+        assert_eq!(left_out, ours);
     }
 
     #[test]
