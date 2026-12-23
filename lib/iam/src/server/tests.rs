@@ -847,6 +847,124 @@ async fn managing_needs_iam_manage() {
     assert_eq!(answer.status, StatusCode::FORBIDDEN);
 }
 
+async fn user_id(t: &TestApp, email: &str) -> uuid::Uuid {
+    t.app
+        .store
+        .find_email_user(email)
+        .await
+        .unwrap()
+        .unwrap()
+        .id
+}
+
+/// #206's done: staff can't give staff or owner, an owner can, and nobody
+/// gives what they don't hold.
+#[tokio::test]
+async fn only_owners_make_staff_and_nobody_climbs() {
+    let Some(t) = app().await else {
+        return;
+    };
+    let pool = &t.app.store.pool;
+    let mut ada = Browser::new(&t);
+    sign_up(&t, &mut ada, "ada", "ada@example.com").await;
+    for (name, email) in [("bob", "bob@example.com"), ("carol", "carol@example.com")] {
+        sign_up(&t, &mut Browser::new(&t), name, email).await;
+    }
+    let ada_id = user_id(&t, "ada@example.com").await;
+    iam::join_group(pool, &ada_id, "staff", "test")
+        .await
+        .unwrap();
+    let mut key = add_passkey(&t, &mut ada).await;
+    touch(&t, &mut ada, &mut key).await;
+    let put = |path: &str| {
+        Request::builder()
+            .method(Method::PUT)
+            .uri(path)
+            .header(header::CONTENT_TYPE, "application/json")
+    };
+    let delete = |path: &str| Request::builder().method(Method::DELETE).uri(path);
+
+    // Staff: everyday grants, but not staff or owner.
+    for path in [
+        "/iam/users/bob@example.com/roles/staff",
+        "/iam/users/bob@example.com/roles/owner",
+        "/iam/users/bob@example.com/groups/staff",
+    ] {
+        let answer = ada.send(put(path), Body::empty()).await;
+        assert_eq!(
+            answer.status,
+            StatusCode::FORBIDDEN,
+            "{path}: {}",
+            answer.body
+        );
+        assert_eq!(answer.body["missing"], "iam.grant_privileged", "{path}");
+    }
+    let answer = ada
+        .send(
+            delete("/iam/users/ada@example.com/groups/staff"),
+            Body::empty(),
+        )
+        .await;
+    assert_eq!(answer.status, StatusCode::FORBIDDEN, "{}", answer.body);
+    let answer = ada
+        .send(
+            put("/iam/users/bob@example.com/roles/member"),
+            Body::empty(),
+        )
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+
+    // An owner can.
+    iam::grant_role(pool, &ada_id, "owner", None, "test")
+        .await
+        .unwrap();
+    for path in [
+        "/iam/users/bob@example.com/groups/staff",
+        "/iam/users/carol@example.com/roles/owner",
+    ] {
+        let answer = ada.send(put(path), Body::empty()).await;
+        assert_eq!(answer.status, StatusCode::OK, "{path}: {}", answer.body);
+    }
+    let answer = ada
+        .send(
+            delete("/iam/users/carol@example.com/roles/owner"),
+            Body::empty(),
+        )
+        .await;
+    assert_eq!(answer.body["held"], true, "{}", answer.body);
+
+    // Holding iam.manage alone gives nothing it doesn't hold: not member.
+    sqlx::query(
+        "INSERT INTO roles VALUES ('manager', ARRAY['iam.manage'], 'test: managing alone')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let mut dave = Browser::new(&t);
+    sign_up(&t, &mut dave, "dave", "dave@example.com").await;
+    let dave_id = user_id(&t, "dave@example.com").await;
+    iam::grant_role(pool, &dave_id, "manager", None, "test")
+        .await
+        .unwrap();
+    let mut key = add_passkey(&t, &mut dave).await;
+    touch(&t, &mut dave, &mut key).await;
+    let answer = dave
+        .send(
+            put("/iam/users/carol@example.com/roles/member"),
+            Body::empty(),
+        )
+        .await;
+    assert_eq!(answer.status, StatusCode::FORBIDDEN, "{}", answer.body);
+    assert_eq!(answer.body["missing"], "api_keys.manage", "{}", answer.body);
+    let answer = dave
+        .send(
+            put("/iam/users/carol@example.com/roles/manager"),
+            Body::empty(),
+        )
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+}
+
 /// The API's tables, as far as the import reads them.
 const API_TABLES: &str = "
 CREATE TABLE users (id UUID PRIMARY KEY, phone VARCHAR, email VARCHAR, username VARCHAR,

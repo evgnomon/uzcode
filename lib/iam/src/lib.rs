@@ -77,6 +77,10 @@ pub const PERMISSIONS: &[Permission] = &[
     p("login.forgejo", "an OpenID Connect code for client forgejo"),
     p("membership.waived", "role member with no end"),
     p("iam.manage", "granting and taking away roles and groups"),
+    p(
+        "iam.grant_privileged",
+        "granting and taking away roles staff and owner, and places in group staff",
+    ),
 ];
 
 /// The permissions of ADR-0001's `staff` zone (#185): powers over what
@@ -84,7 +88,7 @@ pub const PERMISSIONS: &[Permission] = &[
 /// the mesh (through the bastion), never through the public edge, and
 /// every call to them, let through or not, goes in the audit log: a line
 /// under the [`AUDIT`] target in the server's log.
-pub const STAFF_ONLY: &[&str] = &["catalog.sync", "iam.manage"];
+pub const STAFF_ONLY: &[&str] = &["catalog.sync", "iam.manage", GRANT_PRIVILEGED];
 
 /// Whether `permission` is one of the [`STAFF_ONLY`] ones.
 pub fn staff_only(permission: &str) -> bool {
@@ -159,6 +163,92 @@ pub const TRIAL_DAYS: i64 = 7;
 /// What `granted_by` starts with for a paid period: `billing:stripe`,
 /// `billing:paddle`.
 pub const BILLING: &str = "billing:";
+
+/// The role and the group of the people running this IAM's company.
+pub const STAFF: &str = "staff";
+
+/// The role above [`STAFF`] (ADR-0004, #206): everything staff hold, and
+/// [`GRANT_PRIVILEGED`].
+pub const OWNER: &str = "owner";
+
+/// What alone grants or takes away the [`PRIVILEGED`] roles, or a place in
+/// a group giving one: so a staff member can't make anyone staff.
+pub const GRANT_PRIVILEGED: &str = "iam.grant_privileged";
+
+/// The roles only [`GRANT_PRIVILEGED`] gives or takes away.
+pub const PRIVILEGED: &[&str] = &[STAFF, OWNER];
+
+/// A change to what someone holds, as [`may_change`] weighs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change<'a> {
+    /// Giving or taking away a role.
+    Role(&'a str),
+    /// Putting someone in a group or taking them out.
+    Group(&'a str),
+}
+
+impl fmt::Display for Change<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Change::Role(role) => write!(f, "role {role}"),
+            Change::Group(group) => write!(f, "group {group}"),
+        }
+    }
+}
+
+/// Why someone may not make a [`Change`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// It's a [`PRIVILEGED`] role, or a group giving one, and they haven't
+    /// got [`GRANT_PRIVILEGED`].
+    Privileged,
+    /// It carries `permission`, which they haven't got: nobody grants
+    /// more than they hold.
+    Climbing { permission: String },
+}
+
+/// Whether someone holding `held` may give or take away `change`, with
+/// the roles and groups there are: only [`GRANT_PRIVILEGED`] touches the
+/// [`PRIVILEGED`] roles and the groups giving one, and nobody gives or
+/// takes away a role or a group carrying a permission they haven't got
+/// themselves (no climbing). [`MEMBER`]'s permissions count as carried
+/// with [`WAIVED`], as [`permissions`] gives them. A role or a group that
+/// isn't there carries nothing.
+pub fn may_change(
+    held: &Permissions,
+    roles: &[Role],
+    groups: &[Group],
+    change: Change<'_>,
+) -> std::result::Result<(), Refusal> {
+    let role_names: Vec<&str> = match change {
+        Change::Role(role) => vec![role],
+        Change::Group(group) => groups
+            .iter()
+            .filter(|g| g.name == group)
+            .flat_map(|g| g.roles.iter().map(String::as_str))
+            .collect(),
+    };
+    let privileged =
+        role_names.iter().any(|r| PRIVILEGED.contains(r)) || matches!(change, Change::Group(STAFF));
+    if privileged && !held.contains(GRANT_PRIVILEGED) {
+        return Err(Refusal::Privileged);
+    }
+    let permissions_of = |name: &str| -> Vec<String> {
+        roles
+            .iter()
+            .filter(|r| r.name == name)
+            .flat_map(|r| r.permissions.iter().cloned())
+            .collect()
+    };
+    let mut carried: Permissions = role_names.iter().flat_map(|r| permissions_of(r)).collect();
+    if carried.contains(WAIVED) {
+        carried.extend(permissions_of(MEMBER));
+    }
+    match carried.into_iter().find(|p| !held.contains(p)) {
+        Some(permission) => Err(Refusal::Climbing { permission }),
+        None => Ok(()),
+    }
+}
 
 /// Everything the user's current roles and groups give, in one query on
 /// the user's instance, and [`MEMBER`]'s permissions with [`WAIVED`]. A
@@ -640,6 +730,117 @@ mod tests {
         assert!(!behind_touch(held.clone(), Some(stale), now).contains("iam.manage"));
         let ahead = now + chrono::Duration::hours(1);
         assert!(!touch_holds(Some(ahead), now), "a touch from the future");
+    }
+
+    fn held(permissions: &[&str]) -> Permissions {
+        permissions.iter().map(|p| p.to_string()).collect()
+    }
+
+    /// The roles and groups as the migrations seed them.
+    fn seeded() -> (Vec<Role>, Vec<Group>) {
+        let staff = [
+            "membership.waived",
+            "login.forgejo",
+            "catalog.sync",
+            "iam.manage",
+        ];
+        let mut owner = staff.to_vec();
+        owner.push(GRANT_PRIVILEGED);
+        let roles = vec![
+            role(MEMBER, &["hosts.list", "hosts.enroll"]),
+            role(STAFF, &staff),
+            role(OWNER, &owner),
+        ];
+        let groups = vec![Group {
+            name: STAFF.into(),
+            roles: vec![MEMBER.into(), STAFF.into()],
+            description: String::new(),
+        }];
+        (roles, groups)
+    }
+
+    #[test]
+    fn staff_cant_make_staff_or_owners() {
+        let (roles, groups) = seeded();
+        let staff = held(&[
+            "membership.waived",
+            "login.forgejo",
+            "catalog.sync",
+            "iam.manage",
+            "hosts.list",
+            "hosts.enroll",
+        ]);
+        for change in [
+            Change::Role(STAFF),
+            Change::Role(OWNER),
+            Change::Group(STAFF),
+        ] {
+            assert_eq!(
+                may_change(&staff, &roles, &groups, change),
+                Err(Refusal::Privileged),
+                "{change}"
+            );
+        }
+        assert_eq!(
+            may_change(&staff, &roles, &groups, Change::Role(MEMBER)),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn owners_can() {
+        let (roles, groups) = seeded();
+        let mut owner = held(&["hosts.list", "hosts.enroll"]);
+        owner.extend(roles[2].permissions.iter().cloned());
+        for change in [
+            Change::Role(STAFF),
+            Change::Role(OWNER),
+            Change::Group(STAFF),
+            Change::Role(MEMBER),
+        ] {
+            assert_eq!(
+                may_change(&owner, &roles, &groups, change),
+                Ok(()),
+                "{change}"
+            );
+        }
+    }
+
+    #[test]
+    fn nobody_grants_more_than_they_hold() {
+        let (roles, groups) = seeded();
+        // Holding the power to grant isn't holding what's granted.
+        let granter = held(&["iam.manage", GRANT_PRIVILEGED, "hosts.list"]);
+        assert_eq!(
+            may_change(&granter, &roles, &groups, Change::Role(MEMBER)),
+            Err(Refusal::Climbing {
+                permission: "hosts.enroll".into()
+            })
+        );
+        assert_eq!(
+            may_change(&granter, &roles, &groups, Change::Role(OWNER)),
+            Err(Refusal::Climbing {
+                permission: "catalog.sync".into()
+            })
+        );
+        // membership.waived carries member's permissions too.
+        let mut no_member = roles[1]
+            .permissions
+            .iter()
+            .cloned()
+            .collect::<Permissions>();
+        no_member.insert(GRANT_PRIVILEGED.into());
+        assert_eq!(
+            may_change(&no_member, &roles, &groups, Change::Group(STAFF)),
+            Err(Refusal::Climbing {
+                permission: "hosts.enroll".into()
+            })
+        );
+        // A role that isn't there carries nothing.
+        assert_eq!(
+            may_change(&held(&[]), &roles, &groups, Change::Role("emperor")),
+            Ok(())
+        );
     }
 
     #[test]

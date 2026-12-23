@@ -118,6 +118,7 @@ staff). A queue of requests can come later.
   | `login.forgejo` | an OIDC code for client `forgejo` |
   | `membership.waived` | `member` with no end (below) |
   | `iam.manage` | granting and taking away roles and groups |
+  | `iam.grant_privileged` | granting and taking away roles `staff` and `owner`, and places in group `staff` (ADR-0004) |
 
   A new route comes with the permission it needs, or goes on the short
   public list (#164). The router won't build a route with neither, and a
@@ -148,6 +149,11 @@ The first roles and groups:
   for 12 hours after a passkey touch at IAM (WebAuthn, `iam::TOUCH_HOURS`,
   #186); a password, a mailed code or an API key never does. `uz iam`
   logs in with one and calls the management API from the mesh.
+- Role **`owner`** (ADR-0004, #206): everything `staff` holds, and
+  `iam.grant_privileged`, staff-only too. Only it gives or takes away
+  `staff` and `owner`, or a place in group `staff`; and nobody gives or
+  takes away a role or a group carrying a permission they don't hold
+  (`iam::may_change`).
 - Group **`staff`**: roles `member` and `staff`.
   hamed.ghasemzadeh@clusterlean.com is in it.
 - ADR-0004 puts a role **`owner`** above `staff`: only an owner grants

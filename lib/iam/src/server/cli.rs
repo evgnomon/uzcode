@@ -58,8 +58,10 @@ pub const HELP: &str = "  login             touch your passkey at IAM in the bro
                     do it too when they need one)
   logout            forget the token
   roles, groups,    as uz-iam iam's, through IAM's management API on
-  show, grant,      https://IAM_HOST:8443, which answers only to the mesh
-  revoke";
+  show, grant,      https://IAM_HOST:8443, which answers only to the mesh;
+  revoke            only an owner gives or takes away roles staff and
+                    owner or group staff, and nobody gives or takes away a
+                    role carrying a permission they haven't got";
 
 /// Whether `args` is a command of `uz iam` on staff's machine.
 pub fn wants(args: &[&str]) -> bool {

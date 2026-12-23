@@ -121,16 +121,19 @@ needs.
 
 `iam.manage` stops being one flat power (#206):
 
-- A role **`owner`** sits above `staff`, with a permission of its own
-  (say `iam.grant_privileged`), staff-only like `iam.manage`: it's in
+- A role **`owner`** sits above `staff`: everything staff hold, and a
+  permission of its own, `iam.grant_privileged`, staff-only like `iam.manage`: it's in
   ADR-0001's `staff` zone and a passkey touch opens it (`iam::STAFF_ONLY`,
   `iam::TOUCH_HOURS`). Only it grants or takes away `staff` and `owner`,
   or changes who is in group `staff`.
 - **Nobody grants more than they hold.** A grant of a role, or a place in
   a group, is refused when it carries a permission the granter doesn't
   hold themselves. No climbing.
-- Both ways in enforce it: the management API, and the `uz iam` and
-  `uz-iam iam` commands.
+- The management API enforces it (`iam::may_change`), so `uz iam`, which
+  goes through it, does too. `uz-iam iam` on the database has no caller
+  to weigh: it stands above the tiers, since it's how the first owner is
+  made and how one gets back in, says so when it makes a change only an
+  owner could, and leaves a trace like every way in (below).
 - Seeded by migration, like the other roles. hamed.ghasemzadeh@clusterlean.com
   holds `owner` on iam.clusterlean.com; in a customer's IAM, the person
   who asked for the cluster does.

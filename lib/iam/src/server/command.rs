@@ -3,7 +3,10 @@
 
 //! `uz-iam iam ...`: who has which roles and groups, and why, on IAM's
 //! database straight, as `uz-agent-api iam` does on the API's. It is also
-//! the way in before anyone holds `iam.manage`.
+//! the way in before anyone holds `iam.manage`, and the way the first
+//! owner is made: with no caller to weigh, it stands above the tiers the
+//! management API keeps (`iam::may_change`, #206), so it's the bootstrap
+//! and break-glass way, run only through `kubectl exec` into the iam pod.
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, NaiveDate, Utc};
@@ -29,7 +32,11 @@ pub const HELP: &str = "  iam show          what an account holds: its groups, i
   iam revoke        take a role away, or take the account out of a group
   iam passkey       an account's passkeys, which staff powers need a touch
                     of; remove ID takes one away (a lost key, or one that
-                    isn't theirs)";
+                    isn't theirs)
+                  On the database these stand above the tiers: they make
+                  the first owner and get back in. Through the management
+                  API (uz iam) only an owner gives or takes away staff and
+                  owner, and nobody gives more than they hold.";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
@@ -189,12 +196,18 @@ pub async fn execute(store: &Store, command: &Command, operator: &str) -> Result
             let until = until
                 .map(|t| format!(" until {}", day(t)))
                 .unwrap_or_default();
-            Ok(format!("{email} holds role {role}{until}\n"))
+            Ok(format!(
+                "{email} holds role {role}{until}{}\n",
+                above_tiers(store, iam::Change::Role(role)).await?
+            ))
         }
         Command::JoinGroup { email, group } => {
             let id = account(store, email).await?;
             iam::join_group(pool, &id, group, operator).await?;
-            Ok(format!("{email} is in group {group}\n"))
+            Ok(format!(
+                "{email} is in group {group}{}\n",
+                above_tiers(store, iam::Change::Group(group)).await?
+            ))
         }
         Command::RevokeRole { email, role } => {
             let id = account(store, email).await?;
@@ -238,6 +251,23 @@ pub async fn execute(store: &Store, command: &Command, operator: &str) -> Result
             })
         }
     }
+}
+
+/// What to say after `change`, made on the database: when it's one only
+/// an owner makes through the management API, that this was the
+/// break-glass way.
+async fn above_tiers(store: &Store, change: iam::Change<'_>) -> Result<&'static str> {
+    let pool = &store.pool;
+    let (roles, groups) = (iam::roles(pool).await?, iam::groups(pool).await?);
+    // Weighed for someone holding nothing, a privileged change is the
+    // first refusal.
+    let privileged = iam::may_change(&iam::Permissions::new(), &roles, &groups, change)
+        == Err(iam::Refusal::Privileged);
+    Ok(if privileged {
+        " (on the database, the break-glass way: through uz iam only an owner gives it)"
+    } else {
+        ""
+    })
 }
 
 /// What an account holds, and why.

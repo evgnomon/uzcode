@@ -3,7 +3,9 @@
 
 //! The management API: who holds which roles and groups, and why, and
 //! giving and taking them. Every route needs `iam.manage`, read at each
-//! request. `uz-iam iam ...` does the same on the database straight, which
+//! request, and every change is weighed by [`iam::may_change`] (#206):
+//! only an owner (`iam.grant_privileged`) touches `staff` and `owner`, and
+//! nobody gives or takes away a role carrying a permission they haven't got. `uz-iam iam ...` does the same on the database straight, which
 //! is also the way in before anyone holds it, and the break-glass way
 //! (`kubectl exec`).
 //!
@@ -91,6 +93,16 @@ async fn account(app: &App, email: &str) -> AppResult<Who> {
         .ok_or_else(|| AppError::not_found("That account is gone."))
 }
 
+/// The 403 unless `caller` may make `change` ([`iam::may_change`]), with
+/// what it holds now.
+async fn may(app: &App, caller: &Caller, change: iam::Change<'_>) -> AppResult<()> {
+    let held = caller.permissions(app).await?;
+    let pool = &app.store.pool;
+    let (roles, groups) = (iam::roles(pool).await?, iam::groups(pool).await?);
+    iam::may_change(&held, &roles, &groups, change)
+        .map_err(|refusal| AppError::refused(change, refusal))
+}
+
 /// Who a grant made here says gave it.
 fn granted_by(caller: &Caller) -> String {
     format!("{} (iam api)", caller.0.email)
@@ -147,6 +159,7 @@ async fn grant_role(
     {
         return Err(AppError::not_found(format!("There's no role {role:?}.")));
     }
+    may(&app, &caller, iam::Change::Role(&role)).await?;
     iam::grant_role(
         &app.store.pool,
         &who.id,
@@ -168,6 +181,7 @@ async fn revoke_role(
 ) -> AppResult<Json<Value>> {
     caller.require(&app, MANAGE).await?;
     let who = account(&app, &email).await?;
+    may(&app, &caller, iam::Change::Role(&role)).await?;
     let held = iam::revoke_role(&app.store.pool, &who.id, &role).await?;
     tracing::info!(by = %caller.0.email, user = %who.id, role, held, "role taken away");
     Ok(Json(
@@ -189,6 +203,7 @@ async fn join_group(
     {
         return Err(AppError::not_found(format!("There's no group {group:?}.")));
     }
+    may(&app, &caller, iam::Change::Group(&group)).await?;
     iam::join_group(&app.store.pool, &who.id, &group, &granted_by(&caller)).await?;
     tracing::info!(by = %caller.0.email, user = %who.id, group, "put in a group");
     Ok(Json(json!({"email": who.email, "group": group})))
@@ -201,6 +216,7 @@ async fn leave_group(
 ) -> AppResult<Json<Value>> {
     caller.require(&app, MANAGE).await?;
     let who = account(&app, &email).await?;
+    may(&app, &caller, iam::Change::Group(&group)).await?;
     let was = iam::leave_group(&app.store.pool, &who.id, &group).await?;
     tracing::info!(by = %caller.0.email, user = %who.id, group, was, "taken out of a group");
     Ok(Json(

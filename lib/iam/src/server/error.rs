@@ -64,6 +64,39 @@ impl AppError {
         }
     }
 
+    /// A 403 for a change to what someone holds that `refusal` says the
+    /// caller may not make (#206).
+    pub fn refused(change: iam::Change<'_>, refusal: iam::Refusal) -> Self {
+        match refusal {
+            iam::Refusal::Privileged => Self {
+                missing: Some(iam::GRANT_PRIVILEGED),
+                ..Self::new(
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "Only an owner gives or takes away {change}: it needs the permission \
+                         {}, which your account hasn't got.",
+                        iam::GRANT_PRIVILEGED
+                    ),
+                )
+            },
+            iam::Refusal::Climbing { permission } => {
+                let known = iam::permission(&permission);
+                Self {
+                    missing: known.map(|p| p.name),
+                    ..Self::new(
+                        StatusCode::FORBIDDEN,
+                        format!(
+                            "The {change} carries the permission {permission} ({}), which your \
+                             account hasn't got, and nobody gives or takes away more than they \
+                             hold.",
+                            known.map_or("?", |p| p.opens)
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
     pub fn bad_request(detail: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, detail)
     }
