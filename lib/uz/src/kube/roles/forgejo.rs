@@ -3065,6 +3065,45 @@ mod tests {
     }
 
     #[test]
+    fn the_edge_leaves_the_route_limits_alone() {
+        // Every Forgejo route has a policy of its own, which takes the
+        // place of the Gateway's default limit, and the edge's clean-up
+        // only takes policies with its labels, under other names.
+        let v = settings(None).values();
+        let extra = v["extraDeploy"].as_array().unwrap();
+        let policies: Vec<&Value> = extra
+            .iter()
+            .filter(|o| o["kind"] == "BackendTrafficPolicy")
+            .collect();
+        // The ones on Forgejo's HTTPS Gateway; the redirect is on the edge's
+        // port 80, which has no limit.
+        let routes: Vec<&Value> = extra
+            .iter()
+            .filter(|o| o["kind"] == "HTTPRoute" && o["spec"]["parentRefs"][0]["name"] == RELEASE)
+            .collect();
+        assert!(routes.len() >= 3);
+        for route in &routes {
+            let name = &route["metadata"]["name"];
+            assert!(
+                policies
+                    .iter()
+                    .any(|p| p["spec"]["targetRefs"]
+                        == json!([{"group": "gateway.networking.k8s.io", "kind": "HTTPRoute", "name": name}])),
+                "{name} has no policy of its own"
+            );
+        }
+        for p in &policies {
+            let labels = &p["metadata"]["labels"];
+            assert!(labels.get(envoy_gateway::TRAFFIC_LABEL).is_none());
+            assert!(labels.get(envoy_gateway::WAF_LABEL).is_none());
+            assert_ne!(
+                p["metadata"]["name"],
+                envoy_gateway::traffic_policy_name(RELEASE)
+            );
+        }
+    }
+
+    #[test]
     fn ssh_only_when_asked() {
         let off = settings(None).values();
         assert_eq!(off["gitea"]["config"]["server"]["DISABLE_SSH"], true);

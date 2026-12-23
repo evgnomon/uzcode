@@ -37,6 +37,12 @@
 //! take the Envoys' memory from the rest. Per address, the ingress nodes'
 //! host firewall limits them before Envoy sees them.
 //!
+//! One connection carries any number of requests (keep-alive, HTTP/2), so
+//! every HTTPS Gateway of the class, a role's or not, also holds each
+//! client address to [`RATE_LIMIT`] requests a minute on each route
+//! ([`Settings::traffic_policy`], #214): past it, 429, while everyone
+//! else browses on. A route with a limit of its own (Forgejo's) keeps it.
+//!
 //! Ports that aren't HTTP (mail, DNS, git over SSH) are a [`Passthrough`]:
 //! a role's own Gateway with TCP and UDP listeners, and routes that pass
 //! the bytes through, with the PROXY protocol where the backend wants the
@@ -91,6 +97,10 @@
 //!   `SecRule REQUEST_FILENAME "@beginsWith /upload" "id:10200,phase:1,pass,nolog,ctl:ruleRemoveById=920420"`.
 //!   uz's own sites bring theirs (the console's in
 //!   [`console::WAF_DIRECTIVES`](super::console::WAF_DIRECTIVES)).
+//! * `envoy_gateway_rate_limit`: requests a minute per client address on
+//!   each route of an HTTPS Gateway, or `off` (default: [`RATE_LIMIT`]).
+//! * `envoy_gateway_rate_limits`: a Gateway's own, by its name or
+//!   `namespace/name`, e.g. `{registry/registry: 6000, rustfs: off}`.
 
 use crate::configure::ctx::Ctx;
 use crate::configure::engine::{Outcome, Plan, Task};
@@ -168,16 +178,24 @@ const CORAZA_MODULE: &str = "coraza";
 const CORAZA_DIR: &str = "/var/lib/uzcode/coraza";
 const CORAZA_FILE: &str = "plugin.wasm";
 /// The label on every WAF policy the role made.
-const WAF_LABEL: &str = "uzcode.ai/waf";
+pub const WAF_LABEL: &str = "uzcode.ai/waf";
 /// What the role made when the controller pulled the module from the
 /// cluster's registry: the login, and the ReferenceGrant that let the
 /// policies name it. Removed once the policies name the Envoys' own copy.
 const WAF_PULL: &str = "waf-pull";
 /// How much of a request body Envoy may hold for Coraza: more than the
 /// 128KiB `SecRequestBodyLimit` of its recommended settings, plus a chunk.
-/// A route's own `BackendTrafficPolicy` takes the place of its Gateway's,
-/// so one with a `requestBuffer` needs at least this much for the WAF.
+/// A route's own `BackendTrafficPolicy` takes the place of its Gateway's
+/// ([`Settings::traffic_policy`]), so one with a `requestBuffer` needs at
+/// least this much for the WAF, and a rate limit of its own.
 pub const WAF_BUFFER: &str = "1Mi";
+/// Requests a minute each client address may send to each route of an
+/// HTTPS Gateway, unless `envoy_gateway_rate_limit` says otherwise (#214):
+/// 10 a second on average, with bursts of the whole minute's worth, far
+/// above what a person browsing sends.
+pub const RATE_LIMIT: u32 = 600;
+/// The label on every Gateway's [`Settings::traffic_policy`].
+pub const TRAFFIC_LABEL: &str = "uzcode.ai/edge-traffic";
 /// The Envoys' memory limit, unless `envoy_gateway_memory` says otherwise.
 const MEMORY: &str = "512Mi";
 /// The default with the WAF on: about 10 policies' worth (see
@@ -243,6 +261,13 @@ pub struct Settings {
     pub waf_sites: BTreeMap<String, Waf>,
     /// Directives of a namespace's own, from `envoy_gateway_waf_directives`.
     pub waf_directives: BTreeMap<String, Vec<String>>,
+    /// Requests a minute each address may send to each route of an HTTPS
+    /// Gateway ([`RATE_LIMIT`], `envoy_gateway_rate_limit`); `None` is no
+    /// limit.
+    pub rate_limit: Option<u32>,
+    /// Gateways with a limit of their own, by `namespace/name` or name
+    /// (`envoy_gateway_rate_limits`).
+    pub rate_limits: BTreeMap<String, Option<u32>>,
     /// The Envoys' memory limit.
     pub memory: String,
     /// The ingress groups' Floating IPs ([`groups::edge_ips`]). The Envoys'
@@ -284,7 +309,22 @@ impl Settings {
                 Ok((site, mode))
             })
             .collect::<Result<_>>()?;
+        let rate_limit = match var::<Value>(vars, "envoy_gateway_rate_limit")? {
+            Some(v) => parse_rate_limit(&v).context("envoy_gateway_rate_limit")?,
+            None => Some(RATE_LIMIT),
+        };
+        let rate_limits = var::<BTreeMap<String, Value>>(vars, "envoy_gateway_rate_limits")?
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(site, v)| {
+                let limit = parse_rate_limit(&v)
+                    .with_context(|| format!("envoy_gateway_rate_limits.{site}"))?;
+                Ok((site, limit))
+            })
+            .collect::<Result<_>>()?;
         Ok(Settings {
+            rate_limit,
+            rate_limits,
             version: var(vars, "envoy_gateway_version")?.unwrap_or_else(|| CHART_VERSION.into()),
             memory: String::new(),
             ingress_nodes: cluster
@@ -345,6 +385,58 @@ impl Settings {
             .or_else(|| self.waf_sites.get(name))
             .copied()
             .unwrap_or(self.waf)
+    }
+
+    /// The rate limit for the Gateway `namespace/name`: requests a minute
+    /// per address and route, `None` for none.
+    pub fn rate_limit_for(&self, namespace: &str, name: &str) -> Option<u32> {
+        self.rate_limits
+            .get(&format!("{namespace}/{name}"))
+            .or_else(|| self.rate_limits.get(name))
+            .copied()
+            .unwrap_or(self.rate_limit)
+    }
+
+    /// The Gateway `namespace/name`'s one `BackendTrafficPolicy`, when it
+    /// needs one (#214). A Gateway takes one, so it holds both what the
+    /// WAF needs and the rate limit:
+    ///
+    /// * With the WAF on, the request buffer: Envoy may hold as much of a
+    ///   body as Coraza reads (the first 128KiB); past its own 32KiB,
+    ///   Envoy turns the request down with 413. `LimitOnly` raises the
+    ///   limit and buffers nothing itself, so uploads still stream.
+    /// * The rate limit ([`rate_limit_rules`]): each client address gets
+    ///   [`Settings::rate_limit_for`] requests a minute on each route,
+    ///   counted by each Envoy on its own; past it, 429. The Envoys see the
+    ///   client's own address: their Service keeps it
+    ///   (`externalTrafficPolicy: Local`). #29's limits are per
+    ///   connection, and one connection carries any number of requests.
+    ///
+    /// A route with a policy of its own (Forgejo's) goes by that one
+    /// instead, limit and all.
+    pub fn traffic_policy(&self, namespace: &str, name: &str) -> Option<Value> {
+        let waf = self.waf_for(namespace, name) != Waf::Off;
+        let limit = self.rate_limit_for(namespace, name);
+        if !waf && limit.is_none() {
+            return None;
+        }
+        let mut spec = json!({"targetRefs": targets(&[name.to_string()])});
+        if waf {
+            spec["requestBuffer"] = json!({"limit": WAF_BUFFER, "mode": "LimitOnly"});
+        }
+        if let Some(limit) = limit {
+            spec["rateLimit"] = json!({"local": {"rules": rate_limit_rules(limit)}});
+        }
+        Some(json!({
+            "apiVersion": "gateway.envoyproxy.io/v1alpha1",
+            "kind": "BackendTrafficPolicy",
+            "metadata": {
+                "name": traffic_policy_name(name),
+                "namespace": namespace,
+                "labels": {TRAFFIC_LABEL: "gateway"},
+            },
+            "spec": spec,
+        }))
     }
 
     /// Whether any Gateway can have the WAF on.
@@ -680,24 +772,48 @@ fn waf_directives(mode: Waf, extra: &[String]) -> Vec<String> {
     directives
 }
 
-/// The `BackendTrafficPolicy` that lets Envoy hold as much of a request
-/// body as Coraza reads (the first 128KiB) on the WAF's Gateways: past
-/// its own 32KiB, Envoy turns the request down with 413. `LimitOnly`
-/// raises the limit and buffers nothing itself, so uploads still stream.
-fn waf_buffer(namespace: &str, name: &str, gateways: &[String]) -> Value {
-    json!({
-        "apiVersion": "gateway.envoyproxy.io/v1alpha1",
-        "kind": "BackendTrafficPolicy",
-        "metadata": {
-            "name": name,
-            "namespace": namespace,
-            "labels": {WAF_LABEL: "buffer"},
+/// [`Settings::traffic_policy`]'s name, for `gateway`.
+pub fn traffic_policy_name(gateway: &str) -> String {
+    format!("{gateway}-requests")
+}
+
+/// The local rate limit rules that give each client address `limit`
+/// requests a minute: one for every IPv4 address and one for every IPv6
+/// one, each address counted apart (`Distinct`).
+pub fn rate_limit_rules(limit: u32) -> Value {
+    ["0.0.0.0/0", "::/0"]
+        .iter()
+        .map(|cidr| {
+            json!({
+                "clientSelectors": [{"sourceCIDR": {"type": "Distinct", "value": cidr}}],
+                "limit": {"requests": limit, "unit": "Minute"},
+            })
+        })
+        .collect()
+}
+
+/// A rate limit from the variables: a number of requests a minute, or
+/// `off` (YAML 1.1's `off`, false, too); 0 is off as well.
+fn parse_rate_limit(value: &Value) -> Result<Option<u32>> {
+    let number = |n: u64| -> Result<Option<u32>> {
+        let n = u32::try_from(n).with_context(|| format!("{n} is too many"))?;
+        Ok((n > 0).then_some(n))
+    };
+    match value {
+        Value::Bool(false) => Ok(None),
+        Value::Number(n) => match n.as_u64() {
+            Some(n) => number(n),
+            None => bail!("{n} is not a number of requests a minute or off"),
         },
-        "spec": {
-            "targetRefs": targets(gateways),
-            "requestBuffer": {"limit": WAF_BUFFER, "mode": "LimitOnly"},
+        Value::String(s) => match s.trim().to_lowercase().as_str() {
+            "off" | "false" => Ok(None),
+            other => match other.parse::<u64>() {
+                Ok(n) => number(n),
+                Err(_) => bail!("{other:?} is not a number of requests a minute or off"),
+            },
         },
-    })
+        other => bail!("{other} is not a number of requests a minute or off"),
+    }
 }
 
 /// The HTTPS Gateways of the class in a `GatewayList`, as
@@ -858,9 +974,9 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()>
     plan.add(
         Task::new(
             "envoy_gateway/waf",
-            "Put Coraza, the WAF, on every HTTPS Gateway",
+            "Put Coraza, the WAF, and a per-address rate limit on every HTTPS Gateway",
         )
-        .tags(&["envoy_gateway", "edge", "waf"])
+        .tags(&["envoy_gateway", "edge", "waf", "rate_limit"])
         .after([READY, "envoy_gateway/waf_module"])
         .after(SITE_ROLES)
         .run(move |ctx| async move { waf(&ctx, &c, &s).await }),
@@ -1057,7 +1173,8 @@ fn envoys_short(pods: &Value, need: u64, image: &str) -> Vec<String> {
 }
 
 /// Puts a WAF policy on every HTTPS Gateway of the class whose mode isn't
-/// `off`, and takes the role's policies off the rest.
+/// `off`, and its [`Settings::traffic_policy`] (the WAF's buffer and the
+/// rate limit) on each, and takes the role's policies off the rest.
 async fn waf(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
     // Under --check the CRDs may not be there to look at yet.
     if ctx.check() && ctx.deps_changed() {
@@ -1070,7 +1187,18 @@ async fn waf(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
     for ((ns, mode), names) in &groups {
         covered.extend(names.iter().map(|n| format!("{ns}/{n} ({})", mode.name())));
         policies.push(s.waf_policy(ns, *mode, names));
-        policies.push(waf_buffer(ns, &waf_policy_name(*mode, s.waf), names));
+    }
+    let mut traffic = Vec::new();
+    let mut limited = Vec::new();
+    for (ns, name) in &gateways {
+        if let Some(policy) = s.traffic_policy(ns, name) {
+            traffic.push((ns.clone(), traffic_policy_name(name)));
+            policies.push(policy);
+        }
+        limited.push(match s.rate_limit_for(ns, name) {
+            Some(n) => format!("{ns}/{name} ({n})"),
+            None => format!("{ns}/{name} (off)"),
+        });
     }
     if !groups.is_empty() {
         envoys_fit(ctx, cluster, s, groups.len()).await?;
@@ -1123,16 +1251,24 @@ async fn waf(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
             meta["name"].as_str()?.to_string(),
         ))
     };
+    // The WAF's buffer was a policy of its own, per namespace and mode,
+    // before it moved into each Gateway's traffic policy.
     let wanted: BTreeSet<_> = policies.iter().filter_map(key).collect();
-    for kind in ["envoyextensionpolicies", "backendtrafficpolicies"] {
-        let have = get_json(ctx, cluster, &["get", kind, "-A", "-l", WAF_LABEL]).await?;
+    for (kind, label) in [
+        ("envoyextensionpolicies", WAF_LABEL),
+        ("backendtrafficpolicies", WAF_LABEL),
+        ("backendtrafficpolicies", TRAFFIC_LABEL),
+    ] {
+        let have = get_json(ctx, cluster, &["get", kind, "-A", "-l", label]).await?;
         for policy in have["items"].as_array().into_iter().flatten() {
             let Some(found) = key(policy) else { continue };
             if wanted.contains(&found) {
                 continue;
             }
             let (kind, ns, name) = found;
-            ctx.log(&format!("removing the WAF from {ns}: {kind}/{name}"));
+            ctx.log(&format!(
+                "removing {kind}/{name} from {ns}: nothing wants it now"
+            ));
             changed = true;
             if ctx.check() {
                 continue;
@@ -1154,6 +1290,43 @@ async fn waf(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
             covered.join(", "),
             s.waf_image()
         ));
+    }
+    if !limited.is_empty() {
+        ctx.log(&format!(
+            "requests a minute per client address, on each route: {}",
+            limited.join(", ")
+        ));
+    }
+
+    // The limits are only there once Envoy Gateway took them; a policy
+    // that replaced the old buffer policy waits for that one to go.
+    if !ctx.check() {
+        let mut refused = Vec::new();
+        for _ in 0..30 {
+            refused.clear();
+            for (ns, name) in &traffic {
+                let why = match get_json(
+                    ctx,
+                    cluster,
+                    &["-n", ns, "get", "backendtrafficpolicy", name],
+                )
+                .await
+                {
+                    Ok(policy) => policy_refused(&policy),
+                    Err(e) => Some(format!("{e:#}")),
+                };
+                if let Some(why) = why {
+                    refused.push(format!("{ns}/backendtrafficpolicy/{name}: {why}"));
+                }
+            }
+            if refused.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+        if !refused.is_empty() {
+            bail!("not in force:\n{}", refused.join("\n"));
+        }
     }
     Ok(Outcome::changed(changed))
 }
@@ -2934,16 +3107,6 @@ spec: {group: gateway.networking.k8s.io}
         );
         assert_eq!(wasm["config"]["default_directives"], "default");
 
-        let buffer = waf_buffer("console", "waf", &names(&["api", "console"]));
-        assert_eq!(buffer["kind"], "BackendTrafficPolicy");
-        assert_eq!(buffer["metadata"]["name"], "waf");
-        assert_eq!(buffer["spec"]["targetRefs"], p["spec"]["targetRefs"]);
-        assert_eq!(
-            buffer["spec"]["requestBuffer"],
-            json!({"limit": WAF_BUFFER, "mode": "LimitOnly"})
-        );
-        assert!(buffer["metadata"]["labels"].get(WAF_LABEL).is_some());
-
         let block = s.waf_policy("console", Waf::Block, &names(&["api"]));
         assert_eq!(block["metadata"]["name"], "waf-block");
         assert_eq!(
@@ -2993,6 +3156,104 @@ spec: {group: gateway.networking.k8s.io}
         s.waf_sites.clear();
         assert!(!s.waf_used());
         assert!(s.waf_groups(&gateways).is_empty());
+    }
+
+    fn gateway_target(name: &str) -> Value {
+        json!([{"group": "gateway.networking.k8s.io", "kind": "Gateway", "name": name}])
+    }
+
+    #[test]
+    fn every_https_gateway_holds_each_address_to_a_rate_limit() {
+        let mut s = settings(false, false);
+        s.waf = Waf::Block;
+        s.waf_sites = [("rustfs".to_string(), Waf::Off)].into();
+        s.rate_limit = Some(RATE_LIMIT);
+        let list = json!({"items": [
+            {"metadata": {"namespace": "console", "name": "console"},
+             "spec": {"gatewayClassName": CLASS, "listeners": [{"protocol": "HTTPS"}]}},
+            {"metadata": {"namespace": "rustfs", "name": "rustfs"},
+             "spec": {"gatewayClassName": CLASS, "listeners": [{"protocol": "HTTPS"}]}},
+            {"metadata": {"namespace": NAMESPACE, "name": EDGE},
+             "spec": {"gatewayClassName": CLASS, "listeners": [{"protocol": "HTTP"}]}},
+        ]});
+        let gateways = https_gateways(&list);
+        assert_eq!(gateways.len(), 2);
+        for (ns, name) in &gateways {
+            let p = s.traffic_policy(ns, name).unwrap();
+            assert_eq!(p["kind"], "BackendTrafficPolicy");
+            assert_eq!(p["metadata"]["namespace"], ns.as_str());
+            assert_eq!(p["metadata"]["name"], format!("{name}-requests"));
+            assert_eq!(p["metadata"]["labels"][TRAFFIC_LABEL], "gateway");
+            // The Gateway alone: a route with a policy of its own keeps it.
+            assert_eq!(p["spec"]["targetRefs"], gateway_target(name));
+            assert_eq!(
+                p["spec"]["rateLimit"]["local"]["rules"],
+                json!([
+                    {"clientSelectors": [{"sourceCIDR": {"type": "Distinct", "value": "0.0.0.0/0"}}],
+                     "limit": {"requests": RATE_LIMIT, "unit": "Minute"}},
+                    {"clientSelectors": [{"sourceCIDR": {"type": "Distinct", "value": "::/0"}}],
+                     "limit": {"requests": RATE_LIMIT, "unit": "Minute"}},
+                ])
+            );
+        }
+        // One policy holds the WAF's buffer and the limit, and a Gateway
+        // without the WAF keeps the limit.
+        let console = s.traffic_policy("console", "console").unwrap();
+        assert_eq!(
+            console["spec"]["requestBuffer"],
+            json!({"limit": WAF_BUFFER, "mode": "LimitOnly"})
+        );
+        let rustfs = s.traffic_policy("rustfs", "rustfs").unwrap();
+        assert!(rustfs["spec"].get("requestBuffer").is_none());
+        assert!(rustfs["spec"]["rateLimit"].is_object());
+    }
+
+    #[test]
+    fn a_gateway_may_have_a_rate_limit_of_its_own_or_none() {
+        let mut s = settings(false, false);
+        s.waf = Waf::Block;
+        s.waf_sites = [("rustfs".to_string(), Waf::Off)].into();
+        s.rate_limit = Some(RATE_LIMIT);
+        s.rate_limits = [
+            ("registry/registry".to_string(), Some(6000)),
+            ("registry".to_string(), Some(5)),
+            ("console".to_string(), None),
+            ("rustfs".to_string(), None),
+        ]
+        .into();
+        let requests =
+            |p: &Value| p["spec"]["rateLimit"]["local"]["rules"][0]["limit"]["requests"].clone();
+        // namespace/name wins over the name alone.
+        assert_eq!(s.rate_limit_for("registry", "registry"), Some(6000));
+        assert_eq!(
+            requests(&s.traffic_policy("registry", "registry").unwrap()),
+            6000
+        );
+        assert_eq!(s.rate_limit_for("other", "registry"), Some(5));
+        assert_eq!(s.rate_limit_for("iam", "iam"), Some(RATE_LIMIT));
+        // Off: the WAF's buffer alone, or no policy with the WAF off too.
+        let console = s.traffic_policy("console", "console").unwrap();
+        assert!(console["spec"].get("rateLimit").is_none());
+        assert!(console["spec"]["requestBuffer"].is_object());
+        assert_eq!(s.traffic_policy("rustfs", "rustfs"), None);
+        s.rate_limit = None;
+        assert!(
+            s.traffic_policy("iam", "iam").unwrap()["spec"]
+                .get("rateLimit")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn the_rate_limit_reads_a_number_or_off() {
+        assert_eq!(parse_rate_limit(&json!(600)).unwrap(), Some(600));
+        assert_eq!(parse_rate_limit(&json!("1200")).unwrap(), Some(1200));
+        assert_eq!(parse_rate_limit(&json!("off")).unwrap(), None);
+        assert_eq!(parse_rate_limit(&json!(false)).unwrap(), None);
+        assert_eq!(parse_rate_limit(&json!(0)).unwrap(), None);
+        assert!(parse_rate_limit(&json!("lots")).is_err());
+        assert!(parse_rate_limit(&json!(-1)).is_err());
+        assert!(parse_rate_limit(&json!(true)).is_err());
     }
 
     #[test]
