@@ -101,7 +101,13 @@
 //!   Hetzner's smallest). They can grow later, never shrink.
 //! * `obs_metrics_retention`, `obs_logs_retention`: how long to keep them
 //!   (default: 30d and 14d). Logs also make room by themselves when their
-//!   volume is 80% full.
+//!   volume is 80% full. Metrics don't: VictoriaMetrics drops a month only
+//!   once all of it is past the retention, so it holds up to the retention
+//!   and a month more, and goes read-only when its volume fills. The
+//!   `MetricsVolumeFilling` alert fires at 80% (`MetricsVolumeFullSoon`
+//!   when the last day's pace fills it within 3 days, `LogsVolumeFilling`
+//!   at 90%), and `obs/verify` fails at 85% (logs: 90%), so size the two
+//!   to each other before that.
 //! * `obs_metrics_location`, `obs_logs_location`: where each store keeps
 //!   its volume, e.g. `fsn1` and `hel1`. Both need a Hetzner Cloud worker.
 //!   With a single such location, set `obs_logs_location` to it to keep
@@ -204,6 +210,22 @@ const HOST_METRICS_JOB: &str = "node-exporter-hosts";
 /// The daemon's lines say so in their `collector` field.
 const HOST_COLLECTOR: &str = "uzcoded";
 const ALERTS_PORT: u16 = 8880;
+
+/// VictoriaLogs drops its oldest logs once its volume is this full (in
+/// percent), so it sits just under it.
+const LOGS_TRIM_PERCENT: u8 = 80;
+/// How full VictoriaMetrics' volume gets before `MetricsVolumeFilling`
+/// fires (#212): it wants 20% free to merge its parts.
+const METRICS_FULL_ALERT: f64 = 0.80;
+/// And before `obs/verify` fails.
+const METRICS_FULL_VERIFY: f64 = 0.85;
+/// How full VictoriaLogs' volume gets before `LogsVolumeFilling` fires and
+/// `obs/verify` fails: past [`LOGS_TRIM_PERCENT`], its trimming isn't
+/// keeping up.
+const LOGS_FULL: f64 = 0.90;
+/// VictoriaMetrics goes read-only with less free than this on its volume:
+/// `-storage.minFreeDiskSpaceBytes`, its default.
+const METRICS_MIN_FREE: u64 = 100_000_000;
 
 /// The bucket the dashboards are kept in, also the user that reads it.
 const DASHBOARDS: &str = "obs-dashboards";
@@ -632,7 +654,7 @@ impl Settings {
                     "mode": "deployment",
                     "retentionPeriod": self.logs_retention,
                     // Old logs go before the volume fills up.
-                    "retentionMaxDiskUsagePercent": 80,
+                    "retentionMaxDiskUsagePercent": LOGS_TRIM_PERCENT,
                     "persistentVolume": {"enabled": true, "existingClaim": LOGS_CLAIM},
                     "affinity": on_volume_workers,
                     "podSecurityContext": pod_sc,
@@ -713,6 +735,25 @@ impl Settings {
                     "kubelet_volume_stats_available_bytes / kubelet_volume_stats_capacity_bytes < 0.1",
                     "10m",
                     "volume {{ $labels.namespace }}/{{ $labels.persistentvolumeclaim }} has less than 10% free"),
+                // The stores' own volumes, well before VictoriaMetrics goes
+                // read-only (#212): it then drops every scrape, these
+                // alerts' own data too, so they can't fire after that.
+                rule("MetricsVolumeFilling",
+                    &format!("{} > {METRICS_FULL_ALERT}", volume_use(METRICS_CLAIM)), "15m",
+                    &format!("{NAMESPACE}/{METRICS_CLAIM} is {{{{ $value | humanizePercentage }}}} full: \
+                     VictoriaMetrics goes read-only when it fills and holds up to obs_metrics_retention \
+                     and a month more, so raise obs_metrics_size or lower obs_metrics_retention")),
+                rule("MetricsVolumeFullSoon",
+                    &format!("predict_linear({}[1d], 3 * 86400) < {METRICS_MIN_FREE}",
+                        volume_stat("available", METRICS_CLAIM)), "1h",
+                    &format!("{NAMESPACE}/{METRICS_CLAIM} fills up within 3 days at the last day's pace, \
+                     and VictoriaMetrics goes read-only then: raise obs_metrics_size or lower \
+                     obs_metrics_retention")),
+                rule("LogsVolumeFilling",
+                    &format!("{} > {LOGS_FULL}", volume_use(LOGS_CLAIM)), "15m",
+                    &format!("{NAMESPACE}/{LOGS_CLAIM} is {{{{ $value | humanizePercentage }}}} full, past \
+                     the {LOGS_TRIM_PERCENT}% where VictoriaLogs drops old logs: raise obs_logs_size or \
+                     lower obs_logs_retention")),
                 rule("PodCrashLooping",
                     "increase(kube_pod_container_status_restarts_total[15m]) > 3", "0m",
                     "{{ $labels.namespace }}/{{ $labels.pod }} ({{ $labels.container }}) keeps restarting"),
@@ -736,6 +777,22 @@ impl Settings {
             .chain(self.alert_groups.iter().cloned())
             .collect()
     }
+}
+
+/// A kubelet's `kubelet_volume_stats_<stat>_bytes` of an `obs` claim.
+fn volume_stat(stat: &str, claim: &str) -> String {
+    format!(
+        "kubelet_volume_stats_{stat}_bytes{{namespace=\"{NAMESPACE}\",persistentvolumeclaim=\"{claim}\"}}"
+    )
+}
+
+/// How full an `obs` claim is, from 0 to 1.
+fn volume_use(claim: &str) -> String {
+    format!(
+        "{} / {}",
+        volume_stat("used", claim),
+        volume_stat("capacity", claim)
+    )
 }
 
 /// `vmalert-logs`' group: `RuntimeDetection` for every Falco rule that
@@ -1201,7 +1258,8 @@ async fn report(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
     let p = &s.placement;
     let at = |loc: &Option<String>| loc.as_deref().unwrap_or("?").to_string();
     ctx.note(&format!(
-        "metrics: {} in {} ({}), kept {}",
+        "metrics: {} in {} ({}), kept {} and up to a month more (VictoriaMetrics drops whole \
+         months): size the two to each other",
         s.metrics_size,
         at(&p.metrics),
         p.metrics_class,
@@ -1897,6 +1955,80 @@ async fn logs(ctx: &Ctx, cluster: &Cluster, release: &Release) -> String {
 
 /// The path under the apiserver that reaches `service`'s `port`, so a
 /// query needs nothing but kubectl.
+const GIB: f64 = (1u64 << 30) as f64;
+
+/// The nodes of the running pods that mount a store's claim, from
+/// `kubectl get pods -o json` of the namespace.
+fn claim_nodes(pods: &Value) -> std::collections::BTreeSet<String> {
+    pods["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| p["status"]["phase"] == "Running")
+        .filter(|p| {
+            p["spec"]["volumes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v["persistentVolumeClaim"]["claimName"].as_str())
+                .any(|c| c == METRICS_CLAIM || c == LOGS_CLAIM)
+        })
+        .filter_map(|p| p["spec"]["nodeName"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// Each store's claim in a kubelet's `/stats/summary`, with its used and
+/// whole size in bytes.
+fn claim_use(summary: &str) -> Vec<(String, u64, u64)> {
+    let summary: Value = serde_json::from_str(summary).unwrap_or_default();
+    summary["pods"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|p| p["volume"].as_array().into_iter().flatten())
+        .filter(|v| v["pvcRef"]["namespace"] == NAMESPACE)
+        .filter_map(|v| {
+            let claim = v["pvcRef"]["name"].as_str()?;
+            let capacity = v["capacityBytes"].as_u64().filter(|c| *c > 0)?;
+            (claim == METRICS_CLAIM || claim == LOGS_CLAIM).then(|| {
+                (
+                    claim.to_string(),
+                    v["usedBytes"].as_u64().unwrap_or(0),
+                    capacity,
+                )
+            })
+        })
+        .collect()
+}
+
+/// What to do about a store's claim this full, if it's too full.
+fn too_full(claim: &str, used: u64, capacity: u64) -> Option<String> {
+    let full = used as f64 / capacity as f64;
+    if claim == METRICS_CLAIM && full > METRICS_FULL_VERIFY {
+        Some(
+            "VictoriaMetrics goes read-only when it fills, and drops a month only once all of \
+             it is past obs_metrics_retention, so it holds up to the retention and a month more: \
+             raise obs_metrics_size (a volume grows in place) or lower obs_metrics_retention"
+                .into(),
+        )
+    } else if claim == LOGS_CLAIM && full > LOGS_FULL {
+        Some(format!(
+            "VictoriaLogs drops old logs from {LOGS_TRIM_PERCENT}% on and isn't keeping up: \
+             raise obs_logs_size or lower obs_logs_retention"
+        ))
+    } else {
+        None
+    }
+}
+
+/// Whether VictoriaMetrics' own `/metrics` say it's read-only.
+fn read_only(metrics: &str) -> bool {
+    metrics.lines().any(|l| {
+        l.starts_with("vm_storage_is_read_only")
+            && l.split_whitespace().last().is_some_and(|v| v != "0")
+    })
+}
+
 fn proxy(service: &str, port: u16, path: &str) -> String {
     format!("/api/v1/namespaces/{NAMESPACE}/services/{service}:{port}/proxy{path}")
 }
@@ -1974,6 +2106,42 @@ async fn verify(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
             .read_only()
             .output()
     };
+
+    // How full the volumes are, from the kubelets that mount them: they
+    // know even when VictoriaMetrics is read-only (#212).
+    let pods = get_json(ctx, cluster, &["-n", NAMESPACE, "get", "pods"]).await?;
+    for node in claim_nodes(&pods) {
+        let summary = raw(format!("/api/v1/nodes/{node}/proxy/stats/summary")).await?;
+        if !summary.success() {
+            ctx.note(&format!(
+                "can't read how full the volumes on {node} are: {}",
+                summary.combined().trim()
+            ));
+            continue;
+        }
+        for (claim, used, capacity) in claim_use(&summary.stdout) {
+            let line = format!(
+                "{claim} is {:.0}% full ({:.1} of {:.1} GiB)",
+                100.0 * used as f64 / capacity as f64,
+                used as f64 / GIB,
+                capacity as f64 / GIB
+            );
+            match too_full(&claim, used, capacity) {
+                Some(fix) => problems.push(format!("{line}: {fix}")),
+                None => ctx.log(&line),
+            }
+        }
+    }
+    let own = raw(proxy(METRICS, METRICS_PORT, "/metrics")).await?;
+    if own.success() && read_only(&own.stdout) {
+        problems.push(
+            "VictoriaMetrics is read-only, its volume full: it drops every scrape, so the \
+             alerts see nothing new; raise obs_metrics_size (a volume grows in place) or \
+             lower obs_metrics_retention, and it writes again once there's room"
+                .into(),
+        );
+    }
+
     let query = proxy(
         METRICS,
         METRICS_PORT,
@@ -2505,6 +2673,77 @@ mod tests {
         );
         assert!(BENCHED_QUERY.contains(&format!("_time%3A{}", BENCH_WINDOW)));
         assert!(BENCHED_QUERY.contains("bench.summary%3A%3Dtrue"));
+    }
+
+    #[test]
+    fn the_stores_volumes_alert_before_they_fill() {
+        let groups = settings(None).rule_groups();
+        let rules = groups[0]["rules"].as_array().unwrap();
+        let expr = |name: &str| {
+            rules
+                .iter()
+                .find(|r| r["alert"] == name)
+                .and_then(|r| r["expr"].as_str())
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(
+            expr("MetricsVolumeFilling"),
+            "kubelet_volume_stats_used_bytes{namespace=\"obs\",persistentvolumeclaim=\"vmsingle-data\"} \
+             / kubelet_volume_stats_capacity_bytes{namespace=\"obs\",persistentvolumeclaim=\"vmsingle-data\"} \
+             > 0.8"
+        );
+        assert!(expr("MetricsVolumeFullSoon").starts_with(
+            "predict_linear(kubelet_volume_stats_available_bytes{namespace=\"obs\",persistentvolumeclaim=\"vmsingle-data\"}[1d]"
+        ));
+        assert!(expr("LogsVolumeFilling").contains("vlsingle-data\"} > 0.9"));
+        // Past the point VictoriaLogs trims at, or it would always fire.
+        assert!(LOGS_FULL * 100.0 > f64::from(LOGS_TRIM_PERCENT));
+        assert!(METRICS_FULL_ALERT < METRICS_FULL_VERIFY);
+        let summary = rules
+            .iter()
+            .find(|r| r["alert"] == "MetricsVolumeFilling")
+            .unwrap()["annotations"]["summary"]
+            .as_str()
+            .unwrap();
+        assert!(summary.starts_with("obs/vmsingle-data is {{ $value | humanizePercentage }} full"));
+    }
+
+    #[test]
+    fn verify_reads_how_full_the_volumes_are() {
+        let pods = json!({"items": [
+            {"spec": {"nodeName": "w1", "volumes": [{"persistentVolumeClaim": {"claimName": METRICS_CLAIM}}]},
+             "status": {"phase": "Running"}},
+            {"spec": {"nodeName": "w9", "volumes": [{"persistentVolumeClaim": {"claimName": LOGS_CLAIM}}]},
+             "status": {"phase": "Failed"}},
+            {"spec": {"nodeName": "w2", "volumes": [{"emptyDir": {}}]}, "status": {"phase": "Running"}},
+        ]});
+        assert_eq!(claim_nodes(&pods).into_iter().collect::<Vec<_>>(), ["w1"]);
+
+        let summary = json!({"pods": [
+            {"volume": [{"pvcRef": {"name": METRICS_CLAIM, "namespace": NAMESPACE},
+                         "usedBytes": 10353115136u64, "capacityBytes": 10464022528u64}]},
+            {"volume": [{"pvcRef": {"name": "registry-data", "namespace": "registry"},
+                         "usedBytes": 1, "capacityBytes": 2}, {"name": "tmp"}]},
+        ]})
+        .to_string();
+        assert_eq!(
+            claim_use(&summary),
+            [(METRICS_CLAIM.to_string(), 10353115136, 10464022528)]
+        );
+        assert!(claim_use("not json").is_empty());
+
+        assert!(too_full(METRICS_CLAIM, 86, 100).is_some());
+        assert!(too_full(METRICS_CLAIM, 84, 100).is_none());
+        // VictoriaLogs sits near 80% by design.
+        assert!(too_full(LOGS_CLAIM, 86, 100).is_none());
+        assert!(too_full(LOGS_CLAIM, 91, 100).is_some());
+
+        assert!(read_only(
+            "# TYPE vm_storage_is_read_only gauge\nvm_storage_is_read_only{path=\"/storage\"} 1\n"
+        ));
+        assert!(!read_only("vm_storage_is_read_only{path=\"/storage\"} 0\n"));
+        assert!(!read_only(""));
     }
 
     #[test]
