@@ -100,7 +100,7 @@ const RETENTION_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// it (#211): its first pass deletes the idle provider keys stored now,
 /// which can't be undone. Until the notice is out, an API deploy for
 /// anything else leaves the stored data alone.
-const RETENTION_ON: bool = false;
+const RETENTION_ON: bool = true;
 
 async fn apply_retention_forever(app: Arc<App>) {
     if !RETENTION_ON {
