@@ -378,8 +378,10 @@ Your own apps get scraped once their Service (or Pod) has
 `prometheus.io/scrape: "true"` and `prometheus.io/port: "<port>"`.
 Firing alerts are POSTed to `<obs_alert_webhook>/api/v2/alerts`, the way
 Alertmanager would get them; without a webhook they're still evaluated and
-kept as the `ALERTS` series. More room or time: `obs_metrics_size`,
-`obs_logs_size`, `obs_metrics_retention`, `obs_logs_retention`. Your own
+kept as the `ALERTS` series. Out of the box it scrapes once a minute and
+keeps a week of metrics and of logs. More room or time: `obs_metrics_size`,
+`obs_logs_size`, `obs_metrics_retention`, `obs_logs_retention`,
+`obs_scrape_interval`. Your own
 alerts: `obs_alert_groups`, in the Prometheus rules format.
 
 ## etcd snapshots, somewhere else

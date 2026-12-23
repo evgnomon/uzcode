@@ -100,7 +100,7 @@
 //! * `obs_metrics_size`, `obs_logs_size`: the volume sizes (default: 10Gi,
 //!   Hetzner's smallest). They can grow later, never shrink.
 //! * `obs_metrics_retention`, `obs_logs_retention`: how long to keep them
-//!   (default: 30d and 14d). Logs also make room by themselves when their
+//!   (default: 7d each). Logs also make room by themselves when their
 //!   volume is 80% full. Metrics don't: VictoriaMetrics drops a month only
 //!   once all of it is past the retention, so it holds up to the retention
 //!   and a month more, and goes read-only when its volume fills. The
@@ -108,6 +108,9 @@
 //!   when the last day's pace fills it within 3 days, `LogsVolumeFilling`
 //!   at 90%), and `obs/verify` fails at 85% (logs: 90%), so size the two
 //!   to each other before that.
+//! * `obs_scrape_interval`: how often VictoriaMetrics scrapes each target
+//!   (default: 1m). Each scrape is a sample on disk, so this is the other
+//!   way to make the volume last.
 //! * `obs_metrics_location`, `obs_logs_location`: where each store keeps
 //!   its volume, e.g. `fsn1` and `hel1`. Both need a Hetzner Cloud worker.
 //!   With a single such location, set `obs_logs_location` to it to keep
@@ -335,6 +338,8 @@ pub struct Settings {
     pub logs_size: String,
     pub metrics_retention: String,
     pub logs_retention: String,
+    /// How often VictoriaMetrics scrapes each target.
+    pub scrape_interval: String,
     pub placement: Placement,
     pub webhook: Option<String>,
     pub alert_groups: Vec<Value>,
@@ -458,8 +463,12 @@ impl Settings {
             enabled: var(vars, "obs_enabled")?.unwrap_or(false),
             metrics_size: var(vars, "obs_metrics_size")?.unwrap_or_else(|| "10Gi".into()),
             logs_size: var(vars, "obs_logs_size")?.unwrap_or_else(|| "10Gi".into()),
-            metrics_retention: var(vars, "obs_metrics_retention")?.unwrap_or_else(|| "30d".into()),
-            logs_retention: var(vars, "obs_logs_retention")?.unwrap_or_else(|| "14d".into()),
+            // A week is enough to look back on (uzcode/uzcode#197).
+            metrics_retention: var(vars, "obs_metrics_retention")?.unwrap_or_else(|| "7d".into()),
+            logs_retention: var(vars, "obs_logs_retention")?.unwrap_or_else(|| "7d".into()),
+            // Not the chart's 15s: a quarter of the samples, and every
+            // rule and dashboard looks at 5m or more.
+            scrape_interval: var(vars, "obs_scrape_interval")?.unwrap_or_else(|| "1m".into()),
             placement: Placement::new(
                 layout,
                 var::<String>(vars, "obs_metrics_location")?.as_deref(),
@@ -558,7 +567,13 @@ impl Settings {
                     "mode": "deployment",
                     "retentionPeriod": self.metrics_retention,
                     "persistentVolume": {"enabled": true, "existingClaim": METRICS_CLAIM},
-                    "scrape": {"enabled": true, "extraScrapeConfigs": self.host_scrapes()},
+                    // Helm merges `config.global` into the chart's scrape
+                    // config, keeping its scrape_configs.
+                    "scrape": {
+                        "enabled": true,
+                        "config": {"global": {"scrape_interval": self.scrape_interval}},
+                        "extraScrapeConfigs": self.host_scrapes(),
+                    },
                     // The ingress nodes' daemons serve their metrics to it
                     // (#26).
                     "service": {"annotations": {HOST_METRICS_ANNOTATION: ZONE_INGRESS}},
@@ -2283,8 +2298,9 @@ mod tests {
             enabled: true,
             metrics_size: "10Gi".into(),
             logs_size: "10Gi".into(),
-            metrics_retention: "30d".into(),
-            logs_retention: "14d".into(),
+            metrics_retention: "7d".into(),
+            logs_retention: "7d".into(),
+            scrape_interval: "1m".into(),
             placement: Placement::new(&layout(&[("w1", "fsn1"), ("w2", "hel1")]), None, None),
             webhook: webhook.map(str::to_string),
             alert_groups: Vec::new(),
@@ -2545,6 +2561,8 @@ mod tests {
             json!({"targets": ["10.42.8.0:9110"], "labels": {"node": "ingress-2", "service": "node-exporter"}})
         );
         assert_eq!(server["scrape"]["enabled"], true);
+        assert_eq!(server["scrape"]["config"]["global"]["scrape_interval"], "1m");
+        assert_eq!(server["retentionPeriod"], "7d");
         assert_eq!(server["extraArgs"]["promscrape.configCheckInterval"], "1m");
         // No ingress node, no job.
         let none = settings(None).values(release(METRICS));
