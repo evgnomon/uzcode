@@ -22,7 +22,8 @@ use std::process::{Command, ExitCode};
         uz terminal window open work\n  \
         uz terminal tab new logs --in work\n  \
         uz terminal tab move logs --to play\n  \
-        uz terminal split right"
+        uz terminal split right\n  \
+        uz terminal title fix the login bug"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -40,6 +41,17 @@ enum Noun {
     /// Split the current tab and close or list its splits
     #[command(subcommand)]
     Split(SplitCmd),
+    /// Name the tab this runs in; outside a window it does nothing
+    #[command(
+        long_about = "Name the tab this runs in, whichever tab is in front.\n\n\
+            Outside a window (no tmux around it) it does nothing and says nothing, \
+            so scripts and agents can call it anywhere. With no words, the tab \
+            goes back to naming itself after what runs in it."
+    )]
+    Title {
+        /// The name, a few words
+        words: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -150,7 +162,43 @@ fn run(noun: Noun) -> Result<(), String> {
         Noun::Window(cmd) => window(cmd),
         Noun::Tab(cmd) => tab(cmd),
         Noun::Split(cmd) => split(cmd),
+        Noun::Title { words } => {
+            title(&words);
+            Ok(())
+        }
     }
+}
+
+/// The longest name a tab gets, in characters; more crowds the tab bar.
+const TITLE_MAX: usize = 40;
+
+/// Names the tab this runs in. A title is only nice to have: outside a
+/// window, or when tmux fails, it quietly does nothing.
+fn title(words: &[String]) {
+    let inside = std::env::var_os("TMUX").is_some_and(|v| !v.is_empty());
+    let Some(pane) = std::env::var("TMUX_PANE").ok().filter(|_| inside) else {
+        return;
+    };
+    let args = title_args(&pane, &words.join(" "));
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let _ = tmux(&args);
+}
+
+/// What tmux is told to name the tab holding `pane` (where this runs, not
+/// the tab in front): `text`, one line and cut short, or with none, the name
+/// tmux picks itself.
+fn title_args(pane: &str, text: &str) -> Vec<String> {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_empty() {
+        return ["set-option", "-w", "-t", pane, "automatic-rename", "on"]
+            .map(String::from)
+            .to_vec();
+    }
+    let mut name: String = text.chars().take(TITLE_MAX).collect();
+    if name.len() < text.len() {
+        name = format!("{}…", name.trim_end());
+    }
+    vec!["rename-window".into(), "-t".into(), pane.into(), name]
 }
 
 fn window(cmd: WindowCmd) -> Result<(), String> {
@@ -461,6 +509,20 @@ mod tests {
     }
 
     #[test]
+    fn titles_name_the_tab_this_runs_in() {
+        assert_eq!(
+            title_args("%3", " fix  the\nlogin bug "),
+            ["rename-window", "-t", "%3", "fix the login bug"]
+        );
+        let long = title_args("%3", &"word ".repeat(20));
+        assert!(long[3].ends_with('…') && long[3].chars().count() <= TITLE_MAX + 1);
+        assert_eq!(
+            title_args("%3", "  "),
+            ["set-option", "-w", "-t", "%3", "automatic-rename", "on"]
+        );
+    }
+
+    #[test]
     fn tmux_words_never_show() {
         assert_eq!(
             explain("can't find session: =work\n"),
@@ -481,6 +543,8 @@ mod tests {
         Cli::try_parse_from(["tm", "tab", "new", "logs", "--in", "work"]).unwrap();
         Cli::try_parse_from(["tm", "tab", "move", "logs", "--to", "play"]).unwrap();
         Cli::try_parse_from(["tm", "split", "close"]).unwrap();
+        Cli::try_parse_from(["tm", "title", "fix", "the", "login", "bug"]).unwrap();
+        Cli::try_parse_from(["tm", "title"]).unwrap();
         assert!(Cli::try_parse_from(["tm", "tab", "move", "logs"]).is_err());
     }
 }

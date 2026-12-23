@@ -2309,6 +2309,21 @@ fn touched_dir(call: &Value) -> Option<PathBuf> {
     dir.canonicalize().ok()
 }
 
+/// What the model is told when uz runs in a tmux tab: to name it after the
+/// task, in a call beside the others of its first reply, so it costs no
+/// round trip of its own. Only there, so nobody else pays for the words.
+const TITLE: &str = " uz runs in a tmux tab, which `uz terminal title` names. In your first \
+     reply of this session that calls tools, add one more bash call beside the others: \
+     `uz terminal title <two to four words on the task>` (title 'title the tab'), never a \
+     reply of its own for it. Title it once; again only when the task moves on to \
+     something else.";
+
+/// uz runs in a tmux tab of its own (not as a session of `uz --remote`).
+fn in_tmux() -> bool {
+    let set = |var| std::env::var_os(var).is_some_and(|v| !v.is_empty());
+    set("TMUX") && set("TMUX_PANE") && !headless::on()
+}
+
 fn system_prompt(
     model: &str,
     ask: bool,
@@ -2337,12 +2352,13 @@ fn system_prompt(
     // [`claude::SESSION`], so the provider caches the first part (with the
     // tools before it) once for every session, in any directory.
     let subagents = if subagents() { SUBAGENTS_SKILL } else { "" };
+    let title = if in_tmux() { TITLE } else { "" };
     format!(
         "You are uz, the uzcode coding agent, running in a terminal on the user's machine. \
          Use the tools to look around, run commands and change files.\n\n{MAIN_SKILL}\
          {subagents}{}\
          You run on the model {model}. The working directory is {cwd}. Commands: {confirms}. \
-         {sees}{}{}",
+         {sees}{title}{}{}",
         claude::SESSION,
         skills::block(&skills::here(), skills),
         instructions_block(instructed)
@@ -6805,6 +6821,9 @@ mod tests {
         assert_eq!(sa.len(), 2);
         assert_eq!(sa[0], sb[0]);
         assert!(sa[1].contains("m1") && !sa[0].contains("m1"));
+        // The tab's title is this session's business, not every one's.
+        assert!(!sa[0].contains(TITLE));
+        assert_eq!(sa[1].contains(TITLE), in_tmux());
     }
 
     #[test]

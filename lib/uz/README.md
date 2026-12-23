@@ -742,6 +742,12 @@ switching scripts over to the `uz` commands is a good idea.
 
 For `uz terminal`, the dotfiles give you the shell alias `t`.
 
+`uz terminal title fix the login bug` names the tab it runs in, and outside
+tmux it quietly does nothing, so it's safe to drop into any script. The agent
+uses it too: started in a tmux tab, uz names the tab after your task, in the
+same reply as its first look around, so you can tell your sessions apart at a
+glance and it costs no extra round trip.
+
 ### Cloud VMs
 
 `uz vm` takes the same commands and size options to Hetzner Cloud or UpCloud
