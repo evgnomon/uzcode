@@ -432,6 +432,88 @@ pub async fn add_account(context: &str, addr: &str, new: NewAccount) -> Result<(
     Ok(())
 }
 
+/// What [`keep_account`] found or did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kept {
+    /// The account was there, and kept its password.
+    There,
+    /// It was made, with the password.
+    Made,
+    /// It was there, and has the password now.
+    Reset,
+}
+
+/// An account for a service of the cluster to send from (`obs`'s alerts,
+/// ...), kept without a terminal: `addr` is made with `password`
+/// (`password: None` only checks it's there), and one already there gets
+/// it when `reset`.
+pub async fn keep_account(
+    context: &str,
+    addr: &str,
+    password: Option<&str>,
+    reset: bool,
+    description: &str,
+) -> Result<Kept> {
+    let (local, domain) = address(addr)?;
+    let addr = format!("{local}@{domain}");
+    let accounts = Accounts::load(context).await?;
+    let found = accounts.all.iter().find(|a| accounts.email(a) == addr);
+    let Some(secret) = password else {
+        return Ok(if found.is_some() {
+            Kept::There
+        } else {
+            Kept::Made
+        });
+    };
+    let credentials = list(vec![json!({"@type": "Password", "secret": secret})]);
+    match found {
+        Some(_) if !reset => Ok(Kept::There),
+        Some(account) => {
+            if items(&account["credentials"])
+                .iter()
+                .any(|c| c["@type"] != "Password")
+            {
+                bail!("{addr} has app passwords or API keys: give it its own address");
+            }
+            accounts
+                .stalwart
+                .update(
+                    "x:Account",
+                    &id(account)?,
+                    json!({"credentials": credentials}),
+                )
+                .await?;
+            Ok(Kept::Reset)
+        }
+        None => {
+            if let Some(owner) = accounts.owner(&addr) {
+                bail!("{owner} has {addr} already, as an alias");
+            }
+            let domain_id = accounts.domains.id(&domain)?;
+            accounts
+                .stalwart
+                .create(
+                    "x:Account",
+                    json!({
+                        "@type": "User",
+                        "name": local,
+                        "domainId": domain_id,
+                        "credentials": credentials,
+                        "roles": {"@type": "User"},
+                        "permissions": {"@type": "Inherit"},
+                        "encryptionAtRest": {"@type": "Disabled"},
+                        "aliases": {},
+                        "memberGroupIds": {},
+                        "quotas": {},
+                        "description": description,
+                    }),
+                )
+                .await?;
+            Ok(Kept::Made)
+        }
+    }
+}
+
 /// `uz mail account rm`: the account and all its mail.
 pub async fn remove_account(context: &str, addr: &str, yes: bool) -> Result<()> {
     let accounts = Accounts::load(context).await?;

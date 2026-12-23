@@ -148,9 +148,10 @@ pub const MAIL_PORTS: [(&str, u16); 5] = [
 pub const SUBMISSIONS_PORT: u16 = 465;
 
 /// Who sends through Stalwart inside the cluster, not through the edge:
-/// clusterlean's contact form (see `clusterlean_smtp_host`).
+/// clusterlean's contact form (see `clusterlean_smtp_host`) and obs's
+/// Alertmanager (see `obs_alert_mail`).
 fn senders() -> Vec<mesh::Caller<'static>> {
-    vec![clusterlean::caller()]
+    vec![clusterlean::caller(), super::obs::alerts_caller()]
 }
 
 /// The doors of Stalwart's gate for the Envoys, one for each mail port
@@ -1882,7 +1883,14 @@ mod tests {
         assert_eq!(g.app_port(), 465);
         assert_eq!(
             g.callers(),
-            ["spiffe://cluster.local/ns/clusterlean/svc/web"]
+            [
+                "spiffe://cluster.local/ns/clusterlean/svc/web",
+                "spiffe://cluster.local/ns/obs/svc/alertmanager",
+            ]
+        );
+        assert_eq!(
+            senders["spec"]["ingress"][0]["from"][1]["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"],
+            "obs"
         );
         assert_eq!(g.doors[0].proxy, mesh::Proxy::Send);
         let mail_doors = &g.doors[1..=MAIL_DOORS.len()];

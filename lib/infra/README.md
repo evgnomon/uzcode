@@ -305,7 +305,7 @@ agents to ask questions:
 kube:
   cp-1:
     obs_enabled: true
-    obs_alert_webhook: https://agent.example.com/alerts
+    obs_alert_mail: you@example.com
 ```
 
 ```bash
@@ -376,9 +376,14 @@ kubectl get --raw '/api/v1/namespaces/obs/services/vlsingle:9428/proxy/select/lo
 
 Your own apps get scraped once their Service (or Pod) has
 `prometheus.io/scrape: "true"` and `prometheus.io/port: "<port>"`.
-Firing alerts are POSTed to `<obs_alert_webhook>/api/v2/alerts`, the way
-Alertmanager would get them; without a webhook they're still evaluated and
-kept as the `ALERTS` series. Out of the box it scrapes once a minute and
+Want firing alerts in your inbox? Set `obs_alert_mail: you@example.com`
+next to `mail_host`, and an Alertmanager mails them to you through your own
+Stalwart, from an `alerts@` account it makes there by itself: once when an
+alert fires, every 12 hours while it does, and once more when it's over.
+Firing alerts can also be POSTed to `<obs_alert_webhook>/api/v2/alerts`, the
+way Alertmanager would get them. With neither, they're still evaluated and
+kept as the `ALERTS` series, but `uz kube sync -t obs` tells you plainly
+that nobody would hear of them. Out of the box it scrapes once a minute and
 keeps a week of metrics and of logs. More room or time: `obs_metrics_size`,
 `obs_logs_size`, `obs_metrics_retention`, `obs_logs_retention`,
 `obs_scrape_interval`. Your own

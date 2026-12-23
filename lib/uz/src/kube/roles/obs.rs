@@ -8,16 +8,17 @@
 //! ```text
 //! node-exporter      ─┐
 //! the edge's nodes   ─┤  (node_exporter on the host, run by uzcoded)
-//! kube-state-metrics ─┼─► VictoriaMetrics ◄── vmalert ──► your webhook
-//! your apps /metrics ─┘   (scrapes + stores)
-//!
-//! container logs ──► victoria-logs-collector ──► VictoriaLogs ◄── vmalert-logs ──► your webhook
+//! kube-state-metrics ─┼─► VictoriaMetrics ◄── vmalert ──► Alertmanager ──► mail (Stalwart)
+//! your apps /metrics ─┘   (scrapes + stores)    └──► your webhook   ▲
+//!                                                                   │
+//! container logs ──► victoria-logs-collector ──► VictoriaLogs ◄── vmalert-logs
 //! the edge's logs ──► uzcoded (on the host) ────────┤
 //! Falco's events ───► uzcoded (every node) ─────────┘
 //! ```
 //!
 //! Seven helm releases from the `vm` and `prometheus-community` chart
-//! repositories: the two collectors in `obs-agents`, the rest in `obs`.
+//! repositories, and Alertmanager with `obs_alert_mail`: the two
+//! collectors in `obs-agents`, the rest in `obs`.
 //! VictoriaMetrics and VictoriaLogs keep their data on Hetzner Cloud Volumes from
 //! [`hcloud_csi`](super::hcloud_csi), in two different locations, so losing
 //! a location loses metrics or logs, never both. Metrics go to the primary
@@ -115,10 +116,24 @@
 //!   its volume, e.g. `fsn1` and `hel1`. Both need a Hetzner Cloud worker.
 //!   With a single such location, set `obs_logs_location` to it to keep
 //!   both stores there; the role won't do that on its own.
+//! * `obs_alert_mail`: who gets firing alerts by mail, one address or a
+//!   comma-separated few (#213). Both vmalerts send them to Alertmanager
+//!   (an eighth release, in `obs`), which mails them through the cluster's
+//!   own Stalwart (the [`mail`](super::mail) role, `mail_host`): from its
+//!   pod's 127.0.0.1:465, through its caller gate ([`alerts_caller`]) to
+//!   Stalwart's gate by its certificate, the TLS inside still checked for
+//!   `mail_host`. It logs in as `obs_alert_mail_from` (default:
+//!   `alerts@<the mail host's zone>`), an account the role makes on
+//!   Stalwart itself, with a random password kept in
+//!   obs/alertmanager-smtp; deleting that Secret gives the account a new
+//!   one. A firing alert mails at once and again every 12 hours, and once
+//!   more when it's resolved.
 //! * `obs_alert_webhook`: where vmalert sends firing alerts, as
 //!   Alertmanager would get them: a POST of a JSON list of alerts to
-//!   `<url>/api/v2/alerts`. Without it, alerts are only evaluated, and kept
-//!   in VictoriaMetrics as the `ALERTS` series.
+//!   `<url>/api/v2/alerts`; with `obs_alert_mail` too, they go to both.
+//!   With neither, alerts are only evaluated, and kept in VictoriaMetrics
+//!   as the `ALERTS` series: `obs/report` warns and `obs/verify` fails, as
+//!   nobody would hear of them.
 //! * `obs_alert_groups`: more vmalert rule groups, in the Prometheus rules
 //!   format, next to the built-in `cluster` group. `vmalert-logs` sends
 //!   its alerts to the same webhook.
@@ -151,7 +166,7 @@ use crate::kube::roles::hcloud_csi::{
     self, DRIVER, GENERIC_CLASS, Layout, PROVIDER, PROVIDER_KEY, TOPOLOGY_KEY,
 };
 use crate::kube::roles::netpol::{self, Peers};
-use crate::kube::roles::{mesh, rustfs};
+use crate::kube::roles::{mail, mesh, rustfs};
 use crate::kube::{
     apply, files_dir, get_json, helm, helm_repo, kubectl, restricted_container, restricted_pod,
     unset, var,
@@ -213,6 +228,17 @@ const HOST_METRICS_JOB: &str = "node-exporter-hosts";
 /// The daemon's lines say so in their `collector` field.
 const HOST_COLLECTOR: &str = "uzcoded";
 const ALERTS_PORT: u16 = 8880;
+/// Where both vmalerts send their alerts with `obs_alert_mail` (#213),
+/// which mails them.
+const ALERTMANAGER: &str = "alertmanager";
+const ALERTMANAGER_PORT: u16 = 9093;
+/// Who it runs as: its image's user, `nobody`.
+const ALERTMANAGER_UID: u32 = 65534;
+/// The password of the mail account it sends from, in `password`.
+const ALERT_MAIL_SECRET: &str = "alertmanager-smtp";
+const ALERT_MAIL_DIR: &str = "/etc/alertmanager-smtp";
+/// What an alert's mail starts its subject with.
+const ALERT_SUBJECT: &str = "[{{ .Status | toUpper }}{{ if eq .Status \"firing\" }}:{{ .Alerts.Firing | len }}{{ end }}] {{ .GroupLabels.alertname }}";
 
 /// VictoriaLogs drops its oldest logs once its volume is this full (in
 /// percent), so it sits just under it.
@@ -297,6 +323,14 @@ pub const RELEASES: &[Release] = &[
         daemon: false,
     },
     Release {
+        name: ALERTMANAGER,
+        chart: "prometheus-community/alertmanager",
+        version: "2.0.1",
+        step: "alertmanager",
+        title: "Run Alertmanager, mailing firing alerts through the cluster's Stalwart",
+        daemon: false,
+    },
+    Release {
         name: LOGS,
         chart: "vm/victoria-logs-single",
         version: "0.13.10",
@@ -342,6 +376,14 @@ pub struct Settings {
     pub scrape_interval: String,
     pub placement: Placement,
     pub webhook: Option<String>,
+    /// Who gets firing alerts by mail (`obs_alert_mail`).
+    pub alert_mail: Option<String>,
+    /// The account they're sent from (`obs_alert_mail_from`).
+    pub alert_mail_from: String,
+    /// The cluster's mail server (`mail_host`), which sends them.
+    pub mail_host: Option<String>,
+    /// The kube context, which the mails name.
+    pub context: String,
     pub alert_groups: Vec<Value>,
     /// Whether the rustfs role runs, which keeps the dashboards.
     pub rustfs: bool,
@@ -459,6 +501,33 @@ impl Settings {
         {
             bail!("obs_alert_webhook must be an http:// or https:// URL, not {w}");
         }
+        let alert_mail = var::<String>(vars, "obs_alert_mail")?
+            .map(|to| {
+                to.split(',')
+                    .map(str::trim)
+                    .filter(|a| !a.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .filter(|to| !to.is_empty());
+        for to in alert_mail.iter().flat_map(|to| to.split(", ")) {
+            crate::mail::manage::address(to).with_context(|| format!("obs_alert_mail has {to}"))?;
+        }
+        let mail_host = var::<String>(vars, "mail_host")?
+            .map(|h| h.trim().trim_end_matches('.').to_lowercase())
+            .filter(|h| !h.is_empty());
+        let alert_mail_from = match var::<String>(vars, "obs_alert_mail_from")? {
+            Some(from) => {
+                let (local, domain) = crate::mail::manage::address(&from)
+                    .context("obs_alert_mail_from has to be an address")?;
+                format!("{local}@{domain}")
+            }
+            None => {
+                let host = mail_host.as_deref().unwrap_or("mail.example.com");
+                let zone = host.split_once('.').map_or(host, |(_, zone)| zone);
+                format!("alerts@{zone}")
+            }
+        };
         Ok(Settings {
             enabled: var(vars, "obs_enabled")?.unwrap_or(false),
             metrics_size: var(vars, "obs_metrics_size")?.unwrap_or_else(|| "10Gi".into()),
@@ -475,6 +544,10 @@ impl Settings {
                 var::<String>(vars, "obs_logs_location")?.as_deref(),
             ),
             webhook,
+            alert_mail,
+            alert_mail_from,
+            mail_host,
+            context: String::new(),
             alert_groups: var(vars, "obs_alert_groups")?.unwrap_or_default(),
             rustfs: var::<String>(vars, "rustfs_host")?.is_some_and(|h| !h.trim().is_empty()),
             dashboards_dir: match var::<String>(vars, "obs_dashboards_dir")? {
@@ -487,6 +560,58 @@ impl Settings {
             collector_on_edge: false,
             node_exporter_on_edge: false,
             edge_hosts: Vec::new(),
+        })
+    }
+
+    /// Whether firing alerts are mailed: someone to mail them to, and the
+    /// cluster's Stalwart to send them.
+    pub fn mails(&self) -> bool {
+        self.alert_mail.is_some() && self.mail_host.is_some()
+    }
+
+    /// Where the vmalerts send firing alerts, Alertmanager's API under
+    /// each: none when nobody would hear of them.
+    pub fn notifiers(&self) -> Vec<String> {
+        let mut urls: Vec<String> = self.webhook.iter().cloned().collect();
+        if self.mails() {
+            urls.push(format!("http://{ALERTMANAGER}:{ALERTMANAGER_PORT}"));
+        }
+        urls
+    }
+
+    /// Points a vmalert's `server` values at [`Self::notifiers`], or at
+    /// nothing.
+    fn notify(&self, server: &mut Value) {
+        match self.notifiers().as_slice() {
+            [] => server["extraArgs"]["notifier.blackhole"] = json!(true),
+            [one] => server["notifier"] = json!({"url": one}),
+            many => server["notifier"] = json!({"url": many}),
+        }
+    }
+
+    /// Alertmanager's config: every alert to [`Self::alert_mail`], grouped
+    /// by its name, through the caller gate to Stalwart.
+    fn alertmanager_config(&self) -> Value {
+        let from = &self.alert_mail_from;
+        json!({
+            "route": {
+                "receiver": "mail",
+                "group_by": ["alertname"],
+                "group_wait": "30s",
+                "group_interval": "5m",
+                "repeat_interval": "12h",
+            },
+            "receivers": [{"name": "mail", "email_configs": [{
+                "to": self.alert_mail.as_deref().unwrap_or_default(),
+                "from": format!("{} alerts <{from}>", self.context),
+                // The caller gate's end; implicit TLS, as on 465.
+                "smarthost": format!("127.0.0.1:{}", mail::SUBMISSIONS_PORT),
+                "auth_username": from,
+                "auth_password_file": format!("{ALERT_MAIL_DIR}/password"),
+                "tls_config": {"server_name": self.mail_host.as_deref().unwrap_or_default()},
+                "send_resolved": true,
+                "headers": {"Subject": format!("{ALERT_SUBJECT} on {}", self.context)},
+            }]}],
         })
     }
 
@@ -629,10 +754,7 @@ impl Settings {
                         "limits": {"memory": "256Mi"},
                     },
                 });
-                match &self.webhook {
-                    Some(url) => server["notifier"] = json!({"url": url}),
-                    None => server["extraArgs"] = json!({"notifier.blackhole": true}),
-                }
+                self.notify(&mut server);
                 // It asks VictoriaMetrics, never the API.
                 json!({"server": server, "serviceAccount": {"automountToken": false}})
             }
@@ -653,12 +775,45 @@ impl Settings {
                         "limits": {"memory": "256Mi"},
                     },
                 });
-                match &self.webhook {
-                    Some(url) => server["notifier"] = json!({"url": url}),
-                    None => server["extraArgs"]["notifier.blackhole"] = json!(true),
-                }
+                self.notify(&mut server);
                 // It asks VictoriaLogs, never the API.
                 json!({"server": server, "serviceAccount": {"automountToken": false}})
+            }
+            ALERTMANAGER => {
+                let caller = alerts_caller();
+                let (key, value) = caller.annotation();
+                let mut volumes = caller.volumes().to_vec();
+                volumes.push(json!({"name": "smtp", "secret": {"secretName": ALERT_MAIL_SECRET}}));
+                json!({
+                    "fullnameOverride": ALERTMANAGER,
+                    // It mails, and asks the API nothing: the namespace's
+                    // default account, mounting no token.
+                    "serviceAccount": {"create": false, "name": "default"},
+                    "automountServiceAccountToken": false,
+                    // What it has sent is kept in the pod: a new one mails
+                    // what's firing once more.
+                    "persistence": {"enabled": false},
+                    // Its pod rolls when the config changes instead.
+                    "configmapReload": {"enabled": false},
+                    // One of it: no peers to gossip with.
+                    "extraArgs": {"cluster.listen-address": ""},
+                    "config": self.alertmanager_config(),
+                    // Its caller gate to Stalwart, a native sidecar.
+                    "extraInitContainers": [caller.sidecar()],
+                    "extraVolumes": volumes,
+                    "extraVolumeMounts": [
+                        {"name": "smtp", "mountPath": ALERT_MAIL_DIR, "readOnly": true},
+                    ],
+                    "podAnnotations": {key: value},
+                    "podSecurityContext": restricted_pod(ALERTMANAGER_UID),
+                    "service": {"annotations": scrape(ALERTMANAGER_PORT)},
+                    // With vmalert, which may stay on the controllers.
+                    "tolerations": [controllers::toleration()],
+                    "resources": {
+                        "requests": {"cpu": "10m", "memory": "32Mi"},
+                        "limits": {"memory": "128Mi"},
+                    },
+                })
             }
             LOGS => json!({
                 // It stores what it's sent and asks the API nothing: the
@@ -928,6 +1083,21 @@ pub fn dashboards_caller() -> mesh::Caller<'static> {
     }
 }
 
+/// Alertmanager's caller gate: it mails through Stalwart's submissions on
+/// its own pod's 127.0.0.1:465, by its certificate (#213), as the contact
+/// form does (#191).
+pub fn alerts_caller() -> mesh::Caller<'static> {
+    mesh::Caller {
+        namespace: NAMESPACE,
+        name: ALERTMANAGER,
+        callees: vec![mesh::Callee {
+            namespace: mail::NAMESPACE,
+            name: mail::NAME,
+            local_port: mail::SUBMISSIONS_PORT,
+        }],
+    }
+}
+
 /// rclone copying the dashboards bucket to where vmui reads them, every
 /// minute. vmui reads the folder on every request, so no restart is needed.
 /// A shell as PID 1 ignores SIGTERM, so it says how to stop, and waits for
@@ -963,6 +1133,7 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars, layout: &Layo
     let dir = files_dir(vars, cluster);
     let mut settings = Settings::load(vars, layout, &dir)?;
     settings.edge_hosts = edge_targets(&cluster.nodes);
+    settings.context = cluster.context.clone();
     let settings = Arc::new(settings);
     let start = plan.tasks().len();
     let mut files: Vec<(PathBuf, String)> = Vec::new();
@@ -976,7 +1147,7 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars, layout: &Layo
     plan.add(
         Task::new(
             "obs/report",
-            "Plan metrics, logs and alerts: volumes and webhook",
+            "Plan metrics, logs and alerts: volumes, and who hears of alerts",
         )
         .tags(&["obs"])
         .run(move |ctx| async move { report(&ctx, &c, &s).await }),
@@ -1063,6 +1234,20 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars, layout: &Layo
         .run(move |ctx| async move { dashboards(&ctx, &c, &s).await }),
     );
 
+    let (c, s) = (cluster.clone(), settings.clone());
+    plan.add(
+        Task::new(
+            "obs/alert-account",
+            "Keep the mail account alerts go out from on Stalwart, its password in obs/alertmanager-smtp",
+        )
+        .tags(&["obs"])
+        // Alertmanager's caller gate's certificate comes from the mesh's
+        // CA; the account from Stalwart.
+        .after(["obs/namespace", "mesh/ca", "mail/verify"])
+        .when(settings.mails(), NO_MAIL)
+        .run(move |ctx| async move { alert_account(&ctx, &c, &s).await }),
+    );
+
     let base = files_dir(vars, cluster);
     for r in RELEASES {
         let mut after = vec!["obs/namespace", "obs/repos", "obs/files"];
@@ -1070,11 +1255,13 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars, layout: &Layo
             // Its sidecar reads the dashboards with that key.
             METRICS => after.extend(["obs/volumes", "obs/dashboards"]),
             LOGS => after.push("obs/volumes"),
-            // Its datasource has to answer before it starts evaluating.
-            "vmalert" => after.push("obs/metrics"),
-            LOG_ALERTS => after.extend(["obs/logs", "obs/metrics"]),
+            // Its datasource has to answer before it starts evaluating,
+            // and where it sends alerts be there.
+            "vmalert" => after.extend(["obs/metrics", "obs/alertmanager"]),
+            LOG_ALERTS => after.extend(["obs/logs", "obs/metrics", "obs/alertmanager"]),
             // Nowhere to send logs before VictoriaLogs is there.
             COLLECTOR => after.push("obs/logs"),
+            ALERTMANAGER => after.push("obs/alert-account"),
             _ => {}
         }
         let (c, s, vf) = (cluster.clone(), settings.clone(), values_file(&base, r));
@@ -1083,6 +1270,7 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars, layout: &Layo
             Task::new(format!("obs/{}", r.step), r.title)
                 .tags(&["obs"])
                 .after(after)
+                .when(r.name != ALERTMANAGER || settings.mails(), NO_MAIL)
                 .run(move |ctx| async move { install(&ctx, &c, &s, &release, &vf).await }),
         );
     }
@@ -1106,6 +1294,102 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars, layout: &Layo
     Ok(())
 }
 
+/// Why Alertmanager and its account aren't there.
+const NO_MAIL: &str = "obs_alert_mail or mail_host is not set, so no alert is mailed";
+
+/// Alertmanager's caller gate's certificate and files, and the mail
+/// account it sends from: made on Stalwart with a random password the
+/// first time, which obs/alertmanager-smtp keeps from then on. Without
+/// that Secret, the account gets a new password and the Secret has it.
+async fn alert_account(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
+    use crate::mail::manage::{Kept, keep_account};
+    if ctx.check() && ctx.deps_changed() {
+        return Ok(Outcome::Skipped(
+            "checked once Stalwart is installed".into(),
+        ));
+    }
+    let objects = json!({
+        "apiVersion": "v1",
+        "kind": "List",
+        "items": alerts_caller().objects(),
+    });
+    let mut outcome = apply(ctx, cluster, &objects.to_string()).await?;
+    let from = &s.alert_mail_from;
+    let kept = super::console::secret_field(cluster, NAMESPACE, ALERT_MAIL_SECRET, "password")
+        .await
+        .filter(|p| !p.is_empty());
+    if ctx.check() {
+        let there = keep_account(&cluster.context, from, None, false, "").await? == Kept::There;
+        return Ok(if there && kept.is_some() {
+            outcome
+        } else {
+            Outcome::Changed
+        });
+    }
+    let reset = kept.is_none();
+    let password = match kept {
+        Some(p) => p,
+        None => password::generate(
+            32,
+            Charset {
+                letters: true,
+                digits: true,
+                symbols: false,
+            },
+        )?,
+    };
+    let done = keep_account(
+        &cluster.context,
+        from,
+        Some(&password),
+        reset,
+        &format!("{}'s alerts (obs)", cluster.context),
+    )
+    .await?;
+    if reset {
+        let secret = json!({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": {"name": ALERT_MAIL_SECRET, "namespace": NAMESPACE},
+            "stringData": {"password": password},
+        });
+        // `create` or `replace`, never `apply`, which would keep a copy of
+        // the password in the last-applied annotation.
+        let found = kubectl(ctx, cluster)
+            .args([
+                "-n",
+                NAMESPACE,
+                "get",
+                "secret",
+                ALERT_MAIL_SECRET,
+                "-o",
+                "name",
+            ])
+            .any_code()
+            .read_only()
+            .output()
+            .await?;
+        let verb = if found.success() { "replace" } else { "create" };
+        kubectl(ctx, cluster)
+            .args([verb, "-f", "-"])
+            .stdin(secret.to_string())
+            .output()
+            .await?;
+        outcome = Outcome::Changed;
+    }
+    match done {
+        Kept::There => {}
+        Kept::Made => ctx.log(&format!("made {from} on Stalwart; alerts go out from it")),
+        Kept::Reset => ctx.log(&format!(
+            "{from} has a new password, kept in {NAMESPACE}/{ALERT_MAIL_SECRET}"
+        )),
+    }
+    if done != Kept::There {
+        outcome = Outcome::Changed;
+    }
+    Ok(outcome)
+}
+
 /// The labels of a release's pods: the charts put the release's name on
 /// them.
 fn release_labels(name: &str) -> Value {
@@ -1123,7 +1407,8 @@ pub fn metrics_labels() -> Value {
 /// vmalert-logs queries VictoriaLogs); vl-collector writes to
 /// VictoriaLogs, and so do the nodes' hosts (the edge's logs, #25, and
 /// every node's Falco events, #31), there and nowhere else; and the API server's proxy, which is how
-/// everything here is read with kubectl, reaches the stores and vmalert
+/// everything here is read with kubectl, reaches the stores, vmalert and
+/// Alertmanager
 /// from the controllers (`nodes`). `obs-agents` takes nothing:
 /// node-exporter is on the host's network, where no policy applies. Nor
 /// does one to the ingress nodes' own node metrics (#26), which
@@ -1161,7 +1446,7 @@ fn policies(nodes: &[Node]) -> Vec<Value> {
             "from-the-control-plane",
             json!({}),
             Peers::Only(netpol::control_plane(nodes)),
-            &[METRICS_PORT, LOGS_PORT, ALERTS_PORT],
+            &[METRICS_PORT, LOGS_PORT, ALERTS_PORT, ALERTMANAGER_PORT],
         ),
         netpol::deny(AGENTS_NAMESPACE),
     ]
@@ -1294,14 +1579,15 @@ async fn report(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
             at(&p.metrics)
         ));
     }
-    ctx.note(&match &s.webhook {
-        Some(url) => format!("firing alerts go to {url}/api/v2/alerts"),
-        None => "obs_alert_webhook is not set: alerts are evaluated and kept as the ALERTS \
-                 series, but sent nowhere"
-            .into(),
-    });
-
+    ctx.note(&alerts_go(s));
     let mut problems = p.problems.clone();
+    if s.alert_mail.is_some() && s.mail_host.is_none() {
+        problems.push(
+            "obs_alert_mail mails through the cluster's Stalwart, and mail_host is not set: \
+             set it (the mail role), or send the alerts to obs_alert_webhook instead"
+                .into(),
+        );
+    }
     for (store, loc) in [("metrics", &p.metrics), ("logs", &p.logs)] {
         let Some(loc) = loc else { continue };
         match p.workers[loc].as_slice() {
@@ -1340,6 +1626,31 @@ async fn report(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
     }
     bail!("fix these first:\n- {}", problems.join("\n- "))
 }
+
+/// Where firing alerts go, in a line: a warning when nowhere.
+fn alerts_go(s: &Settings) -> String {
+    let mut to = Vec::new();
+    if s.mails() {
+        to.push(format!(
+            "mailed to {} from {} through {}",
+            s.alert_mail.as_deref().unwrap_or_default(),
+            s.alert_mail_from,
+            s.mail_host.as_deref().unwrap_or_default()
+        ));
+    }
+    if let Some(url) = &s.webhook {
+        to.push(format!("sent to {url}/api/v2/alerts"));
+    }
+    if to.is_empty() {
+        return format!("warning: {}", NOWHERE);
+    }
+    format!("firing alerts are {}", to.join(", and "))
+}
+
+/// What `obs/report` warns of and `obs/verify` fails on.
+const NOWHERE: &str = "firing alerts go nowhere, so nobody hears of them (a volume filling up, \
+                       Falco's detections, ...): set obs_alert_mail to who gets them by mail, \
+                       or obs_alert_webhook";
 
 async fn volumes(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
     // A claim can't shrink: one bigger than asked for keeps its size.
@@ -1926,6 +2237,8 @@ async fn moved(ctx: &Ctx, cluster: &Cluster, release: &Release) -> Result<Outcom
 fn workload(release: &Release) -> String {
     let kind = if release.daemon {
         "daemonset"
+    } else if release.name == ALERTMANAGER {
+        "statefulset"
     } else {
         "deployment"
     };
@@ -2048,12 +2361,23 @@ fn proxy(service: &str, port: u16, path: &str) -> String {
     format!("/api/v1/namespaces/{NAMESPACE}/services/{service}:{port}/proxy{path}")
 }
 
+/// The value of an instant query's first sample, if it has one.
+fn sample(body: &str) -> Option<f64> {
+    serde_json::from_str::<Value>(body).ok()?["data"]["result"][0]["value"][1]
+        .as_str()?
+        .parse()
+        .ok()
+}
+
 async fn verify(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
     if ctx.check() && ctx.deps_changed() {
         return Ok(Outcome::Skipped("checked once it is installed".into()));
     }
     let mut problems = Vec::new();
-    for r in RELEASES {
+    for r in RELEASES
+        .iter()
+        .filter(|r| r.name != ALERTMANAGER || s.mails())
+    {
         let rollout = kubectl(ctx, cluster)
             .args(["-n", r.namespace(), "rollout", "status", &workload(r)])
             .arg("--timeout=300s")
@@ -2155,6 +2479,49 @@ async fn verify(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
              lower obs_metrics_retention, and it writes again once there's room"
                 .into(),
         );
+    }
+
+    // Firing alerts reach someone (#213), and did in the last hour.
+    if s.notifiers().is_empty() {
+        problems.push(NOWHERE.to_string());
+    } else {
+        ctx.log(&alerts_go(s));
+        let query = |q: &str| proxy(METRICS, METRICS_PORT, &format!("/api/v1/query?query={q}"));
+        // sum(increase(vmalert_alerts_send_errors_total[1h]))
+        let unsent = sample(
+            &raw(query(
+                "sum(increase(vmalert_alerts_send_errors_total%5B1h%5D))",
+            ))
+            .await?
+            .stdout,
+        );
+        if unsent.is_some_and(|n| n >= 1.0) {
+            problems.push(format!(
+                "the vmalerts failed to send alerts {:.0} times in the last hour: {}",
+                unsent.unwrap_or_default(),
+                s.notifiers().join(", ")
+            ));
+        }
+        if s.mails() {
+            // sum(increase(alertmanager_notifications_failed_total{integration="email"}[1h]))
+            let unmailed = sample(
+                &raw(query(
+                    "sum(increase(alertmanager_notifications_failed_total%7Bintegration%3D%22email%22%7D%5B1h%5D))",
+                ))
+                .await?
+                .stdout,
+            );
+            if unmailed.is_some_and(|n| n >= 1.0) {
+                problems.push(format!(
+                    "Alertmanager failed to mail alerts {:.0} times in the last hour, through \
+                     Stalwart as {}: its log says why (kubectl -n {NAMESPACE} logs \
+                     statefulset/{ALERTMANAGER}); a wrong password goes with a new \
+                     {NAMESPACE}/{ALERT_MAIL_SECRET}, which the next sync makes",
+                    unmailed.unwrap_or_default(),
+                    s.alert_mail_from
+                ));
+            }
+        }
     }
 
     let query = proxy(
@@ -2303,6 +2670,10 @@ mod tests {
             scrape_interval: "1m".into(),
             placement: Placement::new(&layout(&[("w1", "fsn1"), ("w2", "hel1")]), None, None),
             webhook: webhook.map(str::to_string),
+            alert_mail: None,
+            alert_mail_from: "alerts@example.net".into(),
+            mail_host: Some("mail.example.net".into()),
+            context: "test".into(),
             alert_groups: Vec::new(),
             rustfs: false,
             dashboards_dir: PathBuf::from("/nonexistent"),
@@ -2561,7 +2932,10 @@ mod tests {
             json!({"targets": ["10.42.8.0:9110"], "labels": {"node": "ingress-2", "service": "node-exporter"}})
         );
         assert_eq!(server["scrape"]["enabled"], true);
-        assert_eq!(server["scrape"]["config"]["global"]["scrape_interval"], "1m");
+        assert_eq!(
+            server["scrape"]["config"]["global"]["scrape_interval"],
+            "1m"
+        );
         assert_eq!(server["retentionPeriod"], "7d");
         assert_eq!(server["extraArgs"]["promscrape.configCheckInterval"], "1m");
         // No ingress node, no job.
@@ -2604,6 +2978,104 @@ mod tests {
         let on = settings(Some("http://agent:8080")).values(release("vmalert"));
         assert_eq!(on["server"]["notifier"]["url"], "http://agent:8080");
         assert!(on["server"].get("extraArgs").is_none());
+    }
+
+    fn mailing(webhook: Option<&str>) -> Settings {
+        Settings {
+            alert_mail: Some("ada@example.com".into()),
+            ..settings(webhook)
+        }
+    }
+
+    #[test]
+    fn alerts_are_mailed_through_alertmanager() {
+        let s = mailing(None);
+        for name in ["vmalert", LOG_ALERTS] {
+            let server = &s.values(release(name))["server"];
+            assert_eq!(
+                server["notifier"]["url"], "http://alertmanager:9093",
+                "{name}"
+            );
+            assert!(
+                server["extraArgs"].get("notifier.blackhole").is_none(),
+                "{name}"
+            );
+        }
+        // With a webhook too, to both.
+        let both = mailing(Some("http://agent:8080")).values(release("vmalert"));
+        assert_eq!(
+            both["server"]["notifier"]["url"],
+            json!(["http://agent:8080", "http://alertmanager:9093"])
+        );
+        // Without the cluster's Stalwart, nothing is mailed.
+        let no_mail = Settings {
+            mail_host: None,
+            ..mailing(None)
+        };
+        assert!(!no_mail.mails());
+        assert!(no_mail.notifiers().is_empty());
+        assert!(alerts_go(&no_mail).starts_with("warning: firing alerts go nowhere"));
+        assert!(alerts_go(&s).contains("mailed to ada@example.com from alerts@example.net"));
+    }
+
+    #[test]
+    fn alertmanager_mails_through_its_caller_gate() {
+        let v = mailing(None).values(release(ALERTMANAGER));
+        let mail = &v["config"]["receivers"][0]["email_configs"][0];
+        assert_eq!(v["config"]["route"]["receiver"], "mail");
+        assert_eq!(mail["to"], "ada@example.com");
+        assert_eq!(mail["from"], "test alerts <alerts@example.net>");
+        assert_eq!(mail["smarthost"], "127.0.0.1:465");
+        assert_eq!(mail["auth_username"], "alerts@example.net");
+        assert_eq!(
+            mail["auth_password_file"],
+            "/etc/alertmanager-smtp/password"
+        );
+        assert_eq!(mail["tls_config"]["server_name"], "mail.example.net");
+        assert_eq!(mail["send_resolved"], true);
+        assert!(
+            mail["headers"]["Subject"]
+                .as_str()
+                .unwrap()
+                .ends_with(" on test")
+        );
+        assert_eq!(v["automountServiceAccountToken"], false);
+        assert_eq!(v["persistence"]["enabled"], false);
+        assert!(v["podAnnotations"]["uzcode.ai/mesh-caller-config"].is_string());
+        assert_eq!(v["extraVolumes"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            alerts_caller().identity(),
+            "spiffe://cluster.local/ns/obs/svc/alertmanager"
+        );
+        assert_eq!(workload(release(ALERTMANAGER)), "statefulset/alertmanager");
+        // The chart's own container context, which these values keep.
+        let chart_sc = json!({
+            "allowPrivilegeEscalation": false,
+            "capabilities": {"drop": ["ALL"]},
+            "readOnlyRootFilesystem": true,
+            "runAsNonRoot": true,
+            "runAsUser": 65534,
+            "runAsGroup": 65534,
+            "seccompProfile": {"type": "RuntimeDefault"},
+        });
+        let pod = json!({
+            "securityContext": v["podSecurityContext"],
+            "volumes": v["extraVolumes"],
+            "initContainers": v["extraInitContainers"],
+            "containers": [{"name": ALERTMANAGER, "securityContext": chart_sc}],
+        });
+        assert_eq!(
+            crate::kube::restricted_violations(&pod),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn reads_a_sample() {
+        let body = r#"{"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[1700000000,"3"]}]}}"#;
+        assert_eq!(sample(body), Some(3.0));
+        assert_eq!(sample(r#"{"data":{"result":[]}}"#), None);
+        assert_eq!(sample("not json"), None);
     }
 
     #[test]
@@ -2868,9 +3340,16 @@ mod tests {
                 METRICS => &v["server"]["serviceAccount"]["automountToken"],
                 "vmalert" | LOG_ALERTS | LOGS => &v["serviceAccount"]["automountToken"],
                 "vl-collector" => &v["serviceAccount"]["automount"],
+                ALERTMANAGER => &v["automountServiceAccountToken"],
                 other => panic!("no token setting for {other}"),
             };
-            let kind = if r.daemon { "DaemonSet" } else { "Deployment" };
+            let kind = if r.daemon {
+                "DaemonSet"
+            } else if r.name == ALERTMANAGER {
+                "StatefulSet"
+            } else {
+                "Deployment"
+            };
             let listed =
                 crate::kube::roles::tokens::may_mount(r.namespace(), &format!("{kind}/{}", r.name));
             assert_eq!(mounts, &json!(listed), "{}", r.name);
@@ -2928,7 +3407,7 @@ mod tests {
         );
         let api = from("from-the-control-plane");
         assert_eq!(api["from"], json!([{"ipBlock": {"cidr": "10.42.4.0/32"}}]));
-        assert_eq!(api["ports"].as_array().unwrap().len(), 3);
+        assert_eq!(api["ports"].as_array().unwrap().len(), 4);
         // The collectors take nothing.
         let agents: Vec<_> = m["items"]
             .as_array()
