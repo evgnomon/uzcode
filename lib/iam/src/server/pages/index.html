@@ -96,7 +96,46 @@ Copyright (C) The uzcode Authors (see AUTHORS)
         Nothing yet. A new account starts with no access at all: a membership gives it, or ask us for what you need.
         Each of <a href="/home">our products</a> comes with a free trial too.
       </p>
+      <h2>Where you're logged in</h2>
+      <ul data-field="sessions"></ul>
+      <ul data-field="authorizations"></ul>
+      <h2>Your data</h2>
+      <p class="sub">
+        Everything we keep on you is on this page. Take all of it with you as one file, or delete your
+        account and all of it with it, whenever you like; no need to ask us.
+      </p>
+      <p>
+        <a class="button ghost small" href="/account/export" download>Download your data</a>
+        <a class="button ghost small danger" href="/delete">Delete your account</a>
+      </p>
       <p><button id="logout" class="button ghost small">Log out</button></p>
+    </section>
+
+    <section id="delete" class="card" hidden>
+      <h1>Delete your account</h1>
+      <p class="sub">
+        This deletes your Clusterlean account at once, for everything we make: your email, username and
+        password, your passkeys, what you've been given, and every login, here and on our sites. It can't
+        be undone.
+      </p>
+      <p data-field="billing" hidden>Your membership's billing is cancelled first, so nothing more is charged.</p>
+      <p>
+        What stays: the invoices of what you paid, which Stripe keeps for us for seven years as the Swedish
+        Bookkeeping Act requires, and a line in our audit log that the account was deleted, and when.
+      </p>
+      <p>Want a copy first? <a href="/account/export" download>Download your data</a>.</p>
+      <form id="delete-form">
+        <label>Type your email or username to go on <input name="confirm" autocomplete="off" required></label>
+        <button class="button danger">Delete my account</button>
+      </form>
+      <p data-field="relogin" hidden><button id="relogin" class="button ghost small">Log in again</button></p>
+      <p class="links"><a href="/">Back to your account</a></p>
+    </section>
+
+    <section id="deleted" class="card" hidden>
+      <h1>Your account is gone</h1>
+      <p>We've deleted it and everything that hung off it. Thanks for having been with us.</p>
+      <p class="links"><a href="/home">Clusterlean</a></p>
     </section>
 
     <section id="membership" class="card" hidden>

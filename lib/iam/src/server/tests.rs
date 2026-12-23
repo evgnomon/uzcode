@@ -427,6 +427,10 @@ struct FakeStripe {
     cancel_at_period_end: bool,
     checkout: Vec<(String, String)>,
     portal: Vec<(String, String)>,
+    /// The subscriptions cancelled.
+    cancelled: Vec<String>,
+    /// Cancelling fails, as when Stripe is down.
+    refuse_cancel: bool,
 }
 
 type Stripe = Arc<Mutex<FakeStripe>>;
@@ -469,6 +473,21 @@ async fn fake_stripe() -> (String, Stripe) {
                         "cancel_at_period_end": s.cancel_at_period_end,
                         "items": {"data": [{"current_period_end": s.period_end}]},
                     }))
+                },
+            )
+            .delete(
+                |State(s): State<Stripe>, Path(id): Path<String>| async move {
+                    let mut s = s.lock().unwrap();
+                    if s.refuse_cancel {
+                        let down = json!({"error": {"message": "down"}});
+                        return (StatusCode::SERVICE_UNAVAILABLE, axum::Json(down));
+                    }
+                    s.status = "canceled".into();
+                    s.cancelled.push(id.clone());
+                    (
+                        StatusCode::OK,
+                        axum::Json(json!({"id": id, "status": "canceled"})),
+                    )
                 },
             ),
         )
@@ -1416,4 +1435,263 @@ async fn the_break_glass_way_leaves_a_trace() {
     assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
     assert_eq!(answer.body["break_glass"][0]["what"], "grant role owner");
     assert_eq!(answer.body["break_glass"][0]["who"], who);
+}
+
+/// The console's login for `browser`: its tokens (an access token, and a
+/// refresh token IAM keeps a record of).
+async fn console_tokens(t: &TestApp, browser: &mut Browser) -> Value {
+    let callback: String =
+        url::form_urlencoded::byte_serialize(CONSOLE_CALLBACK.as_bytes()).collect();
+    let answer = browser
+        .get(&format!(
+            "/oauth/authorize?response_type=code&client_id=console&redirect_uri={callback}\
+             &scope=openid%20email%20profile&state=s"
+        ))
+        .await;
+    let code = code_of(&answer.location());
+    let tokens = swap_as(
+        t,
+        "console",
+        CONSOLE_SECRET,
+        format!("grant_type=authorization_code&code={code}&redirect_uri={callback}"),
+    )
+    .await;
+    assert_eq!(tokens.status, StatusCode::OK, "{}", tokens.body);
+    tokens.body
+}
+
+/// A user sees what IAM holds on them on the account page, and downloads
+/// all of it as one file; only from IAM's own pages, never with a token a
+/// site holds.
+#[tokio::test]
+async fn a_user_sees_and_exports_what_is_held_on_them() {
+    let Some(t) = app().await else {
+        return;
+    };
+    let mut ada = Browser::new(&t);
+    sign_up(&t, &mut ada, "ada", "ada@example.com").await;
+    add_passkey(&t, &mut ada).await;
+    let tokens = console_tokens(&t, &mut ada).await;
+
+    let me = ada.get("/account").await.body;
+    assert_eq!(me["passkeys"].as_array().unwrap().len(), 1, "{me}");
+    assert!(me["passkeys"][0].get("public_key").is_none(), "{me}");
+    // The console's login started the trial.
+    assert_eq!(me["grants"]["roles"][0]["role"], "member", "{me}");
+    assert_eq!(me["sessions"].as_array().unwrap().len(), 1, "{me}");
+    assert_eq!(me["sessions"][0]["current"], true, "{me}");
+    assert!(me["sessions"][0].get("token_hash").is_none(), "{me}");
+    assert_eq!(me["authorizations"][0]["client_id"], "console", "{me}");
+
+    let export = ada.get("/account/export").await;
+    assert_eq!(export.status, StatusCode::OK, "{}", export.body);
+    let disposition = export.headers[header::CONTENT_DISPOSITION]
+        .to_str()
+        .unwrap();
+    assert!(
+        disposition.starts_with("attachment; filename=\"account-"),
+        "{disposition}"
+    );
+    let all = &export.body;
+    assert_eq!(all["account"]["email"], "ada@example.com", "{all}");
+    assert_eq!(all["account"]["username"], "ada");
+    assert_eq!(all["account"]["has_password"], true);
+    assert_eq!(all["membership"]["state"], "trial");
+    assert!(all["permissions"]["hosts.list"].is_array(), "{all}");
+    assert!(all["passkeys"][0]["public_key"].is_string(), "{all}");
+    assert_eq!(all["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(all["authorizations"][0]["client_id"], "console");
+    assert!(all["not_included"].is_string());
+    // Nothing that would let anyone in.
+    let text = all.to_string();
+    for secret in ["password_hash", "token_hash", "code_hash", "$argon2"] {
+        assert!(!text.contains(secret), "{secret} in {text}");
+    }
+
+    // A site's token doesn't export, and nobody logged out does.
+    let access = tokens["access_token"].as_str().unwrap();
+    let with_token = with_bearer(&t, "/account/export", access).await;
+    assert_eq!(with_token.status, StatusCode::UNAUTHORIZED);
+    let nobody = Browser::new(&t).get("/account/export").await;
+    assert_eq!(nobody.status, StatusCode::UNAUTHORIZED);
+}
+
+async fn count(t: &TestApp, table: &str, id: uuid::Uuid) -> i64 {
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*) FROM {table} WHERE user_id = $1"
+    )))
+    .bind(id)
+    .fetch_one(&t.app.store.pool)
+    .await
+    .unwrap()
+}
+
+/// Makes `browser`'s session as old as `minutes`.
+async fn age_session(t: &TestApp, browser: &Browser, minutes: i64) {
+    let token = &browser.cookies["iam_session"];
+    sqlx::query("UPDATE sessions SET created_at = now() - make_interval(mins => $2::int) WHERE token_hash = $1")
+        .bind(super::store::hash(token))
+        .bind(minutes as i32)
+        .execute(&t.app.store.pool)
+        .await
+        .unwrap();
+}
+
+/// Deleting the account takes the identity and all that hangs off it, in
+/// every browser and site; it needs the email or username typed in again
+/// and a fresh login or passkey touch.
+#[tokio::test]
+async fn deleting_an_account_takes_everything_and_needs_a_fresh_login() {
+    let Some(t) = app().await else {
+        return;
+    };
+    let mut ada = Browser::new(&t);
+    sign_up(&t, &mut ada, "ada", "ada@example.com").await;
+    let id = user_id(&t, "ada@example.com").await;
+    let tokens = console_tokens(&t, &mut ada).await;
+    // Logged in on a second browser too.
+    let mut phone = Browser::new(&t);
+    phone
+        .post(
+            "/auth/email/login",
+            json!({"email": "ada@example.com", "password": "0123456789"}),
+        )
+        .await;
+    let code = t.last_code("ada@example.com");
+    phone
+        .post("/auth/email/verify", json!({"code": code}))
+        .await;
+    // Someone else, who stays.
+    let mut bob = Browser::new(&t);
+    sign_up(&t, &mut bob, "bob", "bob@example.com").await;
+
+    // Not their own name.
+    let wrong = ada.post("/account/delete", json!({"confirm": "bob"})).await;
+    assert_eq!(
+        wrong.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        wrong.body
+    );
+    let none = ada.post("/account/delete", json!({})).await;
+    assert_eq!(none.status, StatusCode::UNPROCESSABLE_ENTITY);
+    // A site's token can't.
+    let request = Request::post("/account/delete")
+        .header(
+            header::AUTHORIZATION,
+            format!("Bearer {}", tokens["access_token"].as_str().unwrap()),
+        )
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"confirm": "ada"}).to_string()))
+        .unwrap();
+    assert_eq!(
+        request_app(&t.app, request).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // An hour-old login, without a passkey: log in again.
+    age_session(&t, &ada, 60).await;
+    let stale = ada.post("/account/delete", json!({"confirm": "ada"})).await;
+    assert_eq!(stale.status, StatusCode::FORBIDDEN, "{}", stale.body);
+    assert_eq!(stale.body["fresh"], false);
+    assert_eq!(stale.body["passkey"], false);
+    // With a passkey: touch it.
+    let mut key = add_passkey(&t, &mut ada).await;
+    let stale = ada.post("/account/delete", json!({"confirm": "ada"})).await;
+    assert_eq!(stale.status, StatusCode::FORBIDDEN, "{}", stale.body);
+    assert_eq!(stale.body["passkey"], true);
+    touch(&t, &mut ada, &mut key).await;
+    for table in ["sessions", "passkeys", "user_roles", "refresh_tokens"] {
+        assert!(count(&t, table, id).await > 0, "{table}");
+    }
+
+    let gone = ada
+        .post("/account/delete", json!({"confirm": " Ada@Example.com "}))
+        .await;
+    assert_eq!(gone.status, StatusCode::OK, "{}", gone.body);
+    assert_eq!(gone.body["deleted"], true);
+    assert_eq!(gone.body["billing_cancelled"], false);
+    assert!(gone.body["kept"].as_str().unwrap().contains("invoices"));
+    assert!(!ada.cookies.contains_key("iam_session"));
+
+    for table in [
+        "sessions",
+        "passkeys",
+        "user_roles",
+        "refresh_tokens",
+        "email_codes",
+    ] {
+        assert_eq!(count(&t, table, id).await, 0, "{table}");
+    }
+    assert!(t.app.store.who(&id).await.unwrap().is_none());
+    assert!(phone.get("/account").await.body["user"].is_null());
+    // The console hears it's gone.
+    let asked = subject(&t, &id.to_string(), Some(("console", CONSOLE_SECRET))).await;
+    assert_eq!(asked.status, StatusCode::NOT_FOUND, "{}", asked.body);
+    let refresh = tokens["refresh_token"].as_str().unwrap();
+    let refreshed = swap_as(
+        &t,
+        "console",
+        CONSOLE_SECRET,
+        format!("grant_type=refresh_token&refresh_token={refresh}"),
+    )
+    .await;
+    assert_ne!(refreshed.status, StatusCode::OK, "{}", refreshed.body);
+    // Bob's still here.
+    assert_eq!(bob.get("/account").await.body["user"]["username"], "bob");
+    // The address is free again.
+    sign_up(&t, &mut Browser::new(&t), "ada", "ada@example.com").await;
+}
+
+/// Deleting a paying member's account cancels the subscription at Stripe
+/// first; should Stripe not take it, nothing is deleted.
+#[tokio::test]
+async fn deleting_an_account_cancels_billing_first() {
+    let (base, stripe) = fake_stripe().await;
+    let Some(t) = app_with(|s| {
+        s.stripe_api_base = base;
+        s.stripe = Some(super::config::Stripe {
+            secret_key: "sk_test".into(),
+            price_id: "price_1".into(),
+            webhook_secret: "whsec_1".into(),
+        });
+    })
+    .await
+    else {
+        return;
+    };
+    let mut ada = Browser::new(&t);
+    sign_up(&t, &mut ada, "ada", "ada@example.com").await;
+    let id = user_id(&t, "ada@example.com").await;
+    let store = &t.app.store;
+    store.save_stripe_customer(&id, "cus_1").await.unwrap();
+    let paid = super::billing::Subscription {
+        status: "active".into(),
+        current_period_end: Some(chrono::Utc::now() + chrono::Duration::days(20)),
+        cancel_at_period_end: false,
+    };
+    store
+        .update_subscription(&id, "cus_1", "sub_1", &paid)
+        .await
+        .unwrap();
+    stripe.lock().unwrap().status = "active".into();
+    let export = ada.get("/account/export").await.body;
+    assert_eq!(export["billing"]["stripe_customer_id"], "cus_1", "{export}");
+
+    stripe.lock().unwrap().refuse_cancel = true;
+    let down = ada.post("/account/delete", json!({"confirm": "ada"})).await;
+    assert_eq!(
+        down.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        down.body
+    );
+    assert!(store.who(&id).await.unwrap().is_some());
+
+    stripe.lock().unwrap().refuse_cancel = false;
+    let gone = ada.post("/account/delete", json!({"confirm": "ada"})).await;
+    assert_eq!(gone.status, StatusCode::OK, "{}", gone.body);
+    assert_eq!(gone.body["billing_cancelled"], true);
+    assert_eq!(stripe.lock().unwrap().cancelled, vec!["sub_1".to_string()]);
+    assert!(store.who(&id).await.unwrap().is_none());
 }

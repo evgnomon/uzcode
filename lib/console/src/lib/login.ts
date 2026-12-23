@@ -23,3 +23,12 @@ export function loginUrl(api: string, next: string | null | undefined, signup = 
 export function membershipUrl(api: string, next: string | null | undefined): string {
   return `${api}/auth/membership?${new URLSearchParams({ next: safeNext(next) })}`;
 }
+
+/**
+ * The account at clusterlean.com's IAM, through the API's `/auth/account`:
+ * where people see and download everything kept on them, or (`delete`)
+ * delete their account, on their own (#209).
+ */
+export function accountUrl(api: string, page?: "delete"): string {
+  return page ? `${api}/auth/account?${new URLSearchParams({ page })}` : `${api}/auth/account`;
+}

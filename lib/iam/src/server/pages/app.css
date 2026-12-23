@@ -109,6 +109,9 @@ form .button { justify-self: start; }
 .button.ghost { background: transparent; color: var(--ink); }
 .button.ghost:hover { background: var(--ink); color: var(--paper); }
 .button.small { padding: 0.5rem 1rem; font-size: 0.95rem; }
+.button.danger { background: var(--err); border-color: var(--err); color: var(--paper); }
+.button.ghost.danger { background: transparent; color: var(--err); }
+.button.ghost.danger:hover { background: var(--err); color: var(--paper); }
 
 .links { margin: 1.25rem 0 0; font-size: 0.95rem; color: var(--muted); }
 dl { display: grid; grid-template-columns: max-content 1fr; gap: 0.3rem 1rem; margin: 0; }

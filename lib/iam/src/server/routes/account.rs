@@ -2,7 +2,8 @@
 // Copyright (C) The uzcode Authors (see AUTHORS)
 
 //! The account: sign up, log in and a forgotten password with an email, a
-//! password and a mailed code; who's looking; a username; log out. The
+//! password and a mailed code; who's looking and what's held on them, as
+//! one file to download too; a username; log out; and deleting it all. The
 //! same JSON as uz-agent-api's, so a page written for one works on the
 //! other.
 //!
@@ -22,14 +23,16 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{JsonBody, MaybeCaller, SESSION_COOKIE, cookie, set_cookie, sweep_now_and_then};
-use crate::server::App;
+use super::{
+    Caller, JsonBody, MaybeCaller, SESSION_COOKIE, cookie, set_cookie, sweep_now_and_then,
+};
 use crate::server::accounts::{
     self, CODE_MINUTES, Checked, Created, Pending, Picked, Purpose, normalize_email,
     normalize_username, signup_problem, username_problem,
 };
 use crate::server::error::{AppError, AppResult};
 use crate::server::store::SESSION_DAYS;
+use crate::server::{App, billing, held};
 
 /// The cookie holding the token of the code waiting to be typed in.
 pub const OTP_COOKIE: &str = "iam_otp";
@@ -39,6 +42,8 @@ pub fn routes() -> Router<Arc<App>> {
     Router::new()
         .route("/account", get(account))
         .route("/account/username", post(pick_username))
+        .route("/account/export", get(export))
+        .route("/account/delete", post(delete_account))
         .route("/auth/email/signup", post(signup))
         .route("/auth/email/login", post(login))
         .route("/auth/email/reset", post(reset))
@@ -53,7 +58,9 @@ fn fail(status: StatusCode, message: &str) -> AppError {
 const ON_OUR_SIDE: &str = "Something went wrong on our side. Please try again in a moment.";
 const USERNAME_TAKEN: &str = "That username is taken. Try another.";
 
-/// Who's looking, their membership and what they may do.
+/// Who's looking, their membership and what they may do, and what else
+/// IAM holds on them: passkeys, grants, sessions and the sites they're
+/// logged in to (`held.rs`).
 async fn account(
     State(app): State<Arc<App>>,
     MaybeCaller(caller): MaybeCaller,
@@ -67,7 +74,7 @@ async fn account(
             "subscription": null, "subscribed": false,
         }),
         Some(caller) => {
-            let who = caller.0;
+            let who = &caller.0;
             let grants = iam::grants(&app.store.pool, &who.id).await?;
             let now = Utc::now();
             let membership = grants.membership(now);
@@ -89,10 +96,139 @@ async fn account(
                     "cancelAtPeriodEnd": s.cancel_at_period_end,
                 })),
                 "subscribed": membership.state == iam::MembershipState::Paid,
+                // The rest of what's held on them.
+                "passkeys": app.store.passkeys(&who.id).await?,
+                "grants": {"roles": grants.roles, "groups": grants.groups},
+                "sessions": app.store.sessions_of(&who.id, caller.session()).await?,
+                "authorizations": app.store.authorizations_of(&who.id).await?,
             })
         }
     };
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response())
+}
+
+/// The session's token, or the 401: exporting and deleting the account
+/// are only for IAM's own pages, never for a token a site holds.
+fn own_pages(caller: &Caller) -> AppResult<&str> {
+    caller.session().ok_or_else(|| {
+        AppError::unauthorized("That's only for your account page at IAM, logged in there.")
+    })
+}
+
+/// What's kept of the account but not handed out, and why.
+const NOT_INCLUDED: &str = "Your password, session tokens and mailed codes are kept only as \
+    one-way hashes, which say nothing about you and aren't handed out.";
+
+/// What stays once the account is deleted, and why.
+const KEPT: &str = "The invoices of what you paid stay with Stripe for seven years, as the \
+    Swedish Bookkeeping Act makes us keep them; the audit log keeps that the account was \
+    deleted, and when.";
+
+/// Everything IAM holds on the caller, as one JSON file to download.
+async fn export(State(app): State<Arc<App>>, caller: Caller) -> AppResult<Response> {
+    own_pages(&caller)?;
+    let who = &caller.0;
+    let Some(account) = app.store.account_record(&who.id).await? else {
+        return Err(AppError::not_found("There's no such account."));
+    };
+    let grants = iam::grants(&app.store.pool, &who.id).await?;
+    let now = Utc::now();
+    let membership = grants.membership(now);
+    let body = json!({
+        "exported_at": now,
+        "from": app.settings.public_url,
+        "account": account,
+        "membership": {"state": membership.state, "until": membership.until},
+        // Each permission held now, and why.
+        "permissions": grants.permissions(now),
+        "roles": grants.roles,
+        "groups": grants.groups,
+        "passkeys": app.store.passkey_records(&who.id).await?,
+        "sessions": app.store.sessions_of(&who.id, caller.session()).await?,
+        "authorizations": app.store.authorizations_of(&who.id).await?,
+        "pending_codes": app.store.pending_codes(&who.id, &who.email).await?,
+        "billing": app.store.billing_record(&who.id).await?,
+        "changes_by_staff": app.store.changes_on(&who.id).await?,
+        "not_included": NOT_INCLUDED,
+    });
+    let text = serde_json::to_string_pretty(&body).map_err(anyhow::Error::from)?;
+    let file = format!("attachment; filename=\"account-{}.json\"", who.id);
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/json".to_string()),
+            (header::CONTENT_DISPOSITION, file),
+            (header::CACHE_CONTROL, "no-store".to_string()),
+        ],
+        text,
+    )
+        .into_response())
+}
+
+#[derive(Deserialize, Default)]
+struct DeleteIn {
+    /// The account's email or username, typed in again.
+    #[serde(default)]
+    confirm: String,
+}
+
+/// Delete the caller's account and what hangs off it (`held.rs`), after a
+/// fresh login or passkey touch and the email or username typed in again.
+/// The membership's billing is cancelled first: should Stripe not take
+/// that, nothing is deleted.
+async fn delete_account(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    JsonBody(body): JsonBody<DeleteIn>,
+) -> AppResult<Response> {
+    let token = own_pages(&caller)?;
+    let who = &caller.0;
+    let typed = body.confirm.trim().to_lowercase();
+    let matches =
+        typed == normalize_email(&who.email) || who.username.as_deref().is_some_and(|u| typed == u);
+    if typed.is_empty() || !matches {
+        return Err(fail(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Type your email or username to say it's your account you're deleting.",
+        ));
+    }
+    let now = Utc::now();
+    let started = app.store.session_started(token).await?;
+    if !held::fresh(caller.touched_at(), now) && !held::fresh(started, now) {
+        let passkey = !app.store.passkeys(&who.id).await?.is_empty();
+        let how = if passkey {
+            "touch your passkey"
+        } else {
+            "log in again"
+        };
+        let detail = format!(
+            "Deleting your account needs a fresh login: {how}, then delete it within {} minutes.",
+            held::FRESH_MINUTES
+        );
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(json!({"detail": detail, "fresh": false, "passkey": passkey})),
+        )
+            .into_response());
+    }
+    let cancelled = billing::cancel(&app, &who.id).await.map_err(|err| {
+        tracing::error!(user = %who.id, "cancelling billing before deleting the account: {err:#}");
+        fail(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "We couldn't cancel your membership's billing just now, so nothing was deleted. \
+             Please try again in a moment.",
+        )
+    })?;
+    if !app.store.erase(&who.id, &who.email).await? {
+        return Err(AppError::not_found("There's no such account."));
+    }
+    tracing::info!(target: iam::AUDIT, who = %who.email, user = %who.id, billing_cancelled = cancelled,
+        "account deleted by its owner");
+    let clear = set_cookie(&app.settings, SESSION_COOKIE, "", "/", 0, "Lax");
+    Ok((
+        [(header::SET_COOKIE, clear)],
+        Json(json!({"deleted": true, "billing_cancelled": cancelled, "kept": KEPT})),
+    )
+        .into_response())
 }
 
 #[derive(Deserialize, Default)]

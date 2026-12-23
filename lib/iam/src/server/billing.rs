@@ -284,6 +284,39 @@ pub async fn portal_url(
     Ok(session["url"].as_str().map(str::to_string))
 }
 
+/// A subscription in one of these is over: nothing more to cancel.
+const ENDED: [&str; 2] = ["canceled", "incomplete_expired"];
+
+/// Cancels `user_id`'s subscription at Stripe at once, for an account
+/// that's going: nothing more is charged. Stripe keeps the customer and
+/// its invoices, as the law makes us. Whether there was one to cancel; an
+/// error when there is one and Stripe didn't take the cancel.
+pub async fn cancel(app: &App, user_id: &Uuid) -> Result<bool> {
+    let row: Option<(Option<String>, String)> = sqlx::query_as(
+        "SELECT stripe_subscription_id, status FROM subscriptions WHERE user_id = $1",
+    )
+    .bind(user_id)
+    .fetch_optional(&app.store.pool)
+    .await?;
+    let Some((Some(id), status)) = row else {
+        return Ok(false);
+    };
+    let Some(stripe) = &app.settings.stripe else {
+        if ENDED.contains(&status.as_str()) {
+            return Ok(false);
+        }
+        bail!("{user_id} has a {status} subscription {id}, and paying is off here");
+    };
+    // As Stripe has it now, not as the last event said.
+    let path = format!("/subscriptions/{id}");
+    let now = call(app, stripe, reqwest::Method::GET, &path, &[]).await?;
+    if ENDED.contains(&now["status"].as_str().unwrap_or_default()) {
+        return Ok(false);
+    }
+    call(app, stripe, reqwest::Method::DELETE, &path, &[]).await?;
+    Ok(true)
+}
+
 /// Whether `header` (Stripe-Signature) signs `payload` with `secret`,
 /// within the tolerance of `now`.
 pub fn verify_signature(payload: &[u8], header: &str, secret: &str, now: i64) -> bool {

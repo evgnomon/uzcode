@@ -51,6 +51,7 @@ pub fn routes(api: Api) -> Api {
     api.get("/auth/login", Need::Public, login)
         .get(CALLBACK_PATH, Need::Public, callback)
         .get("/auth/membership", Need::Public, membership)
+        .get("/auth/account", Need::Public, account)
         .get("/auth/me", Need::SignedIn, me)
         .post("/auth/logout", Need::SignedIn, logout)
         .post("/auth/api-keys", "api_keys.manage", create_api_key)
@@ -108,6 +109,22 @@ async fn login(State(app): State<Arc<App>>, Query(q): Query<LoginIn>) -> Respons
         q.passkey.is_some(),
     );
     ([(header::SET_COOKIE, started)], Redirect::to(&to)).into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct AccountIn {
+    page: Option<String>,
+}
+
+/// The console's account page: off to the account at IAM, where people
+/// see and download what's kept on them (`page` unset), or delete it
+/// (`page=delete`), on their own (#209).
+async fn account(State(app): State<Arc<App>>, Query(q): Query<AccountIn>) -> Response {
+    let path = match q.page.as_deref() {
+        Some("delete") => "/delete",
+        _ => "/",
+    };
+    Redirect::to(&app.identity.page_url(path)).into_response()
 }
 
 #[derive(Deserialize, Default)]
@@ -474,6 +491,17 @@ mod tests {
                 off.headers[header::LOCATION],
                 format!("http://iam.test/membership?next={back}").as_str()
             );
+        }
+
+        // "Your data" and "Delete your account" go to IAM's pages.
+        for (page, at) in [
+            ("", "http://iam.test/"),
+            ("?page=delete", "http://iam.test/delete"),
+            ("?page=elsewhere", "http://iam.test/"),
+        ] {
+            let off = browser.get(&format!("/auth/account{page}")).await;
+            assert!(off.status.is_redirection(), "{}", off.status);
+            assert_eq!(off.headers[header::LOCATION], at);
         }
     }
 

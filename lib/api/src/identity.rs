@@ -173,6 +173,11 @@ impl Identity {
         format!("{}/oauth/logout?{query}", self.issuer)
     }
 
+    /// The page at `path` on IAM (`/`, `/delete`).
+    pub fn page_url(&self, path: &str) -> String {
+        format!("{}{path}", self.issuer)
+    }
+
     /// IAM's membership page (at clusterlean.com, where people pay), coming
     /// back to `back`, an address on one of IAM's clients' sites.
     pub fn membership_url(&self, back: &str) -> String {

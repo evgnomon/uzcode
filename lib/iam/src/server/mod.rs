@@ -13,6 +13,8 @@
 //! - The management API, behind `iam.manage` (`routes/manage.rs`), and the
 //!   same on the database straight (`uz-iam iam ...`), whose every change
 //!   the server writes in the audit log (`break_glass.rs`).
+//! - What IAM holds on a user, for the user to see, export and erase
+//!   (`held.rs`, GDPR, #209).
 //! - `uz-iam import-api`, the accounts of uz-agent-api's databases.
 //! - Paying for membership (`routes/billing.rs`, `billing.rs`): Stripe's
 //!   checkout and portal, and its webhook moving `member`'s end.
@@ -28,6 +30,7 @@ mod cli;
 mod command;
 mod config;
 mod error;
+mod held;
 mod import;
 mod mail;
 mod oidc;

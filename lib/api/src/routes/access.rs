@@ -75,6 +75,8 @@ pub const PUBLIC: &[(&str, &str)] = &[
     ("GET", "/auth/callback"),
     // Off to the membership page at IAM, and back.
     ("GET", "/auth/membership"),
+    // Off to the account at IAM: its data, and deleting it.
+    ("GET", "/auth/account"),
     // What the clusters check an admin shell's tokens with.
     ("GET", "/.well-known/openid-configuration"),
     ("GET", "/oauth/jwks"),

@@ -10,7 +10,7 @@ import { KeyLegend } from "@/components/kbd";
 import { Notice, Section } from "@/components/layout";
 import { TEAM_PRICE } from "@/content";
 import { apiUrl, isMember, useMe, type Me } from "@/lib/api";
-import { membershipUrl } from "@/lib/login";
+import { accountUrl, membershipUrl } from "@/lib/login";
 import { daysLeft, locked, plural } from "@/lib/membership";
 import { ApiKeys } from "@/pages/api-keys";
 import { Link, navigate, useLocation } from "@/lib/router";
@@ -138,6 +138,19 @@ export function Account() {
           </CardContent>
         </Card>
         <ApiKeys have={me.permissions ?? []} />
+        <h2 className="mb-3 text-base">Your data</h2>
+        <p className="mb-3 text-muted-foreground">
+          Your account lives at clusterlean.com. See everything we keep on you there, download it as one file, or delete
+          your account and all of it with it, whenever you like.
+        </p>
+        <div className="mb-8 flex flex-wrap gap-2">
+          <Button asChild variant="outline" data-testid="your-data">
+            <a href={accountUrl(apiUrl())}>See and download your data</a>
+          </Button>
+          <Button asChild variant="outline" data-testid="delete-account">
+            <a href={accountUrl(apiUrl(), "delete")}>Delete your account</a>
+          </Button>
+        </div>
         <h2 className="mb-3 text-base">Hosts</h2>
         {isMember(me) ? (
           <>
