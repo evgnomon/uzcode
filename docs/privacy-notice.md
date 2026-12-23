@@ -7,7 +7,7 @@ Copyright (C) The uzcode Authors (see AUTHORS)
 
 > Draft for #208. It goes on uzcode.ai (`/privacy`), linked from IAM's
 > sign-up page and the console's footer, once the controller's details
-> below are filled in. The lines marked **[fill in]** wait on that. The
+> below are filled in (#211). The lines marked **[fill in]** wait on that. The
 > retention it states for bootstrap data is applied by `uz-agent-api`
 > (`Store::apply_retention`, hourly); the API's own rows going with a
 > deleted account is #210.
@@ -57,7 +57,8 @@ Invoices are kept for seven years, as the Swedish Bookkeeping Act
   used or runs out. A host stays until you close it or delete your account.
 
 **Logs**: our services log requests (address, time, what was asked) to keep
-them running and safe. **[fill in: how long the cluster keeps logs]**
+them running and safe. Logs are deleted after 14 days, and the metrics
+built from them after 30.
 
 The legal basis for all of the above is the contract between us (art.
 6(1)(b) GDPR): we can't run uzcode.ai for you without it. Invoices are
@@ -68,10 +69,13 @@ log because keeping the service safe is our legitimate interest
 ## Who else handles it
 
 - **Stripe** takes payments and keeps the invoices.
-- **[fill in: the provider that sends our mail, if not our own server]**
-  delivers the codes we mail you.
-- **[fill in: hosting provider and where]** runs the servers uzcode.ai is
-  on, in the EU.
+
+Our mail (the codes we send you) goes out from our own mail server, on
+our own servers; no mailing service sees it.
+
+uzcode.ai runs on servers we rent from **Hetzner Online** in Germany
+(Nuremberg, Falkenstein) and Finland (Helsinki), and from **UpCloud** in
+Germany (Frankfurt). Your data stays in the EU.
 
 We don't sell your data, share it for advertising, or track you across
 other sites.
