@@ -268,7 +268,7 @@ pub const RELEASES: &[Release] = &[
         chart: "vm/victoria-metrics-alert",
         version: "0.50.0",
         step: "log-alerts",
-        title: "Run vmalert against VictoriaLogs: alerts on Falco's events and kube-bench's regressions",
+        title: "Run vmalert against VictoriaLogs: alerts on Falco's events, kube-bench's regressions and IAM's break-glass changes",
         daemon: false,
     },
     Release {
@@ -807,16 +807,20 @@ pub fn bench_rules() -> Value {
 /// break-glass who=... what=...` (`lib/iam/src/server/break_glass.rs`).
 const BREAK_GLASS_LINE: &str = "audit: break-glass";
 
+/// How far back `BreakGlass` looks: wider than its interval, so a line
+/// the collector brings in late still fires it.
+const BREAK_GLASS_WINDOW: &str = "5m";
+
 /// `vmalert-logs`' group for IAM (ADR-0004, #207): `BreakGlass` for every
 /// change made on IAM's database through `kubectl exec`, which should be
-/// rare, one alert per pod that logged it. It fires on the next
-/// evaluation after the line and goes once a minute passes without
-/// another; a cluster with no IAM never fires it.
+/// rare: one alert, however many servers logged them (each logs its
+/// own share, and the line names who ran it where). It fires on the next
+/// evaluation after the line comes in and goes once [`BREAK_GLASS_WINDOW`]
+/// passes without another; a cluster with no IAM never fires it.
 pub fn break_glass_rules() -> Value {
     let expr = format!(
-        "kubernetes.pod_namespace:={} \"{BREAK_GLASS_LINE}\" \
-         | stats by (kubernetes.pod_name) count() as changes \
-         | rename kubernetes.pod_name as pod",
+        "_time:{BREAK_GLASS_WINDOW} kubernetes.pod_namespace:={} \"{BREAK_GLASS_LINE}\" \
+         | stats count() as changes",
         super::iam::NAMESPACE
     );
     json!({
@@ -829,7 +833,7 @@ pub fn break_glass_rules() -> Value {
             "labels": {"severity": "warning"},
             "annotations": {
                 "summary": "IAM changed on its database, the break-glass way \
-                    ({{ $value }} changes in a minute, logged by {{ $labels.pod }})",
+                    (changes in the last 5 minutes: {{ $value }})",
                 "description": "uz kube logs --since 1h 'kubernetes.pod_namespace:=iam' \
                     '\"audit: break-glass\"' shows who changed what; uz iam show EMAIL \
                     lists it for the account",
@@ -2460,7 +2464,9 @@ mod tests {
         assert_eq!(rule["alert"], "BreakGlass");
         let expr = rule["expr"].as_str().unwrap();
         assert!(
-            expr.starts_with("kubernetes.pod_namespace:=iam \"audit: break-glass\" | stats by "),
+            expr.starts_with(&format!(
+                "_time:{BREAK_GLASS_WINDOW} kubernetes.pod_namespace:=iam \"audit: break-glass\" | stats count() "
+            )),
             "{expr}"
         );
     }
