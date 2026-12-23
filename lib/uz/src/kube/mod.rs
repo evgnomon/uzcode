@@ -61,7 +61,7 @@ pub fn plan(cluster: &Arc<Cluster>, vars: &Vars) -> Result<Plan> {
     roles::controllers::tasks(&mut plan, cluster);
     roles::tokens::tasks(&mut plan, cluster);
     roles::edge_pods::tasks(&mut plan, cluster);
-    roles::netpol::tasks(&mut plan, cluster);
+    roles::netpol::tasks(&mut plan, cluster, vars)?;
     Ok(plan)
 }
 

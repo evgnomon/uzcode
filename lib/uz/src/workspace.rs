@@ -102,6 +102,19 @@ pub fn untrusted_policy(namespace: &str, name: &str, nodes: &[Node], edge_ports:
     workspace_spec::untrusted_policy(namespace, name, &policy_nodes(nodes), edge_ports)
 }
 
+/// The going-out half of [`untrusted_policy`] for the cluster's `nodes`,
+/// with the edge's UDP ports `edge_udp` too; see
+/// [`workspace_spec::egress_policy`].
+pub fn egress_policy(
+    namespace: &str,
+    name: &str,
+    nodes: &[Node],
+    edge_ports: &[u16],
+    edge_udp: &[u16],
+) -> Value {
+    workspace_spec::egress_policy(namespace, name, &policy_nodes(nodes), edge_ports, edge_udp)
+}
+
 /// The host name ssh and VS Code know the workspace by.
 pub fn host_alias(name: &str) -> String {
     format!("uz-ws-{name}")

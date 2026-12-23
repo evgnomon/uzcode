@@ -250,6 +250,22 @@ pub fn network_policy(nodes: &[Node], edge_ports: &[u16]) -> Value {
 /// [`network_policy`] for the pods of any untrusted zone's `namespace`
 /// (the CI jobs too), named `name`.
 pub fn untrusted_policy(namespace: &str, name: &str, nodes: &[Node], edge_ports: &[u16]) -> Value {
+    let mut policy = egress_policy(namespace, name, nodes, edge_ports, &[]);
+    policy["spec"]["policyTypes"] = json!(["Ingress", "Egress"]);
+    policy
+}
+
+/// The going-out half of [`untrusted_policy`], alone (it says nothing on
+/// what comes in): DNS, the internet but the cluster and `nodes`, and the
+/// edge's TCP `edge_ports` and UDP `edge_udp` at the Envoys and the edge's
+/// nodes.
+pub fn egress_policy(
+    namespace: &str,
+    name: &str,
+    nodes: &[Node],
+    edge_ports: &[u16],
+    edge_udp: &[u16],
+) -> Value {
     let mut v4 = BTreeSet::new();
     let mut v6 = BTreeSet::new();
     for (is6, cidr) in nodes
@@ -283,11 +299,12 @@ pub fn untrusted_policy(namespace: &str, name: &str, nodes: &[Node], edge_ports:
         .filter(|(is6, _)| dual || !is6)
         .map(|(_, c)| c)
         .collect();
-    let tcp = |ports: &mut dyn Iterator<Item = u16>| -> Vec<Value> {
-        ports
-            .map(|p| json!({"protocol": "TCP", "port": p}))
-            .collect()
-    };
+    let ports =
+        |tcp: &mut dyn Iterator<Item = u16>, udp: &mut dyn Iterator<Item = u16>| -> Vec<Value> {
+            tcp.map(|p| json!({"protocol": "TCP", "port": p}))
+                .chain(udp.map(|p| json!({"protocol": "UDP", "port": p})))
+                .collect()
+        };
 
     let mut egress = vec![
         json!({
@@ -305,7 +322,10 @@ pub fn untrusted_policy(namespace: &str, name: &str, nodes: &[Node], edge_ports:
                 "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": EDGE_NAMESPACE}},
                 "podSelector": {"matchLabels": {OWNING_CLASS: EDGE_CLASS}},
             }],
-            "ports": tcp(&mut edge_ports.iter().map(|p| envoy_port(*p))),
+            "ports": ports(
+                &mut edge_ports.iter().map(|p| envoy_port(*p)),
+                &mut edge_udp.iter().map(|p| envoy_port(*p)),
+            ),
         }),
     ];
     if !edge_hosts.is_empty() {
@@ -313,7 +333,10 @@ pub fn untrusted_policy(namespace: &str, name: &str, nodes: &[Node], edge_ports:
             .iter()
             .map(|c| json!({"ipBlock": {"cidr": c}}))
             .collect();
-        egress.push(json!({"to": to, "ports": tcp(&mut edge_ports.iter().copied())}));
+        egress.push(json!({
+            "to": to,
+            "ports": ports(&mut edge_ports.iter().copied(), &mut edge_udp.iter().copied()),
+        }));
     }
     json!({
         "apiVersion": "networking.k8s.io/v1",
@@ -321,7 +344,7 @@ pub fn untrusted_policy(namespace: &str, name: &str, nodes: &[Node], edge_ports:
         "metadata": {"name": name, "namespace": namespace},
         "spec": {
             "podSelector": {},
-            "policyTypes": ["Ingress", "Egress"],
+            "policyTypes": ["Egress"],
             "egress": egress,
         },
     })

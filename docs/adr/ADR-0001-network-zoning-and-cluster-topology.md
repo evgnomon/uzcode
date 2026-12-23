@@ -766,10 +766,15 @@ What that sets up:
   isn't in a policy until the next sync. `netpol/check` fails on a role's
   namespace that doesn't deny by default, and `netpol/probe` tries every
   port of every role's pod from `default` and finds only the Envoys and
-  the webhooks open. Egress stays open but in the untrusted zones:
-  kube-router has no FQDN rules, so what goes out (ACME, mail, webhooks)
-  could only be "anywhere but the cluster", which the ingress side
-  already closes.
+  the webhooks open. Going out (#188), the namespaces whose pods need no
+  API server (clusterlean, forgejo, registry, rustfs, mail, dns) reach
+  DNS, their own pods, the gates they call through the mesh, the edge
+  from inside, and the internet but the cluster's ranges, every node's
+  address and the metadata address (kube-router has no FQDN rules, so
+  that is as close as it gets, as in the untrusted zones);
+  `netpol/egress-probe` proves it from each of them. The namespaces with
+  a pod that talks to the API server keep their egress open until the
+  controllers' addresses are kept current without a sync (#217).
 - Calls through the edge are mTLS (Amendment 4, #10): `uz kube sync`
   keeps the CA (`mesh/ca`: cert-manager's ClusterIssuer `uzcode-mesh`)
   and the Envoys' certificate, which the EnvoyProxy presents to the

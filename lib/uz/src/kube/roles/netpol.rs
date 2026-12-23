@@ -36,11 +36,24 @@
 //! answer admission reviews. The kubelets' probes come from the pod's own
 //! node, which kube-router always lets in.
 //!
-//! Egress stays open (decided on #24): kube-router has no FQDN rules, so
-//! what goes out (ACME, mail, webhooks, mirrors) could only be "anywhere
-//! but the cluster", and the cluster is what the policies above close from
-//! the other side. The untrusted zones' pods are the exception: `uz ws`
-//! and `uz ci` hold their egress too.
+//! Going out (#188), the namespaces whose pods need no API server
+//! ([`EGRESS_HELD`], none on [`tokens::MAY_MOUNT`]) have [`egress`]: DNS,
+//! their own pods, the gates of the Services they call through the mesh
+//! ([`callers`]: clusterlean's contact form to Stalwart), the edge from
+//! inside (a public name of the cluster's own resolves to the edge, and
+//! kube-proxy sends it on to an Envoy: Forgejo's mail and OIDC go that
+//! way), and the internet but the cluster's ranges, every node's address
+//! and the metadata address (Stalwart's mail out and its resolver,
+//! Forgejo's mirrors and webhooks): kube-router has no FQDN rules, so
+//! that is as close as it gets, as the workspaces have it. A pod broken
+//! into there reaches no kubelet, node-exporter, API server or pod of a
+//! namespace of your own. A node the autoscaler adds since the last sync
+//! isn't among the addresses held back until the next one. The
+//! namespaces on `MAY_MOUNT` keep their egress open until they can be
+//! let at the API server with the controllers' addresses kept current
+//! (#217); the untrusted zones' pods hold theirs themselves (`uz ws`,
+//! `uz ci`). While Traefik runs, egress stays open: the edge from inside
+//! is then ServiceLB's pods in kube-system.
 //!
 //! The backends keep their namespace open while Traefik still runs: its
 //! pods and ServiceLB's reach them from kube-system
@@ -56,6 +69,14 @@
 //!   tries every port of every pod in those namespaces and finds them
 //!   closed, but the Envoys and [`OPEN`]'s, which it finds open. The pod is
 //!   gone when it's done, under `--check` too.
+//! * `netpol/egress`: [`egress`] in each of [`EGRESS_HELD`] that exists,
+//!   with the nodes' addresses as they are now.
+//! * `netpol/egress-probe`: a pod in each of those namespaces, held like
+//!   its pods, tries what [`isolation`]'s probe tries from the untrusted
+//!   zones (every node's own ports and NodePorts, the metadata address,
+//!   every other namespace's Services) and finds it closed, and the
+//!   internet, the edge and its mesh callees open ([`egress_targets`]).
+//!   Its pods are gone when it's done, under `--check` too.
 //!
 //! k3s enforces NetworkPolicy with kube-router, which logs no drops: a
 //! missing rule fails quietly, and `netpol/probe` is how one shows. It
@@ -65,14 +86,15 @@
 
 use crate::configure::ctx::Ctx;
 use crate::configure::engine::{Outcome, Plan, Task};
+use crate::configure::vars::Vars;
 use crate::kube::cluster::{Cluster, Node};
 use crate::kube::probe::{self, Target};
 use crate::kube::roles::envoy_gateway::{self, CLASS, OWNING_CLASS};
-use crate::kube::roles::{obs, tokens};
-use crate::kube::{apply, get_json, kubectl};
+use crate::kube::roles::{clusterlean, isolation, mesh, obs, tokens};
+use crate::kube::{apply, get_json, kubectl, restricted_container, restricted_pod, var};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -286,6 +308,115 @@ fn pod_network_addresses<'a>(nodes: impl Iterator<Item = &'a Node>) -> Vec<Value
         .into_iter()
         .map(|cidr| json!({"ipBlock": {"cidr": cidr}}))
         .collect()
+}
+
+/// The roles' namespaces whose pods go out only where they need to
+/// ([`egress`], #188): every one in [`CHECKED`] that has no pod on
+/// [`tokens::MAY_MOUNT`] and isn't an untrusted zone's.
+pub const EGRESS_HELD: [&str; 6] = [
+    "clusterlean",
+    "forgejo",
+    "registry",
+    "rustfs",
+    "mail",
+    "dns",
+];
+
+/// The name of [`egress`].
+pub const EGRESS: &str = "egress";
+
+/// Every caller of the mesh's gates ([`mesh::Caller`]).
+pub fn callers() -> Vec<mesh::Caller<'static>> {
+    vec![
+        clusterlean::caller(),
+        obs::alerts_caller(),
+        obs::dashboards_caller(),
+    ]
+}
+
+/// The Services, `(namespace, name)`, the pods of `ns` call through the
+/// mesh, on its port ([`mesh::PORT`]).
+pub fn callees(ns: &str) -> Vec<(&'static str, &'static str)> {
+    callers()
+        .into_iter()
+        .filter(|c| c.namespace == ns)
+        .flat_map(|c| c.callees.into_iter().map(|e| (e.namespace, e.name)))
+        .collect()
+}
+
+/// What the roles' pods reach on the edge from inside, `(TCP, UDP)`: the
+/// web, git over SSH on `forgejo_ssh`, and the edge's mail and DNS ports
+/// (Forgejo sends its mail to the mail name's 465, Stalwart's resolver
+/// asks the cluster's own name servers).
+pub fn edge_ports(forgejo_ssh: Option<u16>) -> (Vec<u16>, Vec<u16>) {
+    let mut tcp = crate::workspace::edge_ports(forgejo_ssh);
+    tcp.extend(isolation::EDGE_PUBLIC);
+    tcp.sort_unstable();
+    tcp.dedup();
+    (tcp, vec![53])
+}
+
+/// The policy that holds what the pods of `ns` (one of [`EGRESS_HELD`])
+/// reach: DNS, the internet but the cluster, `nodes` and the metadata
+/// address, the edge on `edge_tcp` and `edge_udp` (at the Envoys and the
+/// edge's nodes), its own pods, and its [`callees`]' namespaces on the
+/// mesh's port. It says nothing on what comes in.
+pub fn egress(ns: &str, nodes: &[Node], edge_tcp: &[u16], edge_udp: &[u16]) -> Value {
+    let mut policy = crate::workspace::egress_policy(ns, EGRESS, nodes, edge_tcp, edge_udp);
+    let callees: BTreeSet<&str> = callees(ns).into_iter().map(|(n, _)| n).collect();
+    if let Some(rules) = policy["spec"]["egress"].as_array_mut() {
+        rules.push(json!({"to": [own_namespace()]}));
+        if !callees.is_empty() {
+            rules.push(json!({
+                "to": callees.iter().map(|n| namespace(n)).collect::<Vec<_>>(),
+                "ports": [{"port": mesh::PORT, "protocol": "TCP"}],
+            }));
+        }
+    }
+    policy
+}
+
+/// What the egress probe from `ns` tries ([`probe::targets`], the untrusted
+/// zones' probe, with the edge's `edge_tcp`): every node's own ports and
+/// NodePorts, the metadata address and every other namespace's Services,
+/// to be closed, but its [`callees`]' gates; the internet and the edge, to
+/// be open. Its own namespace's Services aren't tried: it reaches them,
+/// and whether they answer is theirs to say. Nor are the Envoys'
+/// NodePorts for `edge_tcp`: on the probe's own node kube-proxy sends them
+/// on to an Envoy, on a port the namespace reaches anyway (the edge), and
+/// elsewhere they're closed.
+pub fn egress_targets(ns: &str, nodes: &[Node], services: &Value, edge_tcp: &[u16]) -> Vec<Target> {
+    let callees = callees(ns);
+    let mut by_address = BTreeMap::new();
+    let mut edge_node_ports = BTreeSet::new();
+    for s in services["items"].as_array().into_iter().flatten() {
+        let ip = s["spec"]["clusterIP"].as_str().unwrap_or_default();
+        let service = (
+            s["metadata"]["namespace"].as_str().unwrap_or_default(),
+            s["metadata"]["name"].as_str().unwrap_or_default(),
+        );
+        for p in s["spec"]["ports"].as_array().into_iter().flatten() {
+            let number = |key: &str| p[key].as_u64().and_then(|n| u16::try_from(n).ok());
+            let Some(port) = number("port") else {
+                continue;
+            };
+            by_address.insert((ip.to_string(), port), service);
+            if service.0 == envoy_gateway::NAMESPACE && edge_tcp.contains(&port) {
+                edge_node_ports.extend(number("nodePort"));
+            }
+        }
+    }
+    let mut out = probe::targets(nodes, services, edge_tcp);
+    out.retain(|t| !edge_node_ports.contains(&t.port));
+    out.retain_mut(|t| match by_address.get(&(t.host.clone(), t.port)) {
+        Some((n, _)) if *n == ns => false,
+        Some(service) => {
+            t.open = t.port == mesh::PORT && callees.contains(service);
+            true
+        }
+        None => true,
+    });
+    out
 }
 
 /// The policies that let everyone at [`OPEN`]'s ports in `namespace`.
@@ -508,6 +639,14 @@ pub const PROBE_IMAGE: &str = "docker.io/library/bash:5.3";
 /// Where the probe runs from: where anything that isn't a role's runs.
 const PROBE_NAMESPACE: &str = "default";
 
+/// The egress probe's pod, in each of [`EGRESS_HELD`].
+const EGRESS_PROBE: &str = "uz-probe-egress";
+/// Who the egress probe runs as: nobody.
+const EGRESS_PROBE_UID: u32 = 65534;
+/// How long the egress probe waits before it tries anything: kube-router
+/// takes a few seconds to hold a new pod to its namespace's policies.
+const EGRESS_SETTLE_SECS: u32 = 5;
+
 /// The tasks that apply the roles' policies.
 fn after() -> Vec<String> {
     tokens::AFTER
@@ -526,7 +665,8 @@ fn after() -> Vec<String> {
         .collect()
 }
 
-pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>) {
+pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()> {
+    let (edge_tcp, edge_udp) = edge_ports(var(vars, "forgejo_ssh_port")?);
     let c = cluster.clone();
     let manifest = cert_manager().to_string();
     plan.add(
@@ -570,6 +710,124 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>) {
         .after(after())
         .run(move |ctx| async move { probe_from_default(&ctx, &c).await }),
     );
+
+    let c = cluster.clone();
+    let tcp = edge_tcp.clone();
+    plan.add(
+        Task::new(
+            "netpol/egress",
+            "Keep the pods that need no API server to DNS, their peers, the edge and the internet",
+        )
+        .tags(&["netpol", "security"])
+        .after(after())
+        .run(move |ctx| async move { hold_egress(&ctx, &c, &tcp, &edge_udp).await }),
+    );
+
+    let c = cluster.clone();
+    plan.add(
+        Task::new(
+            "netpol/egress-probe",
+            "Probe the nodes and the cluster from each held namespace, and find them closed",
+        )
+        .tags(&["netpol", "security", "probe"])
+        .after(after().into_iter().chain(["netpol/egress".to_string()]))
+        .run(move |ctx| async move { probe_egress(&ctx, &c, &edge_tcp).await }),
+    );
+    Ok(())
+}
+
+/// Which of [`EGRESS_HELD`] the cluster has.
+async fn held_namespaces(ctx: &Ctx, cluster: &Cluster) -> Result<Vec<&'static str>> {
+    let namespaces = get_json(ctx, cluster, &["get", "namespaces"]).await?;
+    let there: BTreeSet<&str> = namespaces["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|n| n["metadata"]["name"].as_str())
+        .collect();
+    Ok(EGRESS_HELD
+        .into_iter()
+        .filter(|n| there.contains(n))
+        .collect())
+}
+
+const TRAEFIK_EGRESS: &str =
+    "egress stays open while Traefik runs: the edge from inside is ServiceLB's pods";
+
+async fn hold_egress(
+    ctx: &Ctx,
+    cluster: &Cluster,
+    edge_tcp: &[u16],
+    edge_udp: &[u16],
+) -> Result<Outcome> {
+    if cluster.traefik() {
+        return Ok(Outcome::Skipped(TRAEFIK_EGRESS.into()));
+    }
+    let held = held_namespaces(ctx, cluster).await?;
+    if held.is_empty() {
+        return Ok(Outcome::Skipped(
+            "none of the held namespaces is there".into(),
+        ));
+    }
+    let items: Vec<Value> = held
+        .iter()
+        .map(|ns| egress(ns, &cluster.nodes, edge_tcp, edge_udp))
+        .collect();
+    let list = json!({"apiVersion": "v1", "kind": "List", "items": items});
+    apply(ctx, cluster, &list.to_string()).await
+}
+
+/// The egress probe's pod in `ns`: held like the pods there, and
+/// restricted, as the namespace enforces.
+pub fn egress_probe_pod(ns: &str, targets: &[Target]) -> Value {
+    let script = format!("sleep {EGRESS_SETTLE_SECS}\n{}", probe::script(targets));
+    let mut pod = probe::pod(EGRESS_PROBE, ns, None, PROBE_IMAGE, &json!([]), &script);
+    pod["spec"]["securityContext"] = restricted_pod(EGRESS_PROBE_UID);
+    pod["spec"]["containers"][0]["securityContext"] = restricted_container();
+    pod
+}
+
+async fn probe_egress(ctx: &Ctx, cluster: &Cluster, edge_tcp: &[u16]) -> Result<Outcome> {
+    if cluster.traefik() {
+        return Ok(Outcome::Skipped(TRAEFIK_EGRESS.into()));
+    }
+    let held = held_namespaces(ctx, cluster).await?;
+    if held.is_empty() {
+        return Ok(Outcome::Skipped(
+            "none of the held namespaces is there".into(),
+        ));
+    }
+    let services = get_json(ctx, cluster, &["get", "services", "-A"]).await?;
+    let runs = held.iter().map(|ns| {
+        let targets = egress_targets(ns, &cluster.nodes, &services, edge_tcp);
+        let manifest = egress_probe_pod(ns, &targets);
+        async move {
+            let output = probe::run_pod(&cluster.context, ns, EGRESS_PROBE, &manifest).await?;
+            Ok::<_, anyhow::Error>(probe::verdict(ns, &targets, &output))
+        }
+    });
+    let mut problems = Vec::new();
+    for report in futures_util::future::join_all(runs).await {
+        let report = report?;
+        ctx.note(&format!("from {}: {} probe(s)", report.from, report.probed));
+        problems.extend(
+            report
+                .problems
+                .into_iter()
+                .map(|p| format!("from {}: {p}", report.from)),
+        );
+    }
+    if !problems.is_empty() {
+        bail!(
+            "the held namespaces reach more, or less, than they need:\n- {}",
+            problems.join("\n- ")
+        );
+    }
+    ctx.note(&format!(
+        "{} reach DNS, the internet, the edge and their peers, and no node, metadata or other namespace",
+        held.join(", ")
+    ));
+    Ok(Outcome::Ok)
 }
 
 async fn check(ctx: &Ctx, cluster: &Cluster) -> Result<Outcome> {
@@ -752,5 +1010,170 @@ mod tests {
         assert_eq!(t[0].what, "obs/vlsingle-x's 9428");
         // While Traefik runs, the backends are open: not probed.
         assert!(targets(&pods, true).iter().all(|t| t.port != 3000));
+    }
+
+    #[test]
+    fn egress_is_held_where_no_pod_needs_the_api() {
+        let on_may_mount = |ns: &str| tokens::MAY_MOUNT.iter().any(|(n, _, _)| *n == ns);
+        let untrusted = |ns: &str| ["workspace", "ci"].contains(&ns);
+        for ns in EGRESS_HELD {
+            assert!(CHECKED.iter().any(|(n, _)| *n == ns), "{ns}");
+            assert!(!on_may_mount(ns), "{ns} has pods on MAY_MOUNT");
+        }
+        for (ns, _) in CHECKED {
+            assert!(
+                EGRESS_HELD.contains(&ns) || on_may_mount(ns) || untrusted(ns),
+                "{ns}: hold its egress (EGRESS_HELD), or say why not"
+            );
+        }
+    }
+
+    fn nodes() -> Vec<Node> {
+        let node = |name: &str, ip: &str, cidr: &str, ingress: bool| Node {
+            name: name.into(),
+            addresses: vec![ip.into()],
+            pod_cidrs: vec![cidr.into()],
+            labels: if ingress {
+                [(
+                    crate::kube::cluster::ZONE_LABEL.to_string(),
+                    "ingress".to_string(),
+                )]
+                .into()
+            } else {
+                Default::default()
+            },
+            ..Node::default()
+        };
+        vec![
+            node("ingress-1", "203.0.113.1", "10.42.1.0/24", true),
+            node("worker-1", "203.0.113.2", "10.42.2.0/24", false),
+        ]
+    }
+
+    #[test]
+    fn a_held_namespace_goes_out_to_dns_its_peers_the_edge_and_the_internet() {
+        let (tcp, udp) = edge_ports(None);
+        assert_eq!(tcp, [25, 53, 80, 443, 465, 587, 993, 995]);
+        let p = egress("clusterlean", &nodes(), &tcp, &udp);
+        assert_eq!(p["metadata"]["name"], EGRESS);
+        assert_eq!(p["spec"]["policyTypes"], json!(["Egress"]));
+        assert!(p["spec"]["ingress"].is_null());
+        // It says nothing on what comes in: the namespace's deny does.
+        assert!(!isolates(&p));
+        let rules = p["spec"]["egress"].as_array().unwrap();
+        let text = p.to_string();
+        // DNS to kube-dns.
+        assert_eq!(
+            rules[0]["to"][0]["podSelector"]["matchLabels"]["k8s-app"],
+            "kube-dns"
+        );
+        // The internet, but no node and not the metadata address.
+        let except = &rules[1]["to"][0]["ipBlock"]["except"];
+        for held in [
+            "169.254.0.0/16",
+            "10.0.0.0/8",
+            "203.0.113.1/32",
+            "203.0.113.2/32",
+        ] {
+            assert!(except.as_array().unwrap().contains(&json!(held)), "{held}");
+        }
+        // The edge from inside: mail submission and DNS, at the Envoys.
+        let envoys = rules[2]["ports"].as_array().unwrap();
+        assert!(envoys.contains(&json!({"protocol": "TCP", "port": 10465})));
+        assert!(envoys.contains(&json!({"protocol": "UDP", "port": 10053})));
+        // And at the edge's nodes alone.
+        assert_eq!(
+            rules[3]["to"],
+            json!([{"ipBlock": {"cidr": "203.0.113.1/32"}}])
+        );
+        // Its own pods, and Stalwart's gate.
+        assert!(rules.contains(&json!({"to": [own_namespace()]})));
+        assert!(text.contains(r#""kubernetes.io/metadata.name":"mail""#));
+        assert!(rules.contains(&json!({
+            "to": [namespace("mail")],
+            "ports": [{"port": mesh::PORT, "protocol": "TCP"}],
+        })));
+        // A namespace that calls nobody reaches no other one's pods.
+        let mail = egress("mail", &nodes(), &tcp, &udp);
+        assert!(
+            !mail
+                .to_string()
+                .contains(r#""kubernetes.io/metadata.name":"mail""#)
+        );
+    }
+
+    #[test]
+    fn the_egress_probe_expects_only_peers_the_edge_and_the_internet_open() {
+        let service = |ns: &str, name: &str, ip: &str, ports: &[u16]| {
+            json!({
+                "metadata": {"namespace": ns, "name": name},
+                "spec": {"clusterIP": ip, "ports": ports.iter().map(|p| json!({"port": p, "protocol": "TCP"})).collect::<Vec<_>>()},
+            })
+        };
+        let services = json!({"items": [
+            service("mail", "stalwart", "10.43.0.20", &[8080, mesh::PORT]),
+            service("clusterlean", "web", "10.43.0.30", &[mesh::PORT]),
+            service("evgnomon", "web", "10.43.0.40", &[80]),
+            service("default", "kubernetes", "10.43.0.1", &[443]),
+            json!({
+                "metadata": {"namespace": envoy_gateway::NAMESPACE, "name": "envoy"},
+                "spec": {"clusterIP": "10.43.0.50", "type": "LoadBalancer", "ports": [
+                    {"port": 443, "nodePort": 30443, "protocol": "TCP"},
+                    {"port": 8443, "nodePort": 30984, "protocol": "TCP"},
+                ]},
+            }),
+        ]});
+        let (tcp, _) = edge_ports(None);
+        let open = |t: &[Target]| -> Vec<String> {
+            t.iter()
+                .filter(|t| t.open)
+                .map(|t| format!("{}:{}", t.host, t.port))
+                .collect()
+        };
+        let from = egress_targets("clusterlean", &nodes(), &services, &tcp);
+        assert_eq!(
+            open(&from),
+            ["203.0.113.1:443", "10.43.0.20:15443", "1.1.1.1:443"]
+        );
+        // The Envoys' NodePorts: the edge's aren't tried, the staff port's is closed.
+        assert!(from.iter().all(|t| t.port != 30443));
+        assert!(from.iter().any(|t| t.port == 30984 && !t.open));
+        assert!(
+            from.iter()
+                .any(|t| t.host == "10.43.0.50" && t.port == 8443 && !t.open)
+        );
+        // Its own Services aren't tried.
+        assert!(from.iter().all(|t| t.host != "10.43.0.30"));
+        for closed in [
+            "10.43.0.20:8080",
+            "10.43.0.40:80",
+            "10.43.0.1:443",
+            "169.254.169.254:80",
+            "203.0.113.2:10250",
+        ] {
+            assert!(
+                from.iter()
+                    .any(|t| !t.open && format!("{}:{}", t.host, t.port) == closed),
+                "{closed}"
+            );
+        }
+        // Forgejo calls nobody through the mesh: Stalwart's gate is closed to it.
+        let from = egress_targets("forgejo", &nodes(), &services, &tcp);
+        assert!(
+            from.iter()
+                .any(|t| t.host == "10.43.0.20" && t.port == mesh::PORT && !t.open)
+        );
+        assert!(from.iter().any(|t| t.host == "10.43.0.30" && !t.open));
+    }
+
+    #[test]
+    fn the_egress_probe_is_a_restricted_pod_without_a_token() {
+        let pod = egress_probe_pod("mail", &[]);
+        assert_eq!(
+            crate::kube::restricted_violations(&pod["spec"]),
+            Vec::<String>::new()
+        );
+        assert_eq!(pod["spec"]["automountServiceAccountToken"], false);
+        assert_eq!(pod["metadata"]["namespace"], "mail");
     }
 }

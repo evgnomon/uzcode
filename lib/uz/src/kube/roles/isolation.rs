@@ -71,7 +71,7 @@ const NODE_PORTS: [u16; 8] = [
 
 /// What the edge serves the internet besides the web: mail and DNS. Open
 /// on the edge's nodes only.
-const EDGE_PUBLIC: [u16; 6] = [25, 53, 465, 587, 993, 995];
+pub const EDGE_PUBLIC: [u16; 6] = [25, 53, 465, 587, 993, 995];
 
 pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()> {
     let edge = edge_ports(var(vars, "forgejo_ssh_port")?);
