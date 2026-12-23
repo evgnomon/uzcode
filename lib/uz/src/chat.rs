@@ -3872,11 +3872,12 @@ impl Session {
     ) -> Result<String> {
         let asks = self.ask && (ask || deletes(command));
         let title = title.trim();
-        if self.show_commands || title.is_empty() || asks {
+        let line = if self.show_commands || title.is_empty() || asks {
             eprintln!("{}{}", prompt(), color_program(command));
+            None
         } else {
-            note!("{title}");
-        }
+            Some(out::call(title))
+        };
         self.confirm("run it?", asks)?;
         if on_terminal(command) {
             if drive::alone() {
@@ -3903,8 +3904,10 @@ impl Session {
         let job = self.jobs.get_mut(&id).context("the job is gone")?;
         job.echo.store(false, Ordering::Relaxed);
         let state = job.state.take();
-        if job.status.is_none() {
-            note!("still running after {timeout}s, as job {id}");
+        match (job.status, line) {
+            (None, _) => note!("still running after {timeout}s, as job {id}"),
+            (Some(status), Some(line)) => line.done(status),
+            (Some(_), None) => {}
         }
         let moved = match (job.status.is_some(), state) {
             (true, Some(state)) => take_state(state)

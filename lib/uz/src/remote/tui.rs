@@ -309,6 +309,15 @@ impl Tab {
                 }
             }
             "note" => self.entries.push(Entry::Note(text)),
+            // A command's outcome, put on its `· title` line when that is
+            // still the last one.
+            "note_end" => {
+                let title = event["title"].as_str().unwrap_or_default();
+                match self.entries.last_mut() {
+                    Some(Entry::Note(t)) if t == title => *t = format!("{title}  {text}"),
+                    _ => self.entries.push(Entry::Note(format!("{title}  {text}"))),
+                }
+            }
             "diff" => self.entries.push(Entry::Diff {
                 path: event["path"].as_str().unwrap_or_default().to_string(),
                 text,
