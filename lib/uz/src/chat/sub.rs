@@ -4,10 +4,7 @@
 //! Subagents, the `task` tool: work handed to a model of its own, faster and
 //! cheaper than the session's, in a conversation of its own. It gives back
 //! only its answer, so what it read and ran never fills the session's
-//! context or is sent again with every request after. That pays most when
-//! the conversation doesn't matter for the work, a short brief is enough,
-//! and the steps along the way are noise for the session. There are five
-//! kinds:
+//! context or is sent again with every request after. There are four kinds:
 //!
 //! - `explore` reads the files on this machine; `research` the web. They
 //!   only look, so several run side by side.
@@ -18,13 +15,6 @@
 //!   caches and the uncommitted work are there, with commands in a shell of
 //!   its own (in auto mode only). Nothing is committed: the session looks at
 //!   the change with `git diff`. Several run side by side, on other files.
-//! - `try` is trial and error in a scratch of its own (in auto mode only): a
-//!   git worktree of the session's tree as it is now, HEAD and the
-//!   uncommitted changes, dated in the tries directory (`uz try`), else an
-//!   empty directory there. It tries, breaks and deletes freely; what it
-//!   leaves changed comes back as a patch, saved in place of the worktree,
-//!   which goes. The session applies it, so the user sees one change.
-//!   Several run side by side.
 //!
 //! The model is picked the way `uz agent model` picks one: a tier (`fast`,
 //! `balanced`, `strong`), `same` as the session, or a name. With no model in
@@ -80,8 +70,6 @@ enum Works {
     Shell,
     /// The session's tree, in place, with a shell of its own.
     Tree,
-    /// A scratch of its own, thrown away, with a shell of its own.
-    Scratch,
 }
 
 /// A kind of subagent: its name, what it is told, its tools, the tier it
@@ -194,41 +182,7 @@ const KINDS: &[Spec] = &[
         rounds: 40,
         works: Works::Tree,
     },
-    Spec {
-        name: "try",
-        prompt: concat!(
-            "You are a subagent of uz, the uzcode coding agent. It hands you one trial: \
-             something to get working by trying (a fix for a build or a failing test, the \
-             right flags of a tool, a minimal repro, the shape of an API), and you iterate in \
-             a scratch of your own until it works or you can say why it won't.\n\n\
-             - The scratch is thrown away when you are done: try, break, reset and delete \
-             there freely. Never change anything outside it.\n\
-             - Try the likeliest way first and check it by running it. When it fails, read \
-             why and change course; don't repeat an attempt that failed.\n\
-             - End with the smallest change that works: undo what didn't help, and look \
-             at `git diff` before you answer.\n\
-             - Give a command that might hang a timeout.\n\n",
-            answer!(),
-            " Say what worked and how you checked it, then one line for each way you tried \
-             that didn't, and why."
-        ),
-        tools: &[
-            "read_file",
-            "grep",
-            "glob",
-            "write_file",
-            "edit_file",
-            "bash",
-        ],
-        tier: "balanced",
-        rounds: 50,
-        works: Works::Scratch,
-    },
 ];
-
-/// The longest patch a `try` child's answer shows, in bytes; a longer one
-/// is only in its file.
-const PATCH: usize = 8_000;
 
 /// A `task` call's arguments.
 pub(super) struct Task {
@@ -324,7 +278,7 @@ fn kind_model(models: &[(String, String)], kind: &str) -> Option<String> {
         .map(|(_, m)| m.clone())
 }
 
-/// Whether `name` is a kind of subagent: explore, research, run, edit or try.
+/// Whether `name` is a kind of subagent: explore, research, run or edit.
 pub(super) fn is_kind(name: &str) -> bool {
     KINDS
         .iter()
@@ -800,9 +754,8 @@ impl Child {
     }
 }
 
-/// Runs a `task` that leaves the session as it is (`explore`, `research`,
-/// `edit` or `try`): its answer, and what its requests took, also when it
-/// failed.
+/// Runs a `task` that leaves the session as it is (`explore`, `research`
+/// or `edit`): its answer, and what its requests took, also when it failed.
 pub(super) async fn run(parent: &Parent<'_>, task: &Task) -> (Result<String>, Vec<Used>) {
     let spec = match spec(task) {
         Ok(spec) => spec,
@@ -811,7 +764,6 @@ pub(super) async fn run(parent: &Parent<'_>, task: &Task) -> (Result<String>, Ve
     match spec.works {
         Works::Looks => looks(parent, spec, task).await,
         Works::Tree => edit(parent, spec, task).await,
-        Works::Scratch => trial(parent, spec, task).await,
         Works::Shell => (
             Err(anyhow!(
                 "a run task has the session's shell, so it goes on its own"
@@ -911,240 +863,6 @@ async fn edit(
     }
 }
 
-/// A `try` child in a scratch of its own, which it may break and delete in
-/// freely: its answer, then what it left there (its change as a patch).
-async fn trial(
-    parent: &Parent<'_>,
-    spec: &'static Spec,
-    task: &Task,
-) -> (Result<String>, Vec<Used>) {
-    if !parent.allow_all {
-        return (
-            Err(anyhow!(
-                "a try task runs its commands without asking, so it is only there when \
-                 commands run without asking (auto mode); try it yourself"
-            )),
-            Vec::new(),
-        );
-    }
-    let (choice, why) = pick(parent, &asked(spec, task, parent));
-    if let Some(why) = why {
-        out::note(&why);
-    }
-    let from = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let name = slug(&task.prompt);
-    let scratch = match Scratch::make(&from, || crate::tries::new_path(&name)).await {
-        Ok(scratch) => scratch,
-        Err(err) => return (Err(err.context("making a scratch to try in")), Vec::new()),
-    };
-    let mut tree = Tree::open(&scratch.dir, parent.search, true);
-    tree.root = scratch.top.clone();
-    tree.label = "try";
-    tree.deletes = true;
-    let start = match &scratch.git {
-        Some(_) => {
-            "a git worktree of the agent's repository, detached at its tree as it is now: \
-             HEAD and its uncommitted changes to tracked files, not untracked ones. It has \
-             no build caches of its own, so the first build may take a while. What you \
-             leave changed in it goes back to the agent as a patch, so don't paste it."
-        }
-        None => {
-            "an empty directory, as the agent's directory is in no git repository with a \
-             commit: copy in what you need. It is left for the agent to look at."
-        }
-    };
-    let extra = format!(
-        "You work in {dir}, a scratch of your own: {start} The agent's own directory is \
-         {from}: read from it, but never write, commit or delete anything there. bash runs \
-         in {dir}, in a shell of its own.",
-        dir = scratch.dir.display(),
-        from = from.display(),
-    );
-    let mut child = match Child::new(parent, spec, choice, &extra, spec.tools.to_vec()) {
-        Ok(child) => child,
-        Err(err) => return (Err(err), Vec::new()),
-    };
-    let outcome = child.go(&task.prompt, &mut tree).await;
-    let used = vec![child.used(&task.prompt)];
-    let left = scratch.finish().await;
-    match outcome {
-        Ok(outcome) => (Ok(format!("{}\n\n{left}", outcome.text())), used),
-        Err(err) => (Err(err.context(left)), used),
-    }
-}
-
-/// A scratch's name: `trial-` and the prompt's first words.
-fn slug(prompt: &str) -> String {
-    let words = prompt
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .take(4)
-        .map(|w| w.to_ascii_lowercase());
-    std::iter::once("trial".to_string())
-        .chain(words)
-        .collect::<Vec<_>>()
-        .join("-")
-}
-
-/// One scratch made or finished at a time, so two don't take the same name
-/// or git's locks at once.
-static SCRATCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-/// What `git -C dir args` prints, or why it failed.
-async fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let out = tokio::process::Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .await
-        .context("running git")?;
-    if !out.status.success() {
-        bail!(
-            "git {}: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-/// Where a `try` child works: a worktree of the session's repository at its
-/// tree as it is now (HEAD and the uncommitted changes to tracked files),
-/// else an empty directory, either dated in the tries directory. A worktree
-/// left behind, by a child stopped with Esc, goes when this does.
-struct Scratch {
-    /// The scratch's top directory.
-    top: PathBuf,
-    /// Where the child starts: the session's directory within it.
-    dir: PathBuf,
-    /// The session's repository and the commit the worktree starts at.
-    git: Option<(PathBuf, String)>,
-    /// The worktree is gone, or was never there.
-    done: bool,
-}
-
-impl Scratch {
-    /// A scratch for the session's directory `from`, at the free path
-    /// `top` gives.
-    async fn make(from: &Path, top: impl FnOnce() -> PathBuf) -> Result<Scratch> {
-        let _one = SCRATCH.lock().await;
-        let top = top();
-        if let Some(tries) = top.parent() {
-            std::fs::create_dir_all(tries).context("making the tries directory")?;
-        }
-        let repo = git(from, &["rev-parse", "--show-toplevel"])
-            .await
-            .ok()
-            .map(|t| PathBuf::from(t.trim()));
-        let head = match &repo {
-            Some(_) => git(from, &["rev-parse", "--verify", "-q", "HEAD"])
-                .await
-                .ok(),
-            None => None,
-        };
-        let (Some(repo), Some(head)) = (repo, head) else {
-            std::fs::create_dir_all(&top).context("making the scratch")?;
-            return Ok(Scratch {
-                dir: top.clone(),
-                top,
-                git: None,
-                done: true,
-            });
-        };
-        // A commit of the uncommitted changes, made without touching them.
-        let stash = git(from, &["stash", "create"]).await.unwrap_or_default();
-        let base = [stash.trim(), head.trim()]
-            .into_iter()
-            .find(|c| !c.is_empty())
-            .unwrap_or_default()
-            .to_string();
-        let path = top.to_string_lossy();
-        git(&repo, &["worktree", "add", "--detach", "-q", &path, &base]).await?;
-        let (from, root) = (from.canonicalize(), repo.canonicalize());
-        let within = match (&from, &root) {
-            (Ok(from), Ok(root)) => from.strip_prefix(root).unwrap_or(Path::new("")),
-            _ => Path::new(""),
-        };
-        let dir = Some(top.join(within))
-            .filter(|d| d.is_dir())
-            .unwrap_or_else(|| top.clone());
-        Ok(Scratch {
-            top,
-            dir,
-            git: Some((repo, base)),
-            done: false,
-        })
-    }
-
-    /// What the child left. A worktree goes, and its change stays as
-    /// `change.patch` in a directory of the same name, shown here too when
-    /// it is short; a directory stays when anything is in it.
-    async fn finish(mut self) -> String {
-        let _one = SCRATCH.lock().await;
-        let top = self.top.clone();
-        let Some((repo, base)) = self.git.clone() else {
-            let empty = std::fs::read_dir(&top).is_ok_and(|mut d| d.next().is_none());
-            if empty && std::fs::remove_dir(&top).is_ok() {
-                return "[It left its scratch empty, so that is gone.]".into();
-            }
-            return format!("[Its scratch is left at {}.]", top.display());
-        };
-        let patch = match git(&top, &["add", "-A"]).await {
-            Ok(_) => git(&top, &["diff", "--cached", "--binary", &base]).await,
-            Err(err) => Err(err),
-        };
-        let path = top.to_string_lossy().into_owned();
-        let removed = git(&repo, &["worktree", "remove", "--force", &path]).await;
-        self.done = removed.is_ok();
-        let gone = match &removed {
-            Ok(_) => "its worktree is gone".to_string(),
-            Err(err) => format!("its worktree is left at {path} ({err:#})"),
-        };
-        let patch = match patch {
-            Ok(patch) => patch,
-            Err(err) => return format!("[Its change could not be read ({err:#}); {gone}.]"),
-        };
-        if patch.trim().is_empty() {
-            return format!("[It left no change; {gone}.]");
-        }
-        let file = top.join("change.patch");
-        let saved = std::fs::create_dir_all(&top).and_then(|_| std::fs::write(&file, &patch));
-        let lines = patch.lines().count();
-        let file = file.display();
-        let repo = repo.display();
-        let head = match saved {
-            Ok(_) => format!(
-                "[Its change, {lines} lines against your tree as it was when it started, is \
-                 saved as {file}, and {gone}. `git -C {repo} apply {file}` puts it in your \
-                 tree; it is not there yet.]"
-            ),
-            Err(err) => format!("[Its change could not be saved as {file} ({err}); {gone}.]"),
-        };
-        if patch.len() > PATCH {
-            return format!("{head}\n[It is too long to show here: read the file.]");
-        }
-        format!("{head}\n```diff\n{}```", patch)
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        if let (false, Some((repo, _))) = (self.done, &self.git) {
-            let _ = std::process::Command::new("git")
-                .arg("-C")
-                .arg(repo)
-                .args(["worktree", "remove", "--force"])
-                .arg(&self.top)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-    }
-}
-
 /// Runs a `run` task in the session's shell: its commands show and ask as
 /// the session's own do.
 pub(super) async fn run_here(session: &mut Session, task: &Task) -> (Result<String>, Vec<Used>) {
@@ -1197,10 +915,6 @@ struct Tree<'a> {
     commands: bool,
     /// The files the child wrote, for the session to look at.
     written: Vec<PathBuf>,
-    /// The kind, before what it does on the screen.
-    label: &'static str,
-    /// Its commands may delete: it works in a scratch thrown away after.
-    deletes: bool,
 }
 
 impl<'a> Tree<'a> {
@@ -1218,8 +932,6 @@ impl<'a> Tree<'a> {
             search,
             commands,
             written: Vec::new(),
-            label: "edit",
-            deletes: false,
         }
     }
 
@@ -1240,10 +952,8 @@ impl<'a> Tree<'a> {
             .any(|c| matches!(c, std::path::Component::ParentDir));
         if up || !mapped.starts_with(&self.root) {
             bail!(
-                "{path} is outside {}; a{} {} task only changes files under it",
-                self.root.display(),
-                if self.label == "edit" { "n" } else { "" },
-                self.label
+                "{path} is outside {}; an edit task only changes files under it",
+                self.root.display()
             );
         }
         Ok(mapped)
@@ -1272,8 +982,7 @@ impl<'a> Tree<'a> {
     fn write(&mut self, path: &str, content: &str) -> Result<String> {
         let file = self.writable(path)?;
         out::note(&format!(
-            "{}: write {} ({} lines)",
-            self.label,
+            "edit: write {} ({} lines)",
             self.shown(&file),
             content.lines().count()
         ));
@@ -1293,7 +1002,7 @@ impl<'a> Tree<'a> {
             0 => bail!("old_text is not in {path}"),
             n => bail!("old_text occurs {n} times in {path}; give more context"),
         }
-        out::note(&format!("{}: edit {}", self.label, self.shown(&file)));
+        out::note(&format!("edit: edit {}", self.shown(&file)));
         std::fs::write(&file, text.replacen(old, new, 1)).context("writing the file")?;
         self.wrote(file.clone());
         Ok(format!("edited {}", file.display()))
@@ -1310,14 +1019,13 @@ impl<'a> Tree<'a> {
     /// Runs `command` with bash in the working directory, in a shell of its own,
     /// stopped after `timeout` seconds.
     async fn bash(&self, command: &str, title: &str, timeout: u64) -> String {
-        if !self.deletes && deletes(command) {
+        if deletes(command) {
             return "error: deleting files is for the agent to do, as the user is asked first; \
                     say what should go in your answer"
                 .into();
         }
         out::note(&format!(
-            "{}: {}",
-            self.label,
+            "edit: {}",
             if title.is_empty() { command } else { title }
         ));
         let mut env: Vec<_> = std::env::vars_os().collect();
@@ -1680,7 +1388,7 @@ mod tests {
     fn only_run_has_the_sessions_shell() {
         let call = |kind: &str| json!({"function": {"name": "task", "arguments": json!({"kind": kind, "prompt": "x"}).to_string()}});
         assert!(in_session(&call("run")));
-        for kind in ["explore", "research", "edit", "try", ""] {
+        for kind in ["explore", "research", "edit", ""] {
             assert!(!in_session(&call(kind)), "{kind}");
         }
         assert_eq!(Task::of(&call("")).kind, "explore");
@@ -1764,8 +1472,6 @@ mod tests {
             search: &Engine::DuckDuckGo,
             commands: false,
             written: Vec::new(),
-            label: "edit",
-            deletes: false,
         }
     }
 
@@ -1836,76 +1542,5 @@ mod tests {
         assert!(said.contains("uncommitted: a.txt, b/c.txt."), "{said}");
         assert!(said.contains("`git diff -- a.txt b/c.txt`"), "{said}");
         assert!(said.contains("`git status`"), "{said}");
-    }
-
-    #[test]
-    fn a_scratch_is_named_by_the_prompt() {
-        assert_eq!(
-            slug("Fix the build: E0308 in lib/x"),
-            "trial-fix-the-build-e0308"
-        );
-        assert_eq!(slug("  "), "trial");
-    }
-
-    #[tokio::test]
-    async fn a_trial_starts_at_the_tree_as_it_is_and_gives_back_a_patch() {
-        let sh = |dir: &Path, command: &str| {
-            let out = std::process::Command::new("bash")
-                .args(["-c", command])
-                .current_dir(dir)
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "{command}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        };
-        let tmp = tempfile::tempdir().unwrap();
-        let repo = tmp.path().join("repo");
-        std::fs::create_dir_all(repo.join("lib")).unwrap();
-        sh(
-            &repo,
-            "git init -q && git config user.email t@t && git config user.name t \
-             && echo one > lib/a.txt && echo keep > b.txt && git add -A && git commit -qm one \
-             && echo two > lib/a.txt",
-        );
-        let top = tmp.path().join("tries/2030-01-01-trial");
-        std::fs::create_dir_all(top.parent().unwrap()).unwrap();
-        let scratch = Scratch::make(&repo.join("lib"), || top.clone())
-            .await
-            .unwrap();
-        assert_eq!(scratch.dir, top.join("lib"));
-        // The uncommitted change is there, and the session's tree is left as it was.
-        assert_eq!(
-            std::fs::read_to_string(top.join("lib/a.txt")).unwrap(),
-            "two\n"
-        );
-        sh(
-            &scratch.dir,
-            "echo three > a.txt && rm ../b.txt && echo new > n.txt",
-        );
-        let left = scratch.finish().await;
-        assert!(left.contains("change.patch"), "{left}");
-        assert!(left.contains("-two\n+three"), "{left}");
-        assert!(left.contains("deleted file mode"), "{left}");
-        assert!(left.contains("+new"), "{left}");
-        assert!(!top.join("lib").exists(), "the worktree is gone");
-        sh(
-            &repo,
-            &format!("git apply {}", top.join("change.patch").display()),
-        );
-        assert_eq!(
-            std::fs::read_to_string(repo.join("lib/a.txt")).unwrap(),
-            "three\n"
-        );
-        assert!(!repo.join("b.txt").exists());
-        // No worktree is left registered.
-        sh(&repo, "test $(git worktree list | wc -l) = 1");
-        // Nothing changed, nothing left.
-        let top = tmp.path().join("tries/2030-01-01-trial-2");
-        let scratch = Scratch::make(&repo, || top.clone()).await.unwrap();
-        assert!(scratch.finish().await.contains("no change"));
-        assert!(!top.exists());
     }
 }

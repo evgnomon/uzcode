@@ -655,15 +655,6 @@ fn tries_path() -> PathBuf {
     dir_setting("--try-path").unwrap_or_else(|| crate::secret::src_home(&username()).join("tries"))
 }
 
-/// A free path for a new dated directory, `DATE-<name>` in the tries
-/// directory, not made yet: where the agent's `try` subagents work.
-pub(crate) fn new_path(name: &str) -> PathBuf {
-    let base = tries_path();
-    let date = today();
-    let name = versioned_name(&base, &date, &dashify(name));
-    base.join(format!("{date}-{name}"))
-}
-
 fn rel_time(t: SystemTime) -> String {
     let secs = SystemTime::now()
         .duration_since(t)
