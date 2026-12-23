@@ -39,6 +39,9 @@ pub struct Settings {
     pub stripe: Option<Stripe>,
     /// Stripe's API; a fake one in the tests.
     pub stripe_api_base: String,
+    /// How hard sign up's bot check is: the highest number a browser may
+    /// have to try (`captcha::MAX_NUMBER` unless set).
+    pub captcha_max_number: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -125,6 +128,9 @@ impl Settings {
                 .unwrap_or_else(|| "https://api.stripe.com/v1".to_string())
                 .trim_end_matches('/')
                 .to_string(),
+            captcha_max_number: var("CAPTCHA_MAX_NUMBER")
+                .and_then(|n| n.trim().parse().ok())
+                .unwrap_or(crate::server::captcha::MAX_NUMBER),
             public_url,
         })
     }

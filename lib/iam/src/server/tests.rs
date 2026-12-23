@@ -21,7 +21,7 @@ use super::config::Settings;
 use super::mail::{Mailer, Sent};
 use super::passkey::{self, soft::Authenticator};
 use super::store::Store;
-use super::{App, accounts, break_glass, command, import, routes};
+use super::{App, accounts, break_glass, captcha, command, import, routes};
 
 const CALLBACK: &str = "https://git.example.com/user/oauth2/clusterlean/callback";
 const SECRET: &str = "forgejo-secret";
@@ -97,6 +97,8 @@ async fn app_with(change: impl FnOnce(&mut Settings)) -> Option<TestApp> {
     settings.smtp = None;
     settings.oidc_clients_dir = dir.display().to_string();
     settings.stripe = None;
+    // An easy bot check, as a debug build hashes slowly.
+    settings.captcha_max_number = 1000;
     change(&mut settings);
     let store = Store::connect(&settings.database_url).await.unwrap();
     store.migrate().await.unwrap();
@@ -199,11 +201,20 @@ async fn request_app(app: &Arc<App>, request: Request<Body>) -> Answer {
     }
 }
 
+/// A challenge from `/auth/challenge`, solved as the page's worker does.
+async fn solved(browser: &mut Browser) -> String {
+    let answer = browser.get("/auth/challenge").await;
+    assert_eq!(answer.status, StatusCode::OK);
+    let challenge: captcha::Challenge = serde_json::from_value(answer.body).unwrap();
+    captcha::solve(&challenge).expect("a number that solves it")
+}
+
 async fn sign_up(t: &TestApp, browser: &mut Browser, username: &str, email: &str) {
+    let altcha = solved(browser).await;
     let answer = browser
         .post(
             "/auth/email/signup",
-            json!({"username": username, "email": email, "password": "0123456789"}),
+            json!({"username": username, "email": email, "password": "0123456789", "altcha": altcha}),
         )
         .await;
     assert_eq!(answer.status, StatusCode::ACCEPTED, "{}", answer.body);
@@ -339,10 +350,11 @@ async fn a_sign_up_makes_an_identity_with_no_permissions() {
 
     // The same email or username can't sign up twice.
     let mut copy = Browser::new(&t);
+    let altcha = solved(&mut copy).await;
     let answer = copy
         .post(
             "/auth/email/signup",
-            json!({"username": "ada", "email": "bob@example.com", "password": "0123456789"}),
+            json!({"username": "ada", "email": "bob@example.com", "password": "0123456789", "altcha": altcha}),
         )
         .await;
     assert_eq!(answer.status, StatusCode::CONFLICT);
@@ -350,6 +362,143 @@ async fn a_sign_up_makes_an_identity_with_no_permissions() {
     // Logging out ends the session.
     forgot.post("/auth/logout", json!({})).await;
     assert_eq!(forgot.get("/account").await.body["user"], Value::Null);
+}
+
+/// Sign up refuses a missing, wrong, reused or expired bot check before
+/// hashing a password or mailing anything (#202).
+#[tokio::test]
+async fn signup_needs_a_solved_challenge() {
+    let Some(t) = app().await else {
+        return;
+    };
+    let mut browser = Browser::new(&t);
+    let form = |email: &str, altcha: &str| {
+        json!({"username": email.split('@').next().unwrap(), "email": email,
+               "password": "0123456789", "altcha": altcha})
+    };
+    let refused = |answer: &Answer, what: &str| {
+        assert_eq!(
+            answer.status,
+            StatusCode::FORBIDDEN,
+            "{what}: {}",
+            answer.body
+        );
+    };
+
+    // None at all.
+    let answer = browser
+        .post(
+            "/auth/email/signup",
+            json!({"username": "ada", "email": "ada@example.com", "password": "0123456789"}),
+        )
+        .await;
+    refused(&answer, "without one");
+
+    // A wrong number, and another key's.
+    let answer = browser.get("/auth/challenge").await;
+    assert_eq!(answer.headers[header::CACHE_CONTROL], "no-store");
+    let challenge: captcha::Challenge = serde_json::from_value(answer.body).unwrap();
+    assert_eq!(challenge.maxnumber, 1000);
+    let right = captcha::solve(&challenge).unwrap();
+    let wrong = (0..=challenge.maxnumber)
+        .map(|n| captcha::payload(&challenge, n))
+        .find(|p| *p != right)
+        .unwrap();
+    let answer = browser
+        .post("/auth/email/signup", form("ada@example.com", &wrong))
+        .await;
+    refused(&answer, "a wrong number");
+    let theirs = captcha::solve(&captcha::issue("someone else's key", 1000)).unwrap();
+    let answer = browser
+        .post("/auth/email/signup", form("ada@example.com", &theirs))
+        .await;
+    refused(&answer, "another key's");
+    let answer = browser
+        .post("/auth/email/signup", form("ada@example.com", "bm90IGl0"))
+        .await;
+    refused(&answer, "garbage");
+
+    // Run out.
+    let past = chrono::Utc::now() - chrono::Duration::minutes(1);
+    let old = captcha::solve(&captcha::make(&t.app.settings.secret_key, 1000, past)).unwrap();
+    let answer = browser
+        .post("/auth/email/signup", form("ada@example.com", &old))
+        .await;
+    refused(&answer, "an expired one");
+    assert!(t.mail.lock().unwrap().is_empty(), "no mail went out");
+
+    // The right one works, once.
+    let answer = browser
+        .post("/auth/email/signup", form("ada@example.com", &right))
+        .await;
+    assert_eq!(answer.status, StatusCode::ACCEPTED, "{}", answer.body);
+    assert_eq!(t.mail.lock().unwrap().len(), 1);
+    let answer = browser
+        .post("/auth/email/signup", form("bob@example.com", &right))
+        .await;
+    refused(&answer, "a reused one");
+    assert_eq!(t.mail.lock().unwrap().len(), 1, "no mail for a reused one");
+
+    // And the code it mailed finishes the sign up.
+    let code = t.last_code("ada@example.com");
+    let answer = browser
+        .post("/auth/email/verify", json!({"code": code}))
+        .await;
+    assert_eq!(answer.status, StatusCode::CREATED, "{}", answer.body);
+    assert_eq!(
+        browser.get("/account").await.body["user"]["username"],
+        "ada"
+    );
+}
+
+/// Solving the puzzle in bulk still meets a limit per email and per
+/// caller's address (#202).
+#[tokio::test]
+async fn signup_is_limited() {
+    let Some(t) = app().await else {
+        return;
+    };
+    let mut browser = Browser::new(&t);
+    let mut post = async |email: &str, from: &str| {
+        let altcha = solved(&mut browser).await;
+        let body =
+            json!({"username": "ada", "email": email, "password": "0123456789", "altcha": altcha});
+        let request = Request::post("/auth/email/signup")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-forwarded-for", from);
+        browser
+            .send(request, Body::from(body.to_string()))
+            .await
+            .status
+    };
+    // Per email: three, then a break.
+    for _ in 0..3 {
+        assert_eq!(
+            post("ada@example.com", "10.0.0.1").await,
+            StatusCode::ACCEPTED
+        );
+    }
+    assert_eq!(
+        post("ada@example.com", "10.0.0.2").await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    // Per address: twenty, whatever the email.
+    for n in 0..17 {
+        let email = format!("user{n}@example.com");
+        assert_eq!(
+            post(&email, "10.0.0.1").await,
+            StatusCode::ACCEPTED,
+            "{email}"
+        );
+    }
+    assert_eq!(
+        post("eve@example.com", "10.0.0.1").await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(
+        post("eve@example.com", "10.0.0.3").await,
+        StatusCode::ACCEPTED
+    );
 }
 
 #[tokio::test]

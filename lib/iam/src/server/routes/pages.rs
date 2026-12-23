@@ -27,6 +27,8 @@ use crate::server::oidc;
 
 const PAGE: &str = include_str!("../pages/index.html");
 const SCRIPT: &str = include_str!("../pages/app.js");
+/// Sign up's bot check, solved in a Web Worker (#202).
+const CAPTCHA: &str = include_str!("../pages/captcha.js");
 const STYLE: &str = include_str!("../pages/app.css");
 const LOGO: &[u8] = include_bytes!("../pages/logo.jpeg");
 
@@ -47,6 +49,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/home", get(home))
         .route("/back", get(back))
         .route("/app.js", get(script))
+        .route("/captcha.js", get(captcha))
         .route("/app.css", get(style))
         .route("/logo.jpeg", get(logo))
 }
@@ -91,6 +94,16 @@ async fn script() -> impl IntoResponse {
             (header::CACHE_CONTROL, "no-cache"),
         ],
         SCRIPT,
+    )
+}
+
+async fn captcha() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        CAPTCHA,
     )
 }
 

@@ -388,6 +388,10 @@ pub struct Limits {
     pub login: Limiter,
     /// Codes mailed per address.
     pub mailed: Limiter,
+    /// Sign ups per address of the caller, as the edge saw it (#202).
+    pub signup_ip: Limiter,
+    /// Sign ups per email.
+    pub signup_email: Limiter,
 }
 
 impl Default for Limits {
@@ -396,6 +400,8 @@ impl Default for Limits {
         Self {
             login: Limiter::new(10, window),
             mailed: Limiter::new(5, window),
+            signup_ip: Limiter::new(20, Duration::from_secs(3600)),
+            signup_email: Limiter::new(3, Duration::from_secs(3600)),
         }
     }
 }

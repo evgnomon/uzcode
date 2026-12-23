@@ -32,7 +32,7 @@ use crate::server::accounts::{
 };
 use crate::server::error::{AppError, AppResult};
 use crate::server::store::SESSION_DAYS;
-use crate::server::{App, billing, held};
+use crate::server::{App, billing, captcha, held};
 
 /// The cookie holding the token of the code waiting to be typed in.
 pub const OTP_COOKIE: &str = "iam_otp";
@@ -44,6 +44,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/account/username", post(pick_username))
         .route("/account/export", get(export))
         .route("/account/delete", post(delete_account))
+        .route("/auth/challenge", get(bot_check))
         .route("/auth/email/signup", post(signup))
         .route("/auth/email/login", post(login))
         .route("/auth/email/reset", post(reset))
@@ -240,6 +241,53 @@ struct Credentials {
     /// Only a sign up picks one.
     #[serde(default)]
     username: String,
+    /// Sign up's solved bot check (`captcha.rs`), as ALTCHA names it.
+    #[serde(default)]
+    altcha: String,
+}
+
+/// Sign up's bot check: a challenge for the browser to solve
+/// (`captcha.rs`).
+async fn bot_check(State(app): State<Arc<App>>) -> Response {
+    let challenge = captcha::issue(&app.settings.secret_key, app.settings.captcha_max_number);
+    ([(header::CACHE_CONTROL, "no-store")], Json(challenge)).into_response()
+}
+
+/// Sign up's door: a few tries per caller's address and per email, then
+/// a solved bot check, taken once (#202). All before a password is hashed
+/// or a mail goes out, so a script can't make either happen at scale.
+async fn signup_door(
+    app: &App,
+    headers: &HeaderMap,
+    body: &Credentials,
+    email: &str,
+) -> AppResult<()> {
+    let from = iam::forwarded_for(headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()));
+    let busy = from.is_some_and(|ip| app.limits.signup_ip.blocked(ip))
+        || app.limits.signup_email.blocked(email);
+    if busy {
+        return Err(fail(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many sign ups from here. Take a break and try again in a while.",
+        ));
+    }
+    let solved = captcha::check(&app.settings.secret_key, &body.altcha, Utc::now())
+        .map_err(|problem| fail(StatusCode::FORBIDDEN, problem.message()))?;
+    if !app
+        .store
+        .spend_challenge(&solved.challenge, solved.expires)
+        .await?
+    {
+        return Err(fail(
+            StatusCode::FORBIDDEN,
+            "That bot check was used already. Try again and we'll make a new one.",
+        ));
+    }
+    if let Some(ip) = from {
+        app.limits.signup_ip.fail(ip);
+    }
+    app.limits.signup_email.fail(email);
+    Ok(())
 }
 
 /// Mail a code for `pending` and keep its token in a cookie; the browser
@@ -279,13 +327,15 @@ async fn challenge(app: &App, pending: Pending) -> AppResult<Response> {
         .into_response())
 }
 
-/// Step one of a sign up: the email, password and username, then a code
-/// goes out.
+/// Step one of a sign up: the email, password and username, with the
+/// solved bot check, then a code goes out.
 async fn signup(
     State(app): State<Arc<App>>,
+    headers: HeaderMap,
     JsonBody(body): JsonBody<Credentials>,
 ) -> AppResult<Response> {
     let email = normalize_email(&body.email);
+    signup_door(&app, &headers, &body, &email).await?;
     let username = normalize_username(&body.username);
     if let Some(problem) =
         username_problem(&username).or_else(|| signup_problem(&email, &body.password))

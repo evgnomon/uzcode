@@ -163,6 +163,20 @@ impl Store {
     }
 
     /// When the sessions and codes of the past go: now and then, on a log in.
+    /// Takes sign up's solved `challenge` (#202); false when it was taken
+    /// before, here or on another instance.
+    pub async fn spend_challenge(&self, challenge: &str, expires: DateTime<Utc>) -> Result<bool> {
+        let done = sqlx::query(
+            "INSERT INTO spent_challenges (challenge, expires_at) VALUES ($1, $2)
+             ON CONFLICT (challenge) DO NOTHING",
+        )
+        .bind(challenge)
+        .bind(expires)
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
     pub async fn sweep(&self, now: DateTime<Utc>) -> Result<()> {
         for table in [
             "sessions",
@@ -170,6 +184,7 @@ impl Store {
             "refresh_tokens",
             "email_codes",
             "passkey_challenges",
+            "spent_challenges",
         ] {
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DELETE FROM {table} WHERE expires_at < $1"

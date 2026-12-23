@@ -5,7 +5,8 @@
 //! component, on a database of its own.
 //!
 //! - Email sign-up, log in, password reset and the mailed codes that finish
-//!   them, and the browser's session (`routes/account.rs`, `accounts.rs`).
+//!   them, and the browser's session (`routes/account.rs`, `accounts.rs`);
+//!   sign up's bot check, a proof of work made here (`captcha.rs`).
 //! - The OpenID Connect issuer (`routes/oidc.rs`, `oidc.rs`): discovery,
 //!   keys, the code flow with PKCE, refresh tokens, userinfo. Its tokens
 //!   carry the user's permissions, so a service checks a request without
@@ -25,6 +26,7 @@
 mod accounts;
 mod billing;
 mod break_glass;
+mod captcha;
 #[cfg(feature = "cli")]
 mod cli;
 mod command;
@@ -67,7 +69,8 @@ const HELP: &str = "  serve             migrate the database, then serve IAM
 
 const SETTINGS: &str = "Settings come from UZ_IAM_* variables (and .env): DATABASE_URL, PUBLIC_URL,
 SECRET_KEY, BIND, COOKIE_DOMAIN, OIDC_CLIENTS_DIR, BRAND, HOME_URL, SMTP_HOST,
-_PORT, _USER, _PASSWORD, _FROM, and STRIPE_SECRET_KEY, _PRICE_ID and
+_PORT, _USER, _PASSWORD, _FROM, CAPTCHA_MAX_NUMBER (how hard sign up's bot
+check is), and STRIPE_SECRET_KEY, _PRICE_ID and
 _WEBHOOK_SECRET, which switch paying on (Stripe's webhook goes to
 <PUBLIC_URL>/stripe/webhook).";
 
