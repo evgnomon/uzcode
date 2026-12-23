@@ -13,6 +13,10 @@ Copyright (C) The uzcode Authors (see AUTHORS)
 - **Related:** #160, #161, #163, #164, #165, #166, #167, #168, #169, #170, #171, #172;
   [ADR-0001](ADR-0001-network-zoning-and-cluster-topology.md) (admin access),
   [ADR-0002](ADR-0002-node-groups.md) (bastions)
+- **Followed by:** [ADR-0004](ADR-0004-one-company-per-iam.md): one company
+  per IAM. iam.clusterlean.com is Clusterlean's alone; each customer runs
+  its own IAM on its own endpoint (`IAM_URL`); an `owner` role above
+  `staff`; the `uz-iam` path is audited too.
 
 ## Context
 
@@ -74,6 +78,10 @@ OIDC; none of them keeps accounts of its own.
 
 An identity's id (`sub`) is the `user_id` every row already carries, so
 moving accounts into IAM changes no owner (#171).
+
+iam.clusterlean.com is Clusterlean's own IAM and holds no other
+company's people: a customer's cluster runs its own IAM, from the same
+code, on its own endpoint ([ADR-0004](ADR-0004-one-company-per-iam.md)).
 
 ### Nothing is allowed by default
 
@@ -142,6 +150,9 @@ The first roles and groups:
   logs in with one and calls the management API from the mesh.
 - Group **`staff`**: roles `member` and `staff`.
   hamed.ghasemzadeh@clusterlean.com is in it.
+- ADR-0004 puts a role **`owner`** above `staff`: only an owner grants
+  `staff` or `owner` or changes group `staff`, and nobody grants a role
+  with permissions they don't hold (#206).
 
 The roles are part of what the product is, so they come with the code
 (seeded by a migration). Who is in which group is data: it's set with the
