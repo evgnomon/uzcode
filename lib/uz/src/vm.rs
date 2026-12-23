@@ -14,6 +14,7 @@
 //! from the repository's secrets.
 
 mod firewall;
+mod volumes;
 
 use crate::http;
 use anyhow::{Context, Result, bail};
@@ -54,6 +55,12 @@ Cloud commands:
   firewall [NAME]                    Show the provider's own firewall in front
                                      of the VMs, or of VM NAME (read only; see
                                      'uz vm firewall -h')
+  volumes [clean]                    List the volumes attached to no server,
+                                     what they cost and which are left over
+                                     (no PV of the cluster names them); with
+                                     'clean', delete those. Without
+                                     --provider, on every provider with
+                                     credentials (see 'uz vm volumes -h')
 
 Cloud options for 'create':
   --location <code>                  Hetzner location such as fsn1 or UpCloud
@@ -70,6 +77,7 @@ Cloud examples:
   uz vm create uc5 --vcpus 2 --memory 4GiB --provider upcloud --location de-fra1
   uz vm remove uc3 --provider hetzner --force
   uz vm firewall uc3 --provider hetzner
+  uz vm volumes clean --provider hetzner
 ";
 
 /// The commands a cloud provider has; the rest are local only.
@@ -131,6 +139,7 @@ pub fn main() -> ExitCode {
         match args.first().map(String::as_str) {
             // Cloud only: uz-vm-local has no such command.
             Some("firewall") => print!("{}", firewall::HELP),
+            Some("volumes") => print!("{}", volumes::HELP),
             Some("-h" | "--help") | None => {
                 // uz-vm-local's own help, followed by what `uz vm` adds to it.
                 let _ = Command::new("uz-vm-local").arg("--help").status();
@@ -154,6 +163,16 @@ pub fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let Some(provider) = provider else {
+        if args.first().is_some_and(|arg| arg == "volumes") {
+            // Local VMs have no volumes of their own: every provider.
+            return match volumes::run(None, &args[1..]) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("uz vm: {err:#}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
         if args.first().is_some_and(|arg| arg == "firewall") {
             eprintln!(
                 "uz vm: 'firewall' is for cloud VMs: give --provider \
@@ -989,6 +1008,8 @@ fn run(provider: Provider, args: &[String]) -> Result<()> {
         "snapshot" | "fork" | "mount" | "config" => {
             bail!("'{command}' is only available for local VMs")
         }
+        // Through the cloud crate, with credentials of its own.
+        "volumes" => return volumes::run(Some(provider), rest),
         _ => {}
     }
     let api = &Api::connect(provider)?;

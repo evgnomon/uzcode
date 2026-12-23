@@ -36,6 +36,10 @@
 //! The token is the one `uz vm` uses (`HCLOUD_TOKEN`, else `hetzner.prod` in
 //! the secrets), else the one already in kube-system/hcloud. It goes
 //! straight into the cluster: it is never written to a file.
+//!
+//! The classes delete a volume with its claim, but one still outlives its
+//! cluster or server now and then; the autoscaler deletes those, and
+//! `uz vm volumes` lists them (#18).
 
 use crate::configure::ctx::Ctx;
 use crate::configure::engine::{Outcome, Plan, Task};

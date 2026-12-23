@@ -134,6 +134,19 @@ that runs on the controllers and keeps every node group
   `Spread` event and `uz_autoscaler_spread_total` (#158).
 - **Tidy.** A server with a group's labels that never became a node is
   deleted after 10 minutes.
+- **No volumes left behind.** A Hetzner Volume or UpCloud storage outlives
+  what it was made for: a cluster gone before its claims, a server deleted
+  with a volume on it, a test that didn't clean up. Every 10 minutes the
+  one holding the Lease lists each provider's volumes, and deletes one
+  attached to no server that no PersistentVolume of the cluster names
+  (handle, name or `pv-name` label), once it has seen it so for an hour in
+  a row. A volume with Hetzner's delete protection or the label
+  `uzcode-keep=true` stays, and so does one that isn't ready or is under
+  an hour old. Each deletion is on its log with the volume's name, size,
+  location, age and labels, and `uz_autoscaler_leftover_volumes` and
+  `uz_autoscaler_volumes_deleted_total` count them (#18).
+  `uz vm volumes` shows the same from your terminal, and `clean` doesn't
+  wait the hour.
 - **Says what it does.** Every decision is an Event on
   `uz-autoscaler/node-groups` (`kubectl -n uz-autoscaler get events`) and
   a Prometheus metric (`uz_autoscaler_*`).

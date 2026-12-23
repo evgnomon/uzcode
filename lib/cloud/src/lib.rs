@@ -19,6 +19,9 @@
 //!   [`Volume`] carries its `location`; [`Provider::network_zone`] says
 //!   where a Floating IP of a location can go, and [`Provider::reaches`]
 //!   whether one can go to a server.
+//! - Volumes: [`Provider::list_volumes`], [`Provider::delete_volume`] and
+//!   [`Provider::volume_prices`]; [`leftover`] tells the ones nothing uses
+//!   any more (detached, and no PersistentVolume names them) from the rest.
 //! - [`Provider::prices`]: each server type's price per hour.
 //! - Catalog: [`Provider::list_server_types`], [`Provider::list_locations`]
 //!   and [`Provider::list_images`].
@@ -41,6 +44,7 @@
 //! (`rustls_graviola::default_provider().install_default()`).
 
 mod hetzner;
+pub mod leftover;
 pub mod object_storage;
 mod upcloud;
 
@@ -194,6 +198,51 @@ pub struct Volume {
     pub servers: Vec<String>,
     #[serde(default)]
     pub labels: Labels,
+    /// When it was made, in RFC 3339; empty when the provider didn't say.
+    #[serde(default)]
+    pub created: String,
+    /// Whether the provider refuses to delete it: Hetzner's delete
+    /// protection. UpCloud has none for storages.
+    #[serde(default)]
+    pub protected: bool,
+    /// The provider's state for it: Hetzner's `available` or `creating`,
+    /// UpCloud's `online`, `maintenance`, `cloning`, `backuping`, ...
+    #[serde(default)]
+    pub state: String,
+    /// UpCloud's storage tier (`standard`, `maxiops`, `hdd`), which its
+    /// price goes by; empty on Hetzner.
+    #[serde(default)]
+    pub tier: String,
+}
+
+impl Volume {
+    /// Whether the provider says it's ready to use, not in the middle of
+    /// being made, copied or backed up.
+    pub fn is_ready(&self) -> bool {
+        matches!(self.state.as_str(), "available" | "online")
+    }
+}
+
+/// What a GB of volume costs a month, without VAT, in the account's
+/// currency.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct VolumePrices {
+    /// `EUR` on Hetzner; empty on UpCloud, whose price list doesn't say.
+    pub currency: String,
+    /// Per GB and month: under `""` for every location (Hetzner), else
+    /// under `<zone>/<tier>` (UpCloud).
+    pub per_gb: BTreeMap<String, f64>,
+}
+
+impl VolumePrices {
+    /// What `volume` costs a month, when its price is known.
+    pub fn monthly(&self, volume: &Volume) -> Option<f64> {
+        let key = format!("{}/{}", volume.location, volume.tier);
+        self.per_gb
+            .get(&key)
+            .or_else(|| self.per_gb.get(""))
+            .map(|gb| gb * volume.size_gb as f64)
+    }
 }
 
 /// What a server type costs in a location, per hour, without VAT, in the
@@ -364,6 +413,25 @@ impl Provider {
         match self {
             Self::Hetzner => hetzner::list_volumes(credentials).await,
             Self::UpCloud => upcloud::list_volumes(credentials).await,
+        }
+    }
+
+    /// Delete a volume that is attached to no server; its data is gone.
+    /// One already gone is fine. Both providers refuse one still attached
+    /// (and Hetzner one under delete protection). UpCloud keeps the
+    /// storage's backups, if it has any.
+    pub async fn delete_volume(self, credentials: &Value, volume_id: &str) -> ProviderResult<()> {
+        match self {
+            Self::Hetzner => hetzner::delete_volume(credentials, volume_id).await,
+            Self::UpCloud => upcloud::delete_volume(credentials, volume_id).await,
+        }
+    }
+
+    /// What volumes cost, per GB and month.
+    pub async fn volume_prices(self, credentials: &Value) -> ProviderResult<VolumePrices> {
+        match self {
+            Self::Hetzner => hetzner::volume_prices(credentials).await,
+            Self::UpCloud => upcloud::volume_prices(credentials).await,
         }
     }
 

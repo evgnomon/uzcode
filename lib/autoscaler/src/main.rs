@@ -28,6 +28,7 @@ mod scaleup;
 mod snapshots;
 mod spread;
 mod status;
+mod volumes;
 
 use anyhow::{Context, Result};
 use axum::Router;
@@ -138,6 +139,12 @@ async fn run() -> Result<()> {
 
     // How fresh etcd's snapshots outside the cluster are (#103).
     tokio::spawn(snapshots::watch(client.clone(), metrics.clone()));
+    // Volumes attached to no server that no PV names, deleted (#18).
+    tokio::spawn(volumes::sweep(
+        client.clone(),
+        leader.clone(),
+        metrics.clone(),
+    ));
 
     println!("{identity}: watching the node groups in {NAMESPACE}");
     let mut scaler =

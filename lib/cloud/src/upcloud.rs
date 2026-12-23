@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 use crate::{
     Auth, Call, FloatingIp, Labels, Price, ProviderError, ProviderResult, Server, ServerSpec,
-    Volume, api_base, auth, bad_request, call, field, merged, opt_str, text,
+    Volume, VolumePrices, api_base, auth, bad_request, call, field, merged, opt_str, text,
 };
 
 const PROVIDER: &str = "upcloud";
@@ -164,8 +164,46 @@ fn to_volume(storage: &Value) -> ProviderResult<Volume> {
             .map(text)
             .collect(),
         labels: labels(storage),
+        created: opt_str(storage, "created").unwrap_or_default(),
+        protected: false,
+        state: opt_str(storage, "state").unwrap_or_default(),
+        tier: opt_str(storage, "tier").unwrap_or_default(),
     })
 }
+
+/// UpCloud's price list gives each zone's storage as `storage_<TIER>`, in
+/// cents per GB and `amount` hours; a month is billed at most 672 hours.
+fn to_volume_prices(prices: &Value) -> ProviderResult<VolumePrices> {
+    let mut per_gb = BTreeMap::new();
+    for zone in nested_items(prices, "prices", "zone")? {
+        let location = text(field(PROVIDER, zone, "name")?);
+        for (key, price) in zone.as_object().into_iter().flatten() {
+            let Some(tier) = key.strip_prefix("storage_") else {
+                continue;
+            };
+            let amount = price
+                .get("amount")
+                .and_then(Value::as_f64)
+                .filter(|a| *a > 0.0)
+                .unwrap_or(1.0);
+            let cents = price
+                .get("price")
+                .and_then(Value::as_f64)
+                .unwrap_or_default();
+            per_gb.insert(
+                format!("{location}/{tier}"),
+                cents / amount / 100.0 * HOURS_PER_MONTH,
+            );
+        }
+    }
+    Ok(VolumePrices {
+        currency: String::new(),
+        per_gb,
+    })
+}
+
+/// The most hours UpCloud bills in a month.
+const HOURS_PER_MONTH: f64 = 672.0;
 
 /// UpCloud's price list gives each zone's plans as `server_plan_<NAME>`,
 /// in cents of the account's currency per `amount` hours.
@@ -630,6 +668,25 @@ pub async fn list_volumes(credentials: &Value) -> ProviderResult<Vec<Volume>> {
     try_join_all(details).await
 }
 
+pub async fn delete_volume(credentials: &Value, volume_id: &str) -> ProviderResult<()> {
+    let auth = auth(PROVIDER, credentials)?;
+    request(
+        &auth,
+        Method::DELETE,
+        &format!("/storage/{volume_id}"),
+        &[("backups", "keep")],
+        None,
+        &[200, 204, 404],
+    )
+    .await
+    .map(|_| ())
+}
+
+pub async fn volume_prices(credentials: &Value) -> ProviderResult<VolumePrices> {
+    let auth = auth(PROVIDER, credentials)?;
+    to_volume_prices(&get(&auth, "/price").await?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -752,10 +809,34 @@ mod tests {
         let volume = to_volume(&json!({
             "uuid": "01-st", "title": "pvc-1", "size": 10, "zone": "de-fra1",
             "servers": {"server": ["0062-abc"]},
+            "state": "online", "tier": "maxiops", "created": "2026-12-21T07:43:48Z",
         }))
         .unwrap();
         assert_eq!(volume.location, "de-fra1");
         assert_eq!(volume.servers, vec!["0062-abc"]);
+        assert_eq!(volume.tier, "maxiops");
+        assert!(volume.is_ready() && !volume.protected);
+    }
+
+    #[test]
+    fn volumes_cost_by_zone_and_tier() {
+        let prices = to_volume_prices(&json!({"prices": {"zone": [{
+            "name": "de-fra1",
+            "storage_maxiops": {"amount": 1, "price": 0.031},
+            "storage_standard": {"amount": 1, "price": 0.0159},
+            "server_plan_1xCPU-1GB": {"amount": 1, "price": 0.744},
+        }]}}))
+        .unwrap();
+        let volume = |tier: &str| Volume {
+            size_gb: 10,
+            location: "de-fra1".into(),
+            tier: tier.into(),
+            ..Volume::default()
+        };
+        let standard = prices.monthly(&volume("standard")).unwrap();
+        assert!((standard - 10.0 * 0.0159 / 100.0 * 672.0).abs() < 1e-9);
+        assert!(prices.monthly(&volume("maxiops")).unwrap() > standard);
+        assert_eq!(prices.monthly(&volume("hdd")), None);
     }
 
     #[test]

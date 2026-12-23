@@ -151,6 +151,21 @@ const METRICS: &[(&str, &str, &str)] = &[
         "When the newest etcd snapshot in the bucket outside the cluster was taken",
     ),
     (
+        "uz_autoscaler_leftover_volumes",
+        "gauge",
+        "Volumes of a provider attached to no server that no PV names, not protected and over an hour old, at the last look",
+    ),
+    (
+        "uz_autoscaler_leftover_volumes_gb",
+        "gauge",
+        "Their size together, in GB",
+    ),
+    (
+        "uz_autoscaler_volumes_deleted_total",
+        "counter",
+        "Leftover volumes deleted, once seen left over for an hour in a row",
+    ),
+    (
         "uz_autoscaler_ticks_total",
         "counter",
         "Rounds of looking and acting",
@@ -238,6 +253,7 @@ mod tests {
             include_str!("main.rs"),
             include_str!("scaler.rs"),
             include_str!("lease.rs"),
+            include_str!("volumes.rs"),
         ];
         for source in sources {
             for part in source.split('"').skip(1).step_by(2) {

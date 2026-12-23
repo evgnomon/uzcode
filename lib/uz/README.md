@@ -796,6 +796,25 @@ Each firewall shows what it applies to (servers, tags, label selectors), its
 rules and what happens to traffic no rule matches. It works on Hetzner Cloud
 firewalls and UpCloud's per-server rules.
 
+Volumes have a way of outliving what they were made for: a test cluster
+deleted before its claims, a server removed with a volume on it. Each one
+keeps costing money while it sits there detached. `uz vm volumes` finds
+them on Hetzner and UpCloud, with their size, location, age, labels and
+what they add up to a month, and `clean` deletes the ones nothing uses:
+
+```sh
+uz vm volumes                          # every provider you have credentials for
+uz vm volumes --provider hetzner       # just Hetzner Cloud
+uz vm volumes clean --yes              # delete the leftovers, printing each one
+```
+
+A detached volume stays when a PersistentVolume of the cluster kubectl
+points at still names it (a pod that's only moving detaches its volume for
+a moment), when it has delete protection or the label `uzcode-keep=true`,
+or when it's under an hour old. You don't have to remember to run it: the
+autoscaler in your cluster does the same every 10 minutes, deleting a
+volume once it has been left over for an hour.
+
 A group's commands are tables in `src/groups.rs`; a command either runs a
 tool, with arguments of its own put in front of the user's, opens a nested
 group, or calls into this crate. A tool is found next to `uz` first, then on

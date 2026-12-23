@@ -10,8 +10,8 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     Auth, Call, FloatingIp, Labels, Price, ProviderError, ProviderResult, Server, ServerSpec,
-    Volume, api_base, auth, bad_request, call, existing_ssh_key, field, items, merged, opt_str,
-    ssh_key_ids, ssh_key_name, text, truthy,
+    Volume, VolumePrices, api_base, auth, bad_request, call, existing_ssh_key, field, items,
+    merged, opt_str, ssh_key_ids, ssh_key_name, text, truthy,
 };
 
 const PROVIDER: &str = "hetzner";
@@ -146,6 +146,10 @@ fn to_volume(volume: &Value) -> ProviderResult<Volume> {
             .into_iter()
             .collect(),
         labels: labels(volume),
+        created: opt_str(volume, "created").unwrap_or_default(),
+        protected: truthy(volume.pointer("/protection/delete")),
+        state: opt_str(volume, "status").unwrap_or_default(),
+        tier: String::new(),
     })
 }
 
@@ -518,6 +522,39 @@ pub async fn list_volumes(credentials: &Value) -> ProviderResult<Vec<Volume>> {
         .collect()
 }
 
+pub async fn delete_volume(credentials: &Value, volume_id: &str) -> ProviderResult<()> {
+    let auth = auth(PROVIDER, credentials)?;
+    call(Call {
+        provider: PROVIDER,
+        auth: &auth,
+        method: Method::DELETE,
+        url: url(&format!("/volumes/{volume_id}")),
+        query: &[],
+        body: None,
+        expect: &[200, 204, 404],
+    })
+    .await
+    .map(|_| ())
+}
+
+/// `GET /pricing`: one price per GB and month for every location.
+fn to_volume_prices(pricing: &Value) -> VolumePrices {
+    let pricing = nested(pricing, "pricing");
+    let per_gb = pricing
+        .pointer("/volume/price_per_gb_month/net")
+        .map(amount)
+        .filter(|p| *p > 0.0);
+    VolumePrices {
+        currency: opt_str(pricing, "currency").unwrap_or_default(),
+        per_gb: per_gb.map(|p| (String::new(), p)).into_iter().collect(),
+    }
+}
+
+pub async fn volume_prices(credentials: &Value) -> ProviderResult<VolumePrices> {
+    let auth = auth(PROVIDER, credentials)?;
+    Ok(to_volume_prices(&get(&auth, "/pricing", &[]).await?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -596,11 +633,34 @@ mod tests {
         let volume = to_volume(&json!({
             "id": 9, "name": "pvc-1", "size": 10, "server": 42,
             "location": {"name": "nbg1"}, "labels": {},
+            "created": "2026-11-29T09:15:40Z", "status": "available",
+            "protection": {"delete": true},
         }))
         .unwrap();
         assert_eq!(volume.location, "nbg1");
         assert_eq!(volume.servers, vec!["42"]);
         assert_eq!(volume.size_gb, 10);
+        assert_eq!(volume.created, "2026-11-29T09:15:40Z");
+        assert!(volume.protected && volume.is_ready());
+        let free =
+            to_volume(&json!({"id": 10, "server": null, "protection": {"delete": false}})).unwrap();
+        assert!(free.servers.is_empty() && !free.protected && !free.is_ready());
+    }
+
+    #[test]
+    fn volumes_cost_the_same_per_gb_everywhere() {
+        let prices = to_volume_prices(&json!({"pricing": {
+            "currency": "EUR",
+            "volume": {"price_per_gb_month": {"net": "0.0572000000", "gross": "0.068"}},
+        }}));
+        assert_eq!(prices.currency, "EUR");
+        let volume = Volume {
+            size_gb: 10,
+            location: "hel1".into(),
+            ..Volume::default()
+        };
+        let monthly = prices.monthly(&volume).unwrap();
+        assert!((monthly - 0.572).abs() < 1e-9);
     }
 
     #[test]
