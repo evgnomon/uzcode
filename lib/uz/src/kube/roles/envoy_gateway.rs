@@ -111,7 +111,7 @@ use crate::kube::cluster::{
 };
 use crate::kube::groups;
 use crate::kube::oci::Repo;
-use crate::kube::roles::{controllers, ha, mesh, netpol};
+use crate::kube::roles::{controllers, ha, mesh, netpol, sandbox};
 use crate::kube::{apply, files_dir, get_json, helm, kubectl, var};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -284,6 +284,9 @@ pub struct Settings {
     /// ([`STAFF_PORT_ANNOTATION`]), so the ingress nodes' daemons drop
     /// everyone else's connections to it (#187).
     pub staff_from: Vec<IpAddr>,
+    /// The RuntimeClass the Envoys run with ([`sandbox::Settings::class`],
+    /// #30): gVisor once every node has it, else none (runc).
+    pub runtime_class: Option<String>,
 }
 
 /// On the Envoys' Service: [`STAFF_PORT`], and who may reach it
@@ -338,6 +341,7 @@ impl Settings {
             waf_directives: var(vars, "envoy_gateway_waf_directives")?.unwrap_or_default(),
             edge_ips: groups::context_edge_ips(&cluster.context)?,
             staff_from: groups::context_bastion_ips(&cluster.context)?,
+            runtime_class: None,
         }
         .with_memory(var(vars, "envoy_gateway_memory")?))
     }
@@ -552,6 +556,10 @@ impl Settings {
             // into the Envoys' config (tokens::MAY_MOUNT). The Envoys get
             // none ([`token_problems`]).
             "podDisruptionBudget": {"maxUnavailable": 1},
+            // For the UDP listeners' patch ([`Passthrough::objects`], #30):
+            // the Gateway API has no say in how Envoy reads a UDP socket.
+            // Only cluster-admins may make an EnvoyPatchPolicy.
+            "config": {"envoyGateway": {"extensionApis": {"enableEnvoyPatchPolicy": true}}},
         })
     }
 
@@ -624,6 +632,15 @@ impl Settings {
                 }},
         });
         self.waf_module(&mut spec);
+        // On gVisor's kernel (#30): EnvoyProxy has no field for it, so a
+        // patch of the DaemonSet. Its rolling update goes a node at a time,
+        // the old Envoy serving until the new one is ready.
+        if let Some(class) = &self.runtime_class {
+            spec["provider"]["kubernetes"]["envoyDaemonSet"]["patch"] = json!({
+                "type": "StrategicMerge",
+                "value": {"spec": {"template": {"spec": {"runtimeClassName": class}}}},
+            });
+        }
         let proxy = json!({
             "apiVersion": "gateway.envoyproxy.io/v1alpha1",
             "kind": "EnvoyProxy",
@@ -841,8 +858,16 @@ fn https_gateways(list: &Value) -> Vec<(String, String)> {
         .collect()
 }
 
-pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()> {
-    let settings = Arc::new(Settings::load(vars, cluster)?);
+pub fn tasks(
+    plan: &mut Plan,
+    cluster: &Arc<Cluster>,
+    vars: &Vars,
+    runtime_class: Option<String>,
+) -> Result<()> {
+    let settings = Arc::new(Settings {
+        runtime_class,
+        ..Settings::load(vars, cluster)?
+    });
     let values_file = files_dir(vars, cluster).join("envoy-gateway-values.yaml");
     let values_yaml = format!(
         "# Written by `uz kube sync -t envoy_gateway` for context {}.\n\
@@ -919,7 +944,7 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()>
             "Make the uzcode GatewayClass, its Envoys and the edge on port 80",
         )
         .tags(&["envoy_gateway", "edge"])
-        .after(["envoy_gateway/install", "mesh/ca"])
+        .after(["envoy_gateway/install", "mesh/ca", sandbox::READY])
         .run(move |ctx| async move {
             // Under --check the CRDs may not be there to diff against yet.
             if ctx.check() && ctx.deps_changed() {
@@ -2188,8 +2213,54 @@ impl Passthrough<'_> {
                 "spec": {"targetRefs": tcp, "proxyProtocol": {"version": "V2"}},
             }));
         }
+        objects.extend(self.udp_gro());
         objects
     }
+
+    /// [`udp_gro_name`]'s EnvoyPatchPolicy, when there are UDP listeners:
+    /// they read with GRO, one datagram (or a run of them) a `recvmsg`.
+    /// Without it Envoy reads with `recvmmsg(MSG_WAITFORONE)`, which gVisor
+    /// refuses (EINVAL), so on the `gvisor` RuntimeClass (#30) no query
+    /// ever got an answer. Under runc it's the same proxying either way.
+    /// The Envoys are one fleet ([`CLASS`] merges every Gateway), so the
+    /// patch is the GatewayClass's, beside it; Envoy Gateway names a
+    /// listener `<namespace>/<gateway>/<listener>`.
+    fn udp_gro(&self) -> Option<Value> {
+        let patches: Vec<Value> = self
+            .ports
+            .iter()
+            .filter(|p| p.udp)
+            .map(|p| {
+                json!({
+                    "type": "type.googleapis.com/envoy.config.listener.v3.Listener",
+                    "name": format!("{}/{}/{}", self.namespace, self.name, p.name),
+                    "operation": {
+                        "op": "add",
+                        "path": "/udp_listener_config",
+                        "value": {"downstream_socket_config": {"prefer_gro": true}},
+                    },
+                })
+            })
+            .collect();
+        (!patches.is_empty()).then(|| {
+            json!({
+                "apiVersion": "gateway.envoyproxy.io/v1alpha1",
+                "kind": "EnvoyPatchPolicy",
+                "metadata": {"name": udp_gro_name(self.namespace, self.name), "namespace": NAMESPACE},
+                "spec": {
+                    "targetRef": {"group": "gateway.networking.k8s.io", "kind": "GatewayClass", "name": CLASS},
+                    "type": "JSONPatch",
+                    "jsonPatches": patches,
+                },
+            })
+        })
+    }
+}
+
+/// The EnvoyPatchPolicy that has `gateway`'s UDP listeners read with GRO
+/// ([`Passthrough::udp_gro`]).
+pub fn udp_gro_name(namespace: &str, gateway: &str) -> String {
+    format!("{namespace}-{gateway}-udp-gro")
 }
 
 /// The most connections each Envoy holds open at once for one Gateway (on
@@ -2617,6 +2688,24 @@ mod tests {
     }
 
     #[test]
+    fn the_envoys_run_on_gvisor_when_every_node_has_it() {
+        let daemonset = |s: &Settings| {
+            item(&s.manifest(), "EnvoyProxy")["spec"]["provider"]["kubernetes"]["envoyDaemonSet"]
+                .clone()
+        };
+        assert_eq!(daemonset(&settings(true, false))["patch"], Value::Null);
+        let s = Settings {
+            runtime_class: Some("gvisor".into()),
+            ..settings(true, false)
+        };
+        assert_eq!(
+            daemonset(&s)["patch"],
+            json!({"type": "StrategicMerge",
+                   "value": {"spec": {"template": {"spec": {"runtimeClassName": "gvisor"}}}}})
+        );
+    }
+
+    #[test]
     fn envoy_runs_in_the_ingress_zone_when_there_is_one() {
         let m = settings(true, false).manifest();
         let k8s = &item(&m, "EnvoyProxy")["spec"]["provider"]["kubernetes"];
@@ -2769,6 +2858,40 @@ mod tests {
             ..dns
         };
         assert!(limits(&udp_only.objects()).is_empty());
+        // Its UDP listener reads with GRO, which gVisor takes (#30); the
+        // TCP one is left alone.
+        let gro: Vec<Value> = dns
+            .objects()
+            .into_iter()
+            .filter(|o| o["kind"] == "EnvoyPatchPolicy")
+            .collect();
+        assert_eq!(gro.len(), 1);
+        assert_eq!(gro[0]["metadata"]["name"], "dns-dns-udp-gro");
+        assert_eq!(gro[0]["metadata"]["namespace"], NAMESPACE);
+        assert_eq!(gro[0]["spec"]["targetRef"]["kind"], "GatewayClass");
+        assert_eq!(gro[0]["spec"]["targetRef"]["name"], CLASS);
+        let patches = gro[0]["spec"]["jsonPatches"].as_array().unwrap();
+        assert_eq!(patches.len(), 1);
+        assert_eq!(patches[0]["name"], "dns/dns/dns");
+        assert_eq!(
+            patches[0]["operation"]["value"]["downstream_socket_config"]["prefer_gro"],
+            true
+        );
+        let tcp_only = Passthrough {
+            ports: &ports[1..],
+            ..dns
+        };
+        assert!(
+            tcp_only
+                .objects()
+                .iter()
+                .all(|o| o["kind"] != "EnvoyPatchPolicy")
+        );
+        assert_eq!(
+            settings(true, false).values()["config"]["envoyGateway"]["extensionApis"]
+                ["enableEnvoyPatchPolicy"],
+            true
+        );
         // Port 80, the edge's own.
         let manifest = settings(true, false).manifest();
         let edge = item(&manifest, "ClientTrafficPolicy");

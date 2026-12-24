@@ -98,7 +98,7 @@ use crate::kube::roles::envoy_gateway::{
 };
 use crate::kube::roles::forgejo::{bytes, volume_workers};
 use crate::kube::roles::hcloud_csi::{DRIVER, GENERIC_CLASS, PROVIDER, PROVIDER_KEY};
-use crate::kube::roles::{clusterlean, mesh, netpol};
+use crate::kube::roles::{clusterlean, mesh, netpol, sandbox};
 use crate::kube::{apply, get_json, kubectl, restricted_pod, unset, var};
 use crate::mail::stalwart::Stalwart;
 use crate::password::{self, Charset};
@@ -315,6 +315,10 @@ pub struct Settings {
     pub node: Option<String>,
     /// The mail ports are on the edge, not a `LoadBalancer`: Traefik is off.
     pub edge: bool,
+    /// The RuntimeClass Stalwart runs with ([`sandbox::Settings::hostnet_class`],
+    /// #30): gVisor with the host's sockets, so `kubectl port-forward`
+    /// reaches its API, once every node has it, else none (runc).
+    pub runtime_class: Option<String>,
 }
 
 impl Settings {
@@ -333,6 +337,7 @@ impl Settings {
             version: var(vars, "mail_version")?.unwrap_or_else(|| "v0.16".into()),
             node: name(var(vars, "mail_node")?),
             edge: false,
+            runtime_class: None,
         })
     }
 
@@ -510,6 +515,10 @@ impl Settings {
         });
         let gate = gate(self.edge);
         gate.add_to(&mut deployment);
+        sandbox::put_on(
+            &mut deployment["spec"]["template"]["spec"],
+            self.runtime_class.as_deref(),
+        );
         let mut web_ports =
             vec![json!({"name": "http", "port": HTTP_PORT, "targetPort": HTTP_PORT})];
         web_ports.extend(gate.service_ports());
@@ -870,9 +879,15 @@ pub fn mail_port(listener: &Value) -> Option<u16> {
     })
 }
 
-pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()> {
+pub fn tasks(
+    plan: &mut Plan,
+    cluster: &Arc<Cluster>,
+    vars: &Vars,
+    runtime_class: Option<String>,
+) -> Result<()> {
     let settings = Arc::new(Settings {
         edge: !cluster.traefik(),
+        runtime_class,
         ..Settings::load(vars)?
     });
     let start = plan.tasks().len();
@@ -921,6 +936,8 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()>
                 envoy_gateway::READY,
                 // Its gate's certificate comes from the mesh's CA.
                 "mesh/ca",
+                // Its pod may name the RuntimeClass.
+                sandbox::READY,
             ])
             .run(move |ctx| async move { install(&ctx, &c, &s).await }),
     );
@@ -1716,7 +1733,22 @@ mod tests {
             version: "v0.16".into(),
             node: None,
             edge: false,
+            runtime_class: None,
         }
+    }
+
+    #[test]
+    fn stalwart_runs_on_gvisor_when_every_node_has_it() {
+        let m = settings().manifest("10Gi", None);
+        let spec = &item(&m, "Deployment")["spec"]["template"]["spec"];
+        assert!(spec.get("runtimeClassName").is_none());
+        let s = Settings {
+            runtime_class: Some("gvisor".into()),
+            ..settings()
+        };
+        let m = s.manifest("10Gi", None);
+        let spec = &item(&m, "Deployment")["spec"]["template"]["spec"];
+        assert_eq!(spec["runtimeClassName"], "gvisor");
     }
 
     fn items<'a>(list: &'a Value, kind: &str) -> Vec<&'a Value> {

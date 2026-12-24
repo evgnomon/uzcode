@@ -26,5 +26,6 @@ pub mod netpol;
 pub mod obs;
 pub mod registry;
 pub mod rustfs;
+pub mod sandbox;
 pub mod tokens;
 pub mod workspace;

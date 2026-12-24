@@ -1,0 +1,254 @@
+// License-Identifier: HGL
+// Copyright (C) The uzcode Authors (see AUTHORS)
+
+//! `sandbox`: the gVisor RuntimeClasses (#30), so the pods that take
+//! connections straight from the internet - the Envoys, Stalwart and
+//! PowerDNS - run on gVisor's kernel, not the node's.
+//!
+//! Every node's `uzcoded` puts gVisor in k3s's containerd as two runtimes
+//! and labels its node with each one's label once containerd has it (its
+//! `sandbox` module):
+//!
+//! * [`CLASS`] (`runsc`, label [`LABEL`]): the pod's network runs on
+//!   gVisor's own stack too. The Envoys run on it.
+//! * [`HOSTNET_CLASS`] (`runsc-hostnet`, label [`HOSTNET_LABEL`]): the
+//!   pod's sockets are the host kernel's, in the pod's own network
+//!   namespace. PowerDNS and Stalwart run on it: `uz` reaches their APIs
+//!   with `kubectl port-forward` on the pod's loopback (`uz dns`, `uz mail
+//!   configure`, `mail/install`), and containerd forwards into the pod's
+//!   network namespace, which a netstack sandbox doesn't listen in. Their
+//!   programs - what parses the mail and the queries - still run on
+//!   gVisor's kernel.
+//!
+//! Each RuntimeClass only schedules onto nodes with its label, so a pod
+//! asking for it never lands where it can't start.
+//!
+//! * `sandbox/runtime_class`: the RuntimeClasses. The edge roles run their
+//!   pods with them ([`Settings::class`], [`Settings::hostnet_class`]) once
+//!   every node carries the label: a node without it would get no Envoy
+//!   (a DaemonSet keeps off it), and PowerDNS or Stalwart pinned to it by
+//!   their volume couldn't start. Until then they stay on runc, and this
+//!   task names the nodes. A cluster whose nodes all get a new `uzcoded`
+//!   moves over on the next sync.
+//!
+//! Off by default for now: a pod on gVisor doesn't survive a restart of
+//! k3s on its node (containerd loses it and the kubelet starts its
+//! container again in the old sandbox, where the old one still runs), and
+//! on core that took the edge down (#30). The RuntimeClasses are made
+//! either way.
+//!
+//! Variables (`-e` or the user config):
+//!
+//! * `gvisor`: `true` runs the edge pods on gVisor (at the top level for
+//!   all clusters, or under `kube.<context>` for one); default `false`.
+
+use crate::configure::engine::{Plan, Task};
+use crate::configure::vars::Vars;
+use crate::kube::cluster::Cluster;
+use crate::kube::{apply, var};
+use anyhow::Result;
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+/// The RuntimeClass the Envoys name: gVisor, network and all.
+pub const CLASS: &str = "gvisor";
+/// The runtime in k3s's containerd, which `uzcoded` adds.
+pub const HANDLER: &str = "runsc";
+/// The label of a node whose containerd has [`HANDLER`], which its
+/// `uzcoded` sets (`uz_daemon::daemon::sandbox::RUNTIMES`, the same names).
+pub const LABEL: &str = "uzcode.ai/gvisor";
+/// The RuntimeClass PowerDNS and Stalwart name: gVisor with the host
+/// kernel's sockets, so `kubectl port-forward` reaches them.
+pub const HOSTNET_CLASS: &str = "gvisor-hostnet";
+pub const HOSTNET_HANDLER: &str = "runsc-hostnet";
+pub const HOSTNET_LABEL: &str = "uzcode.ai/gvisor-hostnet";
+/// The task the edge roles' pods wait for.
+pub const READY: &str = "sandbox/runtime_class";
+
+/// What the user decided, and what the nodes have.
+#[derive(Debug, Clone, Default)]
+pub struct Settings {
+    /// `gvisor`: the edge pods run on gVisor.
+    pub wanted: bool,
+    /// The nodes without [`LABEL`]: their containerd has no gVisor yet.
+    pub missing: Vec<String>,
+    /// The nodes without [`HOSTNET_LABEL`].
+    pub missing_hostnet: Vec<String>,
+    /// How many nodes the cluster has.
+    pub nodes: usize,
+}
+
+impl Settings {
+    pub fn load(vars: &Vars, cluster: &Cluster) -> Result<Settings> {
+        let without = |label: &str| {
+            cluster
+                .nodes
+                .iter()
+                .filter(|n| n.label(label) != Some("true"))
+                .map(|n| n.name.clone())
+                .collect()
+        };
+        Ok(Settings {
+            wanted: var(vars, "gvisor")?.unwrap_or(false),
+            missing: without(LABEL),
+            missing_hostnet: without(HOSTNET_LABEL),
+            nodes: cluster.nodes.len(),
+        })
+    }
+
+    /// The RuntimeClass the Envoys run with: [`CLASS`] when it's wanted
+    /// and every node has it, else none (runc).
+    pub fn class(&self) -> Option<String> {
+        self.ready(&self.missing).then(|| CLASS.to_string())
+    }
+
+    /// The RuntimeClass PowerDNS and Stalwart run with: [`HOSTNET_CLASS`]
+    /// when it's wanted and every node has it, else none (runc).
+    pub fn hostnet_class(&self) -> Option<String> {
+        self.ready(&self.missing_hostnet)
+            .then(|| HOSTNET_CLASS.to_string())
+    }
+
+    fn ready(&self, missing: &[String]) -> bool {
+        self.wanted && self.nodes > 0 && missing.is_empty()
+    }
+
+    /// The RuntimeClasses, each onto the nodes with its runtime only.
+    pub fn manifest() -> Value {
+        let class = |name: &str, handler: &str, label: &str| {
+            json!({
+                "apiVersion": "node.k8s.io/v1",
+                "kind": "RuntimeClass",
+                "metadata": {"name": name},
+                "handler": handler,
+                "scheduling": {"nodeSelector": {label: "true"}},
+            })
+        };
+        json!({"apiVersion": "v1", "kind": "List", "items": [
+            class(CLASS, HANDLER, LABEL),
+            class(HOSTNET_CLASS, HOSTNET_HANDLER, HOSTNET_LABEL),
+        ]})
+    }
+}
+
+pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<Arc<Settings>> {
+    let settings = Arc::new(Settings::load(vars, cluster)?);
+    let (c, s) = (cluster.clone(), settings.clone());
+    plan.add(
+        Task::new(
+            READY,
+            "Make the gvisor RuntimeClass, for the pods that take the internet's connections",
+        )
+        .tags(&["sandbox", "security"])
+        .run(move |ctx| async move {
+            let outcome = apply(&ctx, &c, &Settings::manifest().to_string()).await?;
+            if !s.wanted {
+                ctx.note("gvisor isn't true: the edge pods run on runc");
+                return Ok(outcome);
+            }
+            for (class, label, missing, pods) in [
+                (CLASS, LABEL, &s.missing, "the Envoys"),
+                (
+                    HOSTNET_CLASS,
+                    HOSTNET_LABEL,
+                    &s.missing_hostnet,
+                    "Stalwart and PowerDNS",
+                ),
+            ] {
+                if missing.is_empty() {
+                    ctx.note(&format!("every node has {class}: {pods} run on it"));
+                } else {
+                    ctx.note(&format!(
+                        "{pods} stay on runc until every node's uzcoded has {class} ({label}); \
+                         not yet: {}",
+                        missing.join(", ")
+                    ));
+                }
+            }
+            Ok(outcome)
+        }),
+    );
+    Ok(settings)
+}
+
+/// Puts `class` on a pod spec, when there is one.
+pub fn put_on(spec: &mut Value, class: Option<&str>) {
+    if let Some(class) = class {
+        spec["runtimeClassName"] = json!(class);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings(wanted: bool, missing: &[&str]) -> Settings {
+        let missing: Vec<String> = missing.iter().map(|m| m.to_string()).collect();
+        Settings {
+            wanted,
+            missing: missing.clone(),
+            missing_hostnet: missing,
+            nodes: 3,
+        }
+    }
+
+    #[test]
+    fn the_edge_runs_on_gvisor_once_every_node_has_it() {
+        assert_eq!(settings(true, &[]).class().as_deref(), Some("gvisor"));
+        assert_eq!(
+            settings(true, &[]).hostnet_class().as_deref(),
+            Some("gvisor-hostnet")
+        );
+        assert_eq!(settings(true, &["workers-a"]).class(), None);
+        assert_eq!(settings(true, &["workers-a"]).hostnet_class(), None);
+        assert_eq!(settings(false, &[]).class(), None);
+        assert_eq!(settings(false, &[]).hostnet_class(), None);
+        assert_eq!(
+            Settings {
+                nodes: 0,
+                ..settings(true, &[])
+            }
+            .class(),
+            None
+        );
+        // A node from before the host-network runtime has the one only.
+        let older = Settings {
+            missing_hostnet: vec!["workers-a".into()],
+            ..settings(true, &[])
+        };
+        assert_eq!(older.class().as_deref(), Some("gvisor"));
+        assert_eq!(older.hostnet_class(), None);
+    }
+
+    #[test]
+    fn each_runtime_class_only_schedules_onto_nodes_with_its_runtime() {
+        let list = Settings::manifest();
+        let items = list["items"].as_array().unwrap();
+        let rc = |name: &str| {
+            items
+                .iter()
+                .find(|i| i["metadata"]["name"] == name)
+                .unwrap()
+        };
+        assert_eq!(rc("gvisor")["kind"], "RuntimeClass");
+        assert_eq!(rc("gvisor")["handler"], "runsc");
+        assert_eq!(
+            rc("gvisor")["scheduling"]["nodeSelector"]["uzcode.ai/gvisor"],
+            "true"
+        );
+        assert_eq!(rc("gvisor-hostnet")["handler"], "runsc-hostnet");
+        assert_eq!(
+            rc("gvisor-hostnet")["scheduling"]["nodeSelector"]["uzcode.ai/gvisor-hostnet"],
+            "true"
+        );
+    }
+
+    #[test]
+    fn a_pod_gets_the_class_only_when_there_is_one() {
+        let mut spec = json!({});
+        put_on(&mut spec, None);
+        assert!(spec.get("runtimeClassName").is_none());
+        put_on(&mut spec, Some("gvisor"));
+        assert_eq!(spec["runtimeClassName"], "gvisor");
+    }
+}

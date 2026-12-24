@@ -76,6 +76,19 @@
   override:
     exceptions: append
 
+# gVisor's Sentry (the sandbox module, #30) attaches to its own stub
+# processes as each sandbox starts: that's how its systrap platform runs
+# the pod's programs. Only from the release the daemon installed.
+- rule: PTRACE attached to process
+  exceptions:
+    - name: gvisor_sentry
+      fields: [proc.name, proc.exepath]
+      comps: [in, startswith]
+      values:
+        - [[gvisor_sentry, runsc-sandbox, runsc], /usr/local/lib/uzcode/gvisor/]
+  override:
+    exceptions: append
+
 # CI jobs (`ci`) and workspaces (`workspace`) build code and run what they
 # built: a binary that wasn't in the image is what they are for. The
 # escapes out of them (release_agent, kernel modules, ...) still alert.

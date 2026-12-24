@@ -50,12 +50,16 @@ serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 serde_yaml.workspace = true
 sha2 = "0.11"
+# gVisor's releases are zstd tarballs (src/daemon/sandbox.rs); zstd links
+# the reference C library statically.
+tar = "0.4"
 tempfile.workspace = true
 toml.workspace = true
 # The relay socket to the uzcode API (see src/relay.rs), on the TLS provider
 # src/tls.rs installs, with the Mozilla roots built in.
 tungstenite = { version = "0.29", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
 x25519-dalek = { version = "3", features = ["static_secrets"] }
+zstd = "0.13"
 
 [dev-dependencies]
 # Checks the zones' admission policy (kube::zones_policy) the way the API

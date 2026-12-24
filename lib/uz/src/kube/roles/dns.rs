@@ -55,6 +55,7 @@ use crate::kube::cluster::{CONTROL_PLANE, Cluster};
 use crate::kube::roles::envoy_gateway::{self, Passthrough, Port, release_lb};
 use crate::kube::roles::forgejo::bytes;
 use crate::kube::roles::hcloud_csi::{self, GENERIC_CLASS, Layout, PROVIDER, PROVIDER_KEY};
+use crate::kube::roles::sandbox;
 use crate::kube::{apply, get_json, kubectl, restricted_container, restricted_pod, var};
 use crate::password::{self, Charset};
 use anyhow::{Result, bail};
@@ -113,6 +114,10 @@ pub struct Settings {
     pub problems: Vec<String>,
     /// Port 53 is on the edge, not a `LoadBalancer`: Traefik is off.
     pub edge: bool,
+    /// The RuntimeClass PowerDNS runs with ([`sandbox::Settings::hostnet_class`],
+    /// #30): gVisor with the host's sockets, so `kubectl port-forward`
+    /// reaches its API, once every node has it, else none (runc).
+    pub runtime_class: Option<String>,
 }
 
 impl Settings {
@@ -262,7 +267,7 @@ impl Settings {
                 "topologyKey": HOSTNAME,
             }]},
         });
-        let deployment = json!({
+        let mut deployment = json!({
             "apiVersion": "apps/v1",
             "kind": "Deployment",
             "metadata": {"name": name, "namespace": NAMESPACE, "labels": labels},
@@ -318,6 +323,10 @@ impl Settings {
                 },
             },
         });
+        sandbox::put_on(
+            &mut deployment["spec"]["template"]["spec"],
+            self.runtime_class.as_deref(),
+        );
         json!({
             "apiVersion": "v1",
             "kind": "List",
@@ -388,9 +397,16 @@ pub fn front(edge: bool) -> Value {
     json!({"apiVersion": "v1", "kind": "List", "items": items})
 }
 
-pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars, layout: &Layout) -> Result<()> {
+pub fn tasks(
+    plan: &mut Plan,
+    cluster: &Arc<Cluster>,
+    vars: &Vars,
+    layout: &Layout,
+    runtime_class: Option<String>,
+) -> Result<()> {
     let settings = Arc::new(Settings {
         edge: !cluster.traefik(),
+        runtime_class,
         ..Settings::load(vars, layout)?
     });
     let start = plan.tasks().len();
@@ -437,6 +453,8 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars, layout: &Layo
             "hcloud_csi/storage-classes",
             // Its Gateway needs the class.
             envoy_gateway::READY,
+            // Its pods may name the RuntimeClass.
+            sandbox::READY,
         ])
         .run(move |ctx| async move { install(&ctx, &c, &s).await }),
     );
@@ -846,6 +864,19 @@ mod tests {
         };
         assert_eq!(volumes(&one), "pdns-1-data");
         assert_eq!(volumes(&two), "pdns-2-data");
+    }
+
+    #[test]
+    fn powerdns_runs_on_gvisor_when_every_node_has_it() {
+        let mut s = settings(&layout(&[("w1", "fsn1"), ("w2", "hel1")]), &[]);
+        let class = |s: &Settings| {
+            item(&s.manifest(1, "10Gi", "hcloud-volumes"), "Deployment")["spec"]["template"]["spec"]
+                ["runtimeClassName"]
+                .clone()
+        };
+        assert_eq!(class(&s), Value::Null);
+        s.runtime_class = Some("gvisor".into());
+        assert_eq!(class(&s), "gvisor");
     }
 
     #[test]

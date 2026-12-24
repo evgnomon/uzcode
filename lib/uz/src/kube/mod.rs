@@ -38,8 +38,11 @@ pub use cluster::Cluster;
 /// Every task for the cluster.
 pub fn plan(cluster: &Arc<Cluster>, vars: &Vars) -> Result<Plan> {
     let mut plan = Plan::default();
+    // The pods that take the internet's connections run on gVisor once
+    // every node has it (#30).
+    let sandbox = roles::sandbox::tasks(&mut plan, cluster, vars)?;
     // The edge first: the other roles' Gateways need its class.
-    roles::envoy_gateway::tasks(&mut plan, cluster, vars)?;
+    roles::envoy_gateway::tasks(&mut plan, cluster, vars, sandbox.class())?;
     roles::mesh::tasks(&mut plan, cluster);
     let layout = roles::hcloud_csi::tasks(&mut plan, cluster, vars)?;
     roles::forgejo::tasks(&mut plan, cluster, vars)?;
@@ -49,8 +52,8 @@ pub fn plan(cluster: &Arc<Cluster>, vars: &Vars) -> Result<Plan> {
     roles::console::tasks(&mut plan, cluster, vars)?;
     roles::iam::tasks(&mut plan, cluster, vars)?;
     roles::clusterlean::tasks(&mut plan, cluster, vars)?;
-    roles::mail::tasks(&mut plan, cluster, vars)?;
-    roles::dns::tasks(&mut plan, cluster, vars, &layout)?;
+    roles::mail::tasks(&mut plan, cluster, vars, sandbox.hostnet_class())?;
+    roles::dns::tasks(&mut plan, cluster, vars, &layout, sandbox.hostnet_class())?;
     roles::obs::tasks(&mut plan, cluster, vars, &layout)?;
     roles::workspace::tasks(&mut plan, cluster, vars)?;
     roles::ci::tasks(&mut plan, cluster, vars)?;

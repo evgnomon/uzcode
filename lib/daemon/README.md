@@ -253,6 +253,27 @@ webhook as the others. To see them:
 uz kube logs --since 1h 'journal.identifier:=falco' 'falco.rule:*'
 ```
 
+### A kernel of their own for the edge
+
+The pods that take connections straight from the internet, Envoy,
+Stalwart and PowerDNS, can run on gVisor, so a bug in one of them lands in
+a sandbox kernel, not the node's. The daemon installs gVisor (a pinned
+release, checked against its SHA-512) on every node and adds it to k3s's
+containerd as two runtimes: `runsc`, network and all, and
+`runsc-hostnet`, with the host kernel's sockets in the pod's own network
+namespace, for the pods `uz` reaches with `kubectl port-forward`. Once
+containerd has them it labels the node `uzcode.ai/gvisor=true` and
+`uzcode.ai/gvisor-hostnet=true`. `uz kube sync` makes the `gvisor` and
+`gvisor-hostnet` RuntimeClasses, which only schedule onto those nodes.
+
+`gvisor: true` in your config moves the edge pods onto them, once every
+node is labelled. It's off by default for now: a pod on gVisor doesn't
+survive a restart of k3s on its node yet (#30). It costs CPU too: on core
+the Envoys spent about five times what they did on runc per request, and
+a few milliseconds more per new connection (see #30 for the numbers).
+Falco on the host sees the sandbox's calls, not those of the programs
+inside it.
+
 ### kube-bench, every few hours
 
 Hardening that held on the day you set it up can quietly stop holding: a

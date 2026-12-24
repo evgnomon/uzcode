@@ -6,7 +6,7 @@
 //!
 //! What it does is the sum of its [`Module`]s. Each module owns one
 //! thing the host can do - the WireGuard mesh, the firewall, Kubernetes,
-//! the edge's logs and metrics, runtime detection, kube-bench, calling home, the relay for shells - and knows both what that thing needs and how to get the host there.
+//! the edge's logs and metrics, runtime detection, the gVisor sandbox, kube-bench, calling home, the relay for shells - and knows both what that thing needs and how to get the host there.
 //! The daemon only drives them: it reconciles every module when it
 //! starts, again on SIGHUP (`systemctl reload uzcode`) or a `reload` on
 //! its control socket ([`control`], `uzcoded reload`, which also says
@@ -35,6 +35,7 @@ pub mod metrics;
 pub mod quorum;
 pub mod relay;
 pub mod runtime;
+pub mod sandbox;
 pub mod shell;
 pub mod ssh;
 
@@ -78,6 +79,9 @@ fn modules() -> Vec<Box<dyn Module>> {
         Box::new(ssh::Ssh::default()),
         // After the mesh and ssh: a new bastion says they're up.
         Box::new(checkin::CheckIn::default()),
+        // Before kube: a new node's containerd has gVisor from k3s's first
+        // start (#30).
+        Box::new(sandbox::Sandbox::default()),
         Box::new(kube::Kube::default()),
         // After kube: it reads the Nodes with kube-proxy's credentials.
         Box::new(egress::Egress::default()),

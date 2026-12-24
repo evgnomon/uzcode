@@ -35,7 +35,7 @@ const KILLALL: &str = "/usr/local/bin/k3s-killall.sh";
 
 /// The kubelet's kubeconfig, on a controller and a worker alike: it may
 /// change the node's own Node object and nothing else's.
-const KUBELET_KUBECONFIG: &str = "/var/lib/rancher/k3s/agent/kubelet.kubeconfig";
+pub(super) const KUBELET_KUBECONFIG: &str = "/var/lib/rancher/k3s/agent/kubelet.kubeconfig";
 
 /// kube-proxy's kubeconfig, on every node: it may read the Nodes and
 /// Services and change nothing. The kubelet's may only read its own Node
