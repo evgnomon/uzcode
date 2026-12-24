@@ -31,17 +31,23 @@
 //!   task names the nodes. A cluster whose nodes all get a new `uzcoded`
 //!   moves over on the next sync.
 //!
-//! Off by default for now: before #232 a pod on gVisor didn't survive a
-//! restart of k3s on its node (containerd lost its containers, as it
-//! couldn't find the shim on PATH, and the kubelet started them again in
-//! the old sandbox, where the old ones still ran), and on core that took
-//! the edge down (#30). uzcoded now links the shim onto k3s's PATH; #233
-//! turns this on. The RuntimeClasses are made either way.
+//! On by default since #233, which ran the edge on core this way: the
+//! sites, DNS over UDP and TCP, mail on every port, `uz dns` and `uz mail
+//! configure`. Before #232 a pod on gVisor didn't survive a restart of k3s
+//! on its node (containerd couldn't find the shim on PATH, lost the
+//! containers, and the kubelet started them again in the old sandbox),
+//! which took core's edge down (#30); uzcoded now links the shim onto k3s's
+//! PATH before it labels the node. The RuntimeClasses are made either way.
+//!
+//! What it costs, on core (#233): the Envoys spend about five times the CPU
+//! of runc per request (a fifth of a core idle, from a few percent), and a
+//! new connection takes a few milliseconds more (DNS over TCP and the mail
+//! greetings about twice as long, 30 ms more at most).
 //!
 //! Variables (`-e` or the user config):
 //!
-//! * `gvisor`: `true` runs the edge pods on gVisor (at the top level for
-//!   all clusters, or under `kube.<context>` for one); default `false`.
+//! * `gvisor`: `false` keeps the edge pods on runc (at the top level for
+//!   all clusters, or under `kube.<context>` for one); default `true`.
 
 use crate::configure::engine::{Plan, Task};
 use crate::configure::vars::Vars;
@@ -90,7 +96,7 @@ impl Settings {
                 .collect()
         };
         Ok(Settings {
-            wanted: var(vars, "gvisor")?.unwrap_or(false),
+            wanted: var(vars, "gvisor")?.unwrap_or(true),
             missing: without(LABEL),
             missing_hostnet: without(HOSTNET_LABEL),
             nodes: cluster.nodes.len(),
@@ -144,7 +150,7 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<Arc
         .run(move |ctx| async move {
             let outcome = apply(&ctx, &c, &Settings::manifest().to_string()).await?;
             if !s.wanted {
-                ctx.note("gvisor isn't true: the edge pods run on runc");
+                ctx.note("gvisor is false: the edge pods run on runc");
                 return Ok(outcome);
             }
             for (class, label, missing, pods) in [

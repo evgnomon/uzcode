@@ -236,21 +236,28 @@ const TLS_ANNOTATION: &str = "uzcode.ai/tls-not-after";
 /// (Spamhaus, ...) refuse queries that come through public resolvers, so
 /// the spam filter asks the blocklists itself, through it.
 pub const RESOLVER: &str = "resolver";
-const RESOLVER_IMAGE: &str = "klutchell/unbound:1.26.2";
+/// An unbound built without TCP Fast Open (no `--enable-tfo-client`; `unbound
+/// -V` says so): on gVisor (#233) a TFO `sendmsg` fails with EINVAL, so its
+/// TCP fallback - which the root's DNSKEY takes, truncated over UDP at
+/// 1232 bytes - never got an answer and every lookup failed.
+const RESOLVER_IMAGE: &str = "crazymax/unbound:1.26.1";
 /// Where the resolver answers, inside the pod; above 1024, as it isn't root.
 pub const RESOLVER_PORT: u16 = 5335;
-/// The image's unbound user, which owns its root hints and trust anchor.
-const RESOLVER_UID: u32 = 101;
-const RESOLVER_GID: u32 = 102;
+/// The image's unbound user.
+const RESOLVER_UID: u32 = 1500;
+const RESOLVER_GID: u32 = 1500;
 /// The pod annotation that restarts Stalwart when the resolver's config changes.
 const RESOLVER_ANNOTATION: &str = "uzcode.ai/resolver-conf";
-/// unbound's config: validating, recursive, caching, on the pod's loopback only.
+/// unbound's config: validating, recursive, caching, on the pod's loopback
+/// only. It starts from unbound's own root hints, and validates with the
+/// root's keys from the image (Alpine's `dnssec-root`, KSK-2017 and -2024):
+/// the file is read-only, so a new key comes with a new image.
 const RESOLVER_CONF: &str = "\
 server:
     do-daemonize: no
     username: \"\"
     chroot: \"\"
-    directory: \"/var/unbound\"
+    directory: \"/etc/unbound\"
     logfile: \"\"
     pidfile: \"\"
     verbosity: 1
@@ -261,8 +268,7 @@ server:
     do-ip6: no
     do-udp: yes
     do-tcp: yes
-    root-hints: /var/unbound/root.hints
-    auto-trust-anchor-file: /var/unbound/root.key
+    trust-anchor-file: /usr/share/dnssec-root/trusted-key.key
     harden-glue: yes
     harden-dnssec-stripped: yes
     edns-buffer-size: 1232
@@ -454,7 +460,7 @@ impl Settings {
                             "name": RESOLVER,
                             "image": RESOLVER_IMAGE,
                             "restartPolicy": "Always",
-                            "args": ["-c", "/etc/unbound/pod/unbound.conf"],
+                            "command": ["unbound", "-d", "-c", "/etc/unbound/pod/unbound.conf"],
                             "securityContext": {
                                 "allowPrivilegeEscalation": false,
                                 "capabilities": {"drop": ["ALL"]},
@@ -2178,6 +2184,8 @@ mod tests {
             .unwrap();
         assert!(conf.contains(&format!("port: {RESOLVER_PORT}\n")));
         assert!(conf.contains("interface: 127.0.0.1\n"));
+        // Validating, with the keys the image brings.
+        assert!(conf.contains("trust-anchor-file: /usr/share/dnssec-root/trusted-key.key\n"));
         assert_eq!(
             deployment["spec"]["template"]["metadata"]["annotations"][RESOLVER_ANNOTATION],
             resolver_hash()

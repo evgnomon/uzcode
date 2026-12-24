@@ -266,11 +266,14 @@ containerd has them it labels the node `uzcode.ai/gvisor=true` and
 `uzcode.ai/gvisor-hostnet=true`. `uz kube sync` makes the `gvisor` and
 `gvisor-hostnet` RuntimeClasses, which only schedule onto those nodes.
 
-`gvisor: true` in your config moves the edge pods onto them, once every
-node is labelled. It's off by default for now: a pod on gVisor doesn't
-survive a restart of k3s on its node yet (#30). It costs CPU too: on core
-the Envoys spent about five times what they did on runc per request, and
-a few milliseconds more per new connection (see #30 for the numbers).
+The edge pods move onto them on the next `uz kube sync` once every node
+is labelled: the Envoys onto `gvisor`, PowerDNS and Stalwart onto
+`gvisor-hostnet`. A gVisor pod keeps running across a restart of k3s,
+as the daemon puts gVisor's shim on k3s's PATH before it labels the node.
+`gvisor: false` in your config keeps them on runc. It costs CPU: on core
+the Envoys spend about five times what they did on runc per request, and
+a new connection takes a few milliseconds more (see #233 for the
+numbers).
 Falco on the host sees the sandbox's calls, not those of the programs
 inside it.
 
