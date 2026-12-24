@@ -12,15 +12,26 @@
 //! * installs gVisor's release [`VERSION`], downloaded from Google's
 //!   bucket and checked against the SHA-512 built in here ([`ARCHIVES`]),
 //!   into a directory of its own ([`DIR`]`/<VERSION>`): `runsc`, its
-//!   containerd shim and the helpers it runs from `gvisor-bin`. Nothing
-//!   goes on PATH, and a new gVisor comes with a new uzcoded. An older
-//!   release's directory goes once no shim runs from it any more;
+//!   containerd shim and the helpers it runs from `gvisor-bin`. A new
+//!   gVisor comes with a new uzcoded. An older release's directory goes
+//!   once no shim runs from it any more;
+//! * links the shim onto k3s's PATH ([`SHIM_LINK`]), the one thing that
+//!   goes there. When k3s restarts, containerd takes the running pods back
+//!   from their shims, and for a pod's containers (as opposed to its
+//!   sandbox) it looks the shim up by its name on PATH, not at the
+//!   `runtime_path` of the drop-in. Without it, it drops them ("binary not
+//!   installed"), the kubelet sees them as exited (255, Unknown) and starts
+//!   them again in the same sandbox, where the old ones still run (#232);
+//! * stops the gVisor sandboxes containerd lost that way, whose pod is
+//!   long gone, once they've been orphans for [`ORPHAN_GRACE`]
+//!   ([`Sandbox::reap`]);
 //! * writes the shim's configs ([`RUNSC_CONFIG`], [`HOSTNET_CONFIG`]):
 //!   that `runsc`, its state under k3s's, and systemd's cgroups, as the
 //!   kubelet uses;
 //! * adds two runtimes to k3s's containerd with a drop-in ([`DROP_IN`], in
 //!   the directory k3s's own config imports), and restarts k3s when it
-//!   changes, which leaves the running pods alone: [`HANDLER`], whose pods'
+//!   changes, which leaves the running pods alone (with the shim on PATH,
+//!   those on gVisor too): [`HANDLER`], whose pods'
 //!   network runs on gVisor's own stack (netstack), and [`HOSTNET_HANDLER`],
 //!   whose pods' sockets are the host kernel's, in the pod's own network
 //!   namespace. The second is for the pods `uz` reaches with `kubectl
@@ -39,6 +50,7 @@
 //!
 //! When k3s no longer runs here, the drop-in goes; the files stay.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -77,6 +89,19 @@ const CONFIG_DIR: &str = "/etc/uzcode/gvisor";
 pub const RUNSC_CONFIG: &str = "/etc/uzcode/gvisor/runsc.toml";
 /// The same for [`HOSTNET_HANDLER`], with the host's network.
 pub const HOSTNET_CONFIG: &str = "/etc/uzcode/gvisor/runsc-hostnet.toml";
+/// The shim's name, which containerd looks up on PATH when it takes a
+/// pod's containers back after a restart.
+const SHIM: &str = "containerd-shim-runsc-v1";
+/// The shim of [`VERSION`], on k3s's PATH under [`SHIM`] (#232).
+pub const SHIM_LINK: &str = "/usr/local/bin/containerd-shim-runsc-v1";
+/// Where `runsc` keeps its containers' state (the shim config's `root`).
+const RUNSC_ROOT: &str = "/run/k3s/containerd/runsc";
+/// The containerd namespace of the CRI's containers, under [`RUNSC_ROOT`].
+const CRI_NAMESPACE: &str = "k8s.io";
+/// How long a shim whose pod sandbox containerd doesn't know has to stay
+/// that way before it goes: a new pod's shim starts before the CRI lists
+/// its sandbox.
+const ORPHAN_GRACE: Duration = Duration::from_secs(600);
 /// k3s's containerd config imports every file here.
 const DROP_IN_DIR: &str = "/var/lib/rancher/k3s/agent/etc/containerd/config-v3.toml.d";
 pub const DROP_IN: &str =
@@ -110,6 +135,9 @@ pub struct Sandbox {
     swept: bool,
     /// No download before this, after one failed.
     next_download: Option<Instant>,
+    /// The shims whose pod sandbox containerd didn't know, by PID, with
+    /// their sandbox and when that was first seen.
+    orphans: HashMap<u32, (String, Instant)>,
 }
 
 impl Module for Sandbox {
@@ -143,6 +171,9 @@ impl Sandbox {
         // The shim reads them for each new sandbox: no restart for them.
         host::put(RUNSC_CONFIG, runsc_config(false).as_bytes(), 0o644)?;
         host::put(HOSTNET_CONFIG, runsc_config(true).as_bytes(), 0o644)?;
+        // Before the drop-in: a restart of k3s without it on PATH loses
+        // the containers of every pod on gVisor.
+        link_shim()?;
         host::ensure_dir(DROP_IN_DIR, 0o755)?;
         if host::put(DROP_IN, drop_in().as_bytes(), 0o644)? {
             self.labelled = false;
@@ -155,6 +186,7 @@ impl Sandbox {
             }
         }
         sweep();
+        self.reap();
         if !self.ready {
             eprintln!("sandbox: gVisor {VERSION} is in place ({DIR}/{VERSION})");
         }
@@ -209,6 +241,40 @@ impl Sandbox {
         self.next_download = None;
         eprintln!("sandbox: installed gVisor {VERSION} in {dir}");
         Ok(())
+    }
+
+    /// Stop the gVisor sandboxes whose pod containerd no longer knows, once
+    /// they've been that way for [`ORPHAN_GRACE`]: a restart of k3s
+    /// before the shim was on PATH lost their containers, so deleting the
+    /// pod left them running (#232). Each of the sandbox's containers is
+    /// deleted with `runsc delete --force`, then its shim is killed.
+    /// Nothing happens while the CRI can't be asked.
+    fn reap(&mut self) {
+        let shims = shims();
+        if shims.is_empty() {
+            self.orphans.clear();
+            return;
+        }
+        let Some(known) = pod_sandboxes() else {
+            return;
+        };
+        let now = Instant::now();
+        let mut orphans = HashMap::new();
+        for shim in shims {
+            if known.contains(&shim.id) {
+                continue;
+            }
+            let since = match self.orphans.get(&shim.pid) {
+                Some((id, since)) if *id == shim.id => *since,
+                _ => now,
+            };
+            if now.duration_since(since) < ORPHAN_GRACE {
+                orphans.insert(shim.pid, (shim.id, since));
+                continue;
+            }
+            stop_orphan(&shim);
+        }
+        self.orphans = orphans;
     }
 
     /// Take the drop-in away, if it's there; the files stay.
@@ -289,6 +355,137 @@ fn executables() -> Vec<std::path::PathBuf> {
         })
         .filter_map(|p| fs::read_link(p.path().join("exe")).ok())
         .collect()
+}
+
+/// Point [`SHIM_LINK`] at the shim of [`VERSION`] unless it does: whether
+/// it changed. Swapped in with a rename, so it's never missing.
+fn link_shim() -> Result<bool> {
+    let target = format!("{DIR}/{VERSION}/{SHIM}");
+    if fs::read_link(SHIM_LINK).is_ok_and(|t| t == Path::new(&target)) {
+        return Ok(false);
+    }
+    let tmp = format!("{SHIM_LINK}.uz-tmp");
+    let _ = fs::remove_file(&tmp);
+    std::os::unix::fs::symlink(&target, &tmp)
+        .and_then(|_| fs::rename(&tmp, SHIM_LINK))
+        .with_ctx(|| format!("link {SHIM_LINK} to {target}"))?;
+    eprintln!("sandbox: {SHIM_LINK} is gVisor {VERSION}'s shim, for containerd's restarts");
+    Ok(true)
+}
+
+/// A running gVisor shim: one per pod, named after its sandbox.
+struct Shim {
+    pid: u32,
+    /// The pod sandbox it serves (its `-id`).
+    id: String,
+    /// The `runsc` of its release, beside it.
+    runsc: std::path::PathBuf,
+}
+
+/// The gVisor shims running here, of any release under [`DIR`].
+fn shims() -> Vec<Shim> {
+    let Ok(procs) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    procs
+        .flatten()
+        .filter_map(|p| {
+            let pid: u32 = p.file_name().to_str()?.parse().ok()?;
+            let exe = fs::read_link(p.path().join("exe")).ok()?;
+            if !exe.starts_with(DIR) || exe.file_name()? != SHIM {
+                return None;
+            }
+            let cmdline = fs::read(p.path().join("cmdline")).ok()?;
+            Some(Shim {
+                pid,
+                id: shim_id(&cmdline)?,
+                runsc: exe.with_file_name("runsc"),
+            })
+        })
+        .collect()
+}
+
+/// The `-id` of a shim's NUL-separated command line.
+fn shim_id(cmdline: &[u8]) -> Option<String> {
+    let mut args = cmdline
+        .split(|b| *b == 0)
+        .map(|a| String::from_utf8_lossy(a).into_owned());
+    while let Some(arg) = args.next() {
+        if arg == "-id" || arg == "--id" {
+            return args.next().filter(|id| !id.is_empty());
+        }
+    }
+    None
+}
+
+/// The full IDs of every pod sandbox the CRI knows, ready or not; `None`
+/// when it can't be asked.
+fn pod_sandboxes() -> Option<Vec<String>> {
+    let out = Command::new(K3S_BIN)
+        .args(["crictl", "pods", "--no-trunc", "--quiet"])
+        .output()
+        .ok()?;
+    out.status.success().then(|| {
+        String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect()
+    })
+}
+
+/// The containers `runsc` keeps state for in `sandbox`, the sandbox's own
+/// one among them, from the names of its state files in `dir`
+/// (`<container>_sandbox:<sandbox>.state`).
+fn containers_of(dir: &Path, sandbox: &str) -> Vec<String> {
+    let suffix = format!("_sandbox:{sandbox}.state");
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut ids: Vec<String> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            name.strip_suffix(&suffix).map(str::to_owned)
+        })
+        .filter(|id| !id.is_empty())
+        .collect();
+    // The sandbox's own container last: the others run in it.
+    ids.sort_by_key(|id| id == sandbox);
+    ids
+}
+
+/// Delete the containers of an orphaned shim's sandbox, then kill it.
+fn stop_orphan(shim: &Shim) {
+    let dir = Path::new(RUNSC_ROOT).join(CRI_NAMESPACE);
+    for id in containers_of(&dir, &shim.id) {
+        let out = Command::new(&shim.runsc)
+            .arg(format!("--root={}", dir.display()))
+            .args(["delete", "--force", &id])
+            .output();
+        match out {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => eprintln!(
+                "sandbox: runsc delete {id}: {}",
+                String::from_utf8_lossy(&o.stderr).trim()
+            ),
+            Err(e) => eprintln!("sandbox: runsc delete {id}: {e}"),
+        }
+    }
+    // SAFETY: kill(2) with a PID and a signal touches no memory of ours.
+    let killed = unsafe { libc::kill(shim.pid as libc::pid_t, libc::SIGKILL) } == 0;
+    if killed {
+        eprintln!(
+            "sandbox: stopped the gVisor sandbox {} (shim {}), whose pod containerd no longer knows",
+            shim.id, shim.pid
+        );
+    } else {
+        eprintln!(
+            "sandbox: kill shim {} of {}: {}",
+            shim.pid,
+            shim.id,
+            std::io::Error::last_os_error()
+        );
+    }
 }
 
 /// The k3s unit that runs here, if one does.
@@ -422,6 +619,50 @@ mod tests {
                 hostnet.then_some("host")
             );
         }
+    }
+
+    #[test]
+    fn the_shim_link_has_the_name_containerd_looks_up() {
+        assert_eq!(Path::new(SHIM_LINK).file_name().unwrap(), SHIM);
+        // On the PATH k3s gives its containerd.
+        assert_eq!(
+            Path::new(SHIM_LINK).parent().unwrap(),
+            Path::new("/usr/local/bin")
+        );
+        assert!(drop_in().contains(&format!("{DIR}/{VERSION}/{SHIM}")));
+    }
+
+    #[test]
+    fn a_shims_id_is_read_off_its_command_line() {
+        let cmdline = b"/usr/local/lib/uzcode/gvisor/20261214.0/containerd-shim-runsc-v1\0\
+            -namespace\0k8s.io\0-address\0/run/k3s/containerd/containerd.sock\0\
+            -id\0abc831ff\0start\0";
+        assert_eq!(shim_id(cmdline).as_deref(), Some("abc831ff"));
+        assert_eq!(
+            shim_id(b"containerd-shim-runsc-v1\0-namespace\0k8s.io\0"),
+            None
+        );
+        assert_eq!(shim_id(b"containerd-shim-runsc-v1\0-id\0"), None);
+    }
+
+    #[test]
+    fn a_sandboxs_containers_come_from_runscs_state_files_its_own_last() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            "aaa_sandbox:sbx.state",
+            "aaa_sandbox:sbx.lock",
+            "sbx_sandbox:sbx.state",
+            "bbb_sandbox:sbx.state",
+            "ccc_sandbox:other.state",
+            "_sandbox:sbx.state",
+        ] {
+            fs::write(dir.path().join(name), b"").unwrap();
+        }
+        let mut ids = containers_of(dir.path(), "sbx");
+        assert_eq!(ids.pop().as_deref(), Some("sbx"));
+        ids.sort();
+        assert_eq!(ids, ["aaa", "bbb"]);
+        assert!(containers_of(&dir.path().join("none"), "sbx").is_empty());
     }
 
     #[test]

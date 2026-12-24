@@ -31,11 +31,12 @@
 //!   task names the nodes. A cluster whose nodes all get a new `uzcoded`
 //!   moves over on the next sync.
 //!
-//! Off by default for now: a pod on gVisor doesn't survive a restart of
-//! k3s on its node (containerd loses it and the kubelet starts its
-//! container again in the old sandbox, where the old one still runs), and
-//! on core that took the edge down (#30). The RuntimeClasses are made
-//! either way.
+//! Off by default for now: before #232 a pod on gVisor didn't survive a
+//! restart of k3s on its node (containerd lost its containers, as it
+//! couldn't find the shim on PATH, and the kubelet started them again in
+//! the old sandbox, where the old ones still ran), and on core that took
+//! the edge down (#30). uzcoded now links the shim onto k3s's PATH; #233
+//! turns this on. The RuntimeClasses are made either way.
 //!
 //! Variables (`-e` or the user config):
 //!
