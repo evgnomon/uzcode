@@ -1,0 +1,253 @@
+<!--
+License-Identifier: HGL
+Copyright (C) The uzcode Authors (see AUTHORS)
+-->
+
+# ADR-0005: uz work packages, drive's control plane
+
+- **Status:** Accepted
+- **Date:** 2026-12-25
+- **Deciders:** Platform team
+- **Milestones:** https://git.clusterlean.com/uzcode/uzcode/milestone/30 ("Work packages: drive's control plane"),
+  then "No prompt reaches drive without a named approver"
+- **Issue:** #218
+- **Related:** #219, #220, #221, #222, #223, #224, #225 (this milestone);
+  #226, #227, #228, #229, #230, #231 (drive on packages);
+  [ADR-0003](ADR-0003-identity-and-access.md) (permissions, roles, groups),
+  [ADR-0004](ADR-0004-one-company-per-iam.md) (one company per IAM, no climbing)
+
+## Context
+
+`uz --drive` follows a Forgejo milestone issue by issue, unattended. It's
+how a lot of uzcode gets built now, and it works: one person sets the
+goal, drive takes the issues one at a time, decides what can be undone,
+parks what can't, and keeps going.
+
+What it reads is the problem:
+
+- `issue_prompt` in `lib/uz/src/chat/drive.rs` builds the prompt from
+  the issue's body and its last five comments, whoever wrote them. The
+  comment's author is printed, never checked.
+- `answered` unparks an issue when anyone replies after drive's question.
+  The first reply wins, from any account.
+- Anyone who can sign up on git.clusterlean.com can comment. So anyone
+  can write a prompt that drive runs alone, with the keys and the shell
+  of the machine it runs on.
+- Forgejo also fills with what only drive and its owner need: decide and
+  park comments, the runway's questions, digests. People who come to talk
+  have to read past them.
+
+Forgejo is good at what it's for: people talking to people. What drive is
+asked to do, and what it answers, needs its own place: only people
+authorized in IAM write there, and every step names the person behind it.
+
+## Decision drivers
+
+1. Nothing drive runs unattended comes from someone who isn't authorized
+   to ask for it (ADR-0003's driver 1, for prompts).
+2. Every change drive makes traces back to a named person: who asked,
+   in which words, who approved, who accepted.
+3. Drive keeps its throughput. People act at the edges of a piece of
+   work, not on every step inside it.
+4. Forgejo stays the place where people talk, readable by the people
+   there.
+5. One small team: build on the API, IAM and console we already run, not a
+   new service.
+
+## Considered options
+
+| Option | Summary | Outcome |
+|---|---|---|
+| A. Filter Forgejo | Drive reads only issues and comments by an allow-list of logins | Rejected: a login on Forgejo isn't an IAM grant, an edited comment keeps its author, and nothing pins what was approved |
+| B. Approve every step | A person confirms each command or each turn | Rejected: drive stops being unattended; the throughput is the point |
+| C. Lock Forgejo down | No sign-ups, or private repos only | Rejected: Forgejo is where people outside the team talk to us, and the prompt still wouldn't be pinned |
+| D. Work packages in the API | A package holds the prompt, its log and its links; IAM decides who writes; an approval pins the body | **Chosen** |
+
+## Decision
+
+### Two places, two jobs
+
+- **Forgejo is communication between people.** Issues, comments, PRs and
+  reviews stay there. It gets status and links back from packages, never
+  instructions.
+- **A work package is the working record between the LLM and the
+  authorized people.** It holds the prompt (its body), the updates as it
+  moves between in progress and review, the pending decisions with their
+  options, logs and summaries. Details others don't need (decide notes,
+  runway questions, digests) stay on the package, out of Forgejo.
+
+### What drive takes in
+
+The only input drive takes is an **approved package plus the signed
+amendments to it**: the answers to its parked decisions, each written by a
+named person holding `work.answer`. Nothing else becomes part of the
+prompt.
+
+- When drive needs something that isn't in the package, it parks the
+  package with the question and its options, and goes on with the next
+  one.
+- It never reads Forgejo for instructions. A linked issue is named in the
+  prompt, not quoted.
+- A package whose body doesn't match the sha256 it was approved with is
+  refused and parked.
+
+### Accountability per package
+
+People act at the edges only: they approve a package into the backlog,
+answer its parked decisions, and accept its result. One approval covers
+the work inside the package, so drive runs at its own pace between those
+edges. Accountability is per package, not per line: every commit drive
+makes names its package and the person who approved it (#229), and the
+package's log says who did what.
+
+### Many to many
+
+An issue can become several packages, and a package can cover several
+issues. A package links to Forgejo issues, commits, PRs, sessions and
+other packages (`blocks`, `relates`), each in any number. A link is a
+pointer, never content: following it is for people, not for drive.
+
+### States
+
+```
+proposal ──approve──▶ backlog ──next──▶ in_progress ──▶ review ──accept──▶ done
+   ▲                    ▲                  │   ▲           │
+   │                    │                  ▼   └──reopen───┘
+   │                    └──────answer──── parked
+   └─── editing an approved body (from backlog, parked)
+
+dropped: from any state before done
+```
+
+- **`proposal`**: a draft. Anyone with `work.propose` writes and edits it.
+- **`backlog`**: approved. The approval pins the body by its sha256,
+  with who approved it and when. Ordered by priority.
+- **`in_progress`**: drive took it (`next`: the top backlog package with
+  nothing blocking it).
+- **`parked`**: drive needs an answer. The question and its options are
+  on the package. An answer sends it back to `backlog`, the answer becoming
+  part of its input.
+- **`review`**: drive finished, with a summary, its commits and its
+  session linked.
+- **`done`**: someone accepted it. `review` can go back to `in_progress`
+  with notes, which become part of its input like an answer.
+- **`dropped`**: from any state before `done`.
+- **Editing the body of an approved package sends it back to
+  `proposal`** and clears the approval. What runs is always what was
+  approved.
+
+Every transition is an event in an append-only log, with who made it (a
+person, or drive's identity), from and to which state, and when. Events
+are never updated or deleted.
+
+### Who makes which call
+
+Permissions in IAM (ADR-0003's `area.action`), first cut:
+
+| Permission | Allows |
+|---|---|
+| `work.read` | see packages, their log and links |
+| `work.propose` | create and edit proposals; drafts from issues land here under the proposer's name |
+| `work.approve` | `proposal` → `backlog`, pinning the body; `dropped` |
+| `work.plan` | priority and order in the backlog |
+| `work.run` | drive's own identity: `backlog` → `in_progress` by priority, `parked`, `review`, appending updates |
+| `work.answer` | answer a parked decision (`parked` → `backlog`) |
+| `work.accept` | `review` → `done`, or back to `in_progress` with notes |
+
+The roles that carry them (#220) keep `work.run` apart from the people's
+powers: drive's identity holds `work.read` and `work.run` only, so it can
+never approve, answer or accept its own work (#230). People's roles never
+hold `work.run`, so nobody passes for drive. Granting them follows
+ADR-0004: nobody gives what they don't hold, and every grant names who
+gave it.
+
+### Drafts from issues
+
+Turning Forgejo issues into packages is how a conversation becomes work
+(#225). A model call with no tools (text in, text out, so injected text in
+an issue can't act) writes proposals from the issues and their comments,
+linked back to them. They land in `proposal` under the name of whoever
+asked for the draft, and nothing runs until someone with `work.approve`
+has read and approved them.
+
+### Back to Forgejo, one way
+
+When a package linked to issues changes state, the API updates each issue
+(#224): a `work:<state>` label and one comment per transition naming the
+package, its state and, at `review` and `done`, its commits. Nothing
+flows back: the board never reads issue text or comments.
+
+### Where the code lives
+
+- **`lib/api`**: the tables (`work_packages`, `work_package_events`,
+  `work_package_links`) and the store with the state machine (#219), the
+  routes under `/work` (#221), and the Forgejo reflection as a resumable
+  task (`lib/api/src/tasks.rs`).
+- **`lib/iam`**: the `work.*` permissions and their roles (#220).
+- **`lib/console`**: the board, columns per state, actions shown only to
+  whoever holds the permission (#223).
+- **`uz work`**: the command line for the same, through the API with the
+  user's IAM login (#222).
+- **`lib/uz/src/chat/drive.rs`**: takes its work from `/work/next` and
+  writes back to the package (milestone "No prompt reaches drive without
+  a named approver", #226–#231).
+
+## Order of work
+
+1. This ADR (#218).
+2. Schema and store (#219), permissions and roles (#220).
+3. The API routes with the state machine (#221).
+4. Then, in any order: `uz work` (#222), the console board (#223), the
+   Forgejo reflection (#224). After `uz work`: drafts from issues (#225).
+5. Drive on packages, in the next milestone: its input (#226), park,
+   decide and finish (#227), the milestone turns (#228), the trace (#229),
+   its own identity (#230), irreversible commands refused in code (#231).
+
+## Consequences
+
+### Good
+
+- Nobody without an IAM grant can put words in drive's prompt, and an
+  approved prompt can't change under it.
+- Every change drive makes answers "who asked, in which words, who
+  approved, who accepted" from one place.
+- Drive keeps running unattended: people show up to approve, answer and
+  accept, not to watch.
+- Forgejo gets quieter: status and links, not drive's working notes.
+- Packages and issues don't have to line up one to one, so work can be
+  cut the way it's best done.
+
+### Bad
+
+- One more step before work starts: someone approves each package.
+  Drafts from issues keep it cheap, but it's a step.
+- Two places to look: the conversation in Forgejo, the work on the board.
+  Links both ways keep them close.
+- Drive needs the API to work at all; without it, it waits.
+
+### Risks and mitigations
+
+| Risk | Mitigation |
+|---|---|
+| An approver approves text they didn't read | `uz work approve` and the console show the body and send its sha; the API refuses if the body changed since |
+| Injected text in an issue reaches the prompt through a draft | Drafts are written by a tool-less model call and land in `proposal`; a person approves the result |
+| Drive's identity gets more than `work.run` | Its role holds `work.read` and `work.run` only; ADR-0004's no climbing; a test that the agent role can't approve, answer or accept (#220) |
+| A parked package is unparked by a Forgejo reply out of habit | `answered` stops reading comments (#227); only `/answer` with `work.answer` unparks |
+| The log is rewritten after the fact | Events are append-only; no route updates or deletes them |
+| One approval covers too much | Keep packages small enough for one session, like issues today; drive parks what the package doesn't cover |
+
+## Open questions
+
+- How the first production grants are made (a `work-owner` for us, the
+  `work-agent` identity for drive): parked on #220 for a decision.
+- Whether `work.approve` and `work.answer` should need a recent passkey
+  touch like the staff-only permissions (`iam::TOUCH_HOURS`), since they
+  decide what drive runs alone.
+
+## Revisit when
+
+- Other people run drive on their own clusters and want packages shared
+  across teams or IAMs.
+- One approval per package turns out too coarse (or too fine) for the
+  work drive does.
+- Packages need a review step by more than one person.
