@@ -553,22 +553,38 @@ fn containerd_has_runtimes() -> bool {
 /// and for [`HOSTNET_HANDLER`] the host kernel's network stack, for
 /// [`WORKSPACE_HANDLER`] setuid binaries.
 ///
-/// [`HANDLER`] and [`WORKSPACE_HANDLER`] have directfs off (#242). Their
-/// pods run with `hostUsers: true`, since runsc can't join a pod's user
-/// namespace yet (gvisor#13303). With directfs on, the Sentry opens the
-/// pod's files itself, so it runs as host uid 0 with CHOWN, DAC_OVERRIDE,
-/// DAC_READ_SEARCH, FOWNER, FSETID and SYS_PTRACE (seen on a node): past
-/// an exploit of the Sentry, that is what a workspace or a CI job holds,
-/// under the seccomp filter. With it off the gofer does the opening and
-/// the Sentry runs as nobody, without capabilities, in a user namespace
-/// of its own (65534, the one uid it maps). It costs: on core, a release
-/// build of ripgrep in a workspace took 65-68 s against 58-60 s, and
-/// metadata-heavy work (cp, find, rm, stat over a tree) about three times
-/// as long. [`HOSTNET_HANDLER`]'s pods (RustFS, Forgejo, Stalwart) are
-/// all storage, so it keeps directfs on until they're measured.
+/// Every runtime has directfs off (#242, #247). Their pods run with
+/// `hostUsers: true`, since runsc can't join a pod's user namespace yet
+/// (gvisor#13303). With directfs on, the Sentry opens the pod's files
+/// itself, so it runs as host uid 0 with CHOWN, DAC_OVERRIDE,
+/// DAC_READ_SEARCH, FOWNER, FSETID and SYS_PTRACE (seen on a node), and
+/// holds descriptors of the host's directories: past an exploit of the
+/// Sentry, that is what a workspace, a CI job or a mail server holds,
+/// under the seccomp filter. With it off the gofer does the opening, and
+/// the Sentry's seccomp filter has no call that opens a file.
+///
+/// For [`HANDLER`] and [`WORKSPACE_HANDLER`] the Sentry then runs as
+/// nobody, without capabilities, in a user namespace of its own (65534,
+/// the one uid it maps). It costs: on core, a release build of ripgrep in
+/// a workspace took 65-68 s against 58-60 s, and metadata-heavy work (cp,
+/// find, rm, stat over a tree) about three times as long.
+///
+/// [`HOSTNET_HANDLER`]'s Sentry stays in the pod's user namespace, which
+/// runsc does for the host's network whatever directfs is, so with
+/// `hostUsers: true` it is still host uid 0; directfs off takes its file
+/// capabilities: CapEff `0x8141f` became `0x81400` (NET_BIND_SERVICE,
+/// NET_ADMIN, SYS_PTRACE), seen on both workers. Its pods are all storage;
+/// on core's workers (2 vCPU, busy), directfs on against off: Stalwart's
+/// sending, delivery and IMAP (LIST, CREATE, FETCH) and PowerDNS's queries
+/// the same within the noise, pdnsutil's writes about 20% slower; Forgejo's
+/// clone the same, a push of uzcode into an empty repo 41-43 s against
+/// 44-50 s, its API's commit list about 25% slower and the repo page
+/// through the edge 1.7 s against 2.0 s; RustFS's 4 KiB PUTs half as many
+/// a second (19-24 against 12), 4 KiB GETs 30% fewer, 16 MiB PUTs 10-17
+/// against 9-10 MiB/s, 16 MiB GETs the same (about 140 MiB/s).
 fn runsc_config(handler: &str) -> String {
     let flags = match handler {
-        HOSTNET_HANDLER => "network = \"host\"\n",
+        HOSTNET_HANDLER => "network = \"host\"\ndirectfs = \"false\"\n",
         WORKSPACE_HANDLER => "allow-suid = \"true\"\ndirectfs = \"false\"\n",
         _ => "directfs = \"false\"\n",
     };
@@ -665,11 +681,11 @@ mod tests {
                 flags.get("allow-suid").and_then(|n| n.as_str()),
                 (handler == WORKSPACE_HANDLER).then_some("true")
             );
-            // The workspaces and CI jobs (hostUsers: true) keep the
-            // Sentry off host root (#242).
+            // Every pod on gVisor runs with hostUsers: true, so none
+            // gives its Sentry the host's files (#242, #247).
             assert_eq!(
                 flags.get("directfs").and_then(|n| n.as_str()),
-                (handler != HOSTNET_HANDLER).then_some("false")
+                Some("false")
             );
         }
     }

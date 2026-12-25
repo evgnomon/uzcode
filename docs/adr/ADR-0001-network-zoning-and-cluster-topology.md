@@ -390,11 +390,28 @@ and the NetworkPolicy stay as they are around it.
   Sentry exploit would hold those. With it off the gofer opens the files
   and the Sentry runs as nobody (65534), with no capabilities, in a user
   namespace that maps only that uid. The `gvisor` runtime, used by CI jobs
-  and the netstack edge pods, has it off too; `gvisor-hostnet` still has it
-  on. Cost on core's workspace node: a cold release build of ripgrep takes
-  65-68 s against 58-60 s with directfs on, and work that is all file
+  and the netstack edge pods, has it off too, and so has `gvisor-hostnet`
+  (#247). Cost on core's workspace node: a cold release build of ripgrep
+  takes 65-68 s against 58-60 s with directfs on, and work that is all file
   metadata (copying, listing and deleting the cargo registry, `stat` on
   every file of a tree) about three times as long.
+- On `gvisor-hostnet` (RustFS, Forgejo, Stalwart, PowerDNS) runsc keeps the
+  Sentry in the pod's user namespace for the host's network, whatever
+  directfs is, so with `hostUsers: true` it stays host uid 0. Directfs off
+  still takes its file capabilities (CapEff `0x8141f` became `0x81400`:
+  NET_BIND_SERVICE, NET_ADMIN, SYS_PTRACE), its descriptors of the host's
+  directories and every call that opens a file from its seccomp filter.
+  Measured on core's workers (2 vCPU, busy), on against off: Stalwart
+  (sending, delivery, IMAP LIST, CREATE and FETCH) and PowerDNS's queries
+  the same within the noise, `pdnsutil` writes about 20% slower; Forgejo's
+  https clone the same, a push of uzcode into an empty repo 41-43 s against
+  44-50 s, the API's commit list about 25% slower, the repo page through
+  the edge 1.7 s against 2.0 s; RustFS 4 KiB PUTs 19-24 against 12 a
+  second, 4 KiB GETs 30% fewer, 16 MiB PUTs 10-17 against 9-10 MiB/s,
+  16 MiB GETs the same (about 140 MiB/s). Mail and DNS, which take
+  connections straight from the internet, pay nothing; RustFS's small
+  writes pay the most, and its load is mostly large objects. Only
+  `hostUsers: false` (google/gvisor#13303) takes the Sentry off host uid 0.
 - Users reach a workspace through `kubectl exec` into its sshd (`sshd -i`,
   `uz ws proxy`, #239), not `kubectl port-forward`, which can't reach into
   a pod on gVisor's own network stack; `uz forward ws` relays each
