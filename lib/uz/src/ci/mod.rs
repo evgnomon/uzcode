@@ -28,7 +28,11 @@
 //! gVisor the pod has no user namespace (runsc can't join one yet,
 //! google/gvisor#13303): root in a job is root of gVisor's kernel. The
 //! runtime has directfs off (#242), so past an exploit of gVisor's kernel
-//! a job is nobody on the node, without capabilities.
+//! a job is nobody on the node, without capabilities. It costs uzcode's
+//! Build about an eighth over runc (#243), the most in the tests (+18%)
+//! and the packing (+16%), where it runs the most processes and file
+//! work through gVisor's kernel. The compile cache is no
+//! slower through gVisor's network stack (0.11-0.13 s a hit, as on runc).
 //!
 //! A job runs in the pod itself (the runner's `host` mode), in the image
 //! its pool gives its `runs-on` label: the runner binary is copied in from
@@ -752,6 +756,13 @@ pub fn job_objects(
             "imagePullPolicy": if image.ends_with(":latest") { "Always" } else { "IfNotPresent" },
             "command": [format!("{RUNNER_DIR}/forgejo-runner")],
             "args": args,
+            // The job works in the container's own filesystem, not on an
+            // emptyDir: on gVisor the rootfs writes go to the sandbox's
+            // overlay, in memory backed by a file, while an emptyDir is a
+            // host directory the gofer opens for gVisor's kernel (directfs
+            // is off, #242). uzcode's Build by hand on core's ci node
+            // (#243): 955 s on the rootfs against 1126 s on an emptyDir,
+            // and 843 s on runc.
             "workingDir": "/root",
             "env": [
                 {"name": "HOME", "value": "/root"},
