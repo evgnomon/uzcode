@@ -112,6 +112,7 @@ use crate::{claude, copilot, providers};
 
 mod diff;
 mod drive;
+mod guard;
 pub mod headless;
 mod hl;
 mod out;
@@ -3870,6 +3871,9 @@ impl Session {
         background: bool,
         ask: bool,
     ) -> Result<String> {
+        if let Some(refused) = drive::refuses(command).await {
+            bail!(refused);
+        }
         let asks = self.ask && (ask || deletes(command));
         let title = title.trim();
         let line = if self.show_commands || title.is_empty() || asks {

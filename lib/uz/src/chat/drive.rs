@@ -44,6 +44,12 @@
 //!   secrets the commands need come from the desktop keyring; the ones it
 //!   lacks (`uz secret keyring check`) go in the "what next" question while
 //!   the user is there, and on the issues in the runway turn.
+//! - It doesn't leave what can't be undone to the model. While it runs
+//!   alone, the bash tool refuses, in code, force pushes, pushes to `main`,
+//!   `rm` outside the work tree, `kubectl delete`/`helm uninstall` and
+//!   dropping data (see [`guard`](super::guard)), and parks the issue with
+//!   the command as the question. The user's yes there lets the next try on
+//!   the issue take that kind of step.
 //!
 //! Where milestones come from is `--drive-repo` (`UZ_DRIVE_REPO`,
 //! `drive_repo:`): a whole forge (`git.clusterlean.com`, every repo the
@@ -60,6 +66,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+use super::guard::{self, Kind, Refusal};
 use super::out;
 
 /// `--drive` is on; set once at start.
@@ -86,6 +93,15 @@ const PARKED: &str = "parked";
 const MARK: &str = "<!-- uz:";
 const MARK_PARK: &str = "<!-- uz:park -->";
 const MARK_DECIDED: &str = "<!-- uz:decided -->";
+/// Before a kind's tag, what marks a question about a command uz refused.
+const MARK_REFUSED: &str = "<!-- uz:refused ";
+
+/// The kinds of refused steps the user said yes to on the issue the loop
+/// is on, for its turn.
+static GRANTED: Mutex<BTreeSet<Kind>> = Mutex::new(BTreeSet::new());
+
+/// The kinds refused this turn: one question goes up for each.
+static REFUSED: Mutex<BTreeSet<Kind>> = Mutex::new(BTreeSet::new());
 /// How long uz waits between looks for answers, when only parked issues
 /// are left.
 const POLL: Duration = Duration::from_secs(600);
@@ -615,6 +631,12 @@ impl Drive {
         let comments = forge.comments(&f.repo, n).await.unwrap_or_default();
         f.last = Last::Issue(n);
         set_current(Some(n));
+        let yes = granted(&comments);
+        if !yes.is_empty() {
+            let what: Vec<&str> = yes.iter().map(|k| k.what()).collect();
+            note(&format!("#{n}: you said yes to {}", what.join(", ")));
+        }
+        *GRANTED.lock().unwrap_or_else(|e| e.into_inner()) = yes;
         note(&format!(
             "#{n} {} ({} open, {} parked, in \"{}\")",
             issue["title"].as_str().unwrap_or_default(),
@@ -701,6 +723,146 @@ fn pick_lines(list: Vec<(String, Value)>, skip: &BTreeMap<(String, u64), &str>) 
 
 fn set_current(n: Option<u64>) {
     *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = n;
+    GRANTED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    REFUSED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+/// Why `command` may not run, for the model; None when it may. While uz
+/// drives alone, what can't be undone is refused here, in code, not left
+/// to the model, and the refusal parks the issue with the command as the
+/// question. A kind the user said yes to on the issue runs.
+pub(super) async fn refuses(command: &str) -> Option<String> {
+    if !alone() {
+        return None;
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    let granted = GRANTED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let refusal = guard::check(command, &cwd, &guard::Disk)
+        .into_iter()
+        .find(|r| !granted.contains(&r.kind))?;
+    note(&format!("refused {}: {}", refusal.kind.what(), refusal.why));
+    let head = format!(
+        "refused in code: {} ({}). uz drives on its own and this can't be undone without the \
+         user.",
+        refusal.why,
+        refusal.kind.what()
+    );
+    let Some(issue) = current() else {
+        return Some(format!(
+            "{head} If the work needs it, drive park the issue it is for with the question; \
+             else take a way that doesn't need it."
+        ));
+    };
+    let first = REFUSED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(refusal.kind);
+    if !first {
+        return Some(format!(
+            "{head} #{issue} is parked with that question already. Finish what can be done \
+             without it, then end your turn."
+        ));
+    }
+    Some(match park_refused(issue, command, &refusal).await {
+        Ok((repo, url)) => format!(
+            "{head} uz parked {repo}#{issue} with the question ({url}): the user's yes there \
+             lets the next try on it do {}. Don't route around the refusal. Finish what can be \
+             done without it, then end your turn.",
+            refusal.kind.what()
+        ),
+        Err(err) => format!(
+            "{head} Parking #{issue} failed ({err:#}): drive park it with the question, then \
+             end your turn."
+        ),
+    })
+}
+
+/// Parks the issue with a refused command as the question; its repo and
+/// the comment's URL.
+async fn park_refused(issue: u64, command: &str, r: &Refusal) -> Result<(String, String)> {
+    let forge = forge()?;
+    let repo = forge.repo_for(None).await?;
+    let question = format!(
+        "May uz run this? It is {}: {}.\n\n```bash\n{}\n```",
+        r.kind.what(),
+        r.why,
+        cut(&redact(command.trim()), 1500)
+    );
+    let options = [
+        format!(
+            "Yes: uz may do {} on its next try on this issue",
+            r.kind.what()
+        ),
+        "No: take another way".to_string(),
+    ];
+    let body = format!(
+        "{}\n{}",
+        refused_mark(r.kind),
+        park_comment(
+            &question,
+            &options,
+            "uz refuses this in code while it drives alone (uzcode/uzcode#231).",
+        )
+    );
+    let made = forge.comment(&repo, issue, &body).await?;
+    let url = made["html_url"].as_str().unwrap_or_default().to_string();
+    forge.park(&repo, issue).await?;
+    let what = format!("may uz run `{}`?", one_line(&redact(command)));
+    record(&repo, issue, true, &what, &url);
+    Ok((repo, url))
+}
+
+fn refused_mark(kind: Kind) -> String {
+    format!("{MARK_REFUSED}{} -->", kind.tag())
+}
+
+/// The kinds of refused steps the user said yes to: the first reply after
+/// uz's last question about each starts with a yes (or 1, its first option).
+fn granted(comments: &[Value]) -> BTreeSet<Kind> {
+    let body = |c: &Value| c["body"].as_str().unwrap_or_default().to_string();
+    Kind::ALL
+        .into_iter()
+        .filter(|&kind| {
+            let mark = refused_mark(kind);
+            let Some(asked) = comments.iter().rposition(|c| body(c).contains(&mark)) else {
+                return false;
+            };
+            comments[asked + 1..]
+                .iter()
+                .find(|c| !body(c).contains(MARK))
+                .is_some_and(|c| yes(&body(c)))
+        })
+        .collect()
+}
+
+/// Whether a reply says yes.
+fn yes(reply: &str) -> bool {
+    let first = reply
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(|c: char| ".,!:)".contains(c))
+        .to_lowercase();
+    matches!(
+        first.as_str(),
+        "1" | "yes" | "y" | "ok" | "okay" | "sure" | "go" | "approve" | "approved" | "lgtm"
+    )
+}
+
+/// A command with the passwords and tokens in it taken out, for the issue.
+fn redact(command: &str) -> String {
+    static URL: OnceLock<regex::Regex> = OnceLock::new();
+    static NAMED: OnceLock<regex::Regex> = OnceLock::new();
+    let url = URL
+        .get_or_init(|| regex::Regex::new(r"(://[^/\s:@]+:)[^@\s]+@").expect("the regex is valid"));
+    let named = NAMED.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)((?:password|passwd|pass|token|secret|api[_-]?key|auth)[\w-]*(?:=|:\s*|\s+))[^\s'\x22]+",
+        )
+        .expect("the regex is valid")
+    });
+    let command = url.replace_all(command, "${1}***@");
+    named.replace_all(&command, "${1}***").into_owned()
 }
 
 fn current() -> Option<u64> {
@@ -1144,16 +1306,7 @@ pub(super) async fn tool(args: &Value) -> Result<String> {
             if parking {
                 forge.park(&repo, issue).await?;
             }
-            let verb = if parking { "parked" } else { "decided" };
-            note(&format!("#{issue} {verb}: {}", cut(&one_line(&what), 100)));
-            keep(&format!("{verb} on {repo}#{issue}: {what}"));
-            LOG.lock().unwrap_or_else(|e| e.into_inner()).push(Logged {
-                repo: repo.clone(),
-                issue,
-                parked: parking,
-                text: one_line(&what),
-                url: url.clone(),
-            });
+            record(&repo, issue, parking, &what, &url);
             Ok(if parking {
                 format!(
                     "{repo}#{issue} is parked with the question ({url}); uz skips it until the \
@@ -1169,6 +1322,21 @@ pub(super) async fn tool(args: &Value) -> Result<String> {
              move_issue, close_milestone, decide, park"
         )),
     }
+}
+
+/// Keeps a decision or a question uz left on an issue, for the digest and
+/// the next suggestions.
+fn record(repo: &str, issue: u64, parked: bool, what: &str, url: &str) {
+    let verb = if parked { "parked" } else { "decided" };
+    note(&format!("#{issue} {verb}: {}", cut(&one_line(what), 100)));
+    keep(&format!("{verb} on {repo}#{issue}: {what}"));
+    LOG.lock().unwrap_or_else(|e| e.into_inner()).push(Logged {
+        repo: repo.to_string(),
+        issue,
+        parked,
+        text: one_line(what),
+        url: url.to_string(),
+    });
 }
 
 /// What `drive decide` writes on the issue.
@@ -1932,6 +2100,67 @@ impl Forge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn comment(login: &str, body: &str) -> Value {
+        json!({"user": {"login": login}, "body": body})
+    }
+
+    #[test]
+    fn a_yes_after_a_refusal_lets_its_kind_run() {
+        let asked = format!(
+            "{}\n{MARK_PARK}\nMay uz run this?",
+            refused_mark(Kind::Main)
+        );
+        let other = format!(
+            "{}\n{MARK_PARK}\nMay uz run this?",
+            refused_mark(Kind::Drop)
+        );
+        let yes = [comment("uz", &asked), comment("evgnomon", "1")];
+        assert_eq!(granted(&yes), BTreeSet::from([Kind::Main]));
+        let yes = [comment("uz", &asked), comment("evgnomon", "Yes, push it.")];
+        assert_eq!(granted(&yes), BTreeSet::from([Kind::Main]));
+        let no = [
+            comment("uz", &asked),
+            comment("evgnomon", "2: open a PR instead"),
+        ];
+        assert!(granted(&no).is_empty());
+        let none = [comment("uz", &asked)];
+        assert!(granted(&none).is_empty());
+        // A yes to an older question doesn't stand for a newer one.
+        let again = [
+            comment("uz", &asked),
+            comment("evgnomon", "yes"),
+            comment("uz", &asked),
+        ];
+        assert!(granted(&again).is_empty());
+        // Each kind is its own question.
+        let both = [
+            comment("uz", &asked),
+            comment("evgnomon", "ok"),
+            comment("uz", &other),
+            comment("evgnomon", "no"),
+        ];
+        assert_eq!(granted(&both), BTreeSet::from([Kind::Main]));
+    }
+
+    #[test]
+    fn a_refused_command_goes_on_the_issue_without_its_secrets() {
+        assert_eq!(
+            redact("psql postgres://uz:hunter2@db/uz -c 'drop table x'"),
+            "psql postgres://uz:***@db/uz -c 'drop table x'"
+        );
+        assert_eq!(
+            redact("PGPASSWORD=hunter2 psql --token abc -c x"),
+            "PGPASSWORD=*** psql --token *** -c x"
+        );
+        assert_eq!(redact("git push origin main"), "git push origin main");
+    }
+
+    #[tokio::test]
+    async fn nothing_is_refused_with_someone_at_the_terminal() {
+        assert!(!alone());
+        assert_eq!(refuses("git push --force origin main").await, None);
+    }
 
     fn scope(base: &str, owner: Option<&str>, name: Option<&str>) -> Option<Scope> {
         Some((base.into(), owner.map(String::from), name.map(String::from)))
