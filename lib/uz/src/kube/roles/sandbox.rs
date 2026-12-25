@@ -76,6 +76,18 @@
 //!   the Envoy Gateway controller and its certificate job, `uz kube volume
 //!   move`'s copy pods, `uz kube heal`'s stand-in CI jobs.
 //!
+//! * `sandbox/report` (#241): what the policy can't hold, since it only
+//!   sees new pods: a pod running in a namespace labelled
+//!   [`NAMESPACE_LABEL`]`=`[`REQUIRED`] off gVisor (started before the
+//!   label or the policy, or let through while the binding was off), and a
+//!   node of the internet-facing or untrusted zones - every node but the
+//!   controllers - whose `uzcoded` hasn't put gVisor in its containerd yet
+//!   ([`LABEL`], [`HOSTNET_LABEL`], and [`WORKSPACE_LABEL`] in the
+//!   workspace zone). Such a node sends every role back to runc and takes
+//!   the label off its namespace, so the pods there aren't reported. It
+//!   changes nothing and fails while there is one, so `uz kube sync -C -t
+//!   sandbox` names them. It runs after the roles that put pods there.
+//!
 //! On by default since #233, which ran the edge on core this way: the
 //! sites, DNS over UDP and TCP, mail on every port, `uz dns` and `uz mail
 //! configure`. Before #232 a pod on gVisor didn't survive a restart of k3s
@@ -98,11 +110,13 @@
 //!   registry, the console (with its API), IAM, RustFS or clusterlean.com
 //!   on runc (default: `gvisor`'s value).
 
-use crate::configure::engine::{Plan, Task};
+use crate::configure::ctx::Ctx;
+use crate::configure::engine::{Outcome, Plan, Task};
 use crate::configure::vars::Vars;
-use crate::kube::cluster::Cluster;
+use crate::kube::cluster::{Cluster, Node, ZONE_LABEL};
+use crate::kube::remote::kubectl_json;
 use crate::kube::{apply, var};
-use anyhow::Result;
+use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -344,7 +358,141 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<Arc
             Ok(outcome)
         }),
     );
+    let c = cluster.clone();
+    plan.add(
+        Task::new(
+            "sandbox/report",
+            "Report pods off gVisor where it's required, and nodes without it",
+        )
+        .tags(&["sandbox", "security"])
+        .after(SANDBOXED_ROLES.map(|r| format!("{r}/*")))
+        .run(move |ctx| async move { report(&ctx, &c).await }),
+    );
     Ok(settings)
+}
+
+/// The roles that label their namespace [`REQUIRED`] and put pods there:
+/// `sandbox/report` runs after them.
+const SANDBOXED_ROLES: [&str; 11] = [
+    "envoy_gateway",
+    "forgejo",
+    "registry",
+    "rustfs",
+    "console",
+    "iam",
+    "clusterlean",
+    "mail",
+    "dns",
+    "workspace",
+    "ci",
+];
+
+async fn report(ctx: &Ctx, cluster: &Cluster) -> Result<Outcome> {
+    let selector = format!("{NAMESPACE_LABEL}={REQUIRED}");
+    let namespaces =
+        kubectl_json(&cluster.context, &["get", "namespaces", "-l", &selector]).await?;
+    let names: Vec<String> = namespaces["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|n| n["metadata"]["name"].as_str().map(String::from))
+        .collect();
+    let pods = if names.is_empty() {
+        json!({"items": []})
+    } else {
+        kubectl_json(&cluster.context, &["get", "pods", "-A"]).await?
+    };
+    let off = pods_off_gvisor(&names, &pods);
+    let bare = nodes_without_gvisor(&cluster.nodes);
+    if off.is_empty() && bare.is_empty() {
+        ctx.note(&format!(
+            "every pod in {} runs on gVisor or is exempt; every node outside the \
+             controllers has gVisor",
+            if names.is_empty() {
+                "no namespace (none requires it)".to_string()
+            } else {
+                names.join(", ")
+            }
+        ));
+        return Ok(Outcome::Ok);
+    }
+    let mut problems = Vec::new();
+    if !off.is_empty() {
+        problems.push(format!(
+            "pods off gVisor where {selector} (from before the policy; delete them \
+             so their owner makes them again on gVisor):\n  - {}",
+            off.join("\n  - ")
+        ));
+    }
+    if !bare.is_empty() {
+        problems.push(format!(
+            "nodes without gVisor, which keep the roles on runc (their uzcoded \
+             hasn't put it in containerd):\n  - {}",
+            bare.join("\n  - ")
+        ));
+    }
+    bail!("{}", problems.join("\n"))
+}
+
+/// The pods running in `namespaces` (those labelled [`REQUIRED`]) on no
+/// gVisor RuntimeClass, as `namespace/name (class)`, but those labelled
+/// [`EXEMPT`] and those done or going.
+fn pods_off_gvisor(namespaces: &[String], pods: &Value) -> Vec<String> {
+    let mut off: Vec<String> = pods["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| {
+            let m = &p["metadata"];
+            let ns = m["namespace"].as_str().unwrap_or_default();
+            let class = p["spec"]["runtimeClassName"].as_str();
+            namespaces.iter().any(|n| n == ns)
+                && m["labels"][NAMESPACE_LABEL] != EXEMPT
+                && m.get("deletionTimestamp").is_none()
+                && !matches!(p["status"]["phase"].as_str(), Some("Succeeded" | "Failed"))
+                && !class.is_some_and(|c| [CLASS, HOSTNET_CLASS, WORKSPACE_CLASS].contains(&c))
+        })
+        .map(|p| {
+            format!(
+                "{}/{} ({})",
+                p["metadata"]["namespace"].as_str().unwrap_or_default(),
+                p["metadata"]["name"].as_str().unwrap_or_default(),
+                p["spec"]["runtimeClassName"].as_str().unwrap_or("runc"),
+            )
+        })
+        .collect();
+    off.sort();
+    off
+}
+
+/// The nodes of the internet-facing and untrusted zones (every node but
+/// the controllers) without a runtime their pods need, as `node (zone):
+/// label, ...`: [`LABEL`] and [`HOSTNET_LABEL`] everywhere, and
+/// [`WORKSPACE_LABEL`] in the workspace zone.
+fn nodes_without_gvisor(nodes: &[Node]) -> Vec<String> {
+    nodes
+        .iter()
+        .filter(|n| !n.control_plane)
+        .filter_map(|n| {
+            let zone = n.label(ZONE_LABEL);
+            let mut needs = vec![LABEL, HOSTNET_LABEL];
+            if zone == Some(workspace_spec::ZONE) {
+                needs.push(WORKSPACE_LABEL);
+            }
+            let missing: Vec<&str> = needs
+                .into_iter()
+                .filter(|l| n.label(l) != Some("true"))
+                .collect();
+            (!missing.is_empty()).then(|| {
+                format!(
+                    "{} ({}): {}",
+                    n.name,
+                    zone.unwrap_or("no zone"),
+                    missing.join(", ")
+                )
+            })
+        })
+        .collect()
 }
 
 /// Puts `class` on a pod spec, when there is one.
@@ -618,6 +766,82 @@ mod tests {
             json!({"key": "uzcode.ai/sandbox", "operator": "NotIn", "values": ["exempt"]})
         );
         assert_eq!(exempt(), json!({"uzcode.ai/sandbox": "exempt"}));
+    }
+
+    #[test]
+    fn the_report_names_running_pods_off_gvisor_where_it_is_required() {
+        let pod = |ns: &str, name: &str, class: Option<&str>, extra: Value| {
+            let mut p = json!({
+                "metadata": {"namespace": ns, "name": name},
+                "spec": {},
+                "status": {"phase": "Running"},
+            });
+            put_on(&mut p["spec"], class);
+            for (k, v) in extra.as_object().unwrap() {
+                let (part, key) = k.split_once('.').unwrap();
+                p[part][key] = v.clone();
+            }
+            p
+        };
+        let pods = json!({"items": [
+            pod("dns", "pdns-0", Some("gvisor-hostnet"), json!({})),
+            pod("mail", "by-hand", None, json!({})),
+            pod("mail", "old", Some("runc-ish"), json!({})),
+            pod("workspace", "ws-a", Some("gvisor-workspace"), json!({})),
+            pod("ci", "job", Some("gvisor"), json!({})),
+            // Not required there.
+            pod("obs", "prometheus-0", None, json!({})),
+            // Exempt, done, or going.
+            pod("console", "db-1", None, json!({"metadata.labels": {"uzcode.ai/sandbox": "exempt"}})),
+            pod("ci", "done", None, json!({"status.phase": "Succeeded"})),
+            pod("ci", "failed", None, json!({"status.phase": "Failed"})),
+            pod("dns", "going", None, json!({"metadata.deletionTimestamp": "2026-01-01T00:00:00Z"})),
+        ]});
+        let required: Vec<String> = ["dns", "mail", "workspace", "ci", "console"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(
+            pods_off_gvisor(&required, &pods),
+            vec!["mail/by-hand (runc)", "mail/old (runc-ish)"]
+        );
+        assert!(pods_off_gvisor(&[], &pods).is_empty());
+    }
+
+    #[test]
+    fn the_report_names_nodes_outside_the_controllers_without_gvisor() {
+        let node = |name: &str, zone: Option<&str>, labels: &[&str], control_plane: bool| Node {
+            name: name.into(),
+            control_plane,
+            labels: labels
+                .iter()
+                .map(|l| (l.to_string(), "true".to_string()))
+                .chain(zone.map(|z| (ZONE_LABEL.to_string(), z.to_string())))
+                .collect(),
+            ..Node::default()
+        };
+        let all = [LABEL, HOSTNET_LABEL, WORKSPACE_LABEL];
+        let nodes = [
+            node("controllers-a", None, &[], true),
+            node("ingress-a", Some("ingress"), &[LABEL, HOSTNET_LABEL], false),
+            node("ingress-b", Some("ingress"), &[LABEL], false),
+            node(
+                "workspace-a",
+                Some("workspace"),
+                &[LABEL, HOSTNET_LABEL],
+                false,
+            ),
+            node("workspace-b", Some("workspace"), &all, false),
+            node("ci-a", Some("ci"), &[], false),
+            node("plain", None, &all, false),
+        ];
+        assert_eq!(
+            nodes_without_gvisor(&nodes),
+            vec![
+                "ingress-b (ingress): uzcode.ai/gvisor-hostnet",
+                "workspace-a (workspace): uzcode.ai/gvisor-workspace",
+                "ci-a (ci): uzcode.ai/gvisor, uzcode.ai/gvisor-hostnet",
+            ]
+        );
     }
 
     #[test]
