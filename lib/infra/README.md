@@ -394,9 +394,14 @@ alerts: `obs_alert_groups`, in the Prometheus rules format.
 Your control plane's data, kept away from the cluster, so even losing every
 controller isn't the end of it. Each controller takes an etcd snapshot every
 hour and uploads it to a bucket in UpCloud's object storage, which keeps a
-week of them. One command sets it all up: the object storage, a bucket for
-the cluster, a user that can only reach that bucket, its keys in your vault
-and in the Secret k3s reads, and a first snapshot to show it works:
+week of them. A snapshot plus your cluster's token opens every Secret, so the
+key your controllers hold can only add snapshots: it can't read one or
+delete one, and the bucket keeps every version of what's written to it
+until its week is up. One command sets it all up: the object storage, a
+versioned bucket for the cluster, the controllers' write-only key (in the
+Secret k3s reads and your vault), a read key for restores that never
+touches the cluster (your vault), a check that the controllers' key really
+can't read or delete, and a first snapshot to show it works:
 
 ```bash
 uz kube snapshot apply     # writes ~/.config/uzcode/kube/<context>/snapshots.yaml first
@@ -406,7 +411,7 @@ uz kube snapshot verify    # restore the newest into a throwaway server
 ```
 
 `verify` is a fire drill: a fresh server takes the newest snapshot from the
-bucket with your cluster's token, comes up without a kubelet (so nothing in
+bucket with the read key and your cluster's token, comes up without a kubelet (so nothing in
 the snapshot runs twice), shows your namespaces, nodes and Secrets, and is
 deleted. With obs on, the `EtcdSnapshotStale` alert fires when the newest
 snapshot is over two hours old.

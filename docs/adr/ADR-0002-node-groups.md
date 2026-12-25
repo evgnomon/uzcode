@@ -181,9 +181,13 @@ or from the newest etcd snapshot in object storage outside the cluster
 
 The snapshots (#103) are k3s's own: every controller takes one every hour
 and uploads it to a bucket in UpCloud's object storage (europe-1, off
-Hetzner where the controllers run), which keeps a week of them. A user
-that reaches that bucket alone holds the keys, kept in the vault and in
-the kube-system Secret k3s reads. Nothing is encrypted on our side on top:
+Hetzner where the controllers run), which keeps a week of them. A snapshot
+and the server token open every Secret, so the controllers' key, in the
+kube-system Secret k3s reads, only puts and lists (#157): it can't read or
+delete a snapshot. The bucket keeps every version of what's written to it
+and its lifecycle expires them, not k3s; the read key a restore takes is
+never in the cluster (the vault, then the recovery kit, #156). Nothing is
+encrypted on our side on top:
 the Secrets in a snapshot stay encrypted with the cluster's key, and the
 CAs and that key with the server token, which a restore needs. `uz kube
 snapshot verify` restores one into a throwaway server to show it works.

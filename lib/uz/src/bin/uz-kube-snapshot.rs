@@ -12,9 +12,11 @@ use std::path::PathBuf;
 use std::process::{ExitCode, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uz::kube::cluster::current_context;
-use uz::kube::groups::{self, CONTROLLER_JOIN, NAMESPACE, Role, groups_path, read_groups};
+use uz::kube::groups::{self, CONTROLLER_JOIN, NAMESPACE};
 use uz::kube::remote::{kubectl, kubectl_json, kubectl_stdin};
-use uz::kube::snapshot::{self, Bucket, Keys, SECRET, STALE_AFTER_SECS, Snapshot, VAULT_KEY, age};
+use uz::kube::snapshot::{
+    self, Bucket, Keys, PROBE, READ_VAULT_KEY, SECRET, STALE_AFTER_SECS, Snapshot, VAULT_KEY, age,
+};
 
 /// etcd's snapshots in object storage outside the cluster (ADR-0002, #103).
 ///
@@ -22,9 +24,12 @@ use uz::kube::snapshot::{self, Bucket, Keys, SECRET, STALE_AFTER_SECS, Snapshot,
 /// bucket, which keeps a week of them. The bucket lives in
 /// ~/.config/uzcode/kube/<context>/snapshots.yaml: UpCloud's object
 /// storage (europe-1 unless it says otherwise), a bucket for the cluster
-/// and a user that reaches that bucket alone. Its keys are in the vault
-/// (etcd_snapshots.<context> of `uz secret get`) and in the cluster's
-/// uz-etcd-snapshots Secret, which k3s reads.
+/// that keeps every version of what's written to it. The controllers' key
+/// puts and lists, and can't read or delete a snapshot: it's in the
+/// cluster's uz-etcd-snapshots Secret, which k3s reads, and in the vault
+/// (etcd_snapshots.<context> of `uz secret get`). The read key a restore
+/// takes is never in the cluster: it's in the vault
+/// (etcd_snapshots_read.<context>), for the recovery kit.
 #[derive(Parser)]
 #[command(name = "uz kube snapshot", bin_name = "uz kube snapshot", version = env!("UZCODE_VERSION"), after_help = EXAMPLES)]
 struct Cli {
@@ -48,12 +53,14 @@ enum Command {
     /// is. Read from the bucket itself, so it works without the cluster.
     List,
     /// Make what snapshots.yaml says (writing it first, with UpCloud's
-    /// europe-1, when it isn't there): the object storage service, the
-    /// cluster's bucket and a user that reaches only that bucket, through
-    /// UpCloud's API (UPCLOUD_TOKEN or the vault, as `uz vm` finds it).
-    /// The user's keys come from the vault, else the cluster, else a new
-    /// pair, and go to both: the vault, and the uz-etcd-snapshots Secret
-    /// k3s reads. Then take a snapshot, to show it all works.
+    /// europe-1, when it isn't there), through UpCloud's API (UPCLOUD_TOKEN
+    /// or the vault, as `uz vm` finds it): the object storage service, the
+    /// cluster's bucket, versioned, with a lifecycle that expires each
+    /// snapshot after keep_days, and its users. The controllers' keys come
+    /// from the vault, else the cluster, else a new pair, and go to both:
+    /// the vault, and the uz-etcd-snapshots Secret k3s reads. The read
+    /// key goes to the vault alone. Then show the controllers' key can't
+    /// get or delete, and take a snapshot, to show it all works.
     Apply {
         /// Don't take a snapshot at the end.
         #[arg(long)]
@@ -66,7 +73,9 @@ enum Command {
     /// one, which the hourly ones don't count against).
     Now,
     /// Restore a snapshot into a throwaway cluster: a new server takes it
-    /// from the bucket with the cluster's server token, comes up with no
+    /// from the bucket with the read key (UZ_ETCD_S3_READ_ACCESS_KEY and
+    /// UZ_ETCD_S3_READ_SECRET_KEY, else the vault's) and the cluster's
+    /// server token, comes up with no
     /// kubelet (so nothing the snapshot holds runs anywhere), shows it
     /// has the cluster's namespaces, nodes and Secrets, and is deleted.
     Verify {
@@ -160,17 +169,29 @@ fn vault() -> Result<uz::secret::Store> {
     uz::secret::Store::open("")
 }
 
-/// The keys the vault has for `context`; an error when it can't be read.
-fn vault_keys(context: &str) -> Result<Option<Keys>> {
+/// The keys the vault has under `field` (`etcd_snapshots.<context>`); an
+/// error when it can't be read.
+fn vault_keys_at(field: &str) -> Result<Option<Keys>> {
     let store = vault()?;
     if !store.secret_file.is_file() {
         return Ok(None);
     }
     let all = store.get()?;
-    Ok(uz::secret::field(&all, &format!("{VAULT_KEY}.{context}")).and_then(Keys::from_vault))
+    Ok(uz::secret::field(&all, field).and_then(Keys::from_vault))
 }
 
-/// Puts `keys` in the vault; whether they weren't there yet.
+/// The controllers' keys the vault has for `context`.
+fn vault_keys(context: &str) -> Result<Option<Keys>> {
+    vault_keys_at(&format!("{VAULT_KEY}.{context}"))
+}
+
+/// The read key the vault has for `context`.
+fn vault_read_keys(context: &str) -> Result<Option<Keys>> {
+    vault_keys_at(&format!("{READ_VAULT_KEY}.{context}"))
+}
+
+/// Puts the controllers' `keys` in the vault; whether they weren't there
+/// yet.
 fn keep_in_vault(context: &str, keys: &Keys) -> Result<bool> {
     vault()?.set(&format!("{VAULT_KEY}.{context}"), keys.to_vault())
 }
@@ -197,12 +218,13 @@ async fn cluster_keys(context: &str) -> Result<Option<(Keys, String)>> {
     Ok(snapshot::from_secret(&serde_json::from_str(&out)?))
 }
 
-/// The keys to reach the bucket with: the environment's, the cluster's,
+/// The keys to list the bucket with: the environment's, the cluster's,
 /// or, when the cluster has none or can't be reached (a lost control
-/// plane), the vault's. The cluster comes before the vault so reading the
-/// snapshots doesn't ask for a GPG card.
+/// plane), the vault's read key, else its copy of the controllers'. The
+/// cluster comes before the vault so listing the snapshots doesn't ask
+/// for a GPG card.
 async fn keys(context: &str) -> Result<Keys> {
-    if let Some(k) = Keys::from_env() {
+    if let Some(k) = Keys::from_env().or_else(Keys::read_from_env) {
         return Ok(k);
     }
     match cluster_keys(context).await {
@@ -210,12 +232,49 @@ async fn keys(context: &str) -> Result<Keys> {
         Ok(None) => {}
         Err(e) => eprintln!("note: the cluster can't be read ({e:#}); taking the vault's keys"),
     }
-    match vault_keys(context)? {
+    match vault_read_keys(context)?.or(vault_keys(context)?) {
         Some(k) => Ok(k),
         None => bail!(
-            "no keys for the bucket in the vault ({VAULT_KEY}.{context}) or the cluster \
-             (kube-system/{SECRET}): `uz kube snapshot apply` makes them"
+            "no keys for the bucket in the vault ({READ_VAULT_KEY}.{context}, \
+             {VAULT_KEY}.{context}) or the cluster (kube-system/{SECRET}): \
+             `uz kube snapshot apply` makes them"
         ),
+    }
+}
+
+/// The key that reads the snapshots, for a restore: the environment's,
+/// else the vault's. The cluster never has it.
+fn read_keys(context: &str) -> Result<Keys> {
+    if let Some(k) = Keys::read_from_env() {
+        return Ok(k);
+    }
+    vault_read_keys(context)?.with_context(|| {
+        format!(
+            "no read key for the bucket in the vault ({READ_VAULT_KEY}.{context}) or in \
+             {} and {}: `uz kube snapshot apply` makes one",
+            snapshot::READ_ACCESS_KEY_ENV,
+            snapshot::READ_SECRET_KEY_ENV
+        )
+    })
+}
+
+/// Tries `f` until it works, for up to two minutes: a new key or policy
+/// takes a while to reach the whole service.
+async fn until_ok<T, F, Fut>(what: &str, f: F) -> Result<T>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let started = Instant::now();
+    loop {
+        match f().await {
+            Ok(v) => return Ok(v),
+            Err(e) if started.elapsed() < Duration::from_secs(120) => {
+                eprintln!("waiting for {what} ({e:#})");
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+            Err(e) => return Err(e).with_context(|| format!("{what} doesn't work")),
+        }
     }
 }
 
@@ -288,30 +347,6 @@ async fn list(context: &str) -> Result<()> {
     Ok(())
 }
 
-/// How many controllers the cluster keeps: its controllers' group's size,
-/// else the control-plane nodes it has.
-async fn controllers(context: &str) -> Result<usize> {
-    let groups = read_groups(&groups_path(&home()?, context))?;
-    if let Some(n) = groups
-        .values()
-        .find(|g| g.role == Role::Controller)
-        .and_then(|g| g.size.or(g.max))
-    {
-        return Ok(n as usize);
-    }
-    let nodes = kubectl_json(
-        context,
-        &[
-            "get",
-            "nodes",
-            "-l",
-            &format!("{}=true", groups::CONTROL_PLANE_LABEL),
-        ],
-    )
-    .await?;
-    Ok(nodes["items"].as_array().map_or(0, Vec::len))
-}
-
 async fn apply(context: &str, take_one: bool) -> Result<()> {
     let path = snapshot::path(&home()?, context);
     let mut bucket = match snapshot::read(&path)? {
@@ -369,7 +404,7 @@ async fn apply(context: &str, take_one: bool) -> Result<()> {
         println!("{}: endpoint {}", path.display(), bucket.endpoint);
     }
 
-    // The cluster's bucket, and its user.
+    // The cluster's bucket, and its users.
     if !os::buckets(&creds, &service.uuid)
         .await?
         .contains(&bucket.bucket)
@@ -377,32 +412,19 @@ async fn apply(context: &str, take_one: bool) -> Result<()> {
         os::create_bucket(&creds, &service.uuid, &bucket.bucket).await?;
         println!("made the bucket {}", bucket.bucket);
     }
+    let users = os::users(&creds, &service.uuid).await?;
     let username = bucket.user();
-    let user = os::users(&creds, &service.uuid)
-        .await?
-        .into_iter()
-        .find(|u| u.username == username);
-    let user = match user {
-        Some(u) => u,
-        None => {
-            os::create_user(&creds, &service.uuid, &username).await?;
-            println!("made the user {username}");
-            os::User {
-                username: username.clone(),
-                access_keys: Vec::new(),
-            }
-        }
-    };
-    os::put_user_policy(
+    let user = user_with(
         &creds,
         &service.uuid,
+        &users,
         &username,
-        "etcd-snapshots",
-        &os::bucket_policy(&bucket.bucket),
+        &os::writer_policy(&bucket.bucket),
     )
     .await?;
 
-    // Its keys: one the user has, from wherever they're kept, else new.
+    // The controllers' keys: one the user has, from wherever they're
+    // kept, else new.
     let in_vault = match vault_keys(context) {
         Ok(k) => Some(k),
         Err(e) => {
@@ -439,30 +461,25 @@ async fn apply(context: &str, take_one: bool) -> Result<()> {
     }
 
     // Delivered to the cluster, where k3s reads them on every snapshot.
-    let retention = snapshot::retention(controllers(context).await?, bucket.keep_days);
-    let manifest = snapshot::secret(&bucket, &keys, retention);
+    let manifest = snapshot::secret(&bucket, &keys);
     kubectl_stdin(context, &["apply", "-f", "-"], &manifest.to_string()).await?;
     println!(
-        "kube-system/{SECRET}: {}/{}, keeping {retention} snapshots ({} days of each controller's hourly ones)",
-        bucket.endpoint, bucket.bucket, bucket.keep_days
+        "kube-system/{SECRET}: {}/{}, k3s prunes nothing",
+        bucket.endpoint, bucket.bucket
     );
 
-    // The keys work, and only these are left.
-    let started = Instant::now();
-    loop {
-        match snapshots(&bucket, &keys).await {
-            Ok(_) => break,
-            Err(e) if started.elapsed() < Duration::from_secs(120) => {
-                eprintln!("waiting for the keys to work ({e:#})");
-                tokio::time::sleep(Duration::from_secs(10)).await;
-            }
-            Err(e) => return Err(e).context("the bucket doesn't take the keys"),
-        }
-    }
+    // The read key, kept outside the cluster only, and what the bucket
+    // keeps, which it reads.
+    let read = read_key(context, &creds, &service.uuid, &users, &bucket).await?;
+    set_up_bucket(&creds, &service.uuid, &users, &bucket, &read).await?;
+
+    // The controllers' keys work, and only these are left.
+    until_ok("the controllers' keys", || snapshots(&bucket, &keys)).await?;
     for old in user.access_keys.iter().filter(|id| **id != keys.access_key) {
         os::delete_access_key(&creds, &service.uuid, &username, old).await?;
         println!("deleted {username}'s old access key {old}");
     }
+    write_only(&bucket, &keys).await?;
 
     if take_one {
         let made = now(context).await?;
@@ -478,6 +495,162 @@ async fn apply(context: &str, take_one: bool) -> Result<()> {
         println!("{} snapshots in the bucket now", found.len());
     }
     Ok(())
+}
+
+/// The service's user `name`, made when it isn't among `users`, with the
+/// inline policy `policy` in place of the one it had.
+async fn user_with(
+    creds: &Value,
+    uuid: &str,
+    users: &[os::User],
+    name: &str,
+    policy: &Value,
+) -> Result<os::User> {
+    let user = match users.iter().find(|u| u.username == name) {
+        Some(u) => u.clone(),
+        None => {
+            os::create_user(creds, uuid, name).await?;
+            println!("made the user {name}");
+            os::User {
+                username: name.to_string(),
+                access_keys: Vec::new(),
+            }
+        }
+    };
+    os::put_user_policy(creds, uuid, name, "etcd-snapshots", policy).await?;
+    Ok(user)
+}
+
+/// The read key: one the reader has, from the environment or the vault,
+/// else a new one, which goes in the vault (never the cluster) or is
+/// deleted again. The reader's other keys go.
+async fn read_key(
+    context: &str,
+    creds: &Value,
+    uuid: &str,
+    users: &[os::User],
+    bucket: &Bucket,
+) -> Result<Keys> {
+    let name = bucket.reader();
+    let reader = user_with(creds, uuid, users, &name, &os::reader_policy(&bucket.bucket)).await?;
+    let in_vault = vault_read_keys(context).context("the read key lives in the vault")?;
+    let known = [Keys::read_from_env(), in_vault]
+        .into_iter()
+        .flatten()
+        .find(|k| reader.access_keys.contains(&k.access_key));
+    let read = match known {
+        Some(k) => k,
+        None => {
+            let made = os::create_access_key(creds, uuid, &name).await?;
+            let k = Keys {
+                access_key: made.id,
+                secret_key: made.secret,
+            };
+            let field = format!("{READ_VAULT_KEY}.{context}");
+            if let Err(e) = vault().and_then(|v| v.set(&field, k.to_vault())) {
+                os::delete_access_key(creds, uuid, &name, &k.access_key).await?;
+                return Err(e).context(
+                    "the new read key couldn't go in the vault, its one place outside the \
+                     cluster, so it's deleted again",
+                );
+            }
+            println!("made a read key for restores: it's in the vault ({field}), not the cluster");
+            k
+        }
+    };
+    until_ok("the read key", || snapshots(bucket, &read)).await?;
+    for old in reader.access_keys.iter().filter(|id| **id != read.access_key) {
+        os::delete_access_key(creds, uuid, &name, old).await?;
+        println!("deleted {name}'s old access key {old}");
+    }
+    Ok(read)
+}
+
+/// Has the bucket keep every version of what's written to it, and expire
+/// each snapshot after keep_days and what was written over or deleted the
+/// same many days later, as the `read` key sees it. Changing that takes
+/// the setup user, with a key made for this and deleted after.
+async fn set_up_bucket(
+    creds: &Value,
+    uuid: &str,
+    users: &[os::User],
+    bucket: &Bucket,
+    read: &Keys,
+) -> Result<()> {
+    let seen = store(bucket, read)?;
+    let versioned = seen.versioning(&bucket.bucket).await? == "Enabled";
+    let want = Some(bucket.keep_days);
+    let lifecycle = seen.expiry(&bucket.bucket).await? == want
+        && seen.noncurrent_expiry(&bucket.bucket).await? == want;
+    let says = format!(
+        "{}: keeps every version; a snapshot expires after {} days, and what was written \
+         over or deleted {} days later",
+        bucket.bucket, bucket.keep_days, bucket.keep_days
+    );
+    if versioned && lifecycle {
+        println!("{says}");
+        return Ok(());
+    }
+    let name = bucket.setup_user();
+    let setup = user_with(creds, uuid, users, &name, &os::setup_policy(&bucket.bucket)).await?;
+    // Keys an interrupted run left.
+    for old in &setup.access_keys {
+        os::delete_access_key(creds, uuid, &name, old).await?;
+    }
+    let made = os::create_access_key(creds, uuid, &name).await?;
+    let admin = store(
+        bucket,
+        &Keys {
+            access_key: made.id.clone(),
+            secret_key: made.secret,
+        },
+    )?;
+    let outcome = async {
+        if !versioned {
+            until_ok("the setup key", || admin.enable_versioning(&bucket.bucket)).await?;
+        }
+        until_ok("the setup key", || {
+            admin.expire_versions_after(&bucket.bucket, bucket.keep_days)
+        })
+        .await
+    }
+    .await;
+    os::delete_access_key(creds, uuid, &name, &made.id).await?;
+    outcome?;
+    println!("{says}");
+    Ok(())
+}
+
+/// Shows the controllers' key puts and can't get or delete: it puts the
+/// empty [`PROBE`] and tries both, until the policy has reached the whole
+/// service.
+async fn write_only(bucket: &Bucket, keys: &Keys) -> Result<()> {
+    let s = store(bucket, keys)?;
+    let started = Instant::now();
+    loop {
+        s.put(&bucket.bucket, PROBE, Vec::new())
+            .await
+            .context("the controllers' key can't put in the bucket")?;
+        let get = s
+            .status_of(reqwest::Method::GET, &bucket.bucket, PROBE)
+            .await?;
+        let delete = s
+            .status_of(reqwest::Method::DELETE, &bucket.bucket, PROBE)
+            .await?;
+        let denied = reqwest::StatusCode::FORBIDDEN;
+        if get == denied && delete == denied {
+            println!("the controllers' key puts, and can't get or delete (both HTTP 403)");
+            return Ok(());
+        }
+        if started.elapsed() > Duration::from_secs(120) {
+            bail!(
+                "the controllers' key still reads (HTTP {get}) or deletes (HTTP {delete}) \
+                 what's in the bucket"
+            );
+        }
+        eprintln!("waiting for the controllers' policy (get: HTTP {get}, delete: HTTP {delete})");
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    }
 }
 
 async fn save(context: &str) -> Result<()> {
@@ -603,7 +776,7 @@ struct Throwaway {
 
 async fn verify(context: &str, name: Option<&str>, at: &Throwaway) -> Result<()> {
     let bucket = bucket(context)?;
-    let keys = keys(context).await?;
+    let keys = read_keys(context)?;
     let found = snapshots(&bucket, &keys).await?;
     let chosen = match name {
         Some(n) => found

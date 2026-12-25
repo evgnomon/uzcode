@@ -1525,7 +1525,8 @@ pub fn k3s_config(settings: &Settings, cfg: &Config) -> Result<String> {
         // etcd's snapshots (#103): every hour on each controller, the last
         // day of them kept on its disk, and each one uploaded to the
         // bucket outside the cluster that `uz kube snapshot apply` names in
-        // the ETCD_S3_SECRET Secret (it keeps its 7 days there too). k3s
+        // the ETCD_S3_SECRET Secret (whose key can't delete, so the
+        // bucket's lifecycle expires them there, not k3s: #157). k3s
         // reads that Secret on every snapshot, so the bucket and its keys
         // change without a restart; while there is none, k3s only keeps
         // the local ones.

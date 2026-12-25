@@ -283,6 +283,83 @@ impl Store {
         Ok(())
     }
 
+    /// Has `bucket` keep every version of its objects: an object deleted
+    /// or written over stays as an older version. Once on, a bucket's
+    /// versioning can only be suspended, never turned off.
+    pub async fn enable_versioning(&self, bucket: &str) -> Result<()> {
+        let body = b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>"
+            .to_vec();
+        let md5 = base64::engine::general_purpose::STANDARD.encode(md5::Md5::digest(&body));
+        self.call_with(
+            Method::PUT,
+            &format!("/{bucket}"),
+            &[("versioning", "")],
+            body,
+            &[("content-md5", md5)],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// `bucket`'s versioning: `Enabled`, `Suspended`, or empty when it was
+    /// never on.
+    pub async fn versioning(&self, bucket: &str) -> Result<String> {
+        let text = self
+            .call(Method::GET, &format!("/{bucket}"), &[("versioning", "")], Vec::new())
+            .await?
+            .text()
+            .await?;
+        let doc = roxmltree::Document::parse(&text).context("reading the versioning")?;
+        Ok(child(doc.root_element(), "Status"))
+    }
+
+    /// For a bucket that keeps versions: each object stops being current
+    /// `days` after it was written, and a version that isn't current any
+    /// more (expired, deleted or written over) goes `days` after that, so
+    /// nothing written is gone before then (the bucket's whole lifecycle
+    /// configuration).
+    pub async fn expire_versions_after(&self, bucket: &str, days: u32) -> Result<()> {
+        let body = lifecycle_versions(days).into_bytes();
+        let md5 = base64::engine::general_purpose::STANDARD.encode(md5::Md5::digest(&body));
+        self.call_with(
+            Method::PUT,
+            &format!("/{bucket}"),
+            &[("lifecycle", "")],
+            body,
+            &[("content-md5", md5)],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// The days after which `bucket`'s versions that aren't current go, if
+    /// a rule says so.
+    pub async fn noncurrent_expiry(&self, bucket: &str) -> Result<Option<u32>> {
+        let path = format!("/{bucket}");
+        let reply = self
+            .send(Method::GET, &path, &[("lifecycle", "")], Vec::new(), &[])
+            .await?;
+        if reply.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !reply.status().is_success() {
+            bail!("GET {path}?lifecycle: HTTP {}", reply.status());
+        }
+        let text = reply.text().await?;
+        let doc = roxmltree::Document::parse(&text).context("reading the lifecycle")?;
+        Ok(doc
+            .descendants()
+            .filter(|n| n.has_tag_name("NoncurrentVersionExpiration"))
+            .find_map(|n| child(n, "NoncurrentDays").parse().ok()))
+    }
+
+    /// The HTTP status a `method` request for the object gets, whatever it
+    /// is: to show a key may not do something (403).
+    pub async fn status_of(&self, method: Method, bucket: &str, key: &str) -> Result<StatusCode> {
+        let path = format!("/{bucket}/{key}");
+        Ok(self.send(method, &path, &[], Vec::new(), &[]).await?.status())
+    }
+
     /// The days after which `bucket`'s objects expire, if a rule says so.
     pub async fn expiry(&self, bucket: &str) -> Result<Option<u32>> {
         let path = format!("/{bucket}");
@@ -558,6 +635,26 @@ fn hmac(key: &[u8], data: &[u8]) -> Vec<u8> {
 }
 
 /// The MD5 of `data` in hex, as an ETag of an object put in one piece.
+/// The lifecycle of [`Store::expire_versions_after`]: objects stop being
+/// current after `days`, versions that aren't current go `days` later,
+/// uploads left half done after a day, and delete markers once nothing is
+/// left behind them.
+fn lifecycle_versions(days: u32) -> String {
+    format!(
+        "<LifecycleConfiguration>\
+         <Rule><ID>keep-versions-{days}-days</ID><Status>Enabled</Status>\
+         <Filter><Prefix></Prefix></Filter>\
+         <Expiration><Days>{days}</Days></Expiration>\
+         <NoncurrentVersionExpiration><NoncurrentDays>{days}</NoncurrentDays></NoncurrentVersionExpiration>\
+         <AbortIncompleteMultipartUpload><DaysAfterInitiation>1</DaysAfterInitiation></AbortIncompleteMultipartUpload>\
+         </Rule>\
+         <Rule><ID>expired-delete-markers</ID><Status>Enabled</Status>\
+         <Filter><Prefix></Prefix></Filter>\
+         <Expiration><ExpiredObjectDeleteMarker>true</ExpiredObjectDeleteMarker></Expiration>\
+         </Rule></LifecycleConfiguration>"
+    )
+}
+
 pub fn md5_hex(data: &[u8]) -> String {
     hex(&md5::Md5::digest(data))
 }
@@ -639,6 +736,23 @@ pub fn human(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_versioned_bucket_keeps_what_was_overwritten_as_long() {
+        let xml = lifecycle_versions(7);
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        let days = |tag: &str, inner: &str| {
+            doc.descendants()
+                .filter(|n| n.has_tag_name(tag))
+                .find_map(|n| child(n, inner).parse::<u32>().ok())
+        };
+        assert_eq!(days("Expiration", "Days"), Some(7));
+        assert_eq!(
+            days("NoncurrentVersionExpiration", "NoncurrentDays"),
+            Some(7)
+        );
+        assert!(xml.contains("<ExpiredObjectDeleteMarker>true"));
+    }
 
     #[test]
     fn dates_are_utc() {

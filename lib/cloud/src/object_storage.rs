@@ -7,8 +7,9 @@
 //! (https://developers.upcloud.com/1.3/21-managed-object-storage/).
 //!
 //! etcd's snapshots go there (#103): `uz kube snapshot apply` makes the
-//! service, a bucket for the cluster and a user that reaches that bucket
-//! and nothing else, through these.
+//! service, a bucket for the cluster and its users through these: the
+//! controllers', which only puts snapshots there, a read key for restores,
+//! and one that sets the bucket's versioning and lifecycle up (#157).
 
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -206,9 +207,13 @@ pub async fn delete_access_key(
     Ok(())
 }
 
-/// The IAM policy that lets a user keep snapshots in `bucket` and reach
-/// nothing else: list it, and put, get and delete its objects.
-pub fn bucket_policy(bucket: &str) -> Value {
+/// The IAM policy of the controllers' user (#157): it puts snapshots in
+/// `bucket` and lists them (k3s checks the bucket is there, which takes
+/// `s3:ListBucket`, and lists it to know what's in it), and can never read
+/// or delete one, nor change what the bucket keeps. Whoever has its key
+/// can add to the bucket and no more; what it writes over stays as an
+/// older version (see [`setup_policy`]).
+pub fn writer_policy(bucket: &str) -> Value {
     json!({
         "Version": "2012-10-17",
         "Statement": [
@@ -219,8 +224,80 @@ pub fn bucket_policy(bucket: &str) -> Value {
             },
             {
                 "Effect": "Allow",
-                "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+                "Action": ["s3:PutObject"],
                 "Resource": format!("arn:aws:s3:::{bucket}/*"),
+            },
+            {
+                "Effect": "Deny",
+                "Action": [
+                    "s3:GetObject*",
+                    "s3:DeleteObject*",
+                    "s3:PutObjectRetention",
+                    "s3:PutObjectLegalHold",
+                    "s3:BypassGovernanceRetention",
+                ],
+                "Resource": format!("arn:aws:s3:::{bucket}/*"),
+            },
+            {
+                "Effect": "Deny",
+                "Action": ["s3:DeleteBucket*", "s3:PutBucket*", "s3:PutLifecycleConfiguration"],
+                "Resource": format!("arn:aws:s3:::{bucket}"),
+            },
+        ],
+    })
+}
+
+/// The IAM policy of the read key, which a restore takes and only the
+/// recovery kit keeps (#156, #157): list `bucket` and read its objects,
+/// older versions too, and see what the bucket keeps. It can't delete or
+/// write.
+pub fn reader_policy(bucket: &str) -> Value {
+    json!({
+        "Version": "2012-10-17",
+        "Statement": [
+            {
+                "Effect": "Allow",
+                "Action": [
+                    "s3:ListBucket",
+                    "s3:ListBucketVersions",
+                    "s3:GetBucketLocation",
+                    "s3:GetBucketVersioning",
+                    "s3:GetLifecycleConfiguration",
+                ],
+                "Resource": format!("arn:aws:s3:::{bucket}"),
+            },
+            {
+                "Effect": "Allow",
+                "Action": ["s3:GetObject", "s3:GetObjectVersion"],
+                "Resource": format!("arn:aws:s3:::{bucket}/*"),
+            },
+            {
+                "Effect": "Deny",
+                "Action": ["s3:DeleteObject*", "s3:PutObject*", "s3:BypassGovernanceRetention"],
+                "Resource": format!("arn:aws:s3:::{bucket}/*"),
+            },
+        ],
+    })
+}
+
+/// The IAM policy of the user `uz kube snapshot apply` sets the bucket up
+/// with: it turns versioning on and sets how long `bucket` keeps its
+/// versions. Its keys live for one run of apply and are deleted after,
+/// since a short lifecycle could empty the bucket.
+pub fn setup_policy(bucket: &str) -> Value {
+    json!({
+        "Version": "2012-10-17",
+        "Statement": [
+            {
+                "Effect": "Allow",
+                "Action": [
+                    "s3:GetBucketLocation",
+                    "s3:GetBucketVersioning",
+                    "s3:PutBucketVersioning",
+                    "s3:GetLifecycleConfiguration",
+                    "s3:PutLifecycleConfiguration",
+                ],
+                "Resource": format!("arn:aws:s3:::{bucket}"),
             },
         ],
     })
@@ -245,10 +322,41 @@ mod tests {
         assert_eq!(s.region, "europe-1");
     }
 
+    /// The actions a policy allows and denies on `resource`.
+    fn actions(policy: &Value, effect: &str, resource: &str) -> Vec<String> {
+        policy["Statement"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["Effect"] == effect && s["Resource"] == resource)
+            .flat_map(|s| s["Action"].as_array().unwrap().clone())
+            .map(|a| a.as_str().unwrap().to_string())
+            .collect()
+    }
+
     #[test]
-    fn the_policy_reaches_one_bucket() {
-        let p = bucket_policy("core-etcd").to_string();
-        assert!(p.contains("arn:aws:s3:::core-etcd/*"), "{p}");
-        assert!(!p.contains("\"*\""), "{p}");
+    fn the_controllers_put_and_never_get_or_delete() {
+        let p = writer_policy("core-etcd");
+        let objects = "arn:aws:s3:::core-etcd/*";
+        assert_eq!(actions(&p, "Allow", objects), ["s3:PutObject"]);
+        let denied = actions(&p, "Deny", objects);
+        assert!(denied.contains(&"s3:GetObject*".to_string()), "{denied:?}");
+        assert!(denied.contains(&"s3:DeleteObject*".to_string()), "{denied:?}");
+        let bucket = actions(&p, "Deny", "arn:aws:s3:::core-etcd");
+        assert!(bucket.contains(&"s3:PutLifecycleConfiguration".to_string()));
+        assert!(!p.to_string().contains("\"*\""), "{p}");
+    }
+
+    #[test]
+    fn the_read_key_reads_and_nothing_more() {
+        let p = reader_policy("core-etcd");
+        let objects = "arn:aws:s3:::core-etcd/*";
+        assert_eq!(
+            actions(&p, "Allow", objects),
+            ["s3:GetObject", "s3:GetObjectVersion"]
+        );
+        assert!(actions(&p, "Deny", objects).contains(&"s3:DeleteObject*".to_string()));
+        let setup = setup_policy("core-etcd").to_string();
+        assert!(!setup.contains("Object\""), "{setup}");
     }
 }

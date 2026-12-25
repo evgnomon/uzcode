@@ -7,17 +7,24 @@
 //! Every controller of an HA control plane takes etcd's snapshot every
 //! hour (the daemon's k3s config, `uz_daemon::kube::k3s_config`) and
 //! uploads it to the bucket named in the [`SECRET`] Secret in kube-system,
-//! k3s's `etcd-s3-config-secret`. k3s reads that Secret on every snapshot
-//! and keeps the newest [`retention`] of them in the bucket: each
-//! controller's, every hour, for [`Bucket::keep_days`].
+//! k3s's `etcd-s3-config-secret`. k3s reads that Secret on every snapshot.
 //!
 //! The bucket lives in the user config first,
 //! `~/.config/uzcode/kube/<context>/snapshots.yaml` ([`Bucket`]): UpCloud's
 //! Managed Object Storage, a service of the account in one region (off
-//! Hetzner, where the controllers run), with a bucket for the cluster and
-//! a user that reaches that bucket alone. Its keys are in the vault, under
-//! [`VAULT_KEY`]`.<context>` of the default store (`uz secret get`), and in
-//! the cluster's Secret, which k3s reads.
+//! Hetzner, where the controllers run), with a bucket for the cluster.
+//!
+//! A snapshot and the server token open every Secret of the cluster, so
+//! the key the controllers hold can't read the bucket or erase it (#157):
+//! their user ([`Bucket::user`]) puts and lists, never gets or deletes.
+//! k3s prunes nothing ([`secret`] sets its retention to 0): the bucket
+//! keeps every version of what's written to it and its lifecycle expires
+//! each snapshot after [`Bucket::keep_days`], and what was written over or
+//! deleted the same many days later. The controllers' keys are in the
+//! cluster's Secret and in the vault, under [`VAULT_KEY`]`.<context>` of
+//! the default store (`uz secret get`). The read key a restore takes
+//! ([`Bucket::reader`]) is never in the cluster: it's in the vault under
+//! [`READ_VAULT_KEY`]`.<context>`, for the recovery kit (#156).
 //!
 //! The snapshots are k3s's own: the Secrets in them stay encrypted with
 //! the cluster's key, and the bootstrap data (the CAs, that key) with the
@@ -38,9 +45,18 @@ pub const SECRET_TYPE: &str = "etcd.k3s.cattle.io/s3-config-secret";
 /// Where the bucket's keys are in the vault: `etcd_snapshots.<context>`,
 /// with `access_key` and `secret_key`.
 pub const VAULT_KEY: &str = "etcd_snapshots";
-/// The environment's say over the vault's.
+/// Where the read key is in the vault: `etcd_snapshots_read.<context>`.
+pub const READ_VAULT_KEY: &str = "etcd_snapshots_read";
+/// The environment's say over the vault's, for the controllers' keys and
+/// the read key.
 pub const ACCESS_KEY_ENV: &str = "UZ_ETCD_S3_ACCESS_KEY";
 pub const SECRET_KEY_ENV: &str = "UZ_ETCD_S3_SECRET_KEY";
+pub const READ_ACCESS_KEY_ENV: &str = "UZ_ETCD_S3_READ_ACCESS_KEY";
+pub const READ_SECRET_KEY_ENV: &str = "UZ_ETCD_S3_READ_SECRET_KEY";
+/// The empty object `uz kube snapshot apply` puts with the controllers'
+/// key, to show it can't read or delete it. k3s skips empty objects, and
+/// it isn't named like a snapshot.
+pub const PROBE: &str = "uz-write-probe";
 /// How old the newest snapshot may be before the alert fires: two of the
 /// hourly ones missed.
 pub const STALE_AFTER_SECS: u64 = 2 * 3600;
@@ -66,7 +82,8 @@ pub struct Bucket {
     /// service has one.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub endpoint: String,
-    /// How many days of snapshots the bucket keeps.
+    /// How many days the bucket keeps a snapshot, and then what was
+    /// written over or deleted.
     #[serde(default = "default_keep_days")]
     pub keep_days: u32,
 }
@@ -90,9 +107,21 @@ impl Bucket {
         }
     }
 
-    /// The service's user for this cluster's bucket.
+    /// The service's user for this cluster's bucket, whose key the
+    /// controllers hold: it puts snapshots and lists them.
     pub fn user(&self) -> String {
         self.bucket.clone()
+    }
+
+    /// The user whose key reads the snapshots, for a restore.
+    pub fn reader(&self) -> String {
+        format!("{}-read", self.bucket)
+    }
+
+    /// The user that sets the bucket's versioning and lifecycle up, with
+    /// a key that lives for one `uz kube snapshot apply`.
+    pub fn setup_user(&self) -> String {
+        format!("{}-setup", self.bucket)
     }
 
     pub fn check(&self) -> Result<()> {
@@ -183,33 +212,38 @@ impl Keys {
         json!({"access_key": self.access_key, "secret_key": self.secret_key})
     }
 
-    /// From [`ACCESS_KEY_ENV`] and [`SECRET_KEY_ENV`], when both are set.
+    /// The controllers' keys from [`ACCESS_KEY_ENV`] and
+    /// [`SECRET_KEY_ENV`], when both are set.
     pub fn from_env() -> Option<Keys> {
+        Keys::from_env_pair(ACCESS_KEY_ENV, SECRET_KEY_ENV)
+    }
+
+    /// The read key from [`READ_ACCESS_KEY_ENV`] and
+    /// [`READ_SECRET_KEY_ENV`], when both are set.
+    pub fn read_from_env() -> Option<Keys> {
+        Keys::from_env_pair(READ_ACCESS_KEY_ENV, READ_SECRET_KEY_ENV)
+    }
+
+    fn from_env_pair(access: &str, secret: &str) -> Option<Keys> {
         let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
         Some(Keys {
-            access_key: env(ACCESS_KEY_ENV)?,
-            secret_key: env(SECRET_KEY_ENV)?,
+            access_key: env(access)?,
+            secret_key: env(secret)?,
         })
     }
 }
 
-/// How many snapshots the bucket keeps: every controller's, every hour,
-/// for `keep_days`. k3s counts them across the bucket, whichever node
-/// took them, so the count grows with the controllers.
-pub fn retention(controllers: usize, keep_days: u32) -> u64 {
-    controllers.max(1) as u64 * 24 * u64::from(keep_days)
-}
-
-/// The [`SECRET`] Secret for `bucket` with `keys`, keeping `retention`
-/// snapshots.
-pub fn secret(bucket: &Bucket, keys: &Keys, retention: u64) -> Value {
+/// The [`SECRET`] Secret for `bucket` with the controllers' `keys`. k3s
+/// prunes nothing (retention 0, which it takes as off): its key couldn't
+/// delete anyway, and the bucket's lifecycle expires the snapshots.
+pub fn secret(bucket: &Bucket, keys: &Keys) -> Value {
     let mut data = json!({
         "etcd-s3-endpoint": bucket.endpoint,
         "etcd-s3-region": bucket.region,
         "etcd-s3-bucket": bucket.bucket,
         "etcd-s3-access-key": keys.access_key,
         "etcd-s3-secret-key": keys.secret_key,
-        "etcd-s3-retention": retention.to_string(),
+        "etcd-s3-retention": "0",
         "etcd-s3-timeout": "5m",
     });
     if !bucket.folder.is_empty() {
@@ -377,9 +411,13 @@ mod tests {
     }
 
     #[test]
-    fn the_bucket_keeps_every_controllers_hours_for_a_week() {
-        assert_eq!(retention(3, 7), 504);
-        assert_eq!(retention(0, 7), 168);
+    fn each_key_has_a_user_of_its_own() {
+        let b = Bucket::default_for("core");
+        assert_eq!(
+            (b.user(), b.reader(), b.setup_user()),
+            ("core-etcd".into(), "core-etcd-read".into(), "core-etcd-setup".into())
+        );
+        assert!(snapshots(&[(PROBE.to_string(), 0)], "").is_empty());
     }
 
     #[test]
@@ -392,10 +430,11 @@ mod tests {
             access_key: "AK".into(),
             secret_key: "SK".into(),
         };
-        let s = secret(&b, &keys, 504);
+        let s = secret(&b, &keys);
         assert_eq!(s["type"], SECRET_TYPE);
         assert_eq!(s["metadata"]["namespace"], "kube-system");
-        assert_eq!(s["stringData"]["etcd-s3-retention"], "504");
+        // k3s prunes nothing: the bucket's lifecycle does.
+        assert_eq!(s["stringData"]["etcd-s3-retention"], "0");
         assert_eq!(s["stringData"]["etcd-s3-bucket"], "core-etcd");
         assert!(s["stringData"].get("etcd-s3-folder").is_none());
 
