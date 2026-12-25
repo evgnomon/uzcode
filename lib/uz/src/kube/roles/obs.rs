@@ -598,7 +598,10 @@ impl Settings {
                 "receiver": "mail",
                 "group_by": ["alertname"],
                 "group_wait": "30s",
-                "group_interval": "5m",
+                // A group already mailed about waits this long before the
+                // next mail on it: flapping alerts batch up instead of
+                // mailing on every change.
+                "group_interval": "15m",
                 "repeat_interval": "12h",
             },
             "receivers": [{"name": "mail", "email_configs": [{
@@ -886,6 +889,15 @@ impl Settings {
                 "annotations": {"summary": summary},
             })
         };
+        // A node near the line crosses it back and forth: one alert for
+        // the spell, not one for each dip.
+        let mut memory_low = rule(
+            "NodeMemoryLow",
+            "node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes < 0.1",
+            "10m",
+            "{{ $labels.node }} ({{ $labels.instance }}) has less than 10% memory available",
+        );
+        memory_low["keep_firing_for"] = json!(NODE_MEMORY_KEEP);
         let cluster = json!({
             "name": "cluster",
             "rules": [
@@ -898,9 +910,7 @@ impl Settings {
                     "node_filesystem_avail_bytes{fstype!~\"tmpfs|overlay|squashfs\"} \
                      / node_filesystem_size_bytes < 0.1", "10m",
                     "{{ $labels.mountpoint }} on {{ $labels.instance }} has less than 10% free"),
-                rule("NodeMemoryLow",
-                    "node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes < 0.1", "10m",
-                    "{{ $labels.instance }} has less than 10% memory available"),
+                memory_low,
                 rule("VolumeFilling",
                     "kubelet_volume_stats_available_bytes / kubelet_volume_stats_capacity_bytes < 0.1",
                     "10m",
@@ -965,11 +975,18 @@ fn volume_use(claim: &str) -> String {
     )
 }
 
+/// How long `NodeMemoryLow` stays after memory is back above the line.
+const NODE_MEMORY_KEEP: &str = "30m";
+
+/// How long `RuntimeDetection` stays after its last event: a debugging
+/// session's shells and binaries are one alert, not one a minute.
+const RUNTIME_KEEP: &str = "1h";
+
 /// `vmalert-logs`' group: `RuntimeDetection` for every Falco rule that
 /// matched on a node in the last minute (its heartbeat aside), one alert
 /// per node, rule, priority, namespace and pod, which are its labels. It
-/// fires on the next evaluation after the event and goes once a minute
-/// passes without another.
+/// fires on the next evaluation after the event and goes once
+/// [`RUNTIME_KEEP`] passes without another.
 pub fn runtime_rules() -> Value {
     let expr = format!(
         "journal.identifier:=falco falco.rule:* -falco.rule:=\"{FALCO_HEARTBEAT}\" \
@@ -985,6 +1002,7 @@ pub fn runtime_rules() -> Value {
         "rules": [{
             "alert": "RuntimeDetection",
             "expr": expr,
+            "keep_firing_for": RUNTIME_KEEP,
             "labels": {"severity": "warning"},
             "annotations": {
                 "summary": "Falco on {{ $labels.host }}: {{ $labels.rule }}\
@@ -1043,11 +1061,13 @@ const BREAK_GLASS_WINDOW: &str = "5m";
 /// rare: one alert, however many servers logged them (each logs its
 /// own share, and the line names who ran it where). It fires on the next
 /// evaluation after the line comes in and goes once [`BREAK_GLASS_WINDOW`]
-/// passes without another; a cluster with no IAM never fires it.
+/// passes without another; a cluster with no IAM never fires it. A bare
+/// `stats count()` gives a row of 0 when nothing matched, which fired it
+/// for good, so rows of 0 are left out.
 pub fn break_glass_rules() -> Value {
     let expr = format!(
         "_time:{BREAK_GLASS_WINDOW} kubernetes.pod_namespace:={} \"{BREAK_GLASS_LINE}\" \
-         | stats count() as changes",
+         | stats count() as changes | filter changes:>0",
         super::iam::NAMESPACE
     );
     json!({
@@ -3103,6 +3123,7 @@ mod tests {
         );
         assert!(expr.contains("| stats by (host, falco.rule, "), "{expr}");
         assert!(expr.contains("falco.k8s.pod.name as pod"), "{expr}");
+        assert_eq!(rule["keep_firing_for"], RUNTIME_KEEP);
         // Every node sends its events to VictoriaLogs.
         let logs = s.values(release(LOGS));
         assert_eq!(
@@ -3127,6 +3148,8 @@ mod tests {
             )),
             "{expr}"
         );
+        // No change, no row, no alert.
+        assert!(expr.ends_with("| filter changes:>0"), "{expr}");
     }
 
     #[test]
