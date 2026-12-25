@@ -169,7 +169,7 @@ If the cluster runs on k3s, these defaults must change:
 | Risk | Mitigation |
 |---|---|
 | Ingress proxy exploit on `ingress` | Managed WAF in front, gVisor, no API access, node-level isolation |
-| Container escape on a `worker` node | Restricted PSS, gVisor where exposed (Forgejo and the registry since #236), minimal tokens, runtime detection |
+| Container escape on a `worker` node | Restricted PSS, gVisor where exposed (Forgejo and the registry since #236, the console, its API and IAM since #237), minimal tokens, runtime detection |
 | Stolen service account token | No automount, minimal RBAC, bound short-lived tokens, audit alerts |
 | VPN zero-day on `bastion` | WireGuard's small attack surface, DDNS allowlist, no stored credentials on `bastion` |
 | DDNS account takeover | VPN still requires device keys and SSO; DDNS is only an outer layer |

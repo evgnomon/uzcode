@@ -281,6 +281,14 @@ the registry onto `gvisor`. `forgejo_gvisor: false` or `registry_gvisor:
 false` keeps one of them on runc. Git spends three to four times the CPU
 there, so Forgejo packs every repository each day, which more than makes
 up for it; an image push or pull takes about a third longer.
+
+The console, its API and IAM (the login page and OpenID Connect issuer)
+go onto `gvisor` too (#237): nothing port-forwards to them, so they get
+gVisor's network stack as well. `console_gvisor: false` or `iam_gvisor:
+false` keeps one on runc; their Postgres stays on runc, as nothing from
+the internet reaches it. Idle, each pod spends about 30 millicores more
+than on runc (a few before) and 25 to 60 MiB more memory.
+
 Falco on the host sees the sandbox's calls, not those of the programs
 inside it.
 

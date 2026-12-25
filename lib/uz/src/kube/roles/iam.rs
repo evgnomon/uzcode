@@ -15,7 +15,10 @@
 //! on two Hetzner workers in two locations, as the console's is. IAM makes
 //! its tables itself on each start. The namespace takes connections from
 //! the Envoys only (ADR-0001), and those through IAM's gate, by the Envoys'
-//! certificate ([`mesh`](super::mesh), #10).
+//! certificate ([`mesh`](super::mesh), #10). IAM runs on gVisor's kernel,
+//! network stack and all (`iam_gvisor`, see [`sandbox`](super::sandbox),
+//! #237): it parses every login from the internet. Its Postgres stays on
+//! runc.
 //!
 //! Variables (`-e` or the user config):
 //!
@@ -81,7 +84,7 @@ use crate::kube::roles::envoy_gateway::{self, ISSUER, Site, Staff, StaffPath};
 use crate::kube::roles::forgejo::{check_resolves, dns};
 use crate::kube::roles::ha::{self, HOST_KEY, REGION_KEY};
 use crate::kube::roles::hcloud_csi::{ANY_CLASS, GENERIC_CLASS, PROVIDER, PROVIDER_KEY};
-use crate::kube::roles::mesh;
+use crate::kube::roles::{mesh, sandbox};
 use crate::kube::stripe::{self, Stripe, Webhook};
 use crate::kube::{apply, kubectl, restricted_container, restricted_pod, unset, var};
 use crate::password::{self, Charset};
@@ -188,6 +191,9 @@ pub struct Settings {
     /// Where staff calls come from: the bastions' Floating IPs
     /// ([`groups::bastion_ips`]).
     pub staff_from: Vec<IpAddr>,
+    /// The RuntimeClass IAM runs with ([`sandbox::Settings::iam_class`],
+    /// #237): gVisor, or runc without one.
+    pub runtime_class: Option<String>,
 }
 
 /// What only staff call on IAM: the management API (`iam.manage`), served
@@ -263,6 +269,7 @@ impl Settings {
             stripe_price: env(STRIPE_PRICE),
             stripe_webhook_secret: env(STRIPE_WEBHOOK_SECRET),
             staff_from: Vec::new(),
+            runtime_class: None,
         })
     }
 
@@ -330,6 +337,10 @@ impl Settings {
         if self.pull_registry().is_some() {
             iam["spec"]["template"]["spec"]["imagePullSecrets"] = json!([{"name": PULL_SECRET}]);
         }
+        sandbox::put_on(
+            &mut iam["spec"]["template"]["spec"],
+            self.runtime_class.as_deref(),
+        );
         let gate = self.gate();
         gate.add_to(&mut iam);
         let service = json!({
@@ -519,9 +530,15 @@ fn fingerprint(value: &str) -> String {
         .collect()
 }
 
-pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()> {
+pub fn tasks(
+    plan: &mut Plan,
+    cluster: &Arc<Cluster>,
+    vars: &Vars,
+    runtime_class: Option<String>,
+) -> Result<()> {
     let mut settings = Settings::load(vars)?;
     settings.staff_from = groups::context_bastion_ips(&cluster.context)?;
+    settings.runtime_class = runtime_class;
     let settings = Arc::new(settings);
     let start = plan.tasks().len();
 
@@ -660,6 +677,8 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()>
             "hcloud_csi/storage-classes",
             cnpg::READY,
             envoy_gateway::READY,
+            // Its kernel's RuntimeClass.
+            sandbox::READY,
             // The gate's certificate comes from the mesh's CA.
             "mesh/ca",
         ])
@@ -1204,6 +1223,7 @@ mod tests {
             stripe_price: None,
             stripe_webhook_secret: None,
             staff_from: vec!["198.51.100.7".parse().unwrap()],
+            runtime_class: None,
         }
     }
 
@@ -1302,6 +1322,26 @@ mod tests {
         );
         assert!(items.iter().any(|i| i["kind"] == "BackendTLSPolicy"));
         assert_eq!(spec["initContainers"][0]["name"], "mesh-gate");
+    }
+
+    #[test]
+    fn iam_runs_on_gvisor_when_there_is_a_class() {
+        let spec = |s: &Settings| {
+            let m = s.manifest(None, None);
+            m["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|i| i["kind"] == "StatefulSet")
+                .unwrap()["spec"]["template"]["spec"]
+                .clone()
+        };
+        assert!(spec(&settings()).get("runtimeClassName").is_none());
+        let on = Settings {
+            runtime_class: Some("gvisor".into()),
+            ..settings()
+        };
+        assert_eq!(spec(&on)["runtimeClassName"], "gvisor");
     }
 
     /// A company's own IAM (#205): the person it's for is its first owner,

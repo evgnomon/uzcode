@@ -41,6 +41,11 @@
 //! keeps the name a CNAME to it on Cloudflare's API; otherwise point it at
 //! the workers yourself (`lib/infra/dns.sh <console_host>`).
 //!
+//! The console and the API run on gVisor's kernel, network stack and all
+//! (`console_gvisor`, see [`sandbox`](super::sandbox), #237): both parse
+//! what comes in from the internet, and nothing port-forwards to them.
+//! Postgres stays on runc; only the API reaches it.
+//!
 //! Variables (`-e` or the user config):
 //!
 //! * `console_host`: the name the console answers on, e.g. `uzcode.ai`.
@@ -114,8 +119,8 @@ use crate::kube::roles::forgejo::{bytes, check_resolves, dns, volume_workers};
 use crate::kube::roles::ha::{self, HOST_KEY, REGION_KEY};
 use crate::kube::roles::hcloud_csi::{ANY_CLASS, DRIVER, GENERIC_CLASS, PROVIDER, PROVIDER_KEY};
 use crate::kube::roles::iam::keep_client;
-use crate::kube::roles::mesh;
 use crate::kube::roles::registry::{AUTH_SECRET, NAMESPACE as REGISTRY_NAMESPACE};
+use crate::kube::roles::{mesh, sandbox};
 use crate::kube::{apply, get_json, kubectl, restricted_container, restricted_pod, unset, var};
 use crate::password::{self, Charset};
 use anyhow::{Context, Result, bail};
@@ -225,6 +230,10 @@ pub struct Settings {
     /// Where staff calls come from: the bastions' Floating IPs
     /// ([`groups::bastion_ips`]).
     pub staff_from: Vec<IpAddr>,
+    /// The RuntimeClass the console and the API run with
+    /// ([`sandbox::Settings::console_class`], #237): gVisor, or runc
+    /// without one.
+    pub runtime_class: Option<String>,
 }
 
 /// What only staff call on the API: writing the catalog every user shares
@@ -316,6 +325,7 @@ impl Settings {
                 .filter(|p| !p.trim().is_empty()),
             iam_url,
             staff_from: Vec::new(),
+            runtime_class: None,
         })
     }
 
@@ -468,6 +478,8 @@ impl Settings {
                 },
             },
         });
+        let class = self.runtime_class.as_deref();
+        sandbox::put_on(&mut console["spec"]["template"]["spec"], class);
         let [gate, api_gate] = self.gates();
         gate.add_to(&mut console);
         let service = json!({
@@ -487,6 +499,7 @@ impl Settings {
                 json!([{"name": PULL_SECRET}]);
             api["spec"]["template"]["spec"]["imagePullSecrets"] = json!([{"name": PULL_SECRET}]);
         }
+        sandbox::put_on(&mut api["spec"]["template"]["spec"], class);
         api_gate.add_to(&mut api);
         let api_service = json!({
             "apiVersion": "v1",
@@ -793,9 +806,15 @@ fn fingerprint(keys: &[(String, String)]) -> Option<String> {
     )
 }
 
-pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()> {
+pub fn tasks(
+    plan: &mut Plan,
+    cluster: &Arc<Cluster>,
+    vars: &Vars,
+    runtime_class: Option<String>,
+) -> Result<()> {
     let mut settings = Settings::load(vars)?;
     settings.staff_from = groups::context_bastion_ips(&cluster.context)?;
+    settings.runtime_class = runtime_class;
     let settings = Arc::new(settings);
     let start = plan.tasks().len();
 
@@ -957,6 +976,8 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()>
             cnpg::READY,
             // Its Gateways need the class.
             envoy_gateway::READY,
+            // Its kernel's RuntimeClass.
+            sandbox::READY,
             // The gates' certificates come from the mesh's CA.
             "mesh/ca",
         ])
@@ -2086,6 +2107,7 @@ mod tests {
             smtp_password: None,
             iam_url: "https://iam.clusterlean.com".into(),
             staff_from: vec!["198.51.100.7".parse().unwrap()],
+            runtime_class: None,
         }
     }
 
@@ -2425,6 +2447,32 @@ mod tests {
             let pod = &item(&m, kind, name)["spec"]["template"]["spec"];
             assert_eq!(pod["initContainers"][0]["name"], "mesh-gate");
         }
+    }
+
+    #[test]
+    fn the_console_and_the_api_run_on_gvisor_when_there_is_a_class() {
+        let pods = |s: &Settings| {
+            let m = s.manifest("10Gi", None, &Bootstrap::Fresh);
+            [("Deployment", NAME), ("StatefulSet", API)]
+                .map(|(kind, name)| item(&m, kind, name)["spec"]["template"]["spec"].clone())
+        };
+        for pod in pods(&settings()) {
+            assert!(pod.get("runtimeClassName").is_none());
+        }
+        let on = Settings {
+            runtime_class: Some("gvisor".into()),
+            ..settings()
+        };
+        let m = on.manifest("10Gi", None, &Bootstrap::Fresh);
+        for pod in pods(&on) {
+            assert_eq!(pod["runtimeClassName"], "gvisor");
+        }
+        // Postgres stays on runc: the internet never reaches it.
+        assert!(
+            item(&m, "Cluster", DB)["spec"]
+                .get("runtimeClassName")
+                .is_none()
+        );
     }
 
     #[test]

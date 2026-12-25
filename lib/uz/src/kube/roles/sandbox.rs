@@ -40,6 +40,11 @@
 //! * The registry on [`CLASS`] ([`Settings::registry_class`]): nothing
 //!   reaches it but the Envoys, through its gate; its Service has the
 //!   gate's port alone, so a port-forward has nothing to talk to.
+//! * The console, its API and IAM on [`CLASS`] ([`Settings::console_class`],
+//!   [`Settings::iam_class`], #237): the pages, the API, and IAM's login
+//!   page and OpenID Connect issuer. Nothing port-forwards to them either:
+//!   their Services have the gates' ports, and the API's own one, which
+//!   only the console's pods call.
 //!
 //! * `sandbox/runtime_class`: the RuntimeClasses. The edge roles run their
 //!   pods with them ([`Settings::class`], [`Settings::hostnet_class`]) once
@@ -66,8 +71,9 @@
 //!
 //! * `gvisor`: `false` keeps the edge pods on runc (at the top level for
 //!   all clusters, or under `kube.<context>` for one); default `true`.
-//! * `forgejo_gvisor`, `registry_gvisor`: `false` keeps Forgejo or the
-//!   registry on runc (default: `gvisor`'s value).
+//! * `forgejo_gvisor`, `registry_gvisor`, `console_gvisor`, `iam_gvisor`:
+//!   `false` keeps Forgejo, the registry, the console (with its API) or
+//!   IAM on runc (default: `gvisor`'s value).
 
 use crate::configure::engine::{Plan, Task};
 use crate::configure::vars::Vars;
@@ -106,6 +112,10 @@ pub struct Settings {
     pub forgejo: bool,
     /// `registry_gvisor`: the registry runs on gVisor.
     pub registry: bool,
+    /// `console_gvisor`: the console and its API run on gVisor.
+    pub console: bool,
+    /// `iam_gvisor`: IAM runs on gVisor.
+    pub iam: bool,
     /// The nodes without [`LABEL`]: their containerd has no gVisor yet.
     pub missing: Vec<String>,
     /// The nodes without [`HOSTNET_LABEL`].
@@ -129,6 +139,8 @@ impl Settings {
             wanted,
             forgejo: var(vars, "forgejo_gvisor")?.unwrap_or(wanted),
             registry: var(vars, "registry_gvisor")?.unwrap_or(wanted),
+            console: var(vars, "console_gvisor")?.unwrap_or(wanted),
+            iam: var(vars, "iam_gvisor")?.unwrap_or(wanted),
             missing: without(LABEL),
             missing_hostnet: without(HOSTNET_LABEL),
             nodes: cluster.nodes.len(),
@@ -162,6 +174,19 @@ impl Settings {
     pub fn registry_class(&self) -> Option<String> {
         self.ready(self.registry, &self.missing)
             .then(|| CLASS.to_string())
+    }
+
+    /// The RuntimeClass the console and its API run with: [`CLASS`] when
+    /// `console_gvisor` and every node has it, else none (runc).
+    pub fn console_class(&self) -> Option<String> {
+        self.ready(self.console, &self.missing)
+            .then(|| CLASS.to_string())
+    }
+
+    /// The RuntimeClass IAM runs with: [`CLASS`] when `iam_gvisor` and
+    /// every node has it, else none (runc).
+    pub fn iam_class(&self) -> Option<String> {
+        self.ready(self.iam, &self.missing).then(|| CLASS.to_string())
     }
 
     fn ready(&self, wanted: bool, missing: &[String]) -> bool {
@@ -202,6 +227,8 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<Arc
                 (s.wanted, "gvisor", "the edge pods"),
                 (s.forgejo, "forgejo_gvisor", "Forgejo"),
                 (s.registry, "registry_gvisor", "the registry"),
+                (s.console, "console_gvisor", "the console and its API"),
+                (s.iam, "iam_gvisor", "IAM"),
             ] {
                 if !wanted {
                     ctx.note(&format!("{var} is false: {pods} run on runc"));
@@ -224,6 +251,14 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<Arc
                     "Forgejo",
                 ),
                 (s.registry, CLASS, LABEL, &s.missing, "the registry"),
+                (
+                    s.console,
+                    CLASS,
+                    LABEL,
+                    &s.missing,
+                    "the console and its API",
+                ),
+                (s.iam, CLASS, LABEL, &s.missing, "IAM"),
             ] {
                 if !wanted {
                     continue;
@@ -261,6 +296,8 @@ mod tests {
             wanted,
             forgejo: wanted,
             registry: wanted,
+            console: wanted,
+            iam: wanted,
             missing: missing.clone(),
             missing_hostnet: missing,
             nodes: 3,
@@ -318,6 +355,29 @@ mod tests {
         assert_eq!(alone.class(), None);
         assert_eq!(alone.registry_class().as_deref(), Some("gvisor"));
         assert_eq!(alone.forgejo_class(), None);
+    }
+
+    #[test]
+    fn the_console_and_iam_follow_gvisor_unless_told_otherwise() {
+        let on = settings(true, &[]);
+        // Nothing port-forwards to them: gVisor's network stack too.
+        assert_eq!(on.console_class().as_deref(), Some("gvisor"));
+        assert_eq!(on.iam_class().as_deref(), Some("gvisor"));
+        let off = Settings {
+            iam: false,
+            ..settings(true, &[])
+        };
+        assert_eq!(off.iam_class(), None);
+        assert_eq!(off.console_class().as_deref(), Some("gvisor"));
+        assert_eq!(settings(true, &["workers-a"]).console_class(), None);
+        assert_eq!(settings(true, &["workers-a"]).iam_class(), None);
+        let alone = Settings {
+            console: true,
+            ..settings(false, &[])
+        };
+        assert_eq!(alone.class(), None);
+        assert_eq!(alone.console_class().as_deref(), Some("gvisor"));
+        assert_eq!(alone.iam_class(), None);
     }
 
     #[test]
