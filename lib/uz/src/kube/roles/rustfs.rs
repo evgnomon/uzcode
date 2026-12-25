@@ -70,6 +70,8 @@ pub const PORT: u16 = 9000;
 const CONSOLE_PORT: u16 = 9001;
 /// The image's user and group.
 const UID: u32 = 10001;
+/// Seconds between the data scanner's walks (RustFS's default: 60).
+const SCANNER_CYCLE_SECS: &str = "3600";
 
 /// What the user decided, from the variables.
 #[derive(Debug, Clone, Default)]
@@ -206,6 +208,30 @@ impl Settings {
                                 // Empty, so logs go to stdout, where kubectl logs and
                                 // obs read them. No `value`: the API server drops "".
                                 {"name": "RUSTFS_OBS_LOG_DIRECTORY"},
+                                // On gVisor every directory read and xl.meta
+                                // open is a trip to the gofer, so a walk over
+                                // every object (ci-cache holds thousands) costs
+                                // minutes of half a core, where runc takes
+                                // seconds (#245).
+                                // The tier free-version recovery walked them in
+                                // pages of 10,000 entries a minute apart, without
+                                // end: 250-640m at idle. It cleans up after
+                                // objects moved to a remote tier, and there is
+                                // none here.
+                                {"name": "RUSTFS_TIER_FREE_VERSION_RECOVERY_ENABLED", "value": "false"},
+                                // The data scanner walks them too, a minute after
+                                // its last walk while anything changes, at about
+                                // 150m on gVisor. Sleeping 30 times its work (up
+                                // to 15 s at a time) takes that to about 60m, and
+                                // a walk to about an hour for 9,000 objects; the
+                                // budget lets one run 6 hours before it's cut
+                                // short. A walk every two hours or so is still
+                                // far within the days that lifecycle expiry
+                                // (ci-cache, `uz fs`) counts in.
+                                {"name": "RUSTFS_SCANNER_CYCLE", "value": SCANNER_CYCLE_SECS},
+                                {"name": "RUSTFS_SCANNER_SPEED", "value": "slow"},
+                                {"name": "RUSTFS_SCANNER_DELAY", "value": "30"},
+                                {"name": "RUSTFS_SCANNER_CYCLE_MAX_DURATION_SECS", "value": "21600"},
                             ],
                             "volumeMounts": [{"name": "data", "mountPath": "/data"}],
                             "readinessProbe": health("/health/ready"),
@@ -692,6 +718,29 @@ mod tests {
             crate::kube::restricted_violations(pod),
             Vec::<String>::new()
         );
+    }
+
+    #[test]
+    fn no_walk_over_every_object_more_than_hourly() {
+        let m = settings().manifest("10Gi");
+        let env = item(&m, "Deployment")["spec"]["template"]["spec"]["containers"][0]["env"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let value = |name: &str| {
+            env.iter()
+                .find(|e| e["name"] == name)
+                .map(|e| e["value"].clone())
+        };
+        assert_eq!(
+            value("RUSTFS_TIER_FREE_VERSION_RECOVERY_ENABLED"),
+            Some(json!("false"))
+        );
+        assert_eq!(value("RUSTFS_SCANNER_CYCLE"), Some(json!("3600")));
+        assert_eq!(value("RUSTFS_SCANNER_SPEED"), Some(json!("slow")));
+        assert_eq!(value("RUSTFS_SCANNER_DELAY"), Some(json!("30")));
+        // ci-cache's expiry needs the scanner.
+        assert_eq!(value("RUSTFS_SCANNER_ENABLED"), None);
     }
 
     #[test]
