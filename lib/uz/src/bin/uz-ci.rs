@@ -12,8 +12,9 @@ use std::process::ExitCode;
 use std::time::Duration;
 use uz::ci::forgejo::Forgejo;
 use uz::ci::{
-    self, BOT, CACHE_BUCKET, CACHE_DAYS, CONTROLLER, IMAGE_NAME, MANAGED_BY, NAMESPACE, POLICY, POOL_LABEL,
-    POOLS_CONFIG, PULL_SECRET, Pool, Pools, SYSTEM_NAMESPACE, Setup, TOKEN_SECRET, ZONE,
+    self, BOT, CACHE_BUCKET, CACHE_DAYS, CONTROLLER, IMAGE_NAME, MANAGED_BY, NAMESPACE, POLICY,
+    POOL_LABEL, POOLS_CONFIG, PULL_SECRET, Pool, Pools, SYSTEM_NAMESPACE, Setup, TOKEN_SECRET,
+    ZONE,
 };
 use uz::configure::vars::{LoadOptions, Vars};
 use uz::flag;
@@ -340,7 +341,7 @@ async fn apply_list(context: &str, items: Vec<Value>) -> Result<()> {
 
 /// The namespaces, the jobs' policy for the nodes there are now, the
 /// controller's policy and what it may do.
-async fn base(context: &str, vars: &Vars) -> Result<bool> {
+async fn base(context: &str, vars: &Vars) -> Result<(bool, ci::Kernel)> {
     let nodes = nodes(context).await?;
     let mut items = ci::namespaces();
     items.extend(ci::default_accounts());
@@ -351,7 +352,10 @@ async fn base(context: &str, vars: &Vars) -> Result<bool> {
     items.push(ci::system_policy());
     items.extend(ci::rbac());
     apply_list(context, items).await?;
-    Ok(nodes.iter().any(|n| n.label(ZONE_LABEL) == Some(ZONE)))
+    Ok((
+        nodes.iter().any(|n| n.label(ZONE_LABEL) == Some(ZONE)),
+        ci::kernel(&nodes),
+    ))
 }
 
 /// The cluster's RustFS with its root keys, through a port-forward that
@@ -641,7 +645,7 @@ async fn enable(context: &str, vars: &Vars, image: Option<String>) -> Result<()>
         })?;
     let pull_from = registry.filter(|r| image.starts_with(&format!("{r}/")));
 
-    let zoned = base(context, vars).await?;
+    let (zoned, kernel) = base(context, vars).await?;
     if let Some(registry) = &pull_from {
         pull_secret(context, SYSTEM_NAMESPACE, PULL_SECRET, registry).await?;
         pull_secret(context, NAMESPACE, PULL_SECRET, registry).await?;
@@ -654,6 +658,7 @@ async fn enable(context: &str, vars: &Vars, image: Option<String>) -> Result<()>
         forgejo_url: url.clone(),
         pull_secret: pull_from.is_some(),
         zoned,
+        kernel: kernel.clone(),
     };
     apply_list(
         context,
@@ -694,6 +699,7 @@ async fn enable(context: &str, vars: &Vars, image: Option<String>) -> Result<()>
             " (no ci zone: on any worker; `uz kube enable HOST --zone ci` makes one)"
         }
     );
+    println!("the jobs run {}", kernel.describe());
     if pools.is_empty() {
         println!("no pools yet: `uz ci up ORG` adds one");
     } else {

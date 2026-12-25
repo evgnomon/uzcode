@@ -11,8 +11,8 @@ use super::forgejo::Forgejo;
 use super::kubeapi::Kube;
 use super::{
     Action, CONTROLLER, Job, MANAGED_BY, NAMESPACE, POOLS_CONFIG, PodState, Pool, Pools,
-    SYSTEM_NAMESPACE, Setup, is_pools_runner, job_objects, pod_states, pools_from_config,
-    reconcile, runner_name, scope_path,
+    SYSTEM_NAMESPACE, Setup, is_pools_runner, job_objects, kernel_from_env, pod_states,
+    pools_from_config, reconcile, runner_name, scope_path,
 };
 use anyhow::{Context, Result};
 use std::collections::BTreeSet;
@@ -48,6 +48,7 @@ impl Config {
                 forgejo_url: var("UZ_CI_FORGEJO_URL")?,
                 pull_secret: !var("UZ_CI_PULL_SECRET").unwrap_or_default().is_empty(),
                 zoned: var("UZ_CI_ZONED").is_ok_and(|z| z == "1"),
+                kernel: kernel_from_env(|name| std::env::var(name).ok()),
             },
             token: var("UZ_CI_TOKEN")?,
         })
@@ -91,6 +92,7 @@ pub async fn run(config: Config) -> Result<()> {
             ""
         }
     ));
+    log(&format!("jobs run {}", config.setup.kernel.describe()));
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut last_error = String::new();
     let mut backoff = Backoff::new();

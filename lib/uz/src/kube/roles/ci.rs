@@ -7,6 +7,11 @@
 //! so a node added or replaced since the last `uz ci enable` or
 //! `uz ci apply` is kept out from the next `uz kube sync` on.
 //!
+//! It keeps the controller's word on the jobs' kernel ([`ci::kernel`])
+//! up to date too: once every node a job may land on has gVisor, the next
+//! sync moves the jobs onto it (#235), and the controller restarts saying
+//! so.
+//!
 //! Variables (`-e` or the user config):
 //!
 //! * `forgejo_ssh_port`: git over SSH on the edge, which the jobs reach as
@@ -62,7 +67,62 @@ async fn policy(ctx: &Ctx, cluster: &Cluster, manifest: &str) -> Result<Outcome>
     if found.stdout.trim().is_empty() {
         return Ok(Outcome::Skipped("no uz ci on this cluster".into()));
     }
-    apply(ctx, cluster, manifest).await
+    let outcome = apply(ctx, cluster, manifest).await?;
+    Ok(outcome.and(kernel(ctx, cluster).await?))
+}
+
+/// Brings the controller's environment in line with the kernel the nodes
+/// give the jobs; a change restarts it.
+async fn kernel(ctx: &Ctx, cluster: &Cluster) -> Result<Outcome> {
+    let deploy = format!("deployment/{}", ci::CONTROLLER);
+    let found = kubectl(ctx, cluster)
+        .args([
+            "-n",
+            SYSTEM_NAMESPACE,
+            "get",
+            &deploy,
+            "--ignore-not-found",
+            "-o",
+            "json",
+        ])
+        .read_only()
+        .output()
+        .await?;
+    if found.stdout.trim().is_empty() {
+        return Ok(Outcome::Ok);
+    }
+    let deployment: Value = serde_json::from_str(&found.stdout)?;
+    let kernel = ci::kernel(&cluster.nodes);
+    let stale = stale_env(&deployment, &kernel);
+    if stale.is_empty() {
+        return Ok(Outcome::Ok);
+    }
+    let set: Vec<String> = stale.iter().map(|(n, v)| format!("{n}={v}")).collect();
+    kubectl(ctx, cluster)
+        .args(["-n", SYSTEM_NAMESPACE, "set", "env", &deploy])
+        .args(set.iter().map(String::as_str))
+        .output()
+        .await?;
+    ctx.note(&format!("the CI jobs run {}", kernel.describe()));
+    Ok(Outcome::Changed)
+}
+
+/// The controller's variables of [`ci::kernel_env`] that don't say
+/// `kernel` yet, with what they should say.
+fn stale_env(deployment: &Value, kernel: &ci::Kernel) -> Vec<(&'static str, String)> {
+    let env = &deployment["spec"]["template"]["spec"]["containers"][0]["env"];
+    let has = |name: &str| {
+        env.as_array()
+            .into_iter()
+            .flatten()
+            .find(|e| e["name"] == name)
+            .map(|e| e["value"].as_str().unwrap_or_default().to_string())
+            .unwrap_or_default()
+    };
+    ci::kernel_env(kernel)
+        .into_iter()
+        .filter(|(name, value)| has(name) != *value)
+        .collect()
 }
 
 #[cfg(test)]
@@ -88,6 +148,42 @@ mod tests {
             .as_array()
             .unwrap();
         assert!(except.contains(&json!("116.203.18.39/32")));
+    }
+
+    #[test]
+    fn the_controller_learns_when_the_jobs_get_gvisor() {
+        let runc = ci::Kernel {
+            runtime_class: None,
+            without_gvisor: vec!["ci-1".into()],
+        };
+        let gvisor = ci::Kernel {
+            runtime_class: Some("gvisor".into()),
+            without_gvisor: vec![],
+        };
+        let setup = ci::Setup {
+            image: "i".into(),
+            forgejo_url: "https://git.example.com".into(),
+            pull_secret: false,
+            zoned: true,
+            kernel: runc.clone(),
+        };
+        let d = ci::controller(&setup);
+        assert!(stale_env(&d, &runc).is_empty());
+        assert_eq!(
+            stale_env(&d, &gvisor),
+            [
+                ("UZ_CI_RUNTIME_CLASS", "gvisor".to_string()),
+                ("UZ_CI_WITHOUT_GVISOR", String::new())
+            ]
+        );
+        // A controller from before #235 has neither; an empty value is
+        // what it would have said anyway.
+        let mut old = d.clone();
+        old["spec"]["template"]["spec"]["containers"][0]["env"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|e| !e["name"].as_str().unwrap().starts_with("UZ_CI_RUNTIME"));
+        assert_eq!(stale_env(&old, &gvisor).len(), 2);
     }
 
     #[test]

@@ -15,9 +15,18 @@
 //! Only the controller holds the Forgejo token (of the `uz-ci` account),
 //! and its service account may only make pods and secrets in `ci`. A job
 //! pod gets the same treatment as a workspace: no service account token,
-//! its own user namespace (`hostUsers: false`), Pod Security `baseline`,
-//! the ci zone's nodes only, and a default-deny NetworkPolicy that lets it
-//! out to DNS, the internet and the edge, and to nothing of the cluster.
+//! Pod Security `baseline`, the ci zone's nodes only, and a default-deny
+//! NetworkPolicy that lets it out to DNS, the internet and the edge, and
+//! to nothing of the cluster.
+//!
+//! Once every node a job may land on has gVisor (`uzcoded` labels it
+//! `uzcode.ai/gvisor`), the job pods run on the `gvisor` RuntimeClass
+//! (#235): the job talks to gVisor's kernel, network stack and all, not
+//! the node's, so a kernel bug is not enough to get out of it. Until then
+//! they run on runc in a user namespace of their own (`hostUsers: false`),
+//! and the controller says which nodes it waits for ([`kernel`]). On
+//! gVisor the pod has no user namespace (runsc can't join one yet,
+//! google/gvisor#13303): root in a job is root of gVisor's kernel.
 //!
 //! A job runs in the pod itself (the runner's `host` mode), in the image
 //! its pool gives its `runs-on` label: the runner binary is copied in from
@@ -33,6 +42,7 @@ pub mod kubeapi;
 pub mod serve;
 
 use crate::kube::cluster::{Node, ZONE_LABEL, ZONE_TAINT_KEY};
+use crate::kube::roles::sandbox;
 use crate::kube::{restricted_container, restricted_pod};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -436,6 +446,97 @@ pub struct Setup {
     /// Whether the cluster has a ci [`ZONE`]: then the jobs run there and
     /// nowhere else.
     pub zoned: bool,
+    /// The kernel the jobs run on, [`kernel`].
+    pub kernel: Kernel,
+}
+
+/// The kernel the jobs run on: gVisor's ([`sandbox::CLASS`]) once every
+/// node a job may land on has it, else the node's (runc), with the nodes
+/// it waits for.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Kernel {
+    /// The RuntimeClass of the job pods; none is runc.
+    pub runtime_class: Option<String>,
+    /// The nodes jobs may run on whose containerd has no gVisor yet (no
+    /// [`sandbox::LABEL`]); empty with a RuntimeClass.
+    pub without_gvisor: Vec<String>,
+}
+
+impl Kernel {
+    /// What the controller says about it when it starts.
+    pub fn describe(&self) -> String {
+        match (&self.runtime_class, self.without_gvisor.is_empty()) {
+            (Some(class), _) => format!("on gVisor's kernel (RuntimeClass {class})"),
+            (None, true) => "on the node's kernel (runc): no node to run them on yet".into(),
+            (None, false) => format!(
+                "on the node's kernel (runc): not every node they may run on has gVisor \
+                 ({}=true, set by uzcoded); not yet: {}",
+                sandbox::LABEL,
+                self.without_gvisor.join(", ")
+            ),
+        }
+    }
+}
+
+/// The nodes a job may run on: the ci zone's when the cluster has one,
+/// else any node that is neither a controller nor kept by a zone.
+pub fn job_nodes(nodes: &[Node]) -> Vec<&Node> {
+    let zone: Vec<&Node> = nodes
+        .iter()
+        .filter(|n| n.label(ZONE_LABEL) == Some(ZONE))
+        .collect();
+    if !zone.is_empty() {
+        return zone;
+    }
+    nodes
+        .iter()
+        .filter(|n| !n.control_plane && n.taints.iter().all(|t| t.key != ZONE_TAINT_KEY))
+        .collect()
+}
+
+/// The kernel for the jobs on `nodes`: gVisor's network stack and all
+/// ([`sandbox::CLASS`]) once every node a job may land on has it. Nothing
+/// reaches a job pod over the network (not even a port-forward), so it
+/// needs neither the host's sockets nor the workspaces' setuid.
+pub fn kernel(nodes: &[Node]) -> Kernel {
+    let hosts = job_nodes(nodes);
+    let without_gvisor: Vec<String> = hosts
+        .iter()
+        .filter(|n| n.label(sandbox::LABEL) != Some("true"))
+        .map(|n| n.name.clone())
+        .collect();
+    let ready = !hosts.is_empty() && without_gvisor.is_empty();
+    Kernel {
+        runtime_class: ready.then(|| sandbox::CLASS.to_string()),
+        without_gvisor,
+    }
+}
+
+/// The controller's environment that says which kernel the jobs get:
+/// `uz ci enable` sets it, and `uz kube sync` keeps it up to date with
+/// the nodes (`kube::roles::ci`).
+pub fn kernel_env(kernel: &Kernel) -> [(&'static str, String); 2] {
+    [
+        (
+            "UZ_CI_RUNTIME_CLASS",
+            kernel.runtime_class.clone().unwrap_or_default(),
+        ),
+        ("UZ_CI_WITHOUT_GVISOR", kernel.without_gvisor.join(",")),
+    ]
+}
+
+/// The kernel in the controller's environment, as [`kernel_env`] put it.
+pub fn kernel_from_env(var: impl Fn(&str) -> Option<String>) -> Kernel {
+    let class = var("UZ_CI_RUNTIME_CLASS").unwrap_or_default();
+    Kernel {
+        runtime_class: (!class.is_empty()).then_some(class),
+        without_gvisor: var("UZ_CI_WITHOUT_GVISOR")
+            .unwrap_or_default()
+            .split(',')
+            .filter(|n| !n.is_empty())
+            .map(String::from)
+            .collect(),
+    }
 }
 
 /// The controller's Deployment: one replica, on a node of no zone, under
@@ -484,6 +585,10 @@ pub fn controller(setup: &Setup) -> Value {
                 .cloned()
                 .unwrap_or_default(),
         );
+    let env = pod["containers"][0]["env"].as_array_mut().expect("a list");
+    for (name, value) in kernel_env(&setup.kernel) {
+        env.push(json!({"name": name, "value": value}));
+    }
     if setup.pull_secret {
         pod["imagePullSecrets"] = json!([{"name": PULL_SECRET}]);
     }
@@ -618,8 +723,12 @@ pub fn job_objects(
         "restartPolicy": "Never",
         "activeDeadlineSeconds": parse_duration(&pool.timeout).unwrap_or(3 * 3600),
         "terminationGracePeriodSeconds": 10,
-        // Root in a job is an unprivileged uid on the node.
-        "hostUsers": false,
+        // On runc, root in a job is an unprivileged uid on the node. On
+        // gVisor it is root of gVisor's kernel, and the pod can't have a
+        // user namespace: runsc can't join the one containerd makes for it
+        // (the gofer's setns gets EINVAL, google/gvisor#13303), so it would
+        // never start.
+        "hostUsers": setup.kernel.runtime_class.is_some(),
         // Nothing in a job talks to the API as the job.
         "automountServiceAccountToken": false,
         "enableServiceLinks": false,
@@ -661,6 +770,7 @@ pub fn job_objects(
         spec["containers"][0]["envFrom"] =
             json!([{"secretRef": {"name": cache_name(pool_name), "optional": true}}]);
     }
+    sandbox::put_on(&mut spec, setup.kernel.runtime_class.as_deref());
     if setup.zoned {
         spec["nodeSelector"] = json!({ZONE_LABEL: ZONE});
         spec["tolerations"] = json!([{
@@ -919,6 +1029,7 @@ mod tests {
             forgejo_url: "https://git.example.com".into(),
             pull_secret: true,
             zoned: true,
+            kernel: Kernel::default(),
         }
     }
 
@@ -1047,6 +1158,91 @@ mod tests {
         assert!(pod["spec"].get("nodeSelector").is_none());
         assert!(pod["spec"].get("imagePullSecrets").is_none());
         assert!(pod["spec"]["containers"][0].get("envFrom").is_none());
+    }
+
+    #[test]
+    fn a_job_runs_on_gvisor_once_every_node_it_may_land_on_has_it() {
+        let node = |name: &str, zone: Option<&str>, gvisor: bool| {
+            let mut n = Node {
+                name: name.into(),
+                ..Node::default()
+            };
+            if let Some(zone) = zone {
+                n.labels.insert(ZONE_LABEL.into(), zone.into());
+                n.taints.push(crate::kube::cluster::Taint {
+                    key: ZONE_TAINT_KEY.into(),
+                    value: Some(zone.into()),
+                    effect: "NoExecute".into(),
+                });
+            }
+            if gvisor {
+                n.labels.insert(sandbox::LABEL.into(), "true".into());
+            }
+            n
+        };
+        // The zone's nodes are what counts, not the rest.
+        let nodes = [
+            node("ci-1", Some("ci"), true),
+            node("worker-1", None, false),
+        ];
+        let k = kernel(&nodes);
+        assert_eq!(k.runtime_class.as_deref(), Some("gvisor"));
+        assert!(k.describe().contains("gVisor"));
+        let nodes = [
+            node("ci-1", Some("ci"), true),
+            node("ci-2", Some("ci"), false),
+        ];
+        let k = kernel(&nodes);
+        assert_eq!(k.runtime_class, None);
+        assert_eq!(k.without_gvisor, ["ci-2"]);
+        assert!(k.describe().contains("not yet: ci-2"));
+        // Without a zone: the workers, not another zone's nodes.
+        let nodes = [
+            node("ws-1", Some("workspace"), false),
+            node("worker-1", None, true),
+        ];
+        assert_eq!(kernel(&nodes).runtime_class.as_deref(), Some("gvisor"));
+        assert_eq!(kernel(&[]).runtime_class, None);
+        // Through the controller's environment and back.
+        let k = Kernel {
+            runtime_class: None,
+            without_gvisor: vec!["a".into(), "b".into()],
+        };
+        let env: BTreeMap<_, _> = kernel_env(&k).into_iter().collect();
+        assert_eq!(kernel_from_env(|n| env.get(n).cloned()), k);
+        let k = kernel(&[node("ci-1", Some("ci"), true)]);
+        let env: BTreeMap<_, _> = kernel_env(&k).into_iter().collect();
+        assert_eq!(kernel_from_env(|n| env.get(n).cloned()), k);
+        assert_eq!(kernel_from_env(|_| None), Kernel::default());
+
+        // The pod: gVisor's RuntimeClass, and no user namespace on it.
+        let runner = Runner {
+            id: 5,
+            uuid: "u-1".into(),
+            token: "t".into(),
+        };
+        let j = job(301, "h-301", "waiting", &["debian"]);
+        let on_gvisor = Setup {
+            kernel: k.clone(),
+            ..setup()
+        };
+        let (_, pod) = job_objects(&on_gvisor, "uzcode", &pool(), &j, &runner, 0);
+        assert_eq!(pod["spec"]["runtimeClassName"], "gvisor");
+        assert_eq!(pod["spec"]["hostUsers"], true);
+        let problems = crate::kube::probe::pod_problems(&pod, &[job_policy(&[], &[80, 443])]);
+        assert!(problems.is_empty(), "{problems:?}");
+        let (_, pod) = job_objects(&setup(), "uzcode", &pool(), &j, &runner, 0);
+        assert!(pod["spec"].get("runtimeClassName").is_none());
+        assert_eq!(pod["spec"]["hostUsers"], false);
+        // The controller learns it from its environment.
+        let d = controller(&on_gvisor);
+        let env = &d["spec"]["template"]["spec"]["containers"][0]["env"];
+        assert!(
+            env.as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["name"] == "UZ_CI_RUNTIME_CLASS" && e["value"] == "gvisor")
+        );
     }
 
     #[test]
