@@ -28,7 +28,8 @@ use std::sync::Arc;
 pub fn manifest(cluster: &Cluster, forgejo_ssh: Option<u16>) -> Value {
     let policy = ws::network_policy(&cluster.nodes, &ws::edge_ports(forgejo_ssh));
     let account = tokens::no_token_account(NAMESPACE);
-    json!({"apiVersion": "v1", "kind": "List", "items": [ws::namespace(), policy, account]})
+    let namespace = ws::namespace(ws::runtime_class(&cluster.nodes).as_deref());
+    json!({"apiVersion": "v1", "kind": "List", "items": [namespace, policy, account]})
 }
 
 pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()> {

@@ -48,7 +48,7 @@ use crate::kube::cluster::{Node, ZONE_TAINT_KEY};
 
 pub use workspace_spec::{
     CONTAINER, DEFAULT_IMAGE, LABEL, NAMESPACE, POLICY, PULL_SECRET, RUNTIME_CLASS, SSH_PORT,
-    SSHD_INETD, Spec, User, ZONE, claim, edge_ports, manifests, namespace, object,
+    SSHD_INETD, Spec, User, ZONE, claim, edge_ports, manifests, namespace, object, start_patch,
 };
 
 /// The kubectl arguments that run `command` in workspace `name` on
@@ -501,7 +501,7 @@ mod tests {
         assert_eq!(pod["automountServiceAccountToken"], false);
         assert_eq!(pod["enableServiceLinks"], false);
         // Pod Security baseline lets it in, and holds the namespace to it.
-        let labels = &namespace()["metadata"]["labels"];
+        let labels = &namespace(None)["metadata"]["labels"];
         assert_eq!(labels["pod-security.kubernetes.io/enforce"], "baseline");
         for key in ["hostNetwork", "hostPID", "hostIPC"] {
             assert!(pod.get(key).is_none(), "{key}");
@@ -531,7 +531,7 @@ mod tests {
         );
         // The namespace is what lets the pod tolerate the zone.
         assert_eq!(
-            namespace()["metadata"]["labels"]["uzcode.ai/zone"],
+            namespace(None)["metadata"]["labels"]["uzcode.ai/zone"],
             "workspace"
         );
     }

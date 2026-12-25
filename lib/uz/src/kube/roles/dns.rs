@@ -419,11 +419,14 @@ pub fn tasks(
     );
 
     let c = cluster.clone();
-    let namespace = super::tokens::namespace_without_token(json!({
-        "apiVersion": "v1",
-        "kind": "Namespace",
-        "metadata": {"name": NAMESPACE},
-    }))
+    let namespace = super::tokens::namespace_without_token(super::sandbox::label(
+        json!({
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": {"name": NAMESPACE},
+        }),
+        settings.runtime_class.as_deref(),
+    ))
     .to_string();
     plan.add(
         Task::new("dns/namespace", "Create the dns namespace")

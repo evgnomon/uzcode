@@ -584,8 +584,14 @@ impl Copy<'_> {
         json!({COPY_LABEL: label_value(self.claim), SIDE_LABEL: side})
     }
 
+    /// Labelled [`EXEMPT`](crate::kube::roles::sandbox::EXEMPT) too: they
+    /// only talk to each other, so they run on runc where the app's
+    /// namespace requires gVisor of the app (#238).
     fn meta(&self, name: &str, side: &str) -> Value {
-        json!({"name": name, "namespace": self.namespace, "labels": self.labels(side)})
+        let mut labels = self.labels(side);
+        labels[crate::kube::roles::sandbox::NAMESPACE_LABEL] =
+            json!(crate::kube::roles::sandbox::EXEMPT);
+        json!({"name": name, "namespace": self.namespace, "labels": labels})
     }
 
     fn password_env(&self, name: &str) -> Value {

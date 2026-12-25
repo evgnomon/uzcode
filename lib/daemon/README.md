@@ -289,6 +289,14 @@ false` keeps one on runc; their Postgres stays on runc, as nothing from
 the internet reaches it. Idle, each pod spends about 30 millicores more
 than on runc (a few before) and 25 to 60 MiB more memory.
 
+And they stay there (#238). `uz kube sync` puts the admission policy
+`uzcode-sandbox` on the cluster, and each of those roles, the workspaces
+and CI label their namespace `uzcode.ai/sandbox=required` while their
+pods run on gVisor. A new pod there that isn't on a gVisor RuntimeClass
+is refused, so a role change, a new chart or a hand-made pod can't land
+on runc unnoticed. What takes nothing from the internet (the Postgres
+above, the Envoy Gateway controller) carries `uzcode.ai/sandbox=exempt`.
+
 Falco on the host sees the sandbox's calls, not those of the programs
 inside it.
 

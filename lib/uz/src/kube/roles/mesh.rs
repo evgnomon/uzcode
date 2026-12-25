@@ -1335,7 +1335,11 @@ fn probe_certificate(namespace: &str) -> Value {
 /// [`PROBE_TLS_DIR`]: no token, a user namespace of its own, and
 /// Pod Security `restricted`, which a hardened cluster enforces.
 fn probe_pod(namespace: &str, doors: &[Doorway]) -> Value {
-    let mut pod = crate::kube::probe::pod(PROBE, namespace, None, PROBE_IMAGE, &json!([]), "");
+    let mut pod =
+        crate::kube::probe::pod(PROBE, namespace, None, None, PROBE_IMAGE, &json!([]), "");
+    // Our own script, taking nothing from the internet: runc, where the
+    // namespace requires gVisor of its pods (#238).
+    pod["metadata"]["labels"][super::sandbox::NAMESPACE_LABEL] = json!(super::sandbox::EXEMPT);
     let spec = &mut pod["spec"];
     spec["securityContext"] = crate::kube::restricted_pod(PROBE_UID);
     spec["volumes"] = json!([{"name": "tls", "secret": {"secretName": PROBE}}]);

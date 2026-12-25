@@ -6,7 +6,7 @@ Copyright (C) The uzcode Authors (see AUTHORS)
 # ADR-0001: Network zoning and cluster topology
 
 - **Status:** Proposed
-- **Date:** 2026-11-28 (revised 2026-11-28: role-based VM names; `dmz` renamed `ingress`, `app` renamed `worker`; amended 2026-11-28: public mail and DNS through `ingress`, see [Amendment 1](#amendment-1-public-mail-and-dns-through-the-ingress-zone); amended 2026-12-18: `workspace` and `ci` zones, CI in the cluster, see [Amendment 2](#amendment-2-workspace-and-ci-zones-ci-in-the-cluster); amended 2026-12-22: the open questions settled, the firewall gap where TLS ends in the app, DNS stays ours, the `staff` zone, see [Amendment 3](#amendment-3-the-open-questions-settled); amended 2026-12-22: mTLS between services without a service mesh, see [Amendment 4](#amendment-4-mtls-between-services-without-a-service-mesh))
+- **Date:** 2026-11-28 (revised 2026-11-28: role-based VM names; `dmz` renamed `ingress`, `app` renamed `worker`; amended 2026-11-28: public mail and DNS through `ingress`, see [Amendment 1](#amendment-1-public-mail-and-dns-through-the-ingress-zone); amended 2026-12-18: `workspace` and `ci` zones, CI in the cluster, see [Amendment 2](#amendment-2-workspace-and-ci-zones-ci-in-the-cluster); amended 2026-12-22: the open questions settled, the firewall gap where TLS ends in the app, DNS stays ours, the `staff` zone, see [Amendment 3](#amendment-3-the-open-questions-settled); amended 2026-12-22: mTLS between services without a service mesh, see [Amendment 4](#amendment-4-mtls-between-services-without-a-service-mesh); revised 2026-12-25: gVisor in force for the internet-facing and untrusted pods, and enforced by an admission policy, #238)
 - **Deciders:** Platform team
 
 ## Context
@@ -123,7 +123,7 @@ Total: **11 VMs**. VMs are named after their role. If `system` later moves to it
 - Restricted Pod Security Standards in all application namespaces. `workspace` and `ci` enforce `baseline` with user namespaces instead (Amendment 2).
 - `automountServiceAccountToken: false` unless needed; RBAC namespaced and minimal, especially for DaemonSets, CI/CD and GitOps.
 - Default-deny NetworkPolicies; mTLS with per-service authorization, by a gate in each service's pods rather than a service mesh (Amendment 4).
-- gVisor for pods that handle untrusted input.
+- gVisor for pods that handle untrusted input, and an admission policy that keeps them there: in a namespace that faces the internet or runs untrusted code, a pod not on gVisor is refused (#238, see "In uzcode").
 - Runtime detection (Falco or Tetragon) on all nodes. Falco it is, on each node's host (#31, see below).
 
 **Audit logs**
@@ -168,16 +168,16 @@ If the cluster runs on k3s, these defaults must change:
 
 | Risk | Mitigation |
 |---|---|
-| Ingress proxy exploit on `ingress` | Managed WAF in front, gVisor, no API access, node-level isolation |
-| Container escape on a `worker` node | Restricted PSS, gVisor where exposed (Forgejo and the registry since #236, the console, its API and IAM since #237), minimal tokens, runtime detection |
+| Ingress proxy exploit on `ingress` | Managed WAF in front, gVisor (in force, and enforced by `uzcode-sandbox` since #238), no API access, node-level isolation |
+| Container escape on a `worker` node | Restricted PSS, gVisor where exposed (Forgejo and the registry since #236, the console, its API and IAM since #237; RustFS and clusterlean.com to follow, #240), enforced by `uzcode-sandbox` (#238), minimal tokens, runtime detection |
 | Stolen service account token | No automount, minimal RBAC, bound short-lived tokens, audit alerts |
 | VPN zero-day on `bastion` | WireGuard's small attack surface, DDNS allowlist, no stored credentials on `bastion` |
 | DDNS account takeover | VPN still requires device keys and SSO; DDNS is only an outer layer |
-| Configuration drift | Everything in Git, admission policies, periodic kube-bench runs |
+| Configuration drift | Everything in Git, admission policies (`uzcode-zones`; `uzcode-sandbox` refuses a pod off gVisor in a namespace that requires it, so a role change, a new chart or a hand-made pod can't quietly land on runc, #238), periodic kube-bench runs |
 | Floods or exploits on the mail and DNS ports, which skip the WAF | Per-address connection and rate limits in the ingress nodes' nftables, which see every client's address, DNS resolvers' too (#29), Envoy's connection limits per Gateway, Stalwart's per-address limits and blocking (it sees the client's address through the PROXY protocol), gVisor for Stalwart and the DNS server (#154) |
 | No firewall can look inside traffic whose TLS ends in the app: mail on every port and Forgejo SSH (the registry's TLS ends at the Envoys since #196, so the WAF reads its requests). `ingress` sees only addresses, ports and the SNI (Amendment 3) | L3/L4 at `ingress`: per-address limits (#29) and a blocklist in the ingress nodes' nftables, fed by Spamhaus DROP (#183) and by the addresses Stalwart bans (#184), so a known-bad client is dropped at the edge, not at the app; past that, the apps' own limits and bans, and gVisor (#154) |
 | Gateway API's experimental `TCPRoute` and `UDPRoute` change or go away | Pin the Gateway API and Envoy Gateway versions; mail and DNS are a handful of routes to move |
-| Kernel escape from a workspace or a CI job (Amendment 2) | Workspaces (#234) and CI jobs (#235) on gVisor, so a kernel bug alone doesn't reach the node; Pod Security `baseline`, nodes of their own that reach only the API and flannel, their pods kept off every node by the host firewall |
+| Kernel escape from a workspace or a CI job (Amendment 2) | Workspaces (#234) and CI jobs (#235) on gVisor, enforced by `uzcode-sandbox` (#238), so a kernel bug alone doesn't reach the node; Pod Security `baseline`, nodes of their own that reach only the API and flannel, their pods kept off every node by the host firewall |
 
 ## Open questions
 
@@ -437,6 +437,16 @@ the node's kernel. The zone's nodes, the host firewall, Pod Security
   Service but DNS and the edge are closed, and the internet and the edge
   are open; and no pod there has a token, host access, or no policy.
 - CI jobs can't build or push container images until #63 and #64.
+
+*Revised 2026-12-25 (#238): gVisor enforced.* The `workspace` and `ci`
+namespaces are labelled `uzcode.ai/sandbox=required` while their pods run
+on gVisor, so the admission policy `uzcode-sandbox` refuses a pod there
+on runc (see "In uzcode"). A workspace stopped from before its nodes had
+gVisor starts again on `gvisor-workspace` (`uz ws start` and the console
+move it over first); one still running on runc keeps running, and a pod
+that replaces it would be refused, so `uz ws up` brings it back on gVisor.
+The `isolation/zones` probe runs on the zone's class, as its workloads do.
+
 - Deploys from CI aren't possible by design: a job's push lands in Git,
   and a person runs `uz kube sync`.
 
@@ -749,6 +759,24 @@ What that sets up:
   `hostUsers: false` until then): `uz ci enable` tells the controller,
   `uz kube sync` keeps it up to date, and the controller logs which kernel
   the jobs get and, on runc, the nodes it waits for.
+- gVisor is in force for everything that takes the internet's traffic or
+  runs untrusted code, and enforced (#238). `uz kube sync` makes the
+  `gvisor`, `gvisor-hostnet` and `gvisor-workspace` RuntimeClasses
+  (`-t sandbox`) and the `ValidatingAdmissionPolicy` `uzcode-sandbox`: in
+  a namespace labelled `uzcode.ai/sandbox=required`, a new pod whose
+  `runtimeClassName` isn't one of them is refused, whoever makes it. Each
+  role labels its own namespace while its pods run on gVisor, from the
+  same decision that gives them the class: the Envoys'
+  (`envoy-gateway-system`), `dns`, `mail`, `forgejo`, `registry`,
+  `console`, `iam`, `workspace` and `ci`; RustFS and clusterlean.com when
+  they move over (#240). A pod there that takes nothing from the internet
+  says so with `uzcode.ai/sandbox=exempt` on itself: the console's and
+  IAM's Postgres, the Envoy Gateway controller and its certificate job, and
+  uz's own probes and copy pods. `gvisor: false` in the user config (or
+  `forgejo_gvisor`, `registry_gvisor`, `console_gvisor`, `iam_gvisor`)
+  puts a role back on runc and takes its namespace's label off with it; a
+  node without gVisor does the same until its `uzcoded` has it. Nothing
+  sets one today: `gvisor` is `true` by default, on every cluster.
 - No node's NodePorts (30000-32767) take the internet. kube-proxy sends a
   NodePort on to a pod before the host firewall's `INPUT` chain sees it,
   so ServiceLB's `LoadBalancer` would otherwise answer on its NodePorts to
@@ -1061,9 +1089,8 @@ Not done by uzcode (yet), and left to the managed services or to you:
 - The staff port closed in the ingress nodes' firewall to all but the
   bastions, ahead of Envoy's own check (#187, Amendment 3). Staff tokens
   are behind a passkey touch at IAM (#186).
-- gVisor for the rest: the edge (#30), the workspaces (#234) and the CI
-  jobs (#235) run on it; Forgejo, the registry, the console, IAM and
-  RustFS don't yet (#236, #237, #240).
+- gVisor for RustFS and clusterlean.com (#240): the rest runs on it, and
+  is held there (above).
 - Image builds and registry pushes from CI jobs (#63), and the internal
   edge that takes the registry off the internet (#64).
 - Default-deny network policies for your own namespaces, and default-deny

@@ -781,7 +781,18 @@ async fn hold_egress(
 /// restricted, as the namespace enforces.
 pub fn egress_probe_pod(ns: &str, targets: &[Target]) -> Value {
     let script = format!("sleep {EGRESS_SETTLE_SECS}\n{}", probe::script(targets));
-    let mut pod = probe::pod(EGRESS_PROBE, ns, None, PROBE_IMAGE, &json!([]), &script);
+    let mut pod = probe::pod(
+        EGRESS_PROBE,
+        ns,
+        None,
+        None,
+        PROBE_IMAGE,
+        &json!([]),
+        &script,
+    );
+    // Our own script, taking nothing from the internet: runc, where the
+    // namespace requires gVisor of its pods (#238).
+    pod["metadata"]["labels"][super::sandbox::NAMESPACE_LABEL] = json!(super::sandbox::EXEMPT);
     pod["spec"]["securityContext"] = restricted_pod(EGRESS_PROBE_UID);
     pod["spec"]["containers"][0]["securityContext"] = restricted_container();
     pod
@@ -855,6 +866,7 @@ async fn probe_from_default(ctx: &Ctx, cluster: &Cluster) -> Result<Outcome> {
     let manifest = probe::pod(
         "uz-probe-netpol",
         PROBE_NAMESPACE,
+        None,
         None,
         PROBE_IMAGE,
         &json!([]),

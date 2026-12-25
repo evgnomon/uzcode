@@ -704,6 +704,10 @@ impl Settings {
                 "requests": {"cpu": "100m", "memory": "256Mi"},
                 "limits": {"memory": "1Gi"},
             },
+            // Only the console's API reaches it: runc, in a namespace
+            // that requires gVisor of the console (#238). On every pod and
+            // job of the Cluster; a change relabels them in place.
+            "inheritedMetadata": {"labels": super::sandbox::exempt()},
         });
         if let Value::Object(fields) = bootstrap.spec() {
             for (key, value) in fields {
@@ -829,11 +833,14 @@ pub fn tasks(
     );
 
     let c = cluster.clone();
-    let namespace = super::tokens::namespace_without_token(json!({
-        "apiVersion": "v1",
-        "kind": "Namespace",
-        "metadata": {"name": NAMESPACE},
-    }))
+    let namespace = super::tokens::namespace_without_token(super::sandbox::label(
+        json!({
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": {"name": NAMESPACE},
+        }),
+        settings.runtime_class.as_deref(),
+    ))
     .to_string();
     plan.add(
         Task::new("console/namespace", "Create the console namespace")

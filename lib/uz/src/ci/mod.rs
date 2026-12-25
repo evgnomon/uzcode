@@ -333,19 +333,23 @@ pub fn pools_config(pools: &Pools) -> Value {
 }
 
 /// The jobs' namespace, labelled with its zone so its pods may tolerate
-/// the zone's taint, under Pod Security `baseline`; and the controller's,
-/// under `restricted`.
-pub fn namespaces() -> Vec<Value> {
+/// the zone's taint, under Pod Security `baseline`, and, while the jobs
+/// run on gVisor (`kernel`), required to ([`sandbox::label`]); and the
+/// controller's, under `restricted`.
+pub fn namespaces(kernel: &Kernel) -> Vec<Value> {
     vec![
-        json!({
-            "apiVersion": "v1",
-            "kind": "Namespace",
-            "metadata": {"name": NAMESPACE, "labels": {
-                ZONE_TAINT_KEY: ZONE,
-                "pod-security.kubernetes.io/enforce": "baseline",
-                "pod-security.kubernetes.io/enforce-version": "latest",
-            }},
-        }),
+        sandbox::label(
+            json!({
+                "apiVersion": "v1",
+                "kind": "Namespace",
+                "metadata": {"name": NAMESPACE, "labels": {
+                    ZONE_TAINT_KEY: ZONE,
+                    "pod-security.kubernetes.io/enforce": "baseline",
+                    "pod-security.kubernetes.io/enforce-version": "latest",
+                }},
+            }),
+            kernel.runtime_class.as_deref(),
+        ),
         json!({
             "apiVersion": "v1",
             "kind": "Namespace",
@@ -1295,10 +1299,24 @@ mod tests {
         assert_eq!(rbac[1]["kind"], "Role");
         assert_eq!(rbac[1]["metadata"]["namespace"], NAMESPACE);
         assert_eq!(rbac[1]["rules"][0]["resources"], json!(["pods", "secrets"]));
-        assert_eq!(namespaces()[0]["metadata"]["labels"][ZONE_TAINT_KEY], "ci");
-        assert_eq!(
-            namespaces()[0]["metadata"]["labels"]["pod-security.kubernetes.io/enforce"],
-            "baseline"
+        let runc = Kernel {
+            runtime_class: None,
+            without_gvisor: vec!["ci-1".into()],
+        };
+        let ns = &namespaces(&runc)[0]["metadata"]["labels"];
+        assert_eq!(ns[ZONE_TAINT_KEY], "ci");
+        assert_eq!(ns["pod-security.kubernetes.io/enforce"], "baseline");
+        assert!(ns.get("uzcode.ai/sandbox").is_none());
+        let gvisor = Kernel {
+            runtime_class: Some("gvisor".into()),
+            without_gvisor: vec![],
+        };
+        let ns = namespaces(&gvisor);
+        assert_eq!(ns[0]["metadata"]["labels"]["uzcode.ai/sandbox"], "required");
+        assert!(
+            ns[1]["metadata"]["labels"]
+                .get("uzcode.ai/sandbox")
+                .is_none()
         );
     }
 

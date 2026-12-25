@@ -317,7 +317,7 @@ impl Act {
                 kubectl(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
             }
             Act::Stop => scale(name, 0)?,
-            Act::Start => scale(name, 1)?,
+            Act::Start => start(name)?,
             Act::Make { user } => make(name, user)?,
         }
         Ok(())
@@ -358,6 +358,33 @@ fn scale(name: &str, replicas: u32) -> Result<()> {
     ])
     .map_err(|_| err!("there's no workspace {name} on this cluster"))?;
     Ok(())
+}
+
+/// Start workspace `name`, on the kernel its nodes give it now
+/// ([`workspace_spec::start_patch`]): one stopped from before they had
+/// gVisor would be refused on runc where the namespace requires gVisor.
+fn start(name: &str) -> Result<()> {
+    let deployment = format!("deployment/{}", workspace_spec::object(name));
+    let found = kubectl(&["get", "-n", NAMESPACE, &deployment, "-o", "json"])
+        .map_err(|_| err!("there's no workspace {name} on this cluster"))?;
+    let found: Value = serde_json::from_str(&found).ctx("read the workspace")?;
+    let nodes: Value =
+        serde_json::from_str(&kubectl(&["get", "nodes", "-o", "json"])?).ctx("read the nodes")?;
+    let class = workspace_spec::runtime_class(&workspace_spec::nodes(&nodes));
+    if let Some(patch) = workspace_spec::start_patch(&found, class.as_deref()) {
+        let patch = patch.to_string();
+        kubectl(&[
+            "patch",
+            "-n",
+            NAMESPACE,
+            &deployment,
+            "--type",
+            "merge",
+            "-p",
+            &patch,
+        ])?;
+    }
+    scale(name, 1)
 }
 
 /// Whether `kind/name` is there in the workspaces' namespace.
@@ -426,7 +453,8 @@ fn make(name: &str, user: &str) -> Result<()> {
     if !exists("networkpolicy", workspace_spec::POLICY)? {
         let policy = workspace_spec::network_policy(&nodes, &workspace_spec::edge_ports(None));
         let list = json!({"apiVersion": "v1", "kind": "List",
-                          "items": [workspace_spec::namespace(), policy]});
+                          "items": [workspace_spec::namespace(
+                              workspace_spec::runtime_class(&nodes).as_deref()), policy]});
         kubectl_stdin(&["apply", "-f", "-"], &list.to_string())?;
     }
     let others = kubectl(&[

@@ -281,6 +281,30 @@ async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Start { name } => {
+            // On the kernel its nodes give it now: one stopped from before
+            // they had gVisor would be refused on runc (#238).
+            let deployment = format!("deployment/{}", ws::object(&name));
+            let found = kubectl_json(&context, &["-n", NAMESPACE, "get", &deployment])
+                .await
+                .with_context(|| format!("no workspace {name}? `uz ws ls` lists them"))?;
+            let class = ws::runtime_class(&nodes(&context).await?);
+            if let Some(patch) = ws::start_patch(&found, class.as_deref()) {
+                let patch = patch.to_string();
+                kubectl(
+                    &context,
+                    &[
+                        "-n",
+                        NAMESPACE,
+                        "patch",
+                        &deployment,
+                        "--type",
+                        "merge",
+                        "-p",
+                        &patch,
+                    ],
+                )
+                .await?;
+            }
             scale(&context, &name, 1).await?;
             ready(&context, &name).await?;
             println!("{name} is running: ssh {name}");
@@ -332,8 +356,7 @@ async fn up(
     let obj = ws::object(&spec.name);
     // The namespace and its policy before any pod starts in it.
     let account = uz::kube::roles::tokens::no_token_account(NAMESPACE);
-    let list =
-        json!({"apiVersion": "v1", "kind": "List", "items": [ws::namespace(), policy, account]});
+    let list = json!({"apiVersion": "v1", "kind": "List", "items": [ws::namespace(spec.runtime_class.as_deref()), policy, account]});
     kubectl_stdin(context, &["apply", "-f", "-"], &list.to_string()).await?;
     if let Some(registry) = pull_from {
         pull_secret(context, NAMESPACE, PULL_SECRET, registry).await?;

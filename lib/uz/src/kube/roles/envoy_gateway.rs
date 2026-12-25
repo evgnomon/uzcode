@@ -550,8 +550,15 @@ impl Settings {
                         controllers::toleration(),
                     ],
                     "topologySpreadConstraints": ha::spread(&labels),
+                    // It talks to the API and the Envoys, never the
+                    // internet: runc, in a namespace that requires gVisor
+                    // of the Envoys (#238).
+                    "labels": super::sandbox::exempt(),
                 },
             },
+            // The job that makes the controller's certificates, on
+            // install and upgrade.
+            "certgen": {"job": {"pod": {"labels": super::sandbox::exempt()}}},
             // The controller keeps its token: it turns Gateways and routes
             // into the Envoys' config (tokens::MAY_MOUNT). The Envoys get
             // none ([`token_problems`]).
@@ -884,7 +891,10 @@ pub fn tasks(
     );
 
     let c = cluster.clone();
-    let mut ns = super::tokens::namespace_without_token(namespace());
+    let mut ns = super::tokens::namespace_without_token(super::sandbox::label(
+        namespace(),
+        settings.runtime_class.as_deref(),
+    ));
     if let Some(items) = ns["items"].as_array_mut() {
         items.extend(own_policies());
     }
@@ -2888,8 +2898,7 @@ mod tests {
                 .all(|o| o["kind"] != "EnvoyPatchPolicy")
         );
         assert_eq!(
-            settings(true, false).values()["config"]["envoyGateway"]["extensionApis"]
-                ["enableEnvoyPatchPolicy"],
+            settings(true, false).values()["config"]["envoyGateway"]["extensionApis"]["enableEnvoyPatchPolicy"],
             true
         );
         // Port 80, the edge's own.

@@ -54,6 +54,20 @@
 //!   task names the nodes. A cluster whose nodes all get a new `uzcoded`
 //!   moves over on the next sync.
 //!
+//!   It puts the admission policy [`POLICY`] on the cluster too ([`policy`],
+//!   #238), so they stay there: in a namespace labelled
+//!   [`NAMESPACE_LABEL`]`=`[`REQUIRED`], a new pod not on a gVisor
+//!   RuntimeClass is refused, whoever makes it - a role that lost its
+//!   class, a new chart, a hand-made pod. Each role labels its own
+//!   namespace ([`label`]) while its pods run on gVisor, from the same
+//!   decision that names their class, and takes the label off when they
+//!   go back to runc (a `false` below, or a node without gVisor): the
+//!   Envoys', `dns`, `mail`, `forgejo`, `registry`, `console`, `iam`,
+//!   `workspace` and `ci`. A pod there that takes nothing from the internet
+//!   carries [`EXEMPT`] ([`exempt`]): the console's and IAM's Postgres,
+//!   the Envoy Gateway controller and its certificate job, `uz kube volume
+//!   move`'s copy pods, `uz kube heal`'s stand-in CI jobs.
+//!
 //! On by default since #233, which ran the edge on core this way: the
 //! sites, DNS over UDP and TCP, mail on every port, `uz dns` and `uz mail
 //! configure`. Before #232 a pod on gVisor didn't survive a restart of k3s
@@ -102,6 +116,17 @@ pub const WORKSPACE_HANDLER: &str = "runsc-workspace";
 pub const WORKSPACE_LABEL: &str = "uzcode.ai/gvisor-workspace";
 /// The task the edge roles' pods wait for.
 pub const READY: &str = "sandbox/runtime_class";
+/// The admission policy (and its binding) that keeps the pods of a
+/// namespace labelled [`NAMESPACE_LABEL`]`=`[`REQUIRED`] on gVisor
+/// ([`policy`]).
+pub const POLICY: &str = "uzcode-sandbox";
+/// The label: on a namespace, [`REQUIRED`] has [`POLICY`] refuse its pods
+/// that aren't on gVisor; on a pod, [`EXEMPT`] lets one through there.
+pub use workspace_spec::{SANDBOX_LABEL as NAMESPACE_LABEL, SANDBOX_REQUIRED as REQUIRED};
+/// The value of [`NAMESPACE_LABEL`] on a pod that takes nothing from the
+/// internet in a namespace that requires gVisor: the console's and IAM's
+/// Postgres, the Envoy Gateway controller, a volume's copy pods.
+pub const EXEMPT: &str = "exempt";
 
 /// What the user decided, and what the nodes have.
 #[derive(Debug, Clone, Default)]
@@ -219,11 +244,13 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<Arc
     plan.add(
         Task::new(
             READY,
-            "Make the gvisor RuntimeClass, for the pods that take the internet's connections",
+            "Make the gvisor RuntimeClasses, and keep the internet's pods on them",
         )
         .tags(&["sandbox", "security"])
         .run(move |ctx| async move {
-            let outcome = apply(&ctx, &c, &Settings::manifest().to_string()).await?;
+            let outcome = apply(&ctx, &c, &Settings::manifest().to_string())
+                .await?
+                .and(apply(&ctx, &c, &policy().to_string()).await?);
             for (wanted, var, pods) in [
                 (s.wanted, "gvisor", "the edge pods"),
                 (s.forgejo, "forgejo_gvisor", "Forgejo"),
@@ -285,6 +312,77 @@ pub fn put_on(spec: &mut Value, class: Option<&str>) {
     if let Some(class) = class {
         spec["runtimeClassName"] = json!(class);
     }
+}
+
+/// `namespace`, labelled [`NAMESPACE_LABEL`]`=`[`REQUIRED`] when its pods
+/// run on gVisor (`class`), so [`POLICY`] refuses one on runc there; left
+/// without the label when they run on runc, so kubectl apply takes it off
+/// again.
+pub fn label(mut namespace: Value, class: Option<&str>) -> Value {
+    if class.is_some() {
+        namespace["metadata"]["labels"][NAMESPACE_LABEL] = json!(REQUIRED);
+    }
+    namespace
+}
+
+/// The labels of a pod in a namespace that requires gVisor which takes
+/// nothing from the internet, so it may run on runc: [`EXEMPT`].
+pub fn exempt() -> Value {
+    json!({NAMESPACE_LABEL: EXEMPT})
+}
+
+/// The admission policy that keeps the internet-facing and untrusted pods
+/// on gVisor (#238): in a namespace labelled [`NAMESPACE_LABEL`]`=`
+/// [`REQUIRED`], a new pod runs on one of the gVisor RuntimeClasses, or it
+/// is refused, unless it's labelled [`EXEMPT`] itself. Only new pods: a
+/// pod's RuntimeClass doesn't change, and one running from before the
+/// label keeps running.
+pub fn policy() -> Value {
+    let classes = [CLASS, HOSTNET_CLASS, WORKSPACE_CLASS];
+    let quoted: Vec<String> = classes.iter().map(|c| format!("'{c}'")).collect();
+    json!({"apiVersion": "v1", "kind": "List", "items": [
+        {
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingAdmissionPolicy",
+            "metadata": {"name": POLICY},
+            "spec": {
+                "failurePolicy": "Fail",
+                "matchConstraints": {"resourceRules": [{
+                    "apiGroups": [""],
+                    "apiVersions": ["v1"],
+                    "operations": ["CREATE"],
+                    "resources": ["pods"],
+                }]},
+                "validations": [{
+                    "expression": format!(
+                        "has(object.spec.runtimeClassName) && object.spec.runtimeClassName in [{}]",
+                        quoted.join(", ")
+                    ),
+                    "messageExpression": format!(
+                        "'namespace ' + namespaceObject.metadata.name + ' takes pods on gVisor only \
+                         ({NAMESPACE_LABEL}={REQUIRED}): runtimeClassName {}, or the pod labelled \
+                         {NAMESPACE_LABEL}={EXEMPT} when it takes nothing from the internet'",
+                        classes.join(", ")
+                    ),
+                }],
+            },
+        },
+        {
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingAdmissionPolicyBinding",
+            "metadata": {"name": POLICY},
+            "spec": {
+                "policyName": POLICY,
+                "validationActions": ["Deny"],
+                "matchResources": {
+                    "namespaceSelector": {"matchLabels": {NAMESPACE_LABEL: REQUIRED}},
+                    "objectSelector": {"matchExpressions": [
+                        {"key": NAMESPACE_LABEL, "operator": "NotIn", "values": [EXEMPT]},
+                    ]},
+                },
+            },
+        },
+    ]})
 }
 
 #[cfg(test)]
@@ -407,6 +505,54 @@ mod tests {
             rc("gvisor-workspace")["scheduling"]["nodeSelector"]["uzcode.ai/gvisor-workspace"],
             "true"
         );
+    }
+
+    #[test]
+    fn a_namespace_requires_gvisor_while_its_pods_run_on_it() {
+        let ns = || json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "dns"}});
+        let on = label(ns(), Some("gvisor-hostnet"));
+        assert_eq!(on["metadata"]["labels"]["uzcode.ai/sandbox"], "required");
+        assert_eq!(on["metadata"]["name"], "dns");
+        let off = label(ns(), None);
+        assert!(off["metadata"].get("labels").is_none());
+        // The labels it has stay.
+        let zoned = json!({"metadata": {"name": "ci", "labels": {"uzcode.ai/zone": "ci"}}});
+        let zoned = label(zoned, Some("gvisor"));
+        assert_eq!(zoned["metadata"]["labels"]["uzcode.ai/zone"], "ci");
+        assert_eq!(zoned["metadata"]["labels"]["uzcode.ai/sandbox"], "required");
+    }
+
+    #[test]
+    fn the_policy_refuses_a_pod_off_gvisor_where_the_namespace_requires_it() {
+        let list = policy();
+        let items = list["items"].as_array().unwrap();
+        let (policy, binding) = (&items[0], &items[1]);
+        assert_eq!(policy["kind"], "ValidatingAdmissionPolicy");
+        assert_eq!(policy["metadata"]["name"], POLICY);
+        let rule = &policy["spec"]["matchConstraints"]["resourceRules"][0];
+        assert_eq!(rule["resources"], json!(["pods"]));
+        // A running pod's class doesn't change; only new ones are held.
+        assert_eq!(rule["operations"], json!(["CREATE"]));
+        let cel = policy["spec"]["validations"][0]["expression"]
+            .as_str()
+            .unwrap();
+        for class in ["'gvisor'", "'gvisor-hostnet'", "'gvisor-workspace'"] {
+            assert!(cel.contains(class), "{cel}");
+        }
+        assert!(cel.starts_with("has(object.spec.runtimeClassName)"));
+        assert_eq!(binding["kind"], "ValidatingAdmissionPolicyBinding");
+        assert_eq!(binding["spec"]["policyName"], POLICY);
+        assert_eq!(binding["spec"]["validationActions"], json!(["Deny"]));
+        let m = &binding["spec"]["matchResources"];
+        assert_eq!(
+            m["namespaceSelector"]["matchLabels"]["uzcode.ai/sandbox"],
+            "required"
+        );
+        assert_eq!(
+            m["objectSelector"]["matchExpressions"][0],
+            json!({"key": "uzcode.ai/sandbox", "operator": "NotIn", "values": ["exempt"]})
+        );
+        assert_eq!(exempt(), json!({"uzcode.ai/sandbox": "exempt"}));
     }
 
     #[test]

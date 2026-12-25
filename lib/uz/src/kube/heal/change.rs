@@ -811,7 +811,11 @@ pub fn ci_job(n: usize, image: &str, cpu: &str, memory: &str, pull_secret: bool)
         "metadata": {
             "name": format!("verify-ci-{n:02}"),
             "namespace": crate::ci::NAMESPACE,
-            "labels": {VERIFY_LABEL: "scale"},
+            // It only sleeps: runc, where `ci` requires gVisor of the jobs.
+            "labels": {
+                VERIFY_LABEL: "scale",
+                crate::kube::roles::sandbox::NAMESPACE_LABEL: crate::kube::roles::sandbox::EXEMPT,
+            },
         },
         "spec": {
             "restartPolicy": "Never",
@@ -866,6 +870,11 @@ pub fn workspace_objects(image: &str, pull_secret: bool, class: Option<&str>) ->
     for o in &mut objects {
         o["metadata"]["labels"][VERIFY_LABEL] = json!("scale");
         if o["kind"] == "Deployment" {
+            // Nobody's code runs in it, so it may be on runc where the
+            // workspaces' namespace requires gVisor (#238).
+            o["spec"]["template"]["metadata"]["labels"]
+                [crate::kube::roles::sandbox::NAMESPACE_LABEL] =
+                json!(crate::kube::roles::sandbox::EXEMPT);
             o["spec"]["template"]["spec"]["affinity"] = json!({"podAntiAffinity": {
                 "requiredDuringSchedulingIgnoredDuringExecution": [{
                     "labelSelector": {"matchExpressions": [

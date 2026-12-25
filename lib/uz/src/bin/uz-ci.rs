@@ -343,7 +343,8 @@ async fn apply_list(context: &str, items: Vec<Value>) -> Result<()> {
 /// controller's policy and what it may do.
 async fn base(context: &str, vars: &Vars) -> Result<(bool, ci::Kernel)> {
     let nodes = nodes(context).await?;
-    let mut items = ci::namespaces();
+    let kernel = ci::kernel(&nodes);
+    let mut items = ci::namespaces(&kernel);
     items.extend(ci::default_accounts());
     items.push(ci::job_policy(
         &nodes,
@@ -354,7 +355,7 @@ async fn base(context: &str, vars: &Vars) -> Result<(bool, ci::Kernel)> {
     apply_list(context, items).await?;
     Ok((
         nodes.iter().any(|n| n.label(ZONE_LABEL) == Some(ZONE)),
-        ci::kernel(&nodes),
+        kernel,
     ))
 }
 

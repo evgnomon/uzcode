@@ -5,8 +5,9 @@
 //! nodes, as `uz ws check` and `uz kube sync` (`isolation/*`) run it.
 //!
 //! * The probe: a pod in a zone's namespace, on each of the zone's nodes
-//!   and treated like the workloads there (no token, its own user
-//!   namespace, the namespace's NetworkPolicy), tries every node's own
+//!   and treated like the workloads there (no token, their kernel - gVisor
+//!   or runc in a user namespace of its own - and the namespace's
+//!   NetworkPolicy), tries every node's own
 //!   ports on each of its addresses and on the pod network, the NodePorts,
 //!   the cloud's metadata address and the cluster's Services, and expects
 //!   them all closed; and the internet and the edge, and expects them
@@ -201,13 +202,30 @@ pub fn script(targets: &[Target]) -> String {
     s
 }
 
+/// The RuntimeClass the workloads of `namespace` run on, on `nodes`: the
+/// workspaces' ([`crate::workspace::runtime_class`]) or the CI jobs'
+/// ([`crate::ci::kernel`]); none (runc) for another. Their namespace
+/// requires it while there is one (#238), so a probe there runs on it too.
+pub fn runtime_class(namespace: &str, nodes: &[Node]) -> Option<String> {
+    if namespace == crate::workspace::NAMESPACE {
+        crate::workspace::runtime_class(nodes)
+    } else if namespace == crate::ci::NAMESPACE {
+        crate::ci::kernel(nodes).runtime_class
+    } else {
+        None
+    }
+}
+
 /// The probe pod `name` in `namespace`, treated like the workloads there:
-/// no token, a user namespace of its own, the namespace's NetworkPolicy.
-/// With `place`, `(zone, node)`, it runs on that node of the zone.
+/// no token, the namespace's NetworkPolicy, and their kernel: on `class`,
+/// gVisor's, when they run on it (without a user namespace, which runsc
+/// can't join yet, gvisor#13303), else runc in a user namespace of its
+/// own. With `place`, `(zone, node)`, it runs on that node of the zone.
 pub fn pod(
     name: &str,
     namespace: &str,
     place: Option<(&str, &str)>,
+    class: Option<&str>,
     image: &str,
     pull_secrets: &Value,
     script: &str,
@@ -229,6 +247,10 @@ pub fn pod(
     });
     if pull_secrets.as_array().is_some_and(|a| !a.is_empty()) {
         spec["imagePullSecrets"] = pull_secrets.clone();
+    }
+    if let Some(class) = class {
+        spec["runtimeClassName"] = json!(class);
+        spec["hostUsers"] = json!(true);
     }
     if let Some((zone, node)) = place {
         spec["nodeSelector"] = json!({ZONE_LABEL: zone, "kubernetes.io/hostname": node});
@@ -299,6 +321,7 @@ pub async fn probe_zone(
 ) -> Result<Vec<Report>> {
     let targets = targets(nodes, services, edge_ports);
     let script = script(&targets);
+    let class = runtime_class(namespace, nodes);
     let zone_nodes: Vec<&str> = nodes
         .iter()
         .filter(|n| n.label(ZONE_LABEL) == Some(zone))
@@ -315,6 +338,7 @@ pub async fn probe_zone(
             &name,
             namespace,
             node.map(|n| (zone, n)),
+            class.as_deref(),
             image,
             pull_secrets,
             &script,
@@ -792,6 +816,7 @@ mod tests {
             "uz-probe-ws-1",
             "workspace",
             Some(("workspace", "ws-1")),
+            None,
             "registry.example.com/uzcode-base:latest",
             &json!([{"name": "registry"}]),
             "true",
@@ -812,9 +837,24 @@ mod tests {
             pod_problems(&p, &[]),
             ["has no NetworkPolicy limiting where it goes"]
         );
-        let anywhere = pod("uz-probe-ci", "ci", None, "i", &Value::Null, "true");
+        let anywhere = pod("uz-probe-ci", "ci", None, None, "i", &Value::Null, "true");
         assert!(anywhere["spec"].get("nodeSelector").is_none());
         assert!(anywhere["spec"].get("imagePullSecrets").is_none());
+        assert!(anywhere["spec"].get("runtimeClassName").is_none());
+        // Where the jobs run on gVisor, so does the probe: the namespace
+        // takes nothing else.
+        let on_gvisor = pod(
+            "uz-probe-ci",
+            "ci",
+            None,
+            Some("gvisor"),
+            "i",
+            &Value::Null,
+            "true",
+        );
+        assert_eq!(on_gvisor["spec"]["runtimeClassName"], "gvisor");
+        assert_eq!(on_gvisor["spec"]["hostUsers"], true);
+        assert!(pod_problems(&on_gvisor, &[]).len() == 1);
         assert_eq!(pod_name(&"a".repeat(70)).len(), 63);
     }
 

@@ -28,11 +28,14 @@ use anyhow::Result;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-/// The jobs' policy, for the nodes the cluster has now, and both
-/// namespaces' default account, mounting no token.
+/// The namespaces, the jobs' one required to run its pods on gVisor while
+/// the jobs do ([`ci::kernel`], #238); the jobs' policy, for the nodes the
+/// cluster has now; and both namespaces' default account, mounting no
+/// token.
 pub fn manifest(cluster: &Cluster, forgejo_ssh: Option<u16>) -> Value {
     let policy = ci::job_policy(&cluster.nodes, &edge_ports(forgejo_ssh));
-    let mut items = vec![policy];
+    let mut items = ci::namespaces(&ci::kernel(&cluster.nodes));
+    items.push(policy);
     items.extend(ci::default_accounts());
     json!({"apiVersion": "v1", "kind": "List", "items": items})
 }
@@ -141,7 +144,15 @@ mod tests {
             ..Cluster::default()
         };
         let m = manifest(&cluster, None);
-        let policy = &m["items"][0];
+        let items = m["items"].as_array().unwrap();
+        // No gVisor on the node: the jobs run on runc, so nothing requires it.
+        assert_eq!(items[0]["kind"], "Namespace");
+        assert!(
+            items[0]["metadata"]["labels"]
+                .get("uzcode.ai/sandbox")
+                .is_none()
+        );
+        let policy = items.iter().find(|o| o["kind"] == "NetworkPolicy").unwrap();
         assert_eq!(policy["metadata"]["namespace"], "ci");
         assert_eq!(policy["metadata"]["name"], ci::POLICY);
         let except = policy["spec"]["egress"][1]["to"][0]["ipBlock"]["except"]

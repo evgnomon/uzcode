@@ -92,6 +92,12 @@ pub const EDGE_CLASS: &str = "uzcode";
 pub const OWNING_CLASS: &str = "gateway.envoyproxy.io/owning-gatewayclass";
 /// The name of [`network_policy`].
 pub const POLICY: &str = "workspaces";
+/// The namespace label that has the cluster's admission policy
+/// (`uzcode-sandbox`, `uz::kube::roles::sandbox::policy`) refuse every pod
+/// not on a gVisor RuntimeClass there: [`SANDBOX_REQUIRED`]. Each role
+/// sets it on its namespace while its pods run on gVisor (#238).
+pub const SANDBOX_LABEL: &str = "uzcode.ai/sandbox";
+pub const SANDBOX_REQUIRED: &str = "required";
 
 /// The image when nothing says another: lib/base, as released
 /// (`make -C lib/base release`), where anyone can pull it without a login,
@@ -162,9 +168,12 @@ pub fn object(name: &str) -> String {
 /// The namespace the workspaces live in, labelled with their zone so its
 /// pods may tolerate the zone's taint (the cluster's admission policy
 /// refuses that to any other namespace), and with Pod Security `baseline`
-/// enforced: no host namespaces, no hostPath, no privileged mode.
-pub fn namespace() -> Value {
-    json!({
+/// enforced: no host namespaces, no hostPath, no privileged mode. With
+/// `runtime_class` (the workspaces run on gVisor, [`runtime_class`]) it's
+/// labelled [`SANDBOX_LABEL`]`=`[`SANDBOX_REQUIRED`] too, so no pod gets
+/// in there on runc.
+pub fn namespace(runtime_class: Option<&str>) -> Value {
+    let mut ns = json!({
         "apiVersion": "v1",
         "kind": "Namespace",
         "metadata": {"name": NAMESPACE, "labels": {
@@ -172,6 +181,28 @@ pub fn namespace() -> Value {
             "pod-security.kubernetes.io/enforce": "baseline",
             "pod-security.kubernetes.io/enforce-version": "latest",
         }},
+    });
+    if runtime_class.is_some() {
+        ns["metadata"]["labels"][SANDBOX_LABEL] = json!(SANDBOX_REQUIRED);
+    }
+    ns
+}
+
+/// The merge patch that brings stopped workspace `deployment` onto the
+/// kernel the nodes give it now (`runtime_class`, [`runtime_class`]),
+/// before it's started again; none when it's on it already, or running
+/// (the patch would restart it). A workspace from before its nodes had
+/// gVisor starts on gVisor then, as its namespace requires (#238): a new
+/// pod keeps nothing outside `/home` either way.
+pub fn start_patch(deployment: &Value, runtime_class: Option<&str>) -> Option<Value> {
+    let pod = &deployment["spec"]["template"]["spec"];
+    let stopped = deployment["spec"]["replicas"].as_u64() == Some(0);
+    let on = pod["runtimeClassName"].as_str();
+    (stopped && on != runtime_class).then(|| {
+        json!({"spec": {"template": {"spec": {
+            "runtimeClassName": runtime_class,
+            "hostUsers": runtime_class.is_some(),
+        }}}})
     })
 }
 
@@ -552,6 +583,40 @@ pub fn claim(spec: &Spec) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_namespace_requires_gvisor_once_the_workspaces_run_on_it() {
+        let runc = namespace(None);
+        assert_eq!(runc["metadata"]["labels"][ZONE_TAINT_KEY], ZONE);
+        assert!(runc["metadata"]["labels"].get(SANDBOX_LABEL).is_none());
+        let gvisor = namespace(Some(RUNTIME_CLASS));
+        assert_eq!(gvisor["metadata"]["labels"][SANDBOX_LABEL], "required");
+        assert_eq!(
+            gvisor["metadata"]["labels"]["pod-security.kubernetes.io/enforce"],
+            "baseline"
+        );
+    }
+
+    #[test]
+    fn a_stopped_workspace_starts_on_the_kernel_its_nodes_give_it() {
+        let d = |replicas: u64, class: Option<&str>| {
+            json!({"spec": {"replicas": replicas, "template": {"spec": {
+                "runtimeClassName": class, "hostUsers": class.is_some()}}}})
+        };
+        let p = start_patch(&d(0, None), Some(RUNTIME_CLASS)).unwrap();
+        assert_eq!(
+            p["spec"]["template"]["spec"]["runtimeClassName"],
+            RUNTIME_CLASS
+        );
+        assert_eq!(p["spec"]["template"]["spec"]["hostUsers"], true);
+        // Back to runc, with its own user namespace.
+        let p = start_patch(&d(0, Some(RUNTIME_CLASS)), None).unwrap();
+        assert!(p["spec"]["template"]["spec"]["runtimeClassName"].is_null());
+        assert_eq!(p["spec"]["template"]["spec"]["hostUsers"], false);
+        // On it already, or running: nothing to do.
+        assert!(start_patch(&d(0, Some(RUNTIME_CLASS)), Some(RUNTIME_CLASS)).is_none());
+        assert!(start_patch(&d(1, None), Some(RUNTIME_CLASS)).is_none());
+    }
 
     #[test]
     fn names_and_users() {
