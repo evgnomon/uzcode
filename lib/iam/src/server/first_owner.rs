@@ -10,6 +10,9 @@
 //! `uz-iam iam grant EMAIL role owner` ([`command::execute`]), so it's in
 //! the break-glass trace and the audit log like every way in.
 //!
+//! With `owner` they get `work-owner` (#220), so the work packages board
+//! of a new IAM has someone to approve what drive runs.
+//!
 //! Only while nobody holds `owner`: once someone does, the setting does
 //! nothing, and owners are made by owners through the management API.
 
@@ -52,12 +55,14 @@ pub async fn make(store: &Store, email: &str, who: &str) -> Result<Option<String
     if store.find_email_user(&email).await?.is_none() {
         return Ok(None);
     }
-    let grant = Command::GrantRole {
-        email,
-        role: ROLE.into(),
+    let grant = |role: &str| Command::GrantRole {
+        email: email.clone(),
+        role: role.into(),
         until: None,
     };
-    command::execute(store, &grant, who).await.map(Some)
+    let mut done = command::execute(store, &grant(ROLE), who).await?;
+    done += &command::execute(store, &grant(iam::WORK_OWNER), who).await?;
+    Ok(Some(done))
 }
 
 /// [`make`], for the server: what it did goes to the log, and so does what

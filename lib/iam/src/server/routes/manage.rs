@@ -16,6 +16,7 @@
 use std::sync::Arc;
 
 use axum::extract::{Path, Request, State};
+use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{get, put};
@@ -103,6 +104,15 @@ async fn may(app: &App, caller: &Caller, change: iam::Change<'_>) -> AppResult<(
         .map_err(|refusal| AppError::refused(change, refusal))
 }
 
+/// Refuses, with a conflict, a grant that would put `work.run` in the
+/// same hands as the people's work powers (`iam::mixes_run`).
+async fn apart(app: &App, user_id: &uuid::Uuid, change: iam::Change<'_>) -> AppResult<()> {
+    match iam::mixes_run(&app.store.pool, user_id, change).await? {
+        Some(why) => Err(AppError::new(StatusCode::CONFLICT, why)),
+        None => Ok(()),
+    }
+}
+
 /// Who a grant made here says gave it.
 fn granted_by(caller: &Caller) -> String {
     format!("{} (iam api)", caller.0.email)
@@ -161,6 +171,7 @@ async fn grant_role(
         return Err(AppError::not_found(format!("There's no role {role:?}.")));
     }
     may(&app, &caller, iam::Change::Role(&role)).await?;
+    apart(&app, &who.id, iam::Change::Role(&role)).await?;
     iam::grant_role(
         &app.store.pool,
         &who.id,
@@ -205,6 +216,7 @@ async fn join_group(
         return Err(AppError::not_found(format!("There's no group {group:?}.")));
     }
     may(&app, &caller, iam::Change::Group(&group)).await?;
+    apart(&app, &who.id, iam::Change::Group(&group)).await?;
     iam::join_group(&app.store.pool, &who.id, &group, &granted_by(&caller)).await?;
     tracing::info!(by = %caller.0.email, user = %who.id, group, "put in a group");
     Ok(Json(json!({"email": who.email, "group": group})))

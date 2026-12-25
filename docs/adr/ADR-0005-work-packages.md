@@ -159,7 +159,17 @@ powers: drive's identity holds `work.read` and `work.run` only, so it can
 never approve, answer or accept its own work (#230). People's roles never
 hold `work.run`, so nobody passes for drive. Granting them follows
 ADR-0004: nobody gives what they don't hold, and every grant names who
-gave it.
+gave it. IAM also refuses any grant that would put `work.run` in the
+same hands as one of the people's powers (`iam::run_apart`), on every
+path, the break-glass one too.
+
+The first grants come with IAM's migration `0007_work` (decided on
+#220): whoever holds `owner` when it runs gets `work-owner`, and so does
+a first owner made later; drive's identity `uz-drive`
+(`uz-drive@agents.invalid`, no password, an address no mail reaches)
+holds `work-agent` alone. Since no person holds `work.run`, nobody can
+hand `work-agent` out through the management API: only a migration or
+the break-glass `uz-iam iam`. What drive authenticates with is #230's.
 
 ### Drafts from issues
 
@@ -238,8 +248,6 @@ flows back: the board never reads issue text or comments.
 
 ## Open questions
 
-- How the first production grants are made (a `work-owner` for us, the
-  `work-agent` identity for drive): parked on #220 for a decision.
 - Whether `work.approve` and `work.answer` should need a recent passkey
   touch like the staff-only permissions (`iam::TOUCH_HOURS`), since they
   decide what drive runs alone.

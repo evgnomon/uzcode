@@ -81,7 +81,88 @@ pub const PERMISSIONS: &[Permission] = &[
         "iam.grant_privileged",
         "granting and taking away roles staff and owner, and places in group staff",
     ),
+    p("work.read", "seeing work packages, their log and links"),
+    p(
+        "work.propose",
+        "writing and editing work package proposals, drafts from issues among them",
+    ),
+    p(
+        "work.approve",
+        "approving a proposal into the backlog, pinning its body, or dropping it",
+    ),
+    p("work.plan", "the backlog's priority and order"),
+    p(
+        WORK_RUN,
+        "drive's own: taking the next backlog package, parking, handing in for review, writing updates",
+    ),
+    p(
+        "work.answer",
+        "answering a parked package's decision, back into the backlog",
+    ),
+    p(
+        "work.accept",
+        "accepting a reviewed package as done, or sending it back with notes",
+    ),
 ];
+
+/// What drive's identity runs work with (ADR-0005), and nobody else holds.
+pub const WORK_RUN: &str = "work.run";
+
+/// The people's powers over work packages: never held with [`WORK_RUN`],
+/// so whoever runs work can't approve, plan, answer or accept it, and
+/// whoever does those can't pass for drive ([`run_apart`]).
+pub const WORK_PEOPLE: &[&str] = &[
+    "work.propose",
+    "work.approve",
+    "work.plan",
+    "work.answer",
+    "work.accept",
+];
+
+/// Everything on work packages but running them.
+pub const WORK_OWNER: &str = "work-owner";
+/// Proposing, answering and accepting, but not approving or planning.
+pub const WORK_REVIEWER: &str = "work-reviewer";
+/// Drive's role: [`WORK_RUN`] and reading, nothing else.
+pub const WORK_AGENT: &str = "work-agent";
+
+/// The roles over work packages, as migration `0007_work` seeds them.
+pub const WORK_ROLES: &[(&str, &[&str])] = &[
+    (
+        WORK_OWNER,
+        &[
+            "work.read",
+            "work.propose",
+            "work.approve",
+            "work.plan",
+            "work.answer",
+            "work.accept",
+        ],
+    ),
+    (
+        WORK_REVIEWER,
+        &["work.read", "work.propose", "work.answer", "work.accept"],
+    ),
+    (WORK_AGENT, &["work.read", WORK_RUN]),
+];
+
+/// Drive's identity in every IAM, made by migration `0007_work` holding
+/// [`WORK_AGENT`] only: no password, and an address no mail reaches, so
+/// nobody logs in as it.
+pub const DRIVE_USERNAME: &str = "uz-drive";
+/// [`DRIVE_USERNAME`]'s address.
+pub const DRIVE_EMAIL: &str = "uz-drive@agents.invalid";
+
+/// The first of the people's work powers ([`WORK_PEOPLE`]) that `held`
+/// would hold together with [`WORK_RUN`]: what keeps drive from approving,
+/// answering or accepting its own work, however its roles are put
+/// together. `None` when they stay apart.
+pub fn run_apart(held: &Permissions) -> Option<&'static str> {
+    if !held.contains(WORK_RUN) {
+        return None;
+    }
+    WORK_PEOPLE.iter().copied().find(|p| held.contains(*p))
+}
 
 /// The permissions of ADR-0001's `staff` zone (#185): powers over what
 /// every user shares, which only staff hold. Their routes answer only to
@@ -542,6 +623,39 @@ fn unknown(kind: &str, name: &str, known: Vec<String>) -> anyhow::Error {
     )
 }
 
+/// Whether `change` would put [`WORK_RUN`] and one of the people's work
+/// powers in `user_id`'s hands at once ([`run_apart`]), and why, as a
+/// sentence: what [`grant_role`] and [`join_group`] refuse. A role or a
+/// group that isn't there carries nothing.
+pub async fn mixes_run(
+    pool: &PgPool,
+    user_id: &Uuid,
+    change: Change<'_>,
+) -> Result<Option<String>> {
+    let defs = roles(pool).await?;
+    let role_names: Vec<String> = match change {
+        Change::Role(role) => vec![role.to_string()],
+        Change::Group(group) => groups(pool)
+            .await?
+            .into_iter()
+            .filter(|g| g.name == group)
+            .flat_map(|g| g.roles)
+            .collect(),
+    };
+    let mut after = permissions(pool, user_id).await?;
+    after.extend(
+        defs.into_iter()
+            .filter(|r| role_names.contains(&r.name))
+            .flat_map(|r| r.permissions),
+    );
+    Ok(run_apart(&after).map(|power| {
+        format!(
+            "With {change} they would hold {WORK_RUN} and {power} at once: whoever runs \
+             work never approves, plans, answers or accepts it (ADR-0005)."
+        )
+    }))
+}
+
 /// Give `user_id` role `role` until `until` (`None`: until it's taken
 /// away). Giving a role the user holds already replaces its end, and who
 /// gave it.
@@ -559,6 +673,9 @@ pub async fn grant_role(
             role,
             known.into_iter().map(|r| r.name).collect()
         ));
+    }
+    if let Some(why) = mixes_run(pool, user_id, Change::Role(role)).await? {
+        bail!(why);
     }
     sqlx::query(
         "INSERT INTO user_roles (user_id, role, until, granted_by, granted_at)
@@ -648,6 +765,9 @@ pub async fn join_group(
             group,
             known.into_iter().map(|g| g.name).collect()
         ));
+    }
+    if let Some(why) = mixes_run(pool, user_id, Change::Group(group)).await? {
+        bail!(why);
     }
     sqlx::query(
         "INSERT INTO group_members (user_id, group_name, granted_by, granted_at)
@@ -841,6 +961,90 @@ mod tests {
             may_change(&held(&[]), &roles, &groups, Change::Role("emperor")),
             Ok(())
         );
+    }
+
+    fn work_roles() -> Vec<Role> {
+        WORK_ROLES.iter().map(|(name, p)| role(name, p)).collect()
+    }
+
+    fn carried(role: &str) -> Permissions {
+        let (_, p) = WORK_ROLES.iter().find(|(name, _)| *name == role).unwrap();
+        held(p)
+    }
+
+    #[test]
+    fn the_work_roles_carry_permissions_there_are() {
+        for (name, permissions) in WORK_ROLES {
+            for p in *permissions {
+                assert!(permission(p).is_some(), "{name}: {p}");
+            }
+        }
+        for p in WORK_PEOPLE.iter().chain([&WORK_RUN, &"work.read"]) {
+            assert!(permission(p).is_some(), "{p}");
+            assert!(!staff_only(p), "{p}");
+        }
+        // Every work permission is in some role, and only drive's runs.
+        for p in PERMISSIONS.iter().filter(|p| p.name.starts_with("work.")) {
+            let holders: Vec<&str> = WORK_ROLES
+                .iter()
+                .filter(|(_, ps)| ps.contains(&p.name))
+                .map(|(name, _)| *name)
+                .collect();
+            assert!(!holders.is_empty(), "{}", p.name);
+            if p.name == WORK_RUN {
+                assert_eq!(holders, [WORK_AGENT]);
+            }
+        }
+    }
+
+    #[test]
+    fn the_agent_role_cant_approve_answer_or_accept() {
+        let agent = carried(WORK_AGENT);
+        assert_eq!(agent, held(&["work.read", WORK_RUN]));
+        for power in ["work.approve", "work.answer", "work.accept"] {
+            assert!(!agent.contains(power), "{power}");
+        }
+        assert_eq!(run_apart(&agent), None);
+        // Whatever it's given besides, run_apart says no.
+        for role in [WORK_OWNER, WORK_REVIEWER] {
+            let mut both = agent.clone();
+            both.extend(carried(role));
+            assert!(run_apart(&both).is_some(), "{role}");
+        }
+        // The people's roles don't run.
+        assert_eq!(carried(WORK_OWNER), {
+            let mut all = held(WORK_PEOPLE);
+            all.insert("work.read".into());
+            all
+        });
+        assert!(!carried(WORK_REVIEWER).contains("work.approve"));
+        assert!(!carried(WORK_REVIEWER).contains("work.plan"));
+    }
+
+    #[test]
+    fn nobody_hands_out_the_agent_role() {
+        let roles = work_roles();
+        // A work owner who manages IAM gives the people's roles...
+        let mut granter = carried(WORK_OWNER);
+        granter.insert("iam.manage".into());
+        for role in [WORK_OWNER, WORK_REVIEWER] {
+            assert_eq!(
+                may_change(&granter, &roles, &[], Change::Role(role)),
+                Ok(())
+            );
+        }
+        // ...but not drive's: nobody holding work.run, nobody gives it.
+        assert_eq!(
+            may_change(&granter, &roles, &[], Change::Role(WORK_AGENT)),
+            Err(Refusal::Climbing {
+                permission: WORK_RUN.into()
+            })
+        );
+        // And an owner without the work roles gives none of them.
+        let (mut all, _) = seeded();
+        let owner: Permissions = all[2].permissions.iter().cloned().collect();
+        all.extend(roles);
+        assert!(may_change(&owner, &all, &[], Change::Role(WORK_REVIEWER)).is_err());
     }
 
     #[test]

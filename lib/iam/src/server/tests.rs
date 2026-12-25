@@ -1665,6 +1665,9 @@ async fn the_break_glass_way_leaves_a_trace() {
     sign_up(&t, &mut ada, "ada", "ada@example.com").await;
     sign_up(&t, &mut Browser::new(&t), "bob", "bob@example.com").await;
     let who = "uz-iam (kubectl exec) as uid 65532 in pod iam-0";
+    // What the migrations put in the trace (#220) is logged and left out.
+    break_glass::log_pending(pool).await.unwrap();
+    let migrated = migrated_trace(pool).await;
 
     // The first owner, made on the database.
     let grant = command::parse(&["grant", "ada@example.com", "role", "owner"]).unwrap();
@@ -1685,11 +1688,13 @@ async fn the_break_glass_way_leaves_a_trace() {
         "{shown}"
     );
 
-    let rows: Vec<(String, String, Option<uuid::Uuid>, String)> =
-        sqlx::query_as("SELECT who, what, user_id, outcome FROM break_glass ORDER BY id")
-            .fetch_all(pool)
-            .await
-            .unwrap();
+    let rows: Vec<(String, String, Option<uuid::Uuid>, String)> = sqlx::query_as(
+        "SELECT who, what, user_id, outcome FROM break_glass WHERE id > $1 ORDER BY id",
+    )
+    .bind(migrated)
+    .fetch_all(pool)
+    .await
+    .unwrap();
     assert_eq!(rows.len(), 2, "{rows:?}");
     assert_eq!(rows[0].0, who);
     assert_eq!(rows[0].1, "grant role owner");
@@ -1711,6 +1716,14 @@ async fn the_break_glass_way_leaves_a_trace() {
     assert_eq!(answer.body["break_glass"][0]["who"], who);
 }
 
+/// The last row the migrations put in the break-glass trace (#220).
+async fn migrated_trace(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT COALESCE(max(id), 0) FROM break_glass")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
 /// Whether `email` holds `owner` directly.
 async fn owns(t: &TestApp, email: &str) -> bool {
     let id = user_id(t, email).await;
@@ -1729,6 +1742,7 @@ async fn a_new_iams_first_owner_is_the_person_it_is_for() {
     };
     let store = &t.app.store;
     let pool = &store.pool;
+    let migrated = migrated_trace(pool).await;
 
     // Someone else signing up first gets nothing.
     sign_up(&t, &mut Browser::new(&t), "bob", "bob@example.com").await;
@@ -1737,36 +1751,219 @@ async fn a_new_iams_first_owner_is_the_person_it_is_for() {
     sign_up(&t, &mut Browser::new(&t), "ada", "ada@example.com").await;
     assert!(owns(&t, "ada@example.com").await);
     let rows: Vec<(String, String, String)> =
-        sqlx::query_as("SELECT who, what, email FROM break_glass ORDER BY id")
+        sqlx::query_as("SELECT who, what, email FROM break_glass WHERE id > $1 ORDER BY id")
+            .bind(migrated)
             .fetch_all(pool)
             .await
             .unwrap();
-    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows.len(), 2, "{rows:?}");
     assert!(rows[0].0.starts_with("uz-iam first owner"), "{rows:?}");
     assert_eq!(rows[0].1, "grant role owner");
     assert_eq!(rows[0].2, "ada@example.com");
+    // And work-owner with it (#220), so someone approves what drive runs.
+    assert_eq!(rows[1].1, "grant role work-owner");
+    assert_eq!(rows[1].2, "ada@example.com");
 
     // Once someone owns it, the setting does nothing: not at the next start,
     // and not for anyone else it might name later.
     let who = first_owner::operator();
-    assert_eq!(first_owner::make(store, "ada@example.com", &who).await.unwrap(), None);
-    assert_eq!(first_owner::make(store, "bob@example.com", &who).await.unwrap(), None);
+    assert_eq!(
+        first_owner::make(store, "ada@example.com", &who)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        first_owner::make(store, "bob@example.com", &who)
+            .await
+            .unwrap(),
+        None
+    );
     assert!(!owns(&t, "bob@example.com").await);
     // An account that was there before is made owner at the start, when
     // nobody is.
     let ada = user_id(&t, "ada@example.com").await;
-    assert!(iam::revoke_role(pool, &ada, first_owner::ROLE).await.unwrap());
-    let done = first_owner::make(store, "bob@example.com", &who).await.unwrap();
+    assert!(
+        iam::revoke_role(pool, &ada, first_owner::ROLE)
+            .await
+            .unwrap()
+    );
+    let done = first_owner::make(store, "bob@example.com", &who)
+        .await
+        .unwrap();
     assert!(done.unwrap().contains("bob@example.com holds role owner"));
     assert!(owns(&t, "bob@example.com").await);
     // Nobody with that email yet: nothing to do, and nothing in the trace.
-    sqlx::query("DELETE FROM user_roles").execute(pool).await.unwrap();
-    assert_eq!(first_owner::make(store, "carol@example.com", &who).await.unwrap(), None);
-    let traced: i64 = sqlx::query_scalar("SELECT count(*) FROM break_glass")
+    sqlx::query("DELETE FROM user_roles")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        first_owner::make(store, "carol@example.com", &who)
+            .await
+            .unwrap(),
+        None
+    );
+    let traced: i64 = sqlx::query_scalar("SELECT count(*) FROM break_glass WHERE id > $1")
+        .bind(migrated)
         .fetch_one(pool)
         .await
         .unwrap();
-    assert_eq!(traced, 2);
+    assert_eq!(traced, 4);
+}
+
+/// #220: the work roles are the ones the code names; drive's identity
+/// holds `work-agent` alone and can't be given approving, answering or
+/// accepting, on any path; and nobody hands `work-agent` out.
+#[tokio::test]
+async fn drive_runs_work_and_never_approves_answers_or_accepts_it() {
+    let Some(t) = app().await else {
+        return;
+    };
+    let store = &t.app.store;
+    let pool = &store.pool;
+    let roles = iam::roles(pool).await.unwrap();
+    for (name, permissions) in iam::WORK_ROLES {
+        let def = roles.iter().find(|r| r.name == *name).expect(name);
+        assert_eq!(def.permissions, *permissions, "{name}");
+    }
+
+    let drive = store
+        .find_email_user(iam::DRIVE_EMAIL)
+        .await
+        .unwrap()
+        .unwrap();
+    let (username, hash): (Option<String>, Option<String>) =
+        sqlx::query_as("SELECT username, password_hash FROM users WHERE id = $1")
+            .bind(drive.id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(username.as_deref(), Some(iam::DRIVE_USERNAME));
+    // No password: nothing logs in as drive.
+    assert_eq!(hash, None);
+    let only_run: iam::Permissions = ["work.read", "work.run"].map(String::from).into();
+    assert_eq!(iam::permissions(pool, &drive.id).await.unwrap(), only_run);
+    let grants = iam::grants(pool, &drive.id).await.unwrap();
+    assert_eq!(grants.roles.len(), 1);
+    assert!(
+        grants.roles[0].granted_by.contains("#220"),
+        "{:?}",
+        grants.roles
+    );
+    let trace = store.changes_on(&drive.id).await.unwrap();
+    assert_eq!(trace[0].what, "grant role work-agent");
+
+    // Not on the database straight, nor through the break-glass command.
+    for role in [iam::WORK_OWNER, iam::WORK_REVIEWER] {
+        let err = iam::grant_role(pool, &drive.id, role, None, "test")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("work.run"), "{err}");
+        let grant = command::Command::GrantRole {
+            email: iam::DRIVE_EMAIL.into(),
+            role: role.into(),
+            until: None,
+        };
+        assert!(command::execute(store, &grant, "test").await.is_err());
+    }
+    assert_eq!(iam::permissions(pool, &drive.id).await.unwrap(), only_run);
+
+    // Nor through the management API, by an owner holding every person's
+    // work power; and they can't make anyone drive.
+    let mut ada = Browser::new(&t);
+    sign_up(&t, &mut ada, "ada", "ada@example.com").await;
+    let mut bob = Browser::new(&t);
+    sign_up(&t, &mut bob, "bob", "bob@example.com").await;
+    let ada_id = user_id(&t, "ada@example.com").await;
+    for role in [iam::OWNER, iam::WORK_OWNER] {
+        iam::grant_role(pool, &ada_id, role, None, "test")
+            .await
+            .unwrap();
+    }
+    let mut key = add_passkey(&t, &mut ada).await;
+    touch(&t, &mut ada, &mut key).await;
+    let put = |path: String| {
+        Request::builder()
+            .method(Method::PUT)
+            .uri(path)
+            .header(header::CONTENT_TYPE, "application/json")
+    };
+    let answer = ada
+        .send(
+            put(format!(
+                "/iam/users/{}/roles/work-reviewer",
+                iam::DRIVE_EMAIL
+            )),
+            Body::from("{}"),
+        )
+        .await;
+    assert_eq!(answer.status, StatusCode::CONFLICT, "{}", answer.body);
+    let answer = ada
+        .send(
+            put("/iam/users/bob@example.com/roles/work-agent".into()),
+            Body::from("{}"),
+        )
+        .await;
+    assert_eq!(answer.status, StatusCode::FORBIDDEN, "{}", answer.body);
+    let answer = ada
+        .send(
+            put("/iam/users/bob@example.com/roles/work-reviewer".into()),
+            Body::from("{}"),
+        )
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+    // A person with a work role can't be given drive's either.
+    let bob_id = user_id(&t, "bob@example.com").await;
+    assert!(
+        iam::grant_role(pool, &bob_id, iam::WORK_AGENT, None, "test")
+            .await
+            .is_err()
+    );
+}
+
+/// #220's decision: the migration gives `work-owner` to whoever owns the
+/// IAM when it runs, in the trace, and to nobody else.
+#[tokio::test]
+async fn the_owners_at_the_migration_get_work_owner() {
+    let Some(url) = fresh_database().await else {
+        return;
+    };
+    let store = Store::connect(&url).await.unwrap();
+    let pool = &store.pool;
+    super::store::MIGRATOR.run_to(6, pool).await.unwrap();
+    for (email, role) in [
+        ("ada@example.com", Some("owner")),
+        ("bob@example.com", None),
+    ] {
+        let id = uuid::Uuid::new_v4();
+        sqlx::query("INSERT INTO users (id, email, created_at) VALUES ($1, $2, now())")
+            .bind(id)
+            .bind(email)
+            .execute(pool)
+            .await
+            .unwrap();
+        if let Some(role) = role {
+            iam::grant_role(pool, &id, role, None, "test")
+                .await
+                .unwrap();
+        }
+    }
+    store.migrate().await.unwrap();
+    let holders: Vec<String> = sqlx::query_scalar(
+        "SELECT u.email FROM user_roles ur JOIN users u ON u.id = ur.user_id
+          WHERE ur.role = 'work-owner'",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(holders, ["ada@example.com"]);
+    let traced: Vec<String> =
+        sqlx::query_scalar("SELECT email FROM break_glass WHERE what = 'grant role work-owner'")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(traced, ["ada@example.com"]);
 }
 
 /// The console's login for `browser`: its tokens (an access token, and a
