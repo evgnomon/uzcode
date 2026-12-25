@@ -39,7 +39,7 @@ sed "s/@DOMAIN@/$DOMAIN/g" k8s/nginx/nginx.yaml | kubectl apply -f -
 # stale DNS.
 echo "==> Let's Encrypt issuer and certificate"
 uz kube sync -t envoy_gateway
-kubectl wait certificate/nginx-tls --for=condition=Ready --timeout=10m
+kubectl -n nginx wait certificate/nginx-tls --for=condition=Ready --timeout=10m
 
 echo "==> check"
 curl -fsS -o /dev/null -w "    https://$DOMAIN -> %{http_code}\n" "https://$DOMAIN/"

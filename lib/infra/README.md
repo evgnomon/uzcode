@@ -15,7 +15,7 @@ more step on top: `uz kube sync -t registry` (below).
 
 ```
 k8s/cert-manager/   chart values (the ClusterIssuer is the edge role's)
-k8s/nginx/          nginx Deployment, Service, Gateway and routes (HTTPS, HTTP redirected)
+k8s/nginx/          nginx in its own namespace on gVisor: Deployment, Service, Gateway, routes
 dns.sh              points a name's A records at the nodes the edge answers on
 bootstrap.sh        installs everything and updates DNS
 ```

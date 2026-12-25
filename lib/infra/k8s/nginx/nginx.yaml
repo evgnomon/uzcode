@@ -4,11 +4,25 @@
 # A test site: nginx behind the edge (Envoy Gateway) on @DOMAIN@, HTTPS
 # with a Let's Encrypt certificate, plain HTTP redirected on the edge's
 # port 80. bootstrap.sh fills in the domain.
+#
+# It takes the internet's requests, so it runs on gVisor's kernel and
+# network stack (the `gvisor` RuntimeClass, on every node uzcoded has set
+# it up on), in a namespace of its own that uzcode-sandbox keeps there
+# (uzcode.ai/sandbox=required: a pod on runc is refused).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: nginx
+  labels:
+    uzcode.ai/sandbox: required
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: nginx
-  namespace: default
+  namespace: nginx
   labels:
     app: nginx
 spec:
@@ -21,35 +35,62 @@ spec:
       labels:
         app: nginx
     spec:
+      runtimeClassName: gvisor
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 101
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: nginx
-          image: nginx:1.27
+          image: docker.io/nginxinc/nginx-unprivileged:1.29-alpine
+          # nginx itself, without the image's entrypoint scripts, which
+          # want to rewrite files on the read-only root.
+          command: ["nginx", "-g", "daemon off;"]
           ports:
-            - containerPort: 80
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet: { path: /, port: http }
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
           resources:
             requests:
-              cpu: 100m
-              memory: 128Mi
+              cpu: 10m
+              memory: 16Mi
             limits:
-              memory: 256Mi
+              memory: 64Mi
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
 ---
 apiVersion: v1
 kind: Service
 metadata:
   name: nginx
-  namespace: default
+  namespace: nginx
 spec:
   selector:
     app: nginx
   ports:
-    - port: 80
-      targetPort: 80
+    - name: http
+      port: 80
+      targetPort: http
 ---
 apiVersion: gateway.networking.k8s.io/v1
 kind: Gateway
 metadata:
   name: nginx
-  namespace: default
+  namespace: nginx
   annotations:
     cert-manager.io/cluster-issuer: letsencrypt
 spec:
@@ -72,7 +113,7 @@ apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
   name: nginx
-  namespace: default
+  namespace: nginx
 spec:
   parentRefs:
     - name: nginx
@@ -88,7 +129,7 @@ apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
   name: nginx-redirect
-  namespace: default
+  namespace: nginx
 spec:
   parentRefs:
     - name: edge
