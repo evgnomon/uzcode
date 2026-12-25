@@ -26,7 +26,9 @@
 //! they run on runc in a user namespace of their own (`hostUsers: false`),
 //! and the controller says which nodes it waits for ([`kernel`]). On
 //! gVisor the pod has no user namespace (runsc can't join one yet,
-//! google/gvisor#13303): root in a job is root of gVisor's kernel.
+//! google/gvisor#13303): root in a job is root of gVisor's kernel. The
+//! runtime has directfs off (#242), so past an exploit of gVisor's kernel
+//! a job is nobody on the node, without capabilities.
 //!
 //! A job runs in the pod itself (the runner's `host` mode), in the image
 //! its pool gives its `runs-on` label: the runner binary is copied in from

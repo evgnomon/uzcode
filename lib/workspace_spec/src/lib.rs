@@ -31,7 +31,10 @@
 //! gvisor#13303, no release fixes it yet), so the pod would never start.
 //! Root in there is root of gVisor's kernel, not the node's: what it gets
 //! on the node is what gVisor's Sentry may do, under its seccomp filter,
-//! in an empty mount namespace.
+//! in an empty mount namespace. The runtime has directfs off (#242), so
+//! the Sentry runs as nobody, without capabilities, in a user namespace
+//! of its own; only the gofer, which opens the pod's files for it, keeps
+//! host root.
 //!
 //! Nothing reaches a workspace over the network: ssh comes in through
 //! `kubectl exec` into its sshd ([`SSHD_INETD`], `uz ws proxy`) and the

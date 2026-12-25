@@ -384,6 +384,17 @@ and the NetworkPolicy stay as they are around it.
   fixes it yet. Root in there is root of gVisor's kernel, not the node's.
   On runc the pods keep `hostUsers: false`. `uz ws check` takes
   `hostUsers: true` on the gVisor classes only.
+- The runtime has directfs off (#242). With it on, gVisor's Sentry opens
+  the pod's files itself and runs as host uid 0 with CHOWN, DAC_OVERRIDE,
+  DAC_READ_SEARCH, FOWNER, FSETID and SYS_PTRACE (seen on a node), so a
+  Sentry exploit would hold those. With it off the gofer opens the files
+  and the Sentry runs as nobody (65534), with no capabilities, in a user
+  namespace that maps only that uid. The `gvisor` runtime, used by CI jobs
+  and the netstack edge pods, has it off too; `gvisor-hostnet` still has it
+  on. Cost on core's workspace node: a cold release build of ripgrep takes
+  65-68 s against 58-60 s with directfs on, and work that is all file
+  metadata (copying, listing and deleting the cargo registry, `stat` on
+  every file of a tree) about three times as long.
 - Users reach a workspace through `kubectl exec` into its sshd (`sshd -i`,
   `uz ws proxy`, #239), not `kubectl port-forward`, which can't reach into
   a pod on gVisor's own network stack; `uz forward ws` relays each

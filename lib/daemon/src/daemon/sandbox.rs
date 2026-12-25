@@ -552,11 +552,25 @@ fn containerd_has_runtimes() -> bool {
 /// state beside containerd's, systemd's cgroups, which the kubelet uses,
 /// and for [`HOSTNET_HANDLER`] the host kernel's network stack, for
 /// [`WORKSPACE_HANDLER`] setuid binaries.
+///
+/// [`HANDLER`] and [`WORKSPACE_HANDLER`] have directfs off (#242). Their
+/// pods run with `hostUsers: true`, since runsc can't join a pod's user
+/// namespace yet (gvisor#13303). With directfs on, the Sentry opens the
+/// pod's files itself, so it runs as host uid 0 with CHOWN, DAC_OVERRIDE,
+/// DAC_READ_SEARCH, FOWNER, FSETID and SYS_PTRACE (seen on a node): past
+/// an exploit of the Sentry, that is what a workspace or a CI job holds,
+/// under the seccomp filter. With it off the gofer does the opening and
+/// the Sentry runs as nobody, without capabilities, in a user namespace
+/// of its own (65534, the one uid it maps). It costs: on core, a release
+/// build of ripgrep in a workspace took 65-68 s against 58-60 s, and
+/// metadata-heavy work (cp, find, rm, stat over a tree) about three times
+/// as long. [`HOSTNET_HANDLER`]'s pods (RustFS, Forgejo, Stalwart) are
+/// all storage, so it keeps directfs on until they're measured.
 fn runsc_config(handler: &str) -> String {
     let flags = match handler {
         HOSTNET_HANDLER => "network = \"host\"\n",
-        WORKSPACE_HANDLER => "allow-suid = \"true\"\n",
-        _ => "",
+        WORKSPACE_HANDLER => "allow-suid = \"true\"\ndirectfs = \"false\"\n",
+        _ => "directfs = \"false\"\n",
     };
     format!(
         "# Written by uzcoded's sandbox module (#30). Rewritten as needed.\n\
@@ -650,6 +664,12 @@ mod tests {
             assert_eq!(
                 flags.get("allow-suid").and_then(|n| n.as_str()),
                 (handler == WORKSPACE_HANDLER).then_some("true")
+            );
+            // The workspaces and CI jobs (hostUsers: true) keep the
+            // Sentry off host root (#242).
+            assert_eq!(
+                flags.get("directfs").and_then(|n| n.as_str()),
+                (handler != HOSTNET_HANDLER).then_some("false")
             );
         }
     }
