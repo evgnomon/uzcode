@@ -186,7 +186,8 @@ impl Settings {
     /// The RuntimeClass IAM runs with: [`CLASS`] when `iam_gvisor` and
     /// every node has it, else none (runc).
     pub fn iam_class(&self) -> Option<String> {
-        self.ready(self.iam, &self.missing).then(|| CLASS.to_string())
+        self.ready(self.iam, &self.missing)
+            .then(|| CLASS.to_string())
     }
 
     fn ready(&self, wanted: bool, missing: &[String]) -> bool {
