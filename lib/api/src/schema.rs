@@ -109,6 +109,7 @@ pub const STRIPE_CUSTOMERS: &str = "stripe_customers";
 pub const STRIPE_EVENTS: &str = "stripe_events";
 pub const ROLES: &str = "roles";
 pub const GROUPS: &str = "groups";
+pub const WORK_PACKAGES: &str = "work_packages";
 
 const OWNED_BY_USER: Placement = Placement::InheritsFrom {
     column: "user_id",
@@ -253,6 +254,30 @@ pub const TABLES: &[Table] = &[
         // A user being in a group.
         name: "group_members",
         placement: OWNED_BY_USER,
+    },
+    Table {
+        // What drive is asked to do (ADR-0005), one company's board.
+        name: WORK_PACKAGES,
+        placement: Placement::WholeSpace(
+            "read by scans over non-key predicates — a state's column in priority order, \
+             the next package with nothing blocking it — which hashing the id would not address",
+        ),
+    },
+    Table {
+        // A package's append-only log.
+        name: "work_package_events",
+        placement: Placement::InheritsFrom {
+            column: "package_id",
+            parent: WORK_PACKAGES,
+        },
+    },
+    Table {
+        // A package's links to issues, commits, PRs, sessions, packages.
+        name: "work_package_links",
+        placement: Placement::InheritsFrom {
+            column: "package_id",
+            parent: WORK_PACKAGES,
+        },
     },
 ];
 

@@ -20,6 +20,9 @@ mod store;
 mod tasks;
 #[cfg(test)]
 mod testing;
+// The board's store (#219); the routes under /work come with #221.
+#[cfg_attr(not(test), allow(dead_code))]
+mod work;
 
 use std::sync::Arc;
 use std::time::Duration;

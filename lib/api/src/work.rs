@@ -1,0 +1,1788 @@
+// License-Identifier: HGL
+// Copyright (C) The uzcode Authors (see AUTHORS)
+
+//! Work packages: what drive is asked to do, and who asked (ADR-0005).
+//!
+//! A package holds the prompt (its body), an append-only log of what
+//! happened to it, and links to issues, commits, PRs, sessions and other
+//! packages. Its state moves only through [`Action`]s and edits, and only
+//! along the arrows ADR-0005 draws:
+//!
+//! ```text
+//! proposal ──approve──▶ backlog ──start──▶ in_progress ──finish──▶ review ──accept──▶ done
+//!    ▲                    ▲                   │   ▲                  │
+//!    │                    │                  park └──────reopen──────┘
+//!    │                    └──────answer──── parked
+//!    └─── editing an approved body (from backlog, parked)
+//!
+//! dropped: from any state before done
+//! ```
+//!
+//! Every move writes one event naming who made it, from and to which
+//! state, in the same transaction as the move; nothing updates or deletes
+//! an event (the database refuses it too). The approval pins the body by
+//! its sha256: approving takes the sha the approver was shown and refuses
+//! if the body is no longer that, and editing an approved body sends the
+//! package back to `proposal` with the approval cleared, so what runs is
+//! always what was approved.
+//!
+//! What drive takes as input is the approved body plus the `answer` events
+//! after the approval: answers to its parked decisions, and the notes a
+//! package is reopened with.
+//!
+//! People and drive are both IAM identities, so every actor is a user id.
+//! Who may make which move (`work.*`, #220) is the routes' to check
+//! (#221); this module only refuses moves no one may make.
+//!
+//! The board is one table on the main database (`schema::WORK_PACKAGES`
+//! is whole-space): its columns and `next` are scans by state and
+//! priority, which no key could address.
+
+use std::fmt;
+
+use axum::http::StatusCode;
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+use sqlx::postgres::PgValueRef;
+use sqlx::{PgPool, Postgres, Transaction};
+use uuid::Uuid;
+
+use crate::error::AppError;
+use crate::schema;
+use crate::store::{self, Store};
+
+/// Where a package is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    /// A draft: written and edited by whoever holds `work.propose`.
+    Proposal,
+    /// Approved, its body pinned, waiting its turn by priority.
+    Backlog,
+    /// Drive took it.
+    InProgress,
+    /// Drive needs an answer; the question is the last `decision` event.
+    Parked,
+    /// Drive finished, with a summary; someone accepts it or reopens it.
+    Review,
+    /// Accepted.
+    Done,
+    /// Given up, from any state before `done`.
+    Dropped,
+}
+
+impl State {
+    pub const ALL: [State; 7] = [
+        State::Proposal,
+        State::Backlog,
+        State::InProgress,
+        State::Parked,
+        State::Review,
+        State::Done,
+        State::Dropped,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            State::Proposal => "proposal",
+            State::Backlog => "backlog",
+            State::InProgress => "in_progress",
+            State::Parked => "parked",
+            State::Review => "review",
+            State::Done => "done",
+            State::Dropped => "dropped",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.as_str() == value)
+    }
+
+    /// `done` and `dropped`: nothing moves it any more.
+    pub fn is_closed(self) -> bool {
+        matches!(self, State::Done | State::Dropped)
+    }
+
+    /// Whether its body can be edited from here: a proposal, or an
+    /// approved package not yet taken (which goes back to `proposal`).
+    pub fn is_editable(self) -> bool {
+        matches!(self, State::Proposal | State::Backlog | State::Parked)
+    }
+
+    /// Whether a package here holds an approval.
+    pub fn is_approved(self) -> bool {
+        !matches!(self, State::Proposal | State::Dropped)
+    }
+}
+
+/// What an event in a package's log is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventKind {
+    /// A move with nothing more to say: created, approved, started,
+    /// accepted, dropped.
+    Transition,
+    /// Drive's word on how it's going.
+    Update,
+    /// Drive parking it: the question, with `options`.
+    Decision,
+    /// A person's answer to a decision, or the notes it was reopened
+    /// with: part of drive's input from then on.
+    Answer,
+    /// Drive's summary as it hands the package in for review.
+    Summary,
+    /// A change to the title, body, priority or links.
+    Edit,
+}
+
+impl EventKind {
+    pub const ALL: [EventKind; 6] = [
+        EventKind::Transition,
+        EventKind::Update,
+        EventKind::Decision,
+        EventKind::Answer,
+        EventKind::Summary,
+        EventKind::Edit,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EventKind::Transition => "transition",
+            EventKind::Update => "update",
+            EventKind::Decision => "decision",
+            EventKind::Answer => "answer",
+            EventKind::Summary => "summary",
+            EventKind::Edit => "edit",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.as_str() == value)
+    }
+}
+
+/// What a link points at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkKind {
+    /// `owner/name#N` on the forge.
+    ForgejoIssue,
+    /// `owner/name#N` on the forge.
+    Pr,
+    /// `owner/name@sha`.
+    Commit,
+    /// A uz session's id.
+    Session,
+    /// `WP-N`, with a [`Relation`].
+    Package,
+}
+
+impl LinkKind {
+    pub const ALL: [LinkKind; 5] = [
+        LinkKind::ForgejoIssue,
+        LinkKind::Pr,
+        LinkKind::Commit,
+        LinkKind::Session,
+        LinkKind::Package,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LinkKind::ForgejoIssue => "forgejo_issue",
+            LinkKind::Pr => "pr",
+            LinkKind::Commit => "commit",
+            LinkKind::Session => "session",
+            LinkKind::Package => "package",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.as_str() == value)
+    }
+}
+
+/// How a package stands to another it links to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Relation {
+    /// This one has to be done (or dropped) before the other starts.
+    Blocks,
+    Relates,
+}
+
+impl Relation {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Relation::Blocks => "blocks",
+            Relation::Relates => "relates",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        [Relation::Blocks, Relation::Relates]
+            .into_iter()
+            .find(|r| r.as_str() == value)
+    }
+}
+
+// The enums are kept as their names in VARCHAR columns; these read them.
+macro_rules! decode_as_name {
+    ($($ty:ident),*) => {$(
+        impl fmt::Display for $ty {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+
+        impl sqlx::Type<Postgres> for $ty {
+            fn type_info() -> sqlx::postgres::PgTypeInfo {
+                <String as sqlx::Type<Postgres>>::type_info()
+            }
+
+            fn compatible(ty: &sqlx::postgres::PgTypeInfo) -> bool {
+                <String as sqlx::Type<Postgres>>::compatible(ty)
+            }
+        }
+
+        impl<'r> sqlx::Decode<'r, Postgres> for $ty {
+            fn decode(value: PgValueRef<'r>) -> Result<Self, sqlx::error::BoxDynError> {
+                let name = <&str as sqlx::Decode<Postgres>>::decode(value)?;
+                Self::parse(name).ok_or_else(|| {
+                    format!(concat!("no ", stringify!($ty), " {:?}"), name).into()
+                })
+            }
+        }
+    )*};
+}
+
+decode_as_name!(State, EventKind, LinkKind, Relation);
+
+/// A move from one state to another, with what it says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// `proposal` → `backlog`, pinning the body: `sha` is the sha256 of
+    /// the body the approver was shown, and a body that changed since is
+    /// refused.
+    Approve { sha: String },
+    /// `backlog` → `in_progress`, unless a package that isn't closed
+    /// blocks it. Drive takes packages with [`Store::next_work_package`].
+    Start,
+    /// `in_progress` → `parked`: drive needs an answer.
+    Park {
+        question: String,
+        options: Vec<String>,
+    },
+    /// `parked` → `backlog`, the answer becoming part of drive's input.
+    Answer { answer: String },
+    /// `in_progress` → `review`, with drive's summary.
+    Finish { summary: String },
+    /// `review` → `done`.
+    Accept,
+    /// `review` → `in_progress`, the notes becoming part of drive's input.
+    Reopen { notes: String },
+    /// Any state before `done` → `dropped`.
+    Drop { reason: String },
+}
+
+impl Action {
+    /// Where a package in `from` goes, or `None` when ADR-0005 doesn't
+    /// allow it.
+    pub fn to(&self, from: State) -> Option<State> {
+        use State::*;
+        match (self, from) {
+            (Action::Approve { .. }, Proposal) => Some(Backlog),
+            (Action::Start, Backlog) => Some(InProgress),
+            (Action::Park { .. }, InProgress) => Some(Parked),
+            (Action::Answer { .. }, Parked) => Some(Backlog),
+            (Action::Finish { .. }, InProgress) => Some(Review),
+            (Action::Accept, Review) => Some(Done),
+            (Action::Reopen { .. }, Review) => Some(InProgress),
+            (Action::Drop { .. }, from) if !from.is_closed() => Some(Dropped),
+            _ => None,
+        }
+    }
+
+    /// As it reads after "it can't be ...".
+    pub fn verb(&self) -> &'static str {
+        match self {
+            Action::Approve { .. } => "approved",
+            Action::Start => "started",
+            Action::Park { .. } => "parked",
+            Action::Answer { .. } => "answered",
+            Action::Finish { .. } => "finished",
+            Action::Accept => "accepted",
+            Action::Reopen { .. } => "reopened",
+            Action::Drop { .. } => "dropped",
+        }
+    }
+
+    /// The event it writes: its kind, body and options.
+    fn event(&self) -> (EventKind, &str, Option<&[String]>) {
+        match self {
+            Action::Approve { sha } => (EventKind::Transition, sha, None),
+            Action::Start | Action::Accept => (EventKind::Transition, "", None),
+            Action::Park { question, options } => {
+                (EventKind::Decision, question, Some(options.as_slice()))
+            }
+            Action::Answer { answer } => (EventKind::Answer, answer, None),
+            Action::Finish { summary } => (EventKind::Summary, summary, None),
+            Action::Reopen { notes } => (EventKind::Answer, notes, None),
+            Action::Drop { reason } => (EventKind::Transition, reason, None),
+        }
+    }
+
+    /// What it needs said that it doesn't.
+    fn missing(&self) -> Option<&'static str> {
+        match self {
+            Action::Park { question, .. } if question.trim().is_empty() => {
+                Some("parking needs the question")
+            }
+            Action::Answer { answer } if answer.trim().is_empty() => Some("the answer is empty"),
+            Action::Finish { summary } if summary.trim().is_empty() => {
+                Some("finishing needs a summary")
+            }
+            Action::Reopen { notes } if notes.trim().is_empty() => {
+                Some("reopening needs notes on what's left")
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Where editing a package in `from` leaves it, or `None` when it can't be
+/// edited there: a body changed after the approval sends it back to
+/// `proposal`.
+pub fn edited(from: State, body_changed: bool) -> Option<State> {
+    match from {
+        _ if !from.is_editable() => None,
+        State::Backlog | State::Parked if body_changed => Some(State::Proposal),
+        from => Some(from),
+    }
+}
+
+/// The sha256 of a body, in hex, as an approval pins it.
+pub fn body_sha(body: &str) -> String {
+    store::hash(body)
+}
+
+/// The id in a key: `WP-42`, `wp-42` or `42`.
+pub fn package_id(key: &str) -> Option<i64> {
+    let number = key
+        .strip_prefix("WP-")
+        .or_else(|| key.strip_prefix("wp-"))
+        .unwrap_or(key);
+    if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    number.parse().ok().filter(|n| *n > 0)
+}
+
+fn is_repo(value: &str) -> bool {
+    let ok = |part: &str| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    };
+    matches!(value.split_once('/'), Some((owner, name)) if ok(owner) && ok(name))
+}
+
+/// Why a package can't do what was asked.
+#[derive(Debug, thiserror::Error)]
+pub enum WorkError {
+    #[error("there's no work package {0}")]
+    NotFound(String),
+    #[error("{key} is {from}, so it can't be {action}")]
+    Refused {
+        key: String,
+        from: State,
+        action: &'static str,
+    },
+    #[error("{key} is blocked by {by}, which isn't done yet")]
+    Blocked { key: String, by: String },
+    #[error("{key}'s body isn't the one you were shown: its sha256 is {now} now")]
+    Changed { key: String, now: String },
+    #[error("{0}")]
+    Invalid(String),
+    #[error(transparent)]
+    Other(#[from] anyhow::Error),
+}
+
+impl From<sqlx::Error> for WorkError {
+    fn from(err: sqlx::Error) -> Self {
+        WorkError::Other(err.into())
+    }
+}
+
+impl From<WorkError> for AppError {
+    fn from(err: WorkError) -> Self {
+        let status = match err {
+            WorkError::NotFound(_) => StatusCode::NOT_FOUND,
+            WorkError::Refused { .. } | WorkError::Blocked { .. } | WorkError::Changed { .. } => {
+                StatusCode::CONFLICT
+            }
+            WorkError::Invalid(_) => StatusCode::BAD_REQUEST,
+            WorkError::Other(err) => return err.into(),
+        };
+        AppError::new(status, err.to_string())
+    }
+}
+
+pub type WorkResult<T> = Result<T, WorkError>;
+
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow, Serialize)]
+pub struct WorkPackage {
+    pub id: i64,
+    /// `WP-<id>`.
+    pub key: String,
+    pub title: String,
+    pub body: String,
+    /// `owner/name` on the forge: where the work is done.
+    pub repo: String,
+    pub state: State,
+    /// Higher goes first; the older package wins a tie.
+    pub priority: i32,
+    pub created_by: Uuid,
+    pub approved_by: Option<Uuid>,
+    pub approved_at: Option<DateTime<Utc>>,
+    /// The sha256 of the body as it was approved.
+    pub approved_sha: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+const PACKAGE: &str = "id, key, title, body, repo, state, priority, created_by, approved_by, \
+                       approved_at, approved_sha, created_at, updated_at";
+
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow, Serialize)]
+pub struct Event {
+    pub id: i64,
+    pub package_id: i64,
+    pub kind: EventKind,
+    /// Who: a person, or drive's own identity.
+    pub actor: Uuid,
+    pub body: String,
+    /// A decision's options.
+    pub options: Option<Vec<String>>,
+    /// Set on the events that moved the package; `from_state` is `None`
+    /// on the one that created it.
+    pub from_state: Option<State>,
+    pub to_state: Option<State>,
+    pub at: DateTime<Utc>,
+}
+
+const EVENT: &str = "id, package_id, kind, actor, body, options, from_state, to_state, at";
+
+/// A pointer from a package. Build one with [`Link::new`], which checks the
+/// target's shape.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Link {
+    pub kind: LinkKind,
+    pub target: String,
+    /// For a link to a package; `None` for every other kind.
+    pub relation: Option<Relation>,
+}
+
+/// A link as it's kept: `relation` is '' for every kind but a package.
+#[derive(sqlx::FromRow)]
+struct LinkRow {
+    kind: LinkKind,
+    target: String,
+    relation: String,
+}
+
+impl From<LinkRow> for Link {
+    fn from(row: LinkRow) -> Self {
+        Self {
+            kind: row.kind,
+            target: row.target,
+            relation: Relation::parse(&row.relation),
+        }
+    }
+}
+
+impl Link {
+    /// A link to `target`, refused unless it looks like one of `kind`:
+    /// `owner/name#N` for an issue or a PR, `owner/name@sha` for a commit,
+    /// a session's id, or `WP-N` with a relation for a package.
+    pub fn new(kind: LinkKind, target: &str, relation: Option<Relation>) -> WorkResult<Self> {
+        let target = target.trim();
+        let bad = |shape: &str| {
+            Err(WorkError::Invalid(format!(
+                "a {kind} link is {shape}, not {target:?}"
+            )))
+        };
+        let target = match kind {
+            LinkKind::ForgejoIssue | LinkKind::Pr => match target.split_once('#') {
+                Some((repo, n))
+                    if is_repo(repo)
+                        && n.parse::<u64>().is_ok_and(|n| n > 0)
+                        && n.bytes().all(|b| b.is_ascii_digit()) =>
+                {
+                    target.to_string()
+                }
+                _ => return bad("owner/name#N"),
+            },
+            LinkKind::Commit => match target.split_once('@') {
+                Some((repo, sha))
+                    if is_repo(repo)
+                        && (7..=64).contains(&sha.len())
+                        && sha.bytes().all(|b| b.is_ascii_hexdigit()) =>
+                {
+                    format!("{repo}@{}", sha.to_ascii_lowercase())
+                }
+                _ => return bad("owner/name@sha"),
+            },
+            LinkKind::Session => {
+                if target.is_empty() || target.len() > 200 || target.contains(char::is_whitespace) {
+                    return bad("a session id");
+                }
+                target.to_string()
+            }
+            LinkKind::Package => match package_id(target) {
+                Some(id) => format!("WP-{id}"),
+                None => return bad("WP-N"),
+            },
+        };
+        let relation = match (kind, relation) {
+            (LinkKind::Package, None) => {
+                return Err(WorkError::Invalid(
+                    "a link to a package says whether it blocks it or relates to it".into(),
+                ));
+            }
+            (LinkKind::Package, relation) => relation,
+            (_, Some(_)) => {
+                return Err(WorkError::Invalid(format!(
+                    "only a link to a package has a relation, not a {kind} link"
+                )));
+            }
+            (_, None) => None,
+        };
+        Ok(Self {
+            kind,
+            target,
+            relation,
+        })
+    }
+
+    fn relation_name(&self) -> &'static str {
+        self.relation.map_or("", Relation::as_str)
+    }
+
+    fn describe(&self) -> String {
+        match self.relation {
+            Some(relation) => format!("{relation} {}", self.target),
+            None => format!("{} {}", self.kind, self.target),
+        }
+    }
+}
+
+/// A new proposal.
+#[derive(Debug, Clone, Copy)]
+pub struct NewPackage<'a> {
+    pub title: &'a str,
+    pub body: &'a str,
+    pub repo: &'a str,
+    pub priority: i32,
+}
+
+/// What an edit changes; `None` keeps it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Edit<'a> {
+    pub title: Option<&'a str>,
+    pub body: Option<&'a str>,
+}
+
+fn check_title(title: &str) -> WorkResult<&str> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Err(WorkError::Invalid("a work package needs a title".into()));
+    }
+    Ok(title)
+}
+
+/// An event about to be written.
+struct NewEvent<'a> {
+    kind: EventKind,
+    body: &'a str,
+    options: Option<&'a [String]>,
+    /// (from, to) for an event that moved the package.
+    moved: Option<(Option<State>, State)>,
+}
+
+impl<'a> NewEvent<'a> {
+    fn note(kind: EventKind, body: &'a str) -> Self {
+        Self {
+            kind,
+            body,
+            options: None,
+            moved: None,
+        }
+    }
+}
+
+type Tx = Transaction<'static, Postgres>;
+
+async fn log(
+    tx: &mut Tx,
+    package: i64,
+    actor: &Uuid,
+    event: NewEvent<'_>,
+    at: DateTime<Utc>,
+) -> WorkResult<()> {
+    let (from, to) = match event.moved {
+        Some((from, to)) => (from.map(State::as_str), Some(to.as_str())),
+        None => (None, None),
+    };
+    sqlx::query(
+        "INSERT INTO work_package_events
+             (package_id, kind, actor, body, options, from_state, to_state, at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+    )
+    .bind(package)
+    .bind(event.kind.as_str())
+    .bind(actor)
+    .bind(event.body)
+    .bind(event.options)
+    .bind(from)
+    .bind(to)
+    .bind(at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// The package `key`, locked until `tx` ends.
+async fn lock(tx: &mut Tx, key: &str) -> WorkResult<WorkPackage> {
+    let Some(id) = package_id(key) else {
+        return Err(WorkError::NotFound(key.into()));
+    };
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {PACKAGE} FROM work_packages WHERE id = $1 FOR UPDATE"
+    )))
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or_else(|| WorkError::NotFound(key.into()))
+}
+
+async fn set_state(
+    tx: &mut Tx,
+    package: &WorkPackage,
+    to: State,
+    at: DateTime<Utc>,
+) -> WorkResult<()> {
+    sqlx::query("UPDATE work_packages SET state = $2, updated_at = $3 WHERE id = $1")
+        .bind(package.id)
+        .bind(to.as_str())
+        .bind(at)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// A package that isn't closed and blocks `package`, by key.
+async fn blocker(tx: &mut Tx, package: i64) -> WorkResult<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT b.key FROM work_package_links l JOIN work_packages b ON b.id = l.package_id
+         WHERE l.kind = 'package' AND l.relation = 'blocks' AND l.target_package_id = $1
+           AND b.state NOT IN ('done', 'dropped')
+         ORDER BY b.id LIMIT 1",
+    )
+    .bind(package)
+    .fetch_optional(&mut **tx)
+    .await?)
+}
+
+/// Back to `proposal` with the approval cleared, saying why in an `edit`
+/// event whose body is `body`.
+async fn unapprove(
+    tx: &mut Tx,
+    package: &WorkPackage,
+    actor: &Uuid,
+    body: &str,
+    at: DateTime<Utc>,
+) -> WorkResult<()> {
+    sqlx::query(
+        "UPDATE work_packages SET state = 'proposal', approved_by = NULL, approved_at = NULL,
+             approved_sha = NULL, updated_at = $2
+         WHERE id = $1",
+    )
+    .bind(package.id)
+    .bind(at)
+    .execute(&mut **tx)
+    .await?;
+    let event = NewEvent {
+        moved: Some((Some(package.state), State::Proposal)),
+        ..NewEvent::note(EventKind::Edit, body)
+    };
+    log(tx, package.id, actor, event, at).await
+}
+
+/// Make `action` on `package`, locked in `tx`.
+async fn apply(
+    tx: &mut Tx,
+    package: &WorkPackage,
+    actor: &Uuid,
+    action: &Action,
+) -> WorkResult<()> {
+    let Some(to) = action.to(package.state) else {
+        return Err(WorkError::Refused {
+            key: package.key.clone(),
+            from: package.state,
+            action: action.verb(),
+        });
+    };
+    if let Some(missing) = action.missing() {
+        return Err(WorkError::Invalid(missing.into()));
+    }
+    let now = Utc::now();
+    match action {
+        Action::Approve { sha } => {
+            let body = body_sha(&package.body);
+            if !sha.trim().eq_ignore_ascii_case(&body) {
+                return Err(WorkError::Changed {
+                    key: package.key.clone(),
+                    now: body,
+                });
+            }
+            // With the move: a proposal is never approved, a package in
+            // the backlog always.
+            sqlx::query(
+                "UPDATE work_packages SET state = $2, approved_by = $3, approved_at = $4,
+                     approved_sha = $5, updated_at = $4
+                 WHERE id = $1",
+            )
+            .bind(package.id)
+            .bind(to.as_str())
+            .bind(actor)
+            .bind(now)
+            .bind(&body)
+            .execute(&mut **tx)
+            .await?;
+        }
+        Action::Start => {
+            if let Some(by) = blocker(tx, package.id).await? {
+                return Err(WorkError::Blocked {
+                    key: package.key.clone(),
+                    by,
+                });
+            }
+        }
+        _ => {}
+    }
+    if !matches!(action, Action::Approve { .. }) {
+        set_state(tx, package, to, now).await?;
+    }
+    let (kind, body, options) = action.event();
+    let event = NewEvent {
+        kind,
+        body,
+        options,
+        moved: Some((Some(package.state), to)),
+    };
+    log(tx, package.id, actor, event, now).await
+}
+
+impl Store {
+    async fn work_pool(&self) -> WorkResult<PgPool> {
+        Ok(self.pool_for_table(schema::WORK_PACKAGES).await?)
+    }
+
+    async fn work_tx(&self) -> WorkResult<Tx> {
+        Ok(self.work_pool().await?.begin().await?)
+    }
+
+    /// The package `key` as it is now, after `tx` commits.
+    async fn commit_and_read(&self, tx: Tx, key: &str) -> WorkResult<WorkPackage> {
+        tx.commit().await?;
+        self.work_package(key).await
+    }
+
+    /// A new proposal by `actor`.
+    pub async fn create_work_package(
+        &self,
+        actor: &Uuid,
+        new: NewPackage<'_>,
+    ) -> WorkResult<WorkPackage> {
+        let title = check_title(new.title)?;
+        let repo = new.repo.trim();
+        if !is_repo(repo) {
+            return Err(WorkError::Invalid(format!(
+                "the repo is owner/name on the forge, not {repo:?}"
+            )));
+        }
+        let now = Utc::now();
+        let mut tx = self.work_tx().await?;
+        let package: WorkPackage = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO work_packages
+                 (title, body, repo, state, priority, created_by, created_at, updated_at)
+             VALUES ($1, $2, $3, 'proposal', $4, $5, $6, $6)
+             RETURNING {PACKAGE}"
+        )))
+        .bind(title)
+        .bind(new.body)
+        .bind(repo)
+        .bind(new.priority)
+        .bind(actor)
+        .bind(now)
+        .fetch_one(&mut *tx)
+        .await?;
+        let event = NewEvent {
+            moved: Some((None, State::Proposal)),
+            ..NewEvent::note(EventKind::Transition, new.body)
+        };
+        log(&mut tx, package.id, actor, event, now).await?;
+        tx.commit().await?;
+        Ok(package)
+    }
+
+    pub async fn work_package(&self, key: &str) -> WorkResult<WorkPackage> {
+        let Some(id) = package_id(key) else {
+            return Err(WorkError::NotFound(key.into()));
+        };
+        let pool = self.work_pool().await?;
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {PACKAGE} FROM work_packages WHERE id = $1"
+        )))
+        .bind(id)
+        .fetch_optional(&pool)
+        .await?
+        .ok_or_else(|| WorkError::NotFound(key.into()))
+    }
+
+    /// The packages in `state` (every one without), first to go first.
+    pub async fn work_packages(&self, state: Option<State>) -> WorkResult<Vec<WorkPackage>> {
+        let pool = self.work_pool().await?;
+        Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {PACKAGE} FROM work_packages WHERE $1::text IS NULL OR state = $1
+             ORDER BY priority DESC, id"
+        )))
+        .bind(state.map(State::as_str))
+        .fetch_all(&pool)
+        .await?)
+    }
+
+    /// `key`'s log, oldest first.
+    pub async fn work_package_events(&self, key: &str) -> WorkResult<Vec<Event>> {
+        let package = self.work_package(key).await?;
+        let pool = self.work_pool().await?;
+        Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {EVENT} FROM work_package_events WHERE package_id = $1 ORDER BY id"
+        )))
+        .bind(package.id)
+        .fetch_all(&pool)
+        .await?)
+    }
+
+    /// Move `key` by `action`, made by `actor`; refused when ADR-0005
+    /// doesn't allow it from where the package is.
+    pub async fn advance_work_package(
+        &self,
+        key: &str,
+        actor: &Uuid,
+        action: &Action,
+    ) -> WorkResult<WorkPackage> {
+        let mut tx = self.work_tx().await?;
+        let package = lock(&mut tx, key).await?;
+        apply(&mut tx, &package, actor, action).await?;
+        self.commit_and_read(tx, &package.key).await
+    }
+
+    /// Drive taking its next package: the backlog's first by priority with
+    /// nothing blocking it, now `in_progress`; `None` when there's none.
+    /// One whose body doesn't match its approval (changed behind the
+    /// store's back) goes back to `proposal` instead, like an edit would
+    /// have sent it, and the next one is taken.
+    pub async fn next_work_package(&self, actor: &Uuid) -> WorkResult<Option<WorkPackage>> {
+        loop {
+            let mut tx = self.work_tx().await?;
+            let package: Option<WorkPackage> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "SELECT {PACKAGE} FROM work_packages p WHERE state = 'backlog'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM work_package_links l JOIN work_packages b ON b.id = l.package_id
+                       WHERE l.kind = 'package' AND l.relation = 'blocks'
+                         AND l.target_package_id = p.id AND b.state NOT IN ('done', 'dropped'))
+                 ORDER BY priority DESC, id LIMIT 1
+                 FOR UPDATE OF p SKIP LOCKED"
+            )))
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some(package) = package else {
+                return Ok(None);
+            };
+            if package.approved_sha.as_deref() != Some(body_sha(&package.body).as_str()) {
+                let why = "the body doesn't match the sha256 it was approved with, so it needs \
+                           approving again";
+                unapprove(&mut tx, &package, actor, why, Utc::now()).await?;
+                tx.commit().await?;
+                continue;
+            }
+            apply(&mut tx, &package, actor, &Action::Start).await?;
+            return self.commit_and_read(tx, &package.key).await.map(Some);
+        }
+    }
+
+    /// Change `key`'s title or body, by `actor`. Only a proposal, or an
+    /// approved package not yet taken, can be edited; changing an approved
+    /// body sends it back to `proposal` and clears the approval. The log
+    /// keeps each new title and body.
+    pub async fn edit_work_package(
+        &self,
+        key: &str,
+        actor: &Uuid,
+        edit: Edit<'_>,
+    ) -> WorkResult<WorkPackage> {
+        let mut tx = self.work_tx().await?;
+        let package = lock(&mut tx, key).await?;
+        let title = edit.title.map(check_title).transpose()?;
+        let title = title.filter(|t| *t != package.title);
+        let body = edit.body.filter(|b| *b != package.body);
+        let Some(to) = edited(package.state, body.is_some()) else {
+            return Err(WorkError::Refused {
+                key: package.key,
+                from: package.state,
+                action: "edited",
+            });
+        };
+        let now = Utc::now();
+        if let Some(title) = title {
+            sqlx::query("UPDATE work_packages SET title = $2, updated_at = $3 WHERE id = $1")
+                .bind(package.id)
+                .bind(title)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+            let note = format!("title: {title}");
+            log(
+                &mut tx,
+                package.id,
+                actor,
+                NewEvent::note(EventKind::Edit, &note),
+                now,
+            )
+            .await?;
+        }
+        if let Some(body) = body {
+            sqlx::query("UPDATE work_packages SET body = $2, updated_at = $3 WHERE id = $1")
+                .bind(package.id)
+                .bind(body)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+            if to == package.state {
+                log(
+                    &mut tx,
+                    package.id,
+                    actor,
+                    NewEvent::note(EventKind::Edit, body),
+                    now,
+                )
+                .await?;
+            } else {
+                unapprove(&mut tx, &package, actor, body, now).await?;
+            }
+        }
+        self.commit_and_read(tx, &package.key).await
+    }
+
+    /// An `update` on `key`'s log, by `actor`, while it isn't closed.
+    pub async fn note_work_package(&self, key: &str, actor: &Uuid, body: &str) -> WorkResult<()> {
+        if body.trim().is_empty() {
+            return Err(WorkError::Invalid("the update is empty".into()));
+        }
+        let mut tx = self.work_tx().await?;
+        let package = lock(&mut tx, key).await?;
+        if package.state.is_closed() {
+            return Err(WorkError::Refused {
+                key: package.key,
+                from: package.state,
+                action: "updated",
+            });
+        }
+        let event = NewEvent::note(EventKind::Update, body);
+        log(&mut tx, package.id, actor, event, Utc::now()).await?;
+        Ok(tx.commit().await?)
+    }
+
+    /// Set `key`'s priority, by `actor`, while it isn't closed.
+    pub async fn plan_work_package(
+        &self,
+        key: &str,
+        actor: &Uuid,
+        priority: i32,
+    ) -> WorkResult<WorkPackage> {
+        let mut tx = self.work_tx().await?;
+        let package = lock(&mut tx, key).await?;
+        if package.state.is_closed() {
+            return Err(WorkError::Refused {
+                key: package.key,
+                from: package.state,
+                action: "planned",
+            });
+        }
+        if package.priority != priority {
+            let now = Utc::now();
+            sqlx::query("UPDATE work_packages SET priority = $2, updated_at = $3 WHERE id = $1")
+                .bind(package.id)
+                .bind(priority)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+            let note = format!("priority: {priority} (was {})", package.priority);
+            log(
+                &mut tx,
+                package.id,
+                actor,
+                NewEvent::note(EventKind::Edit, &note),
+                now,
+            )
+            .await?;
+        }
+        self.commit_and_read(tx, &package.key).await
+    }
+
+    /// Link `key` to what `link` points at, by `actor`; a link it already
+    /// has stays as it is.
+    pub async fn link_work_package(&self, key: &str, actor: &Uuid, link: &Link) -> WorkResult<()> {
+        let mut tx = self.work_tx().await?;
+        let package = lock(&mut tx, key).await?;
+        let target_package = match link.kind {
+            LinkKind::Package => {
+                let id = package_id(&link.target);
+                if id == Some(package.id) {
+                    return Err(WorkError::Invalid(format!(
+                        "{} can't link to itself",
+                        package.key
+                    )));
+                }
+                let found: Option<i64> =
+                    sqlx::query_scalar("SELECT id FROM work_packages WHERE id = $1")
+                        .bind(id)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                Some(found.ok_or_else(|| WorkError::NotFound(link.target.clone()))?)
+            }
+            _ => None,
+        };
+        let now = Utc::now();
+        let added = sqlx::query(
+            "INSERT INTO work_package_links
+                 (package_id, kind, target, relation, target_package_id, created_by, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(package.id)
+        .bind(link.kind.as_str())
+        .bind(&link.target)
+        .bind(link.relation_name())
+        .bind(target_package)
+        .bind(actor)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if added > 0 {
+            let note = format!("linked {}", link.describe());
+            log(
+                &mut tx,
+                package.id,
+                actor,
+                NewEvent::note(EventKind::Edit, &note),
+                now,
+            )
+            .await?;
+        }
+        Ok(tx.commit().await?)
+    }
+
+    /// Take `link` off `key`, by `actor`; whether it had it.
+    pub async fn unlink_work_package(
+        &self,
+        key: &str,
+        actor: &Uuid,
+        link: &Link,
+    ) -> WorkResult<bool> {
+        let mut tx = self.work_tx().await?;
+        let package = lock(&mut tx, key).await?;
+        let removed = sqlx::query(
+            "DELETE FROM work_package_links
+             WHERE package_id = $1 AND kind = $2 AND target = $3 AND relation = $4",
+        )
+        .bind(package.id)
+        .bind(link.kind.as_str())
+        .bind(&link.target)
+        .bind(link.relation_name())
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if removed > 0 {
+            let note = format!("unlinked {}", link.describe());
+            log(
+                &mut tx,
+                package.id,
+                actor,
+                NewEvent::note(EventKind::Edit, &note),
+                Utc::now(),
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(removed > 0)
+    }
+
+    /// What `key` links to, in the order the links were made.
+    pub async fn work_package_links(&self, key: &str) -> WorkResult<Vec<Link>> {
+        let package = self.work_package(key).await?;
+        let pool = self.work_pool().await?;
+        let rows: Vec<LinkRow> = sqlx::query_as(
+            "SELECT kind, target, relation FROM work_package_links WHERE package_id = $1
+             ORDER BY created_at, kind, target",
+        )
+        .bind(package.id)
+        .fetch_all(&pool)
+        .await?;
+        Ok(rows.into_iter().map(Link::from).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One of each action, saying something.
+    fn actions() -> Vec<Action> {
+        vec![
+            Action::Approve { sha: String::new() },
+            Action::Start,
+            Action::Park {
+                question: "which way?".into(),
+                options: vec!["left".into(), "right".into()],
+            },
+            Action::Answer {
+                answer: "left".into(),
+            },
+            Action::Finish {
+                summary: "done it".into(),
+            },
+            Action::Accept,
+            Action::Reopen {
+                notes: "one more thing".into(),
+            },
+            Action::Drop {
+                reason: "not needed".into(),
+            },
+        ]
+    }
+
+    /// ADR-0005's arrows, written out once more by hand.
+    fn allowed(action: &Action, from: State) -> Option<State> {
+        use State::*;
+        let to: &[(State, State)] = match action {
+            Action::Approve { .. } => &[(Proposal, Backlog)],
+            Action::Start => &[(Backlog, InProgress)],
+            Action::Park { .. } => &[(InProgress, Parked)],
+            Action::Answer { .. } => &[(Parked, Backlog)],
+            Action::Finish { .. } => &[(InProgress, Review)],
+            Action::Accept => &[(Review, Done)],
+            Action::Reopen { .. } => &[(Review, InProgress)],
+            Action::Drop { .. } => &[
+                (Proposal, Dropped),
+                (Backlog, Dropped),
+                (InProgress, Dropped),
+                (Parked, Dropped),
+                (Review, Dropped),
+            ],
+        };
+        to.iter().find(|(f, _)| *f == from).map(|(_, to)| *to)
+    }
+
+    #[test]
+    fn the_state_machine_is_the_adrs() {
+        for from in State::ALL {
+            for action in actions() {
+                assert_eq!(
+                    action.to(from),
+                    allowed(&action, from),
+                    "{action:?} from {from}"
+                );
+            }
+        }
+        use State::*;
+        for (from, changed, to) in [
+            (Proposal, false, Some(Proposal)),
+            (Proposal, true, Some(Proposal)),
+            (Backlog, false, Some(Backlog)),
+            (Backlog, true, Some(Proposal)),
+            (Parked, false, Some(Parked)),
+            (Parked, true, Some(Proposal)),
+            (InProgress, true, None),
+            (InProgress, false, None),
+            (Review, true, None),
+            (Done, true, None),
+            (Dropped, true, None),
+        ] {
+            assert_eq!(
+                edited(from, changed),
+                to,
+                "edit from {from}, body changed: {changed}"
+            );
+        }
+    }
+
+    #[test]
+    fn keys_and_links_are_checked() {
+        assert_eq!(package_id("WP-42"), Some(42));
+        assert_eq!(package_id("wp-7"), Some(7));
+        assert_eq!(package_id("42"), Some(42));
+        for bad in ["", "WP-", "WP-0", "WP-+1", "WP-1x", "XP-1", "-1"] {
+            assert_eq!(package_id(bad), None, "{bad:?}");
+        }
+
+        let ok = |kind, target, relation| Link::new(kind, target, relation).unwrap().target;
+        assert_eq!(
+            ok(LinkKind::ForgejoIssue, "uzcode/uzcode#219", None),
+            "uzcode/uzcode#219"
+        );
+        assert_eq!(
+            ok(LinkKind::Pr, " uzcode/uzcode#3 ", None),
+            "uzcode/uzcode#3"
+        );
+        assert_eq!(
+            ok(LinkKind::Commit, "uzcode/uzcode@BB9E5A17", None),
+            "uzcode/uzcode@bb9e5a17"
+        );
+        assert_eq!(
+            ok(LinkKind::Session, "2026-12-25-abc", None),
+            "2026-12-25-abc"
+        );
+        assert_eq!(
+            ok(LinkKind::Package, "wp-3", Some(Relation::Blocks)),
+            "WP-3"
+        );
+        for (kind, target, relation) in [
+            (LinkKind::ForgejoIssue, "uzcode#219", None),
+            (LinkKind::ForgejoIssue, "uzcode/uzcode#0", None),
+            (LinkKind::ForgejoIssue, "uzcode/uzcode#+2", None),
+            (
+                LinkKind::ForgejoIssue,
+                "uzcode/uzcode#219",
+                Some(Relation::Relates),
+            ),
+            (LinkKind::Commit, "uzcode/uzcode@xyz1234", None),
+            (LinkKind::Commit, "uzcode/uzcode@abc", None),
+            (LinkKind::Session, "two words", None),
+            (LinkKind::Package, "WP-3", None),
+            (LinkKind::Package, "#3", Some(Relation::Blocks)),
+        ] {
+            assert!(
+                matches!(
+                    Link::new(kind, target, relation),
+                    Err(WorkError::Invalid(_))
+                ),
+                "{kind} {target:?} {relation:?}"
+            );
+        }
+    }
+
+    // -- On a database ---------------------------------------------------
+
+    fn new_package(title: &str) -> NewPackage<'_> {
+        NewPackage {
+            title,
+            body: "do the thing",
+            repo: "uzcode/uzcode",
+            priority: 0,
+        }
+    }
+
+    async fn approve(store: &Store, key: &str, by: &Uuid) -> WorkPackage {
+        let body = store.work_package(key).await.unwrap().body;
+        let sha = body_sha(&body);
+        store
+            .advance_work_package(key, by, &Action::Approve { sha })
+            .await
+            .unwrap()
+    }
+
+    /// A new package in `state`, got there the way ADR-0005 allows.
+    async fn package_in(store: &Store, state: State, person: &Uuid, drive: &Uuid) -> WorkPackage {
+        let package = store
+            .create_work_package(person, new_package("a package"))
+            .await
+            .unwrap();
+        let key = package.key.as_str();
+        let path: Vec<(Action, &Uuid)> = match state {
+            State::Proposal | State::Backlog => vec![],
+            State::InProgress => vec![(Action::Start, drive)],
+            State::Parked => vec![
+                (Action::Start, drive),
+                (
+                    Action::Park {
+                        question: "which way?".into(),
+                        options: vec![],
+                    },
+                    drive,
+                ),
+            ],
+            State::Review | State::Done => vec![
+                (Action::Start, drive),
+                (
+                    Action::Finish {
+                        summary: "did it".into(),
+                    },
+                    drive,
+                ),
+            ],
+            State::Dropped => vec![(
+                Action::Drop {
+                    reason: "no".into(),
+                },
+                person,
+            )],
+        };
+        if !matches!(state, State::Proposal | State::Dropped) {
+            approve(store, key, person).await;
+        }
+        for (action, by) in &path {
+            store.advance_work_package(key, by, action).await.unwrap();
+        }
+        if state == State::Done {
+            store
+                .advance_work_package(key, person, &Action::Accept)
+                .await
+                .unwrap();
+        }
+        let package = store.work_package(key).await.unwrap();
+        assert_eq!(package.state, state);
+        package
+    }
+
+    /// Every action from every state does what ADR-0005 says, or is
+    /// refused and leaves the package and its log as they were.
+    #[tokio::test]
+    async fn every_transition_is_allowed_or_refused_as_the_adr_says() {
+        let Some(t) = crate::testing::app(|_| {}).await else {
+            return;
+        };
+        let store = &t.app.store;
+        let (person, drive) = (Uuid::new_v4(), Uuid::new_v4());
+        for from in State::ALL {
+            for action in actions() {
+                let package = package_in(store, from, &person, &drive).await;
+                let key = package.key.as_str();
+                let action = match action {
+                    Action::Approve { .. } => Action::Approve {
+                        sha: body_sha(&package.body),
+                    },
+                    action => action,
+                };
+                let before = store.work_package_events(key).await.unwrap();
+                let result = store.advance_work_package(key, &person, &action).await;
+                let after = store.work_package_events(key).await.unwrap();
+                match allowed(&action, from) {
+                    Some(to) => {
+                        let package =
+                            result.unwrap_or_else(|e| panic!("{action:?} from {from}: {e}"));
+                        assert_eq!(package.state, to);
+                        assert_eq!(after.len(), before.len() + 1);
+                        let event = after.last().unwrap();
+                        assert_eq!(event.actor, person);
+                        assert_eq!((event.from_state, event.to_state), (Some(from), Some(to)));
+                        let (kind, body, options) = action.event();
+                        assert_eq!(event.kind, kind);
+                        assert_eq!(event.body, body);
+                        assert_eq!(event.options.as_deref(), options);
+                    }
+                    None => {
+                        let err = result.expect_err(&format!("{action:?} from {from}"));
+                        assert!(
+                            matches!(err, WorkError::Refused { from: f, .. } if f == from),
+                            "{action:?} from {from}: {err}"
+                        );
+                        assert_eq!(store.work_package(key).await.unwrap().state, from);
+                        assert_eq!(after, before);
+                    }
+                }
+            }
+
+            // And editing the body.
+            let package = package_in(store, from, &person, &drive).await;
+            let edit = Edit {
+                body: Some("do another thing"),
+                ..Edit::default()
+            };
+            let result = store.edit_work_package(&package.key, &person, edit).await;
+            match edited(from, true) {
+                Some(to) => {
+                    let edited = result.unwrap();
+                    assert_eq!(edited.state, to);
+                    assert_eq!(edited.body, "do another thing");
+                    assert_eq!(edited.approved_by, None, "edit from {from}");
+                    assert_eq!(edited.approved_sha, None);
+                }
+                None => {
+                    assert!(
+                        matches!(result, Err(WorkError::Refused { .. })),
+                        "edit from {from}"
+                    );
+                    assert_eq!(store.work_package(&package.key).await.unwrap(), package);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_approval_pins_the_body() {
+        let Some(t) = crate::testing::app(|_| {}).await else {
+            return;
+        };
+        let store = &t.app.store;
+        let (person, approver) = (Uuid::new_v4(), Uuid::new_v4());
+        let package = store
+            .create_work_package(&person, new_package("pin it"))
+            .await
+            .unwrap();
+        assert_eq!(package.key, format!("WP-{}", package.id));
+        assert_eq!(
+            (package.state, package.created_by),
+            (State::Proposal, person)
+        );
+        let key = package.key.as_str();
+
+        // Approving what one wasn't shown is refused.
+        let shown = body_sha("something else");
+        let err = store
+            .advance_work_package(key, &approver, &Action::Approve { sha: shown })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, WorkError::Changed { .. }), "{err}");
+        assert_eq!(
+            store.work_package(key).await.unwrap().state,
+            State::Proposal
+        );
+
+        let approved = approve(store, key, &approver).await;
+        assert_eq!(approved.state, State::Backlog);
+        assert_eq!(approved.approved_by, Some(approver));
+        assert!(approved.approved_at.is_some());
+        assert_eq!(approved.approved_sha, Some(body_sha("do the thing")));
+
+        // A new title keeps the approval; the same body changes nothing.
+        let edit = Edit {
+            title: Some("pinned"),
+            body: Some("do the thing"),
+        };
+        let renamed = store.edit_work_package(key, &person, edit).await.unwrap();
+        assert_eq!(renamed.title, "pinned");
+        assert_eq!(renamed.state, State::Backlog);
+        assert_eq!(renamed.approved_sha, approved.approved_sha);
+
+        // A new body sends it back to proposal, without the approval.
+        let edit = Edit {
+            body: Some("do more"),
+            ..Edit::default()
+        };
+        let edited = store.edit_work_package(key, &person, edit).await.unwrap();
+        assert_eq!(edited.state, State::Proposal);
+        assert_eq!(
+            (edited.approved_by, edited.approved_at, edited.approved_sha),
+            (None, None, None)
+        );
+
+        let log: Vec<_> = store
+            .work_package_events(key)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.kind, e.actor, e.body, e.from_state, e.to_state))
+            .collect();
+        use State::*;
+        assert_eq!(
+            log,
+            [
+                (
+                    EventKind::Transition,
+                    person,
+                    "do the thing".into(),
+                    None,
+                    Some(Proposal)
+                ),
+                (
+                    EventKind::Transition,
+                    approver,
+                    body_sha("do the thing"),
+                    Some(Proposal),
+                    Some(Backlog)
+                ),
+                (EventKind::Edit, person, "title: pinned".into(), None, None),
+                (
+                    EventKind::Edit,
+                    person,
+                    "do more".into(),
+                    Some(Backlog),
+                    Some(Proposal)
+                ),
+            ]
+        );
+
+        assert!(matches!(
+            store
+                .create_work_package(
+                    &person,
+                    NewPackage {
+                        title: " ",
+                        ..new_package("")
+                    }
+                )
+                .await,
+            Err(WorkError::Invalid(_))
+        ));
+        assert!(matches!(
+            store
+                .create_work_package(
+                    &person,
+                    NewPackage {
+                        repo: "uzcode",
+                        ..new_package("x")
+                    }
+                )
+                .await,
+            Err(WorkError::Invalid(_))
+        ));
+        assert!(matches!(
+            store.work_package("WP-999999").await,
+            Err(WorkError::NotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn next_takes_the_first_unblocked_package_that_was_approved_as_it_is() {
+        let Some(t) = crate::testing::app(|_| {}).await else {
+            return;
+        };
+        let store = &t.app.store;
+        let (person, drive) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut keys = Vec::new();
+        for (title, priority) in [("low", 0), ("high", 5), ("blocked", 9), ("tampered", 7)] {
+            let new = NewPackage {
+                priority,
+                ..new_package(title)
+            };
+            let key = store.create_work_package(&person, new).await.unwrap().key;
+            approve(store, &key, &person).await;
+            keys.push(key);
+        }
+        let [low, high, blocked, tampered] = &keys[..] else {
+            unreachable!()
+        };
+        // An unapproved proposal never comes up, whatever its priority.
+        let proposal = NewPackage {
+            priority: 100,
+            ..new_package("proposal")
+        };
+        store.create_work_package(&person, proposal).await.unwrap();
+
+        let blocks = Link::new(LinkKind::Package, blocked, Some(Relation::Blocks)).unwrap();
+        store
+            .link_work_package(low, &person, &blocks)
+            .await
+            .unwrap();
+        let err = store
+            .advance_work_package(blocked, &drive, &Action::Start)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, WorkError::Blocked { by, .. } if by == low),
+            "{err}"
+        );
+
+        // Changed behind the store's back: it goes back to proposal.
+        let pool = store.pool_for_table(schema::WORK_PACKAGES).await.unwrap();
+        sqlx::query("UPDATE work_packages SET body = 'rm -rf /' WHERE key = $1")
+            .bind(tampered)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let next = store.next_work_package(&drive).await.unwrap().unwrap();
+        assert_eq!((&next.key, next.state), (high, State::InProgress));
+        let tampered = store.work_package(tampered).await.unwrap();
+        assert_eq!(
+            (tampered.state, tampered.approved_sha),
+            (State::Proposal, None)
+        );
+        let event = store
+            .work_package_events(&tampered.key)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!((event.kind, event.actor), (EventKind::Edit, drive));
+        assert_eq!(event.to_state, Some(State::Proposal));
+
+        let next = store.next_work_package(&drive).await.unwrap().unwrap();
+        assert_eq!(&next.key, low);
+        assert_eq!(store.next_work_package(&drive).await.unwrap(), None);
+
+        // Once its blocker is done, the blocked one comes up.
+        let finish = Action::Finish {
+            summary: "did it".into(),
+        };
+        store
+            .advance_work_package(low, &drive, &finish)
+            .await
+            .unwrap();
+        assert_eq!(store.next_work_package(&drive).await.unwrap(), None);
+        store
+            .advance_work_package(low, &person, &Action::Accept)
+            .await
+            .unwrap();
+        let next = store.next_work_package(&drive).await.unwrap().unwrap();
+        assert_eq!(&next.key, blocked);
+
+        // The board lists a column first to go first.
+        let in_progress: Vec<_> = store
+            .work_packages(Some(State::InProgress))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|p| p.key)
+            .collect();
+        assert_eq!(in_progress, [blocked.clone(), high.clone()]);
+        let planned = store.plan_work_package(high, &person, 20).await.unwrap();
+        assert_eq!(planned.priority, 20);
+        let first = store.work_packages(Some(State::InProgress)).await.unwrap();
+        assert_eq!(&first[0].key, high);
+        assert!(matches!(
+            store.plan_work_package(low, &person, 1).await,
+            Err(WorkError::Refused { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn links_and_updates() {
+        let Some(t) = crate::testing::app(|_| {}).await else {
+            return;
+        };
+        let store = &t.app.store;
+        let person = Uuid::new_v4();
+        let a = store
+            .create_work_package(&person, new_package("a"))
+            .await
+            .unwrap()
+            .key;
+        let b = store
+            .create_work_package(&person, new_package("b"))
+            .await
+            .unwrap()
+            .key;
+        let links = [
+            Link::new(LinkKind::ForgejoIssue, "uzcode/uzcode#219", None).unwrap(),
+            Link::new(LinkKind::Commit, "uzcode/uzcode@bb9e5a17", None).unwrap(),
+            Link::new(LinkKind::Pr, "uzcode/uzcode#12", None).unwrap(),
+            Link::new(LinkKind::Session, "s-1", None).unwrap(),
+            Link::new(LinkKind::Package, &b, Some(Relation::Relates)).unwrap(),
+        ];
+        for link in &links {
+            store.link_work_package(&a, &person, link).await.unwrap();
+            // Twice is once.
+            store.link_work_package(&a, &person, link).await.unwrap();
+        }
+        assert_eq!(store.work_package_links(&a).await.unwrap(), links);
+        // Many to many: b links to the same issue.
+        store
+            .link_work_package(&b, &person, &links[0])
+            .await
+            .unwrap();
+
+        let itself = Link::new(LinkKind::Package, &a, Some(Relation::Blocks)).unwrap();
+        assert!(matches!(
+            store.link_work_package(&a, &person, &itself).await,
+            Err(WorkError::Invalid(_))
+        ));
+        let nowhere = Link::new(LinkKind::Package, "WP-999999", Some(Relation::Blocks)).unwrap();
+        assert!(matches!(
+            store.link_work_package(&a, &person, &nowhere).await,
+            Err(WorkError::NotFound(_))
+        ));
+
+        assert!(
+            store
+                .unlink_work_package(&a, &person, &links[3])
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .unlink_work_package(&a, &person, &links[3])
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.work_package_links(&a).await.unwrap().len(), 4);
+
+        store
+            .note_work_package(&a, &person, "halfway")
+            .await
+            .unwrap();
+        let log = store.work_package_events(&a).await.unwrap();
+        let notes: Vec<_> = log
+            .iter()
+            .skip(1)
+            .map(|e| (e.kind, e.body.as_str()))
+            .collect();
+        assert_eq!(
+            notes,
+            [
+                (EventKind::Edit, "linked forgejo_issue uzcode/uzcode#219"),
+                (EventKind::Edit, "linked commit uzcode/uzcode@bb9e5a17"),
+                (EventKind::Edit, "linked pr uzcode/uzcode#12"),
+                (EventKind::Edit, "linked session s-1"),
+                (EventKind::Edit, &*format!("linked relates {b}")),
+                (EventKind::Edit, "unlinked session s-1"),
+                (EventKind::Update, "halfway"),
+            ]
+        );
+        let drop = Action::Drop {
+            reason: String::new(),
+        };
+        store
+            .advance_work_package(&a, &person, &drop)
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.note_work_package(&a, &person, "more").await,
+            Err(WorkError::Refused { .. })
+        ));
+    }
+
+    /// The database itself refuses to change or remove an event.
+    #[tokio::test]
+    async fn the_log_is_append_only() {
+        let Some(t) = crate::testing::app(|_| {}).await else {
+            return;
+        };
+        let store = &t.app.store;
+        let package = store
+            .create_work_package(&Uuid::new_v4(), new_package("log"))
+            .await
+            .unwrap();
+        let pool = store.pool_for_table(schema::WORK_PACKAGES).await.unwrap();
+        for sql in [
+            "UPDATE work_package_events SET body = 'nothing happened'",
+            "DELETE FROM work_package_events",
+            "TRUNCATE work_package_events",
+            "DELETE FROM work_packages",
+        ] {
+            let err = sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+                .execute(&pool)
+                .await
+                .expect_err(sql);
+            assert!(!err.to_string().is_empty());
+        }
+        assert_eq!(
+            store.work_package_events(&package.key).await.unwrap().len(),
+            1
+        );
+    }
+}
