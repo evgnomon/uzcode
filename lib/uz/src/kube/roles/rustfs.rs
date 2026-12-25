@@ -21,6 +21,12 @@
 //! alone. The web console is not exposed, not even to the Envoys:
 //! `uz forward rustfs` brings it to localhost.
 //!
+//! RustFS runs on gVisor's kernel with the host's sockets
+//! (`gvisor-hostnet`, `rustfs_gvisor`, see [`sandbox`](super::sandbox),
+//! #240): it parses every S3 request from the internet, and `uz forward
+//! rustfs`, `uz fs`, `uz ci` and obs reach its S3 API with `kubectl
+//! port-forward`, which a sandbox with its own network stack doesn't take.
+//!
 //! Variables (`-e` or the user config):
 //!
 //! * `rustfs_host`: the name the S3 API answers on, e.g. `s3.example.com`.
@@ -47,7 +53,7 @@ use crate::kube::cluster::{CONTROL_PLANE, Cluster};
 use crate::kube::roles::envoy_gateway::{self, ISSUER, Leftovers, Site, forget_traefik};
 use crate::kube::roles::forgejo::{bytes, check_resolves, dns, volume_workers};
 use crate::kube::roles::hcloud_csi::{DRIVER, GENERIC_CLASS, PROVIDER, PROVIDER_KEY};
-use crate::kube::roles::{mesh, netpol, obs};
+use crate::kube::roles::{mesh, netpol, obs, sandbox};
 use crate::kube::{apply, get_json, kubectl, restricted_container, restricted_pod, unset, var};
 use crate::password::{self, Charset};
 use anyhow::{Result, bail};
@@ -76,6 +82,10 @@ pub struct Settings {
     pub dns_zone: String,
     /// `rustfs_clients`: namespaces let in besides the edge and obs.
     pub clients: Vec<String>,
+    /// The RuntimeClass RustFS runs with
+    /// ([`sandbox::Settings::rustfs_class`], #240): gVisor, or runc
+    /// without one.
+    pub runtime_class: Option<String>,
 }
 
 impl Settings {
@@ -107,6 +117,7 @@ impl Settings {
             class: var(vars, "rustfs_storage_class")?.unwrap_or_else(|| GENERIC_CLASS.into()),
             dns_target,
             dns_zone,
+            runtime_class: None,
         })
     }
 
@@ -211,6 +222,10 @@ impl Settings {
                 },
             },
         });
+        sandbox::put_on(
+            &mut deployment["spec"]["template"]["spec"],
+            self.runtime_class.as_deref(),
+        );
         let gate = self.gate();
         gate.add_to(&mut deployment);
         let service = json!({
@@ -236,8 +251,15 @@ impl Settings {
     }
 }
 
-pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()> {
-    let settings = Arc::new(Settings::load(vars)?);
+pub fn tasks(
+    plan: &mut Plan,
+    cluster: &Arc<Cluster>,
+    vars: &Vars,
+    runtime_class: Option<String>,
+) -> Result<()> {
+    let mut settings = Settings::load(vars)?;
+    settings.runtime_class = runtime_class;
+    let settings = Arc::new(settings);
     let start = plan.tasks().len();
 
     let (c, s) = (cluster.clone(), settings.clone());
@@ -248,11 +270,14 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()>
     );
 
     let c = cluster.clone();
-    let namespace = super::tokens::namespace_without_token(json!({
-        "apiVersion": "v1",
-        "kind": "Namespace",
-        "metadata": {"name": NAMESPACE},
-    }))
+    let namespace = super::tokens::namespace_without_token(sandbox::label(
+        json!({
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": {"name": NAMESPACE},
+        }),
+        settings.runtime_class.as_deref(),
+    ))
     .to_string();
     plan.add(
         Task::new("rustfs/namespace", "Create the rustfs namespace")
@@ -298,6 +323,8 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()>
                 "hcloud_csi/storage-classes",
                 // Its Gateway needs the class.
                 envoy_gateway::READY,
+                // Its kernel's RuntimeClass.
+                sandbox::READY,
                 // Its gate's certificate comes from the mesh's CA.
                 "mesh/ca",
             ])
@@ -620,7 +647,21 @@ mod tests {
             dns_target: None,
             dns_zone: "example.com".into(),
             clients: Vec::new(),
+            runtime_class: None,
         }
+    }
+
+    #[test]
+    fn runs_on_gvisor_when_there_is_a_class() {
+        let pod = |s: &Settings| {
+            item(&s.manifest("10Gi"), "Deployment")["spec"]["template"]["spec"].clone()
+        };
+        assert!(pod(&settings()).get("runtimeClassName").is_none());
+        let on = Settings {
+            runtime_class: Some("gvisor-hostnet".into()),
+            ..settings()
+        };
+        assert_eq!(pod(&on)["runtimeClassName"], "gvisor-hostnet");
     }
 
     fn item<'a>(list: &'a Value, kind: &str) -> &'a Value {

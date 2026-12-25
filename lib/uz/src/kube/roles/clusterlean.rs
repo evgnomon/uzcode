@@ -15,7 +15,10 @@
 //! apex, and the names on the cluster's own name servers
 //! ([`dns`](super::dns)). The namespace takes connections from the Envoys
 //! only (ADR-0001), and those through the site's gate, by the Envoys'
-//! certificate ([`mesh`](super::mesh), #10).
+//! certificate ([`mesh`](super::mesh), #10). The site runs on gVisor's
+//! kernel, network stack and all (`clusterlean_gvisor`, see
+//! [`sandbox`](super::sandbox), #240): it parses the internet's requests
+//! and the contact form's messages, and nothing port-forwards to it.
 //!
 //! Variables (`-e` or the user config):
 //!
@@ -55,7 +58,7 @@ use crate::kube::cluster::{CONTROL_PLANE, Cluster};
 use crate::kube::roles::console::{registry_login, secret_field};
 use crate::kube::roles::envoy_gateway::{self, ISSUER, Site};
 use crate::kube::roles::forgejo::check_resolves;
-use crate::kube::roles::{ha, mail, mesh};
+use crate::kube::roles::{ha, mail, mesh, sandbox};
 use crate::kube::{apply, get_json, kubectl, restricted_container, restricted_pod, unset, var};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
@@ -95,6 +98,10 @@ pub struct Settings {
     /// The form sends through the site's caller gate to the cluster's own
     /// Stalwart ([`caller`]), not to `smtp_host` itself.
     pub smtp_gated: bool,
+    /// The RuntimeClass the site runs with
+    /// ([`sandbox::Settings::clusterlean_class`], #240): gVisor, or runc
+    /// without one.
+    pub runtime_class: Option<String>,
 }
 
 fn labels() -> Value {
@@ -172,6 +179,7 @@ impl Settings {
             smtp_user: name(var(vars, "clusterlean_smtp_user")?)
                 .unwrap_or_else(|| format!("no-reply@{mail_zone}")),
             host,
+            runtime_class: None,
         })
     }
 
@@ -213,6 +221,10 @@ impl Settings {
         if self.pull_registry().is_some() {
             web["spec"]["template"]["spec"]["imagePullSecrets"] = json!([{"name": PULL_SECRET}]);
         }
+        sandbox::put_on(
+            &mut web["spec"]["template"]["spec"],
+            self.runtime_class.as_deref(),
+        );
         let gate = self.gate();
         gate.add_to(&mut web);
         let caller = self.smtp_gated.then(caller);
@@ -305,8 +317,15 @@ impl Settings {
     }
 }
 
-pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()> {
-    let settings = Arc::new(Settings::load(vars)?);
+pub fn tasks(
+    plan: &mut Plan,
+    cluster: &Arc<Cluster>,
+    vars: &Vars,
+    runtime_class: Option<String>,
+) -> Result<()> {
+    let mut settings = Settings::load(vars)?;
+    settings.runtime_class = runtime_class;
+    let settings = Arc::new(settings);
     let start = plan.tasks().len();
 
     let (c, s) = (cluster.clone(), settings.clone());
@@ -320,11 +339,14 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()>
     );
 
     let c = cluster.clone();
-    let namespace = super::tokens::namespace_without_token(json!({
-        "apiVersion": "v1",
-        "kind": "Namespace",
-        "metadata": {"name": NAMESPACE},
-    }))
+    let namespace = super::tokens::namespace_without_token(sandbox::label(
+        json!({
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": {"name": NAMESPACE},
+        }),
+        settings.runtime_class.as_deref(),
+    ))
     .to_string();
     plan.add(
         Task::new("clusterlean/namespace", "Create the clusterlean namespace")
@@ -381,6 +403,8 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()>
             // there, so the names have to resolve by then.
             "clusterlean/dns",
             envoy_gateway::READY,
+            // Its kernel's RuntimeClass.
+            sandbox::READY,
             // The gate's certificate comes from the mesh's CA.
             "mesh/ca",
         ])
@@ -694,7 +718,28 @@ mod tests {
             smtp_port: 465,
             smtp_user: "no-reply@example.net".into(),
             smtp_gated: true,
+            runtime_class: None,
         }
+    }
+
+    #[test]
+    fn the_site_runs_on_gvisor_when_there_is_a_class() {
+        let pod = |s: &Settings| {
+            let m = s.manifest("web:abc");
+            m["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|i| i["kind"] == "Deployment")
+                .unwrap()["spec"]["template"]["spec"]
+                .clone()
+        };
+        assert!(pod(&settings()).get("runtimeClassName").is_none());
+        let on = Settings {
+            runtime_class: Some("gvisor".into()),
+            ..settings()
+        };
+        assert_eq!(pod(&on)["runtimeClassName"], "gvisor");
     }
 
     #[test]

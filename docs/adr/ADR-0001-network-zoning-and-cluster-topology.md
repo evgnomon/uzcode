@@ -169,7 +169,7 @@ If the cluster runs on k3s, these defaults must change:
 | Risk | Mitigation |
 |---|---|
 | Ingress proxy exploit on `ingress` | Managed WAF in front, gVisor (in force, and enforced by `uzcode-sandbox` since #238), no API access, node-level isolation |
-| Container escape on a `worker` node | Restricted PSS, gVisor where exposed (Forgejo and the registry since #236, the console, its API and IAM since #237; RustFS and clusterlean.com to follow, #240), enforced by `uzcode-sandbox` (#238), minimal tokens, runtime detection |
+| Container escape on a `worker` node | Restricted PSS, gVisor where exposed (Forgejo and the registry since #236, the console, its API and IAM since #237, RustFS and clusterlean.com since #240), enforced by `uzcode-sandbox` (#238), minimal tokens, runtime detection |
 | Stolen service account token | No automount, minimal RBAC, bound short-lived tokens, audit alerts |
 | VPN zero-day on `bastion` | WireGuard's small attack surface, DDNS allowlist, no stored credentials on `bastion` |
 | DDNS account takeover | VPN still requires device keys and SSO; DDNS is only an outer layer |
@@ -768,13 +768,13 @@ What that sets up:
   role labels its own namespace while its pods run on gVisor, from the
   same decision that gives them the class: the Envoys'
   (`envoy-gateway-system`), `dns`, `mail`, `forgejo`, `registry`,
-  `console`, `iam`, `workspace` and `ci`; RustFS and clusterlean.com when
-  they move over (#240). A pod there that takes nothing from the internet
-  says so with `uzcode.ai/sandbox=exempt` on itself: the console's and
-  IAM's Postgres, the Envoy Gateway controller and its certificate job, and
-  uz's own probes and copy pods. `gvisor: false` in the user config (or
-  `forgejo_gvisor`, `registry_gvisor`, `console_gvisor`, `iam_gvisor`)
-  puts a role back on runc and takes its namespace's label off with it; a
+  `console`, `iam`, `rustfs`, `clusterlean` (#240), `workspace` and `ci`.
+  A pod there that takes nothing from the internet says so with
+  `uzcode.ai/sandbox=exempt` on itself: the console's and IAM's Postgres,
+  the Envoy Gateway controller and its certificate job, and uz's own
+  probes and copy pods. `gvisor: false` in the user config (or
+  `forgejo_gvisor`, `registry_gvisor`, `console_gvisor`, `iam_gvisor`,
+  `rustfs_gvisor`, `clusterlean_gvisor`) puts a role back on runc and takes its namespace's label off with it; a
   node without gVisor does the same until its `uzcoded` has it. Nothing
   sets one today: `gvisor` is `true` by default, on every cluster.
 - No node's NodePorts (30000-32767) take the internet. kube-proxy sends a
@@ -1089,8 +1089,10 @@ Not done by uzcode (yet), and left to the managed services or to you:
 - The staff port closed in the ingress nodes' firewall to all but the
   bastions, ahead of Envoy's own check (#187, Amendment 3). Staff tokens
   are behind a passkey touch at IAM (#186).
-- gVisor for RustFS and clusterlean.com (#240): the rest runs on it, and
-  is held there (above).
+- gVisor for the sites no uzcode role deploys: evgnomon.org and
+  archive.uzcode.ai's proxy (`evgnomon`), idiomatic.rs (`idiomatic-rs`)
+  and clusterlean.net's page (`default`) still run on runc (#244). Every
+  role's internet-facing pods run on gVisor, and are held there (above).
 - Image builds and registry pushes from CI jobs (#63), and the internal
   edge that takes the registry off the internet (#64).
 - Default-deny network policies for your own namespaces, and default-deny

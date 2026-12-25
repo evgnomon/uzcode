@@ -48,12 +48,13 @@ pub fn plan(cluster: &Arc<Cluster>, vars: &Vars) -> Result<Plan> {
     // Forgejo and the registry, right behind the edge, on gVisor too (#236).
     roles::forgejo::tasks(&mut plan, cluster, vars, sandbox.forgejo_class())?;
     roles::registry::tasks(&mut plan, cluster, vars, sandbox.registry_class())?;
-    roles::rustfs::tasks(&mut plan, cluster, vars)?;
+    // RustFS and clusterlean.com, also right behind the edge (#240).
+    roles::rustfs::tasks(&mut plan, cluster, vars, sandbox.rustfs_class())?;
     roles::cnpg::tasks(&mut plan, cluster, vars)?;
     // The console, its API and IAM, also right behind the edge (#237).
     roles::console::tasks(&mut plan, cluster, vars, sandbox.console_class())?;
     roles::iam::tasks(&mut plan, cluster, vars, sandbox.iam_class())?;
-    roles::clusterlean::tasks(&mut plan, cluster, vars)?;
+    roles::clusterlean::tasks(&mut plan, cluster, vars, sandbox.clusterlean_class())?;
     roles::mail::tasks(&mut plan, cluster, vars, sandbox.hostnet_class())?;
     roles::dns::tasks(&mut plan, cluster, vars, &layout, sandbox.hostnet_class())?;
     roles::obs::tasks(&mut plan, cluster, vars, &layout)?;

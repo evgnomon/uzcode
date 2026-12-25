@@ -289,6 +289,13 @@ false` keeps one on runc; their Postgres stays on runc, as nothing from
 the internet reaches it. Idle, each pod spends about 30 millicores more
 than on runc (a few before) and 25 to 60 MiB more memory.
 
+RustFS and clusterlean.com with its contact form follow (#240): RustFS
+onto `gvisor-hostnet`, since `uz forward rustfs`, `uz fs`, `uz ci` and
+obs reach its S3 API with `kubectl port-forward`; the site onto `gvisor`.
+`rustfs_gvisor: false` or `clusterlean_gvisor: false` keeps one on runc.
+The site spends about 50 millicores more per pod there, and RustFS, idle,
+five to ten times its 50 on runc (#245 looks for why).
+
 And they stay there (#238). `uz kube sync` puts the admission policy
 `uzcode-sandbox` on the cluster, and each of those roles, the workspaces
 and CI label their namespace `uzcode.ai/sandbox=required` while their

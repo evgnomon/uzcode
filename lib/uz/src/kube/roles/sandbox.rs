@@ -45,6 +45,14 @@
 //!   page and OpenID Connect issuer. Nothing port-forwards to them either:
 //!   their Services have the gates' ports, and the API's own one, which
 //!   only the console's pods call.
+//! * RustFS on [`HOSTNET_CLASS`] ([`Settings::rustfs_class`], #240): the
+//!   S3 API behind archive.uzcode.ai and the compile caches. `uz forward
+//!   rustfs`, `uz fs`, `uz ci` and obs's dashboards task reach its S3 API
+//!   (and the console) with `kubectl port-forward`.
+//! * clusterlean.com and its contact form on [`CLASS`]
+//!   ([`Settings::clusterlean_class`], #240): its Service has the gate's
+//!   port alone, and the form's mail leaves through the site's caller gate
+//!   in its own pod.
 //!
 //! * `sandbox/runtime_class`: the RuntimeClasses. The edge roles run their
 //!   pods with them ([`Settings::class`], [`Settings::hostnet_class`]) once
@@ -63,7 +71,7 @@
 //!   decision that names their class, and takes the label off when they
 //!   go back to runc (a `false` below, or a node without gVisor): the
 //!   Envoys', `dns`, `mail`, `forgejo`, `registry`, `console`, `iam`,
-//!   `workspace` and `ci`. A pod there that takes nothing from the internet
+//!   `rustfs`, `clusterlean`, `workspace` and `ci`. A pod there that takes nothing from the internet
 //!   carries [`EXEMPT`] ([`exempt`]): the console's and IAM's Postgres,
 //!   the Envoy Gateway controller and its certificate job, `uz kube volume
 //!   move`'s copy pods, `uz kube heal`'s stand-in CI jobs.
@@ -85,9 +93,10 @@
 //!
 //! * `gvisor`: `false` keeps the edge pods on runc (at the top level for
 //!   all clusters, or under `kube.<context>` for one); default `true`.
-//! * `forgejo_gvisor`, `registry_gvisor`, `console_gvisor`, `iam_gvisor`:
-//!   `false` keeps Forgejo, the registry, the console (with its API) or
-//!   IAM on runc (default: `gvisor`'s value).
+//! * `forgejo_gvisor`, `registry_gvisor`, `console_gvisor`, `iam_gvisor`,
+//!   `rustfs_gvisor`, `clusterlean_gvisor`: `false` keeps Forgejo, the
+//!   registry, the console (with its API), IAM, RustFS or clusterlean.com
+//!   on runc (default: `gvisor`'s value).
 
 use crate::configure::engine::{Plan, Task};
 use crate::configure::vars::Vars;
@@ -141,6 +150,10 @@ pub struct Settings {
     pub console: bool,
     /// `iam_gvisor`: IAM runs on gVisor.
     pub iam: bool,
+    /// `rustfs_gvisor`: RustFS runs on gVisor.
+    pub rustfs: bool,
+    /// `clusterlean_gvisor`: clusterlean.com runs on gVisor.
+    pub clusterlean: bool,
     /// The nodes without [`LABEL`]: their containerd has no gVisor yet.
     pub missing: Vec<String>,
     /// The nodes without [`HOSTNET_LABEL`].
@@ -166,6 +179,8 @@ impl Settings {
             registry: var(vars, "registry_gvisor")?.unwrap_or(wanted),
             console: var(vars, "console_gvisor")?.unwrap_or(wanted),
             iam: var(vars, "iam_gvisor")?.unwrap_or(wanted),
+            rustfs: var(vars, "rustfs_gvisor")?.unwrap_or(wanted),
+            clusterlean: var(vars, "clusterlean_gvisor")?.unwrap_or(wanted),
             missing: without(LABEL),
             missing_hostnet: without(HOSTNET_LABEL),
             nodes: cluster.nodes.len(),
@@ -215,6 +230,21 @@ impl Settings {
             .then(|| CLASS.to_string())
     }
 
+    /// The RuntimeClass RustFS runs with: [`HOSTNET_CLASS`], so `uz
+    /// forward rustfs`, `uz fs` and the others still reach its S3 API,
+    /// when `rustfs_gvisor` and every node has it, else none (runc).
+    pub fn rustfs_class(&self) -> Option<String> {
+        self.ready(self.rustfs, &self.missing_hostnet)
+            .then(|| HOSTNET_CLASS.to_string())
+    }
+
+    /// The RuntimeClass clusterlean.com runs with: [`CLASS`] when
+    /// `clusterlean_gvisor` and every node has it, else none (runc).
+    pub fn clusterlean_class(&self) -> Option<String> {
+        self.ready(self.clusterlean, &self.missing)
+            .then(|| CLASS.to_string())
+    }
+
     fn ready(&self, wanted: bool, missing: &[String]) -> bool {
         wanted && self.nodes > 0 && missing.is_empty()
     }
@@ -257,6 +287,8 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<Arc
                 (s.registry, "registry_gvisor", "the registry"),
                 (s.console, "console_gvisor", "the console and its API"),
                 (s.iam, "iam_gvisor", "IAM"),
+                (s.rustfs, "rustfs_gvisor", "RustFS"),
+                (s.clusterlean, "clusterlean_gvisor", "clusterlean.com"),
             ] {
                 if !wanted {
                     ctx.note(&format!("{var} is false: {pods} run on runc"));
@@ -287,6 +319,14 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<Arc
                     "the console and its API",
                 ),
                 (s.iam, CLASS, LABEL, &s.missing, "IAM"),
+                (
+                    s.rustfs,
+                    HOSTNET_CLASS,
+                    HOSTNET_LABEL,
+                    &s.missing_hostnet,
+                    "RustFS",
+                ),
+                (s.clusterlean, CLASS, LABEL, &s.missing, "clusterlean.com"),
             ] {
                 if !wanted {
                     continue;
@@ -397,6 +437,8 @@ mod tests {
             registry: wanted,
             console: wanted,
             iam: wanted,
+            rustfs: wanted,
+            clusterlean: wanted,
             missing: missing.clone(),
             missing_hostnet: missing,
             nodes: 3,
@@ -477,6 +519,29 @@ mod tests {
         assert_eq!(alone.class(), None);
         assert_eq!(alone.console_class().as_deref(), Some("gvisor"));
         assert_eq!(alone.iam_class(), None);
+    }
+
+    #[test]
+    fn rustfs_and_clusterlean_follow_gvisor_unless_told_otherwise() {
+        let on = settings(true, &[]);
+        // uz port-forwards to RustFS's S3 API: the host's sockets.
+        assert_eq!(on.rustfs_class().as_deref(), Some("gvisor-hostnet"));
+        assert_eq!(on.clusterlean_class().as_deref(), Some("gvisor"));
+        let off = Settings {
+            rustfs: false,
+            ..settings(true, &[])
+        };
+        assert_eq!(off.rustfs_class(), None);
+        assert_eq!(off.clusterlean_class().as_deref(), Some("gvisor"));
+        assert_eq!(settings(true, &["workers-a"]).rustfs_class(), None);
+        assert_eq!(settings(true, &["workers-a"]).clusterlean_class(), None);
+        let alone = Settings {
+            clusterlean: true,
+            ..settings(false, &[])
+        };
+        assert_eq!(alone.class(), None);
+        assert_eq!(alone.clusterlean_class().as_deref(), Some("gvisor"));
+        assert_eq!(alone.rustfs_class(), None);
     }
 
     #[test]
