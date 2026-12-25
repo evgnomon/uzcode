@@ -11,11 +11,33 @@
 //! takes go in a ConfigMap; a change to them restarts the pod.
 //!
 //! A workspace runs code nobody vouched for, as root if it likes. Its pod
-//! runs in a user namespace of its own, mounts no service account token,
-//! and the namespace ([`namespace`]) enforces Pod Security `baseline`. Once
-//! the cluster has a `workspace` zone the pods run on its nodes and nowhere
-//! else. Going out, [`network_policy`] lets a workspace reach DNS, the
-//! internet and the edge's public ports, and nothing of the cluster.
+//! mounts no service account token, and the namespace ([`namespace`])
+//! enforces Pod Security `baseline`. Once the cluster has a `workspace`
+//! zone the pods run on its nodes and nowhere else. Going out,
+//! [`network_policy`] lets a workspace reach DNS, the internet and the
+//! edge's public ports, and nothing of the cluster.
+//!
+//! Once every node it may run on has gVisor (`uzcoded`'s `sandbox` module
+//! labels them [`GVISOR_LABEL`]), the pod runs on the [`RUNTIME_CLASS`]
+//! RuntimeClass (#234): what runs in it talks to gVisor's kernel, network
+//! stack and all, not the node's. So a kernel bug is not enough to get out;
+//! it would take one in gVisor too, then one in the few calls gVisor makes
+//! to the node's kernel. Until then it runs on runc, in a user namespace
+//! of its own (`hostUsers: false`), so root in there is an unprivileged
+//! uid on the node, and [`without_gvisor`] names the nodes it waits for.
+//!
+//! On gVisor the pod runs without the user namespace: runsc can't join the
+//! one containerd makes for the pod (the gofer's setns gets EINVAL, google/
+//! gvisor#13303, no release fixes it yet), so the pod would never start.
+//! Root in there is root of gVisor's kernel, not the node's: what it gets
+//! on the node is what gVisor's Sentry may do, under its seccomp filter,
+//! in an empty mount namespace.
+//!
+//! Nothing reaches a workspace over the network: ssh comes in through
+//! `kubectl exec` into its sshd ([`SSHD_INETD`], `uz ws proxy`) and the
+//! console's shells through `kubectl exec` too. Not `kubectl port-forward`:
+//! containerd forwards into the pod's network namespace, where a workspace
+//! on gVisor's network stack listens on nothing.
 
 use std::collections::BTreeSet;
 use std::net::IpAddr;
@@ -31,6 +53,25 @@ pub const LABEL: &str = "uzcode.ai/workspace";
 /// The annotation on the pods with the fingerprint of the keys.
 const KEYS_FINGERPRINT: &str = "uzcode.ai/keys-fingerprint";
 pub const SSH_PORT: u16 = 22;
+/// The workspace's container in its pod.
+pub const CONTAINER: &str = "workspace";
+/// What `kubectl exec` runs in a workspace for one ssh connection: sshd in
+/// inetd mode, speaking SSH on its stdin and stdout, with the config and
+/// host keys the workspace's own sshd has. `-e` because there's no syslog
+/// in there (sshd -i fails without it); ERROR so only what went wrong
+/// reaches ssh's stderr.
+pub const SSHD_INETD: [&str; 5] = ["/usr/sbin/sshd", "-i", "-e", "-o", "LogLevel=ERROR"];
+/// The RuntimeClass a workspace runs on once its nodes have gVisor, as
+/// `uz kube sync` makes it (`uz::kube::roles::sandbox::WORKSPACE_CLASS`):
+/// gVisor with its own network stack, as the Envoys' `gvisor`, and setuid
+/// binaries, which gVisor ignores by default, so `sudo` works. Not
+/// `gvisor-hostnet`, which hands the host kernel's sockets to what runs in
+/// the pod; nothing needs it here since ssh comes through `kubectl exec`,
+/// not a port-forward.
+pub const RUNTIME_CLASS: &str = "gvisor-workspace";
+/// The label `uzcoded` puts on a node whose containerd has
+/// [`RUNTIME_CLASS`]'s runtime (`uz::kube::roles::sandbox::WORKSPACE_LABEL`).
+pub const GVISOR_LABEL: &str = "uzcode.ai/gvisor-workspace";
 /// The zone (ADR-0001) the workspaces run in once the cluster has one:
 /// its nodes are labelled [`ZONE_LABEL`]`=workspace` and tainted
 /// [`ZONE_TAINT_KEY`]`=workspace:NoExecute`.
@@ -85,6 +126,8 @@ pub struct Spec {
     /// Whether the cluster has a workspace [`ZONE`]: then the pod runs
     /// there and nowhere else.
     pub zoned: bool,
+    /// The RuntimeClass the pod runs on, [`runtime_class`]: none is runc.
+    pub runtime_class: Option<String>,
 }
 
 /// A workspace name: a DNS label once `ws-` is in front.
@@ -140,9 +183,10 @@ pub fn edge_ports(forgejo_ssh: Option<u16>) -> Vec<u16> {
     ports
 }
 
-/// What the policy needs to know of a node.
+/// What the policy and the placement need to know of a node.
 #[derive(Debug, Clone, Default)]
 pub struct Node {
+    pub name: String,
     /// Its internal and external IPs, as the kubelet reports them.
     pub addresses: Vec<String>,
     /// The addresses its pods get (`spec.podCIDRs`).
@@ -152,6 +196,8 @@ pub struct Node {
     pub zone: String,
     /// Whether it carries a zone's taint ([`ZONE_TAINT_KEY`]).
     pub zone_tainted: bool,
+    /// Whether its containerd has gVisor ([`GVISOR_LABEL`]).
+    pub gvisor: bool,
 }
 
 /// The nodes in a `kubectl get nodes -o json` list.
@@ -168,6 +214,10 @@ pub fn nodes(list: &Value) -> Vec<Node> {
         .into_iter()
         .flatten()
         .map(|n| Node {
+            name: n["metadata"]["name"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
             addresses: n["status"]["addresses"]
                 .as_array()
                 .into_iter()
@@ -185,6 +235,7 @@ pub fn nodes(list: &Value) -> Vec<Node> {
                 .into_iter()
                 .flatten()
                 .any(|t| t["key"] == ZONE_TAINT_KEY),
+            gvisor: n["metadata"]["labels"][GVISOR_LABEL] == "true",
         })
         .collect()
 }
@@ -192,6 +243,34 @@ pub fn nodes(list: &Value) -> Vec<Node> {
 /// Whether the cluster has a workspace [`ZONE`].
 pub fn zoned(nodes: &[Node]) -> bool {
     nodes.iter().any(|n| n.zone == ZONE)
+}
+
+/// The nodes a workspace may run on: the zone's when the cluster has one,
+/// else any node no zone keeps for itself.
+fn hosts(nodes: &[Node]) -> Vec<&Node> {
+    if zoned(nodes) {
+        nodes.iter().filter(|n| n.zone == ZONE).collect()
+    } else {
+        nodes.iter().filter(|n| !n.zone_tainted).collect()
+    }
+}
+
+/// The nodes a workspace may run on that have no gVisor yet: while there
+/// is one, workspaces stay on runc. Not only a pod's first node matters:
+/// its home volume may hold it to any of them.
+pub fn without_gvisor(nodes: &[Node]) -> Vec<String> {
+    hosts(nodes)
+        .into_iter()
+        .filter(|n| !n.gvisor)
+        .map(|n| n.name.clone())
+        .collect()
+}
+
+/// The RuntimeClass for a workspace on `nodes`: [`RUNTIME_CLASS`] once
+/// every node it may run on has gVisor, else none (runc).
+pub fn runtime_class(nodes: &[Node]) -> Option<String> {
+    let ready = !hosts(nodes).is_empty() && without_gvisor(nodes).is_empty();
+    ready.then(|| RUNTIME_CLASS.to_string())
 }
 
 /// The nodes the edge publishes its ports on: the ingress zone when there
@@ -236,8 +315,8 @@ fn host_cidr(addr: &str) -> Option<(bool, String)> {
 }
 
 /// The workspaces' NetworkPolicy, default-deny both ways. Nothing comes in
-/// over the pod network (`uz ws ssh` comes through `kubectl port-forward`
-/// and the console's shells through `kubectl exec`, which don't). Going
+/// over the pod network (`uz ws ssh` and the console's shells come
+/// through `kubectl exec`, which doesn't). Going
 /// out: DNS to CoreDNS, the internet but not any of `nodes`' addresses,
 /// and the edge's `edge_ports`, at the Envoys and at the addresses of the
 /// nodes they publish them on. So a workspace can apt, git push and pull
@@ -382,14 +461,16 @@ pub fn manifests(spec: &Spec, keys: &str) -> Vec<Value> {
         // The prompt shows the workspace name, not the pod's generated one.
         "hostname": spec.name,
         "terminationGracePeriodSeconds": 10,
-        // Root and sudo in here are an unprivileged uid on the node.
-        "hostUsers": false,
+        // On runc, root and sudo in here are an unprivileged uid on the
+        // node. On gVisor they're gVisor's, and runsc can't start a pod
+        // in a user namespace yet (gvisor#13303).
+        "hostUsers": spec.runtime_class.is_some(),
         // Nothing in a workspace talks to the API as the workspace.
         "automountServiceAccountToken": false,
         // Nor needs to know the cluster's Services.
         "enableServiceLinks": false,
         "containers": [{
-            "name": "workspace",
+            "name": CONTAINER,
             "image": spec.image,
             "imagePullPolicy": if spec.image.ends_with(":latest") { "Always" } else { "IfNotPresent" },
             "env": [
@@ -409,6 +490,9 @@ pub fn manifests(spec: &Spec, keys: &str) -> Vec<Value> {
             {"name": "keys", "configMap": {"name": obj}},
         ],
     });
+    if let Some(class) = &spec.runtime_class {
+        pod["runtimeClassName"] = json!(class);
+    }
     if spec.pull_secret {
         pod["imagePullSecrets"] = json!([{"name": PULL_SECRET}]);
     }
@@ -526,6 +610,7 @@ mod tests {
             cpu: None,
             memory: None,
             zoned: false,
+            runtime_class: None,
         };
         let m = manifests(&spec, "");
         assert_eq!(m[0]["data"]["authorized_keys"], "");
@@ -537,6 +622,74 @@ mod tests {
         assert_eq!(
             claim(&spec)["spec"]["resources"]["requests"]["storage"],
             "20Gi"
+        );
+        // No RuntimeClass: runc, in a user namespace of its own.
+        let pod = &m[1]["spec"]["template"]["spec"];
+        assert!(pod.get("runtimeClassName").is_none());
+        assert_eq!(pod["hostUsers"], false);
+        // On gVisor, without one: runsc can't join it.
+        let on_gvisor = Spec {
+            runtime_class: Some(RUNTIME_CLASS.into()),
+            ..spec
+        };
+        let m = manifests(&on_gvisor, "");
+        let pod = &m[1]["spec"]["template"]["spec"];
+        assert_eq!(pod["runtimeClassName"], "gvisor-workspace");
+        assert_eq!(pod["hostUsers"], true);
+    }
+
+    fn node(name: &str, zone: &str, gvisor: bool) -> Node {
+        Node {
+            name: name.into(),
+            zone: zone.into(),
+            zone_tainted: !zone.is_empty() && zone != "worker",
+            gvisor,
+            ..Node::default()
+        }
+    }
+
+    #[test]
+    fn runs_on_gvisor_once_every_node_it_may_run_on_has_it() {
+        // The zone's nodes are the ones that count.
+        let nodes = [
+            node("cp-1", "", false),
+            node("ci-1", "ci", false),
+            node("workspace-1", ZONE, true),
+            node("workspace-2", ZONE, true),
+        ];
+        assert_eq!(runtime_class(&nodes).as_deref(), Some("gvisor-workspace"));
+        assert!(without_gvisor(&nodes).is_empty());
+        let nodes = [
+            node("workspace-1", ZONE, true),
+            node("workspace-2", ZONE, false),
+        ];
+        assert_eq!(runtime_class(&nodes), None);
+        assert_eq!(without_gvisor(&nodes), ["workspace-2"]);
+        // No zone: any node no zone keeps for itself.
+        let nodes = [
+            node("cp-1", "", true),
+            node("worker-1", "worker", false),
+            node("ci-1", "ci", false),
+        ];
+        assert_eq!(without_gvisor(&nodes), ["worker-1"]);
+        assert_eq!(runtime_class(&nodes), None);
+        assert_eq!(runtime_class(&[]), None);
+    }
+
+    #[test]
+    fn reads_gvisor_off_the_nodes() {
+        let list = json!({"items": [
+            {"metadata": {"name": "a", "labels": {GVISOR_LABEL: "true"}}},
+            {"metadata": {"name": "b", "labels": {GVISOR_LABEL: "false"}}},
+            {"metadata": {"name": "c"}},
+            // The edge's runtime only: from a uzcoded without sudo in there.
+            {"metadata": {"name": "d", "labels": {"uzcode.ai/gvisor": "true"}}},
+        ]});
+        let n = nodes(&list);
+        assert_eq!(n[0].name, "a");
+        assert_eq!(
+            n.iter().map(|n| n.gvisor).collect::<Vec<_>>(),
+            [true, false, false, false]
         );
     }
 }

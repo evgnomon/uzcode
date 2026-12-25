@@ -12,7 +12,9 @@
 //!
 //! Workspaces (`uz forward ws`) are different: their Service is only
 //! sshd, so what is forwarded is what listens in the workspace, followed
-//! as it comes and goes, like an editor does over SSH.
+//! as it comes and goes, like an editor does over SSH. And it goes over
+//! `kubectl exec`, a connection each, since a workspace on gVisor has a
+//! network stack of its own that a port-forward doesn't reach.
 
 use crate::kube::remote::kubectl;
 use crate::workspace;
@@ -319,6 +321,9 @@ pub fn describe(service: &Service, port: &Port) -> (String, String) {
 /// Forwards `service` until the process ends, starting kubectl again
 /// whenever it stops.
 pub async fn keep_forwarding(context: String, service: Service) {
+    if service.namespace == workspace::NAMESPACE {
+        return relay_workspace(context, service).await;
+    }
     let label = format!("{}/{}", service.namespace, service.name);
     let mut args = vec![
         "--context".to_string(),
@@ -383,6 +388,100 @@ async fn forward_once(args: &[String], label: &str, up_before: &mut bool) -> Str
         (false, _) => format!("kubectl port-forward stopped: {last_error}"),
         (true, Ok(s)) => format!("kubectl port-forward stopped ({s})"),
         (true, Err(e)) => format!("kubectl port-forward stopped: {e}"),
+    }
+}
+
+/// Forwards the ports of `service`, a workspace, until the process ends:
+/// a listener on each local port, and for each connection to it a
+/// `kubectl exec` into the workspace that connects to the port on its
+/// loopback ([`workspace::RELAY`]). Not `kubectl port-forward`: a
+/// workspace on gVisor (#234) has a network stack of its own, which a
+/// port-forward doesn't reach. A new connection costs an exec, a few
+/// hundred milliseconds; one that is open is as quick as any.
+async fn relay_workspace(context: String, service: Service) {
+    // Dropped, when the port closes, it ends every listener and connection.
+    let mut ports = tokio::task::JoinSet::new();
+    for port in service.ports.clone() {
+        ports.spawn(relay_port(context.clone(), service.name.clone(), port));
+    }
+    while ports.join_next().await.is_some() {}
+}
+
+/// One local port of [`relay_workspace`].
+async fn relay_port(context: String, name: String, port: Port) {
+    let label = format!("{}/{name}:{}", workspace::NAMESPACE, port.port);
+    let listener = match tokio::net::TcpListener::bind(("127.0.0.1", port.local)).await {
+        Ok(l) => l,
+        Err(err) => {
+            eprintln!("{label}: can't listen on localhost:{}: {err}", port.local);
+            return;
+        }
+    };
+    let mut conns = tokio::task::JoinSet::new();
+    loop {
+        match listener.accept().await {
+            Ok((conn, _)) => {
+                conns.spawn(relay_conn(context.clone(), name.clone(), port.port, conn));
+            }
+            Err(err) => {
+                eprintln!("{label}: {err}");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+        while conns.try_join_next().is_some() {}
+    }
+}
+
+/// One connection of [`relay_port`], to `port` in workspace `name`.
+async fn relay_conn(context: String, name: String, port: u16, conn: tokio::net::TcpStream) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let label = format!("{}/{name}:{port}", workspace::NAMESPACE);
+    let port_arg = port.to_string();
+    let child = Command::new("kubectl")
+        .args(workspace::exec_args(
+            &context,
+            &name,
+            &["python3", "-c", workspace::RELAY, &port_arg],
+        ))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn();
+    let mut child = match child {
+        Ok(c) => c,
+        Err(err) => return eprintln!("{label}: running kubectl: {err}"),
+    };
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    let mut stdout = child.stdout.take().expect("stdout is piped");
+    let mut stderr = child.stderr.take().expect("stderr is piped");
+    let errors = tokio::spawn(async move {
+        let mut text = String::new();
+        let _ = stderr.read_to_string(&mut text).await;
+        text
+    });
+    let (mut from, mut to) = conn.into_split();
+    let up = async move {
+        let _ = tokio::io::copy(&mut from, &mut stdin).await;
+        // The end of stdin is a half close on the other side.
+        drop(stdin);
+        std::future::pending::<()>().await
+    };
+    let down = async {
+        let _ = tokio::io::copy(&mut stdout, &mut to).await;
+        let _ = to.shutdown().await;
+    };
+    tokio::select! {
+        _ = up => {}
+        _ = down => {}
+    }
+    let status = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+    if let Ok(Ok(status)) = status
+        && !status.success()
+        && let Ok(text) = errors.await
+        && let Some(last) = text.lines().rev().find(|l| !l.trim().is_empty())
+    {
+        eprintln!("{label}: {}", last.trim());
     }
 }
 

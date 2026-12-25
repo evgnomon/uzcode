@@ -453,7 +453,15 @@ fn make(name: &str, user: &str) -> Result<()> {
         cpu: None,
         memory: None,
         zoned: workspace_spec::zoned(&nodes),
+        // On gVisor once every node it may run on has it, as `uz ws up`.
+        runtime_class: workspace_spec::runtime_class(&nodes),
     };
+    if spec.runtime_class.is_none() {
+        eprintln!(
+            "relay: workspace {name} runs on runc until these nodes have gVisor: {}",
+            workspace_spec::without_gvisor(&nodes).join(", ")
+        );
+    }
     if !exists("persistentvolumeclaim", &obj)? {
         let claim = workspace_spec::claim(&spec).to_string();
         kubectl_stdin(&["create", "-f", "-"], &claim)?;
@@ -737,7 +745,10 @@ impl Session {
                 }
                 if let Err(e) = event(&mut r) {
                     r.failed = true;
-                    eprintln!("relay: recording session {session} in {}: {e}; ending it", r.path);
+                    eprintln!(
+                        "relay: recording session {session} in {}: {e}; ending it",
+                        r.path
+                    );
                     if !done.load(Ordering::SeqCst) {
                         // SAFETY: the shell leads its own process group.
                         unsafe { libc::kill(-pid, libc::SIGKILL) };
@@ -839,11 +850,7 @@ impl Session {
 /// The console account an admin shell is for, as the API said it: one
 /// line of plain text, cut short.
 fn who_of(said: &str) -> String {
-    let who: String = said
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(200)
-        .collect();
+    let who: String = said.chars().filter(|c| !c.is_control()).take(200).collect();
     match who.trim() {
         "" => "someone unnamed".to_string(),
         who => who.to_string(),
@@ -1610,7 +1617,12 @@ mod tests {
             let open = json!({"type": "open", "session": 8, "host": true, "who": "ada"});
             let answer = from_api(&mut sessions, &up, &open.to_string()).unwrap();
             assert_eq!(answer["type"], "closed");
-            assert!(answer["reason"].as_str().unwrap().contains("a bastion does"));
+            assert!(
+                answer["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("a bastion does")
+            );
         }
     }
 
@@ -1627,7 +1639,10 @@ mod tests {
         r.resize(90, 20).unwrap();
         r.end(0).unwrap();
         let other = Recorder::create(dir, 7, "ada@example.com", (100, 30)).unwrap();
-        assert_ne!(other.path, r.path, "a second one never takes the first's file");
+        assert_ne!(
+            other.path, r.path,
+            "a second one never takes the first's file"
+        );
 
         let body = std::fs::read_to_string(&r.path).unwrap();
         let lines: Vec<Value> = body

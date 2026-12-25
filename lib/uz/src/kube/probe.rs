@@ -475,7 +475,15 @@ pub fn pod_problems(pod: &Value, policies: &[Value]) -> Vec<String> {
     if token_volume || token_mount {
         found.push("mounts a service account token".into());
     }
-    if spec["hostUsers"] != false {
+    // On gVisor, network stack and all, root in the pod is gVisor's, and
+    // runsc can't join a pod's user namespace yet (gvisor#13303).
+    let gvisor = [
+        crate::kube::roles::sandbox::CLASS,
+        crate::kube::roles::sandbox::WORKSPACE_CLASS,
+    ]
+    .iter()
+    .any(|c| spec["runtimeClassName"] == *c);
+    if spec["hostUsers"] != false && !gvisor {
         found.push("runs in the node's user namespace (hostUsers isn't false)".into());
     }
     for key in ["hostNetwork", "hostPID", "hostIPC"] {
@@ -870,6 +878,14 @@ mod tests {
             pod_problems(&p, &[default_deny()]),
             ["mounts a service account token"]
         );
+        // On gVisor the node's user namespace is gVisor's to keep; on its
+        // host network runtime, or none, it isn't.
+        let mut p = workspace_pod();
+        p["spec"]["hostUsers"] = json!(true);
+        p["spec"]["runtimeClassName"] = json!("gvisor-workspace");
+        assert!(pod_problems(&p, &[default_deny()]).is_empty());
+        p["spec"]["runtimeClassName"] = json!("gvisor-hostnet");
+        assert_eq!(pod_problems(&p, &[default_deny()]).len(), 1);
     }
 
     #[test]

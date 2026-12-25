@@ -16,15 +16,21 @@
 //! namespace is labelled `uzcode.ai/zone=workspace`, which lets its pods
 //! tolerate the zone's taint.
 //!
-//! Root in a workspace is not root on the node: the pod runs in a user
-//! namespace of its own (`hostUsers: false`), mounts no service account
-//! token, and the namespace enforces Pod Security `baseline`, so no host
-//! namespaces, hostPath or privileged mode either.
+//! Root in a workspace is not root on the node. Once the nodes it runs on
+//! have gVisor, it runs on gVisor's kernel (the `gvisor-workspace`
+//! RuntimeClass, #234), not the node's; `uz ws up` says when it can't yet,
+//! and until then the pod runs on runc in a user namespace of its own
+//! (`hostUsers: false`; runsc can't join one yet). Either way it mounts no
+//! service account token, and the namespace enforces Pod Security
+//! `baseline`, so no host namespaces, hostPath or privileged mode either.
 //!
-//! Nothing is open to the outside: SSH goes through
-//! `kubectl port-forward` (`uz workspace proxy`, the ProxyCommand), so
+//! Nothing is open to the outside: SSH goes through `kubectl exec` into
+//! the workspace's sshd (`uz workspace proxy`, the ProxyCommand), so
 //! whoever can reach the cluster with kubectl can reach their workspace
-//! and no one else. Going out, [`network_policy`] lets a workspace reach
+//! and no one else. Not `kubectl port-forward`: a workspace on gVisor has
+//! a network stack of its own, which a port-forward doesn't reach; `uz
+//! forward ws` brings its ports home over `kubectl exec` for the same
+//! reason. Going out, [`network_policy`] lets a workspace reach
 //! DNS, the internet and the edge's public ports, and nothing of the
 //! cluster: no node, no other namespace's pods or Services, not the cloud's
 //! metadata address. `uz ws up` and `uz kube sync` write it from the nodes
@@ -41,9 +47,75 @@ use std::path::Path;
 use crate::kube::cluster::{Node, ZONE_TAINT_KEY};
 
 pub use workspace_spec::{
-    DEFAULT_IMAGE, LABEL, NAMESPACE, POLICY, PULL_SECRET, SSH_PORT, Spec, User, ZONE, claim, edge_ports,
-    manifests, namespace, object,
+    CONTAINER, DEFAULT_IMAGE, LABEL, NAMESPACE, POLICY, PULL_SECRET, RUNTIME_CLASS, SSH_PORT,
+    SSHD_INETD, Spec, User, ZONE, claim, edge_ports, manifests, namespace, object,
 };
+
+/// The kubectl arguments that run `command` in workspace `name` on
+/// `context`, with this side's stdin on its stdin.
+pub fn exec_args(context: &str, name: &str, command: &[&str]) -> Vec<String> {
+    let target = format!("deploy/{}", object(name));
+    [
+        "--context",
+        context,
+        "-n",
+        NAMESPACE,
+        "exec",
+        "-i",
+        &target,
+        "-c",
+        CONTAINER,
+        "--",
+    ]
+    .iter()
+    .chain(command)
+    .map(|s| s.to_string())
+    .collect()
+}
+
+/// What `kubectl exec` runs in a workspace for one connection `uz forward`
+/// brings home: connects to the port (its argument) on the workspace's
+/// loopback and relays it to stdin and stdout, passing on an end of
+/// input as a half close. Python, which every workspace image has.
+pub const RELAY: &str = r#"import socket, sys, threading
+s = socket.create_connection(("localhost", int(sys.argv[1])))
+def up():
+    i = sys.stdin.buffer.raw
+    while b := i.read(65536):
+        s.sendall(b)
+    s.shutdown(socket.SHUT_WR)
+threading.Thread(target=up, daemon=True).start()
+o = sys.stdout.buffer
+while b := s.recv(65536):
+    o.write(b)
+    o.flush()
+"#;
+
+/// The nodes `uz ws up` would put a workspace on that have no gVisor yet,
+/// as a line to say, or none when it runs on gVisor.
+pub fn runc_note(nodes: &[Node]) -> Option<String> {
+    let nodes = policy_nodes(nodes);
+    if workspace_spec::runtime_class(&nodes).is_some() {
+        return None;
+    }
+    let missing = workspace_spec::without_gvisor(&nodes);
+    Some(format!(
+        "the workspace runs on runc, the node's own kernel, until every node it may run on \
+         has gVisor ({}=true, set by a recent uzcoded); not yet: {}",
+        workspace_spec::GVISOR_LABEL,
+        if missing.is_empty() {
+            "no node takes it".to_string()
+        } else {
+            missing.join(", ")
+        }
+    ))
+}
+
+/// The RuntimeClass for a workspace on the cluster's `nodes`; see
+/// [`workspace_spec::runtime_class`].
+pub fn runtime_class(nodes: &[Node]) -> Option<String> {
+    workspace_spec::runtime_class(&policy_nodes(nodes))
+}
 
 /// You on this machine: `name`, else `$USER` (or `$LOGNAME`), with the
 /// uid that owns `home`, so files you copy back and forth keep their owner.
@@ -78,6 +150,8 @@ fn policy_nodes(nodes: &[Node]) -> Vec<workspace_spec::Node> {
     nodes
         .iter()
         .map(|n| workspace_spec::Node {
+            name: n.name.clone(),
+            gvisor: n.label(workspace_spec::GVISOR_LABEL) == Some("true"),
             addresses: n.addresses.clone(),
             pod_cidrs: n.pod_cidrs.clone(),
             control_plane: n.control_plane,
@@ -338,6 +412,38 @@ mod tests {
         assert_eq!(workspace_spec::EDGE_NAMESPACE, EDGE_NAMESPACE);
         assert_eq!(workspace_spec::EDGE_CLASS, CLASS);
         assert_eq!(workspace_spec::OWNING_CLASS, OWNING_CLASS);
+        assert_eq!(RUNTIME_CLASS, crate::kube::roles::sandbox::WORKSPACE_CLASS);
+        assert_eq!(
+            workspace_spec::GVISOR_LABEL,
+            crate::kube::roles::sandbox::WORKSPACE_LABEL
+        );
+    }
+
+    #[test]
+    fn reaches_the_workspace_over_exec() {
+        assert_eq!(
+            exec_args("core", "ada", &SSHD_INETD).join(" "),
+            "--context core -n workspace exec -i deploy/ws-ada -c workspace -- \
+             /usr/sbin/sshd -i -e -o LogLevel=ERROR"
+        );
+    }
+
+    #[test]
+    fn says_why_it_stays_on_runc() {
+        let mut nodes = core();
+        assert!(runtime_class(&nodes).is_none());
+        let note = runc_note(&nodes).unwrap();
+        assert!(note.ends_with("not yet: workspace-1"), "{note}");
+        // The edge's gVisor alone isn't enough: no sudo there.
+        nodes[3]
+            .labels
+            .insert("uzcode.ai/gvisor".into(), "true".into());
+        assert!(runtime_class(&nodes).is_none());
+        nodes[3]
+            .labels
+            .insert("uzcode.ai/gvisor-workspace".into(), "true".into());
+        assert_eq!(runtime_class(&nodes).as_deref(), Some("gvisor-workspace"));
+        assert!(runc_note(&nodes).is_none());
     }
 
     fn spec() -> Spec {
@@ -354,6 +460,7 @@ mod tests {
             cpu: Some("2".into()),
             memory: None,
             zoned: false,
+            runtime_class: None,
         }
     }
 

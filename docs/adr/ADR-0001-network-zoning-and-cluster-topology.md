@@ -57,7 +57,7 @@ We run **one Kubernetes cluster, `core`**, separated into zones by node pools, t
 | `control-plane` | `core` | `cp-1`, `cp-2`, `cp-3` | API server, etcd, scheduler, controller manager | Kubelets on all `core` nodes (via agent tunnels), `system` (admission webhooks) | `mgmt`, kubelets on all `core` nodes, `system` | Controls the whole cluster. Private, reachable only from `bastion` and the cluster's own nodes. |
 | `system` | `core` | `cp-1`, `cp-2`, `cp-3` (alongside `control-plane`) | GitOps agent, cert-manager, external-secrets, policy engine, mesh control plane, gateway controller, CoreDNS | `control-plane`, `egress` (Git, registry, secret store) | `control-plane` (webhooks), `worker` sidecars and `ingress` proxies (xDS config port only) | Holds the most powerful service accounts, so it shares nodes only with the control plane. |
 | `worker` | `core` | `worker-1`, `worker-2`, `worker-3` | The SaaS; the mail server (Stalwart) and the DNS server behind `ingress` (Amendment 1) | `worker` (mesh-authorized), `data`, `identity` (token validation), `egress` | `ingress`, `worker` | The product. Sees customer data, never raw internet traffic. |
-| `workspace` (Amendment 2) | `core` | `workspace-1` (`workspace` node pool, tainted, protected label) | Dev containers (`uz ws`): a root shell with sudo for each user, in a user namespace of its own | DNS (CoreDNS), `untrust`, the edge's public ports | Nothing over the pod network; its user through `kubectl port-forward`, which goes through `control-plane` | Users run whatever they like there. It must never become a way onto a node or into the product. |
+| `workspace` (Amendment 2) | `core` | `workspace-1` (`workspace` node pool, tainted, protected label) | Dev containers (`uz ws`): a root shell with sudo for each user, on gVisor (#234) | DNS (CoreDNS), `untrust`, the edge's public ports | Nothing over the pod network; its user through `kubectl exec`, which goes through `control-plane` | Users run whatever they like there. It must never become a way onto a node or into the product. |
 | `ci` (Amendment 2) | `core` | `ci-1` (`ci` node pool, tainted, protected label) | One throwaway Forgejo Actions runner pod per job | DNS (CoreDNS), `untrust`, the edge's public ports | Nothing | Jobs run whatever a push or pull request brings, so they get the same treatment as `workspace`. |
 | `staff` (Amendment 3) | `core` | `worker-1`, `worker-2`, `worker-3` (separate route or hostname) | Staff-only functions (cross-tenant support, impersonation, billing overrides) | `worker`, `data` | `mgmt` only, never `ingress` | Staff powers require the VPN plus phishing-resistant MFA; every action is logged to the audit log bucket. |
 | `identity` | — | Managed IdP | Customer and engineer login, token issuing | Nothing | `untrust` (login pages), `worker`, `corp` (admin console) | Whoever controls it can issue valid tokens. Managed gives MFA, passkeys and patching for free. |
@@ -177,7 +177,7 @@ If the cluster runs on k3s, these defaults must change:
 | Floods or exploits on the mail and DNS ports, which skip the WAF | Per-address connection and rate limits in the ingress nodes' nftables, which see every client's address, DNS resolvers' too (#29), Envoy's connection limits per Gateway, Stalwart's per-address limits and blocking (it sees the client's address through the PROXY protocol), gVisor for Stalwart and the DNS server (#154) |
 | No firewall can look inside traffic whose TLS ends in the app: mail on every port and Forgejo SSH (the registry's TLS ends at the Envoys since #196, so the WAF reads its requests). `ingress` sees only addresses, ports and the SNI (Amendment 3) | L3/L4 at `ingress`: per-address limits (#29) and a blocklist in the ingress nodes' nftables, fed by Spamhaus DROP (#183) and by the addresses Stalwart bans (#184), so a known-bad client is dropped at the edge, not at the app; past that, the apps' own limits and bans, and gVisor (#154) |
 | Gateway API's experimental `TCPRoute` and `UDPRoute` change or go away | Pin the Gateway API and Envoy Gateway versions; mail and DNS are a handful of routes to move |
-| Kernel escape from a workspace or a CI job (Amendment 2) | User namespaces, Pod Security `baseline`, nodes of their own that reach only the API and flannel, their pods kept off every node by the host firewall; gVisor later (#30) |
+| Kernel escape from a workspace or a CI job (Amendment 2) | Workspaces on gVisor, so a kernel bug alone doesn't reach the node (#234); CI jobs in user namespaces until they are too (#235); Pod Security `baseline`, nodes of their own that reach only the API and flannel, their pods kept off every node by the host firewall |
 
 ## Open questions
 
@@ -303,7 +303,8 @@ for `restricted` there.
 
 *Network.* A default-deny NetworkPolicy in each namespace, both ways.
 Nothing comes in over the pod network (a user reaches a workspace with
-`kubectl port-forward`, which goes through the API server). Going out:
+`kubectl port-forward`, which goes through the API server; `kubectl exec`
+since #239). Going out:
 DNS to CoreDNS, the internet except every private range, the pod and
 Service ranges, the link-local range and every node's address, and the
 edge's public ports (80, 443, Forgejo SSH). So a workspace or a job reaches
@@ -355,11 +356,49 @@ Why not the open question's preferences:
 - A workspace or a job that gets root in its container is an unprivileged
   uid on its node, with no token, no host access, and no path to any
   node's ports, the metadata address or another namespace.
-- What stands between them and the node is the kernel they share with it.
+- ~~What stands between them and the node is the kernel they share with it.
   A kernel escape lands on a `workspace` or `ci` node, whose kubelet can
   only read the pods there (the Node authorizer) and which reaches only the
   API and flannel. That is the boundary until gVisor or a VM sandbox comes
-  (#30).
+  (#30).~~ Workspaces no longer share it (#234, below); CI jobs still do
+  until #235.
+
+*Revised 2026-12-25 (#234): workspaces on gVisor.* A workspace's pod runs
+on the `gvisor-workspace` RuntimeClass once every node it may run on has
+it: gVisor's kernel and network stack, so what a user runs talks to
+gVisor's Sentry, not the node's kernel, and a kernel bug is no longer
+enough to reach the node. It would take a bug in gVisor, then one in the
+few calls the Sentry makes to the node's kernel under its seccomp filter.
+The zone's own nodes, the host firewall, Pod Security `baseline`, no token
+and the NetworkPolicy stay as they are around it.
+
+- The runtime is the Envoys' gVisor (#30) with `allow-suid`, so setuid
+  binaries like `sudo` work; gVisor ignores the bit by default. Raising
+  ids changes only the credentials gVisor's kernel keeps. Each node's
+  `uzcoded` labels it `uzcode.ai/gvisor-workspace=true` once its
+  containerd has the runtime; until every workspace node has it the pods
+  stay on runc, and `uz ws up` and the console's daemon say which nodes
+  hold them back.
+- On gVisor the pod runs without its own user namespace (`hostUsers`
+  stays true): runsc can't join the one containerd makes for a pod
+  (google/gvisor#13303, the sandbox never starts), and no gVisor release
+  fixes it yet. Root in there is root of gVisor's kernel, not the node's.
+  On runc the pods keep `hostUsers: false`. `uz ws check` takes
+  `hostUsers: true` on the gVisor classes only.
+- Users reach a workspace through `kubectl exec` into its sshd (`sshd -i`,
+  `uz ws proxy`, #239), not `kubectl port-forward`, which can't reach into
+  a pod on gVisor's own network stack; `uz forward ws` relays each
+  connection over `kubectl exec` too. So the netstack runtime works, and
+  nothing in the pod gets the host kernel's sockets.
+- Checked on core: `uz ws up`, ssh, scp, rsync, `sudo apt install`,
+  `git clone`, inotify (on `/tmp` and the home volume), installing Rust
+  with rustup and `cargo build --release` of ripgrep, `uz forward ws`, and
+  a workspace's processes outliving the ssh session. The NetworkPolicy
+  holds from inside gVisor (nodes, the metadata address and the API closed,
+  the internet open). Nothing a workspace needs broke. A cold release build
+  of ripgrep on the home volume takes 86 s on 2 vCPUs against 66 s on runc,
+  about a third more; a new `uz forward ws` connection takes about 0.7 s,
+  one exec, and is as quick as any once open.
 - Two more nodes, two more namespaces and one more controller to keep.
 - The isolation is more settings that can drift (labels, taints, the
   admission policy, two NetworkPolicies, the host firewall's pod ranges).
@@ -646,7 +685,9 @@ What that sets up:
   kube-router's accepts). The Hetzner CSI node plugin runs on the host
   network, so it still asks the metadata service which server it is on.
 - Workspaces (`uz ws up`) get Amendment 2's pod: no service account
-  token, `hostUsers: false`, the namespace at Pod Security `baseline`,
+  token, the `gvisor-workspace` RuntimeClass once their nodes have it
+  (`hostUsers: false` on runc until then, #234), reached through `kubectl
+  exec`, the namespace at Pod Security `baseline`,
   and the NetworkPolicy `workspaces` (DNS, the internet, the edge's 80, 443
   and Forgejo SSH port; nothing of the cluster). `uz ws up` and
   `uz kube sync` write the policy from the nodes the cluster has at the
@@ -986,7 +1027,9 @@ Not done by uzcode (yet), and left to the managed services or to you:
 - The staff port closed in the ingress nodes' firewall to all but the
   bastions, ahead of Envoy's own check (#187, Amendment 3). Staff tokens
   are behind a passkey touch at IAM (#186).
-- gVisor.
+- gVisor for the rest: the edge (#30) and the workspaces (#234) run on
+  it; CI jobs, Forgejo, the registry, the console, IAM and RustFS don't
+  yet (#235-#237, #240).
 - Image builds and registry pushes from CI jobs (#63), and the internal
   edge that takes the registry off the internet (#64).
 - Default-deny network policies for your own namespaces, and default-deny

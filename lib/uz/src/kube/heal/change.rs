@@ -857,6 +857,9 @@ pub fn workspace_objects(image: &str, pull_secret: bool, class: Option<&str>) ->
         cpu: None,
         memory: None,
         zoned: true,
+        // runc: it tests the autoscaler, and a node new for it may not
+        // have gVisor by the time the pod is placed.
+        runtime_class: None,
     };
     let mut objects = workspace::manifests(&spec, "");
     objects.push(workspace::claim(&spec));

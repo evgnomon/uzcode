@@ -9,10 +9,9 @@ use serde_json::{Value, json};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use tokio::io::AsyncWriteExt;
 use uz::configure::vars::{LoadOptions, Vars};
 use uz::kube::cluster::{Node, ZONE_LABEL, current_context, parse_nodes};
-use uz::kube::remote::{kubectl, kubectl_json, kubectl_stdin, port_forward, pull_secret};
+use uz::kube::remote::{kubectl, kubectl_json, kubectl_stdin, pull_secret};
 use uz::kube::{probe, var};
 use uz::workspace::{self as ws, NAMESPACE, PULL_SECRET, Spec};
 
@@ -21,7 +20,8 @@ use uz::workspace::{self as ws, NAMESPACE, PULL_SECRET, Spec};
 /// `up` starts a Debian trixie workspace with your SSH keys and a home
 /// that stays; `ssh` gets you in, and `settings` shows how to open it in
 /// VS Code. It only needs kubectl to reach the cluster: SSH goes through
-/// kubectl port-forward, nothing is exposed.
+/// kubectl exec, nothing is exposed. Once the nodes have gVisor, the
+/// workspace runs on its kernel, not the node's.
 #[derive(Parser)]
 #[command(name = "uz workspace", bin_name = "uz workspace", version = env!("UZCODE_VERSION"), after_help = EXAMPLES)]
 struct Cli {
@@ -229,8 +229,12 @@ async fn run(cli: Cli) -> Result<()> {
                 cpu,
                 memory,
                 zoned: nodes.iter().any(|n| n.label(ZONE_LABEL) == Some(ws::ZONE)),
+                runtime_class: ws::runtime_class(&nodes),
                 name,
             };
+            if let Some(note) = ws::runc_note(&nodes) {
+                eprintln!("{note}");
+            }
             let keys = ws::authorized_keys(&vars.home, &key)?;
             up(&context, &spec, &keys, &policy, pull_from.as_deref()).await?;
             write_ssh_config(&vars.home, &context, &spec.name, &spec.user.name)
@@ -356,7 +360,14 @@ async fn up(
     kubectl_stdin(context, &["apply", "-f", "-"], &list.to_string()).await?;
     // An `up` on a stopped workspace starts it, too.
     scale(context, &spec.name, 1).await?;
-    eprintln!("waiting for {} ({}) on {context}...", spec.name, spec.image);
+    let kernel = match &spec.runtime_class {
+        Some(class) => format!(", on {class}"),
+        None => String::new(),
+    };
+    eprintln!(
+        "waiting for {} ({}{kernel}) on {context}...",
+        spec.name, spec.image
+    );
     ready(context, &spec.name).await?;
     println!(
         "{name} is running.\n  ssh {name}              a shell in it\n  uz ws settings {name}   ssh config and VS Code",
@@ -495,8 +506,10 @@ fn ssh(context: &str, name: &str, user: &str, args: &[String]) -> Result<()> {
         .args(["-o", "LogLevel=ERROR"])
         .args(["-o", "ServerAliveInterval=30"])
         .args(["-l", user])
-        .args(args)
+        // The host first: ssh takes options after it too, and what
+        // follows the options is the command (`-- -L 8080:... make test`).
         .arg(ws::host_alias(name))
+        .args(args)
         .exec();
     bail!("running ssh: {err}")
 }
@@ -537,8 +550,10 @@ async fn down(context: &str, name: &str, purge: bool) -> Result<()> {
     Ok(())
 }
 
-/// What ssh runs as its ProxyCommand: a port-forward to the workspace's
-/// sshd, with this process's stdin and stdout on the other end.
+/// What ssh runs as its ProxyCommand: `kubectl exec` of sshd in inetd
+/// mode in the workspace, on this process's stdin and stdout. Not a
+/// port-forward, which doesn't reach a workspace on gVisor's network stack
+/// (#239); this works on runc the same.
 async fn proxy(context: &str, name: &str) -> Result<()> {
     let obj = ws::object(name);
     let deploy = kubectl_json(context, &["-n", NAMESPACE, "get", "deployment", &obj])
@@ -548,28 +563,8 @@ async fn proxy(context: &str, name: &str) -> Result<()> {
         bail!("{name} is stopped; `uz ws start {name}` starts it");
     }
     ready(context, name).await?;
-    let forward = port_forward(context, NAMESPACE, &format!("svc/{obj}"), ws::SSH_PORT).await?;
-    let addr = forward.url.trim_start_matches("http://").to_string();
-    let stream = tokio::net::TcpStream::connect(&addr)
-        .await
-        .with_context(|| format!("connecting to {name}'s sshd"))?;
-    let (mut from, mut to) = stream.into_split();
-    let up = async {
-        let _ = tokio::io::copy(&mut tokio::io::stdin(), &mut to).await;
-        let _ = to.shutdown().await;
-        std::future::pending::<()>().await
-    };
-    let down = async {
-        let mut stdout = tokio::io::stdout();
-        let _ = tokio::io::copy(&mut from, &mut stdout).await;
-        let _ = stdout.flush().await;
-    };
-    tokio::select! {
-        _ = up => {}
-        _ = down => {}
-    }
-    // The stdin reader blocks a thread the runtime would wait on, so end
-    // here, after ending kubectl.
-    drop(forward);
-    std::process::exit(0)
+    let err = std::process::Command::new("kubectl")
+        .args(ws::exec_args(context, name, &ws::SSHD_INETD))
+        .exec();
+    bail!("running kubectl: {err}")
 }

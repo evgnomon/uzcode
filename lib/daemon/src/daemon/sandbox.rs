@@ -38,7 +38,9 @@
 //!   port-forward` (PowerDNS's API, Stalwart's JMAP, on the pod's
 //!   loopback): containerd forwards into the pod's network namespace,
 //!   which a netstack sandbox doesn't listen in. Their programs still run
-//!   on gVisor's kernel;
+//!   on gVisor's kernel. A third, [`WORKSPACE_HANDLER`], is for the
+//!   workspaces (#234): netstack, and setuid binaries such as `sudo` take
+//!   effect;
 //! * once containerd has a runtime, labels its node with that runtime's
 //!   label ([`RUNTIMES`]) `=true`, with the kubelet's credentials. The
 //!   RuntimeClasses `uz kube sync` makes only schedule onto nodes with
@@ -89,6 +91,8 @@ const CONFIG_DIR: &str = "/etc/uzcode/gvisor";
 pub const RUNSC_CONFIG: &str = "/etc/uzcode/gvisor/runsc.toml";
 /// The same for [`HOSTNET_HANDLER`], with the host's network.
 pub const HOSTNET_CONFIG: &str = "/etc/uzcode/gvisor/runsc-hostnet.toml";
+/// The same for [`WORKSPACE_HANDLER`].
+pub const WORKSPACE_CONFIG: &str = "/etc/uzcode/gvisor/runsc-workspace.toml";
 /// The shim's name, which containerd looks up on PATH when it takes a
 /// pod's containers back after a restart.
 const SHIM: &str = "containerd-shim-runsc-v1";
@@ -112,11 +116,25 @@ pub const DROP_IN: &str =
 pub const HANDLER: &str = "runsc";
 /// gVisor with the host kernel's network stack, in the pod's namespace.
 pub const HOSTNET_HANDLER: &str = "runsc-hostnet";
+/// gVisor for the workspaces (#234): its own network stack, as
+/// [`HANDLER`], and a setuid binary takes effect on exec (`allow-suid`),
+/// so `sudo` works in there. gVisor ignores the bit by default. Raising
+/// a process's ids changes the credentials gVisor's kernel keeps for it,
+/// not the Sentry's on the host; a container with no_new_privs
+/// (`allowPrivilegeEscalation: false`) still can't. A runtime of its own,
+/// not a flag on [`HANDLER`], so a node only gets the workspaces once its
+/// uzcoded gives them sudo: the label says so.
+pub const WORKSPACE_HANDLER: &str = "runsc-workspace";
 /// Each runtime, its shim config, and the label of a node whose
 /// containerd has it. The same names as `uz::kube::roles::sandbox`.
-pub const RUNTIMES: [(&str, &str, &str); 2] = [
+pub const RUNTIMES: [(&str, &str, &str); 3] = [
     (HANDLER, RUNSC_CONFIG, "uzcode.ai/gvisor"),
     (HOSTNET_HANDLER, HOSTNET_CONFIG, "uzcode.ai/gvisor-hostnet"),
+    (
+        WORKSPACE_HANDLER,
+        WORKSPACE_CONFIG,
+        "uzcode.ai/gvisor-workspace",
+    ),
 ];
 
 /// How long a failed download waits before the next: the archive is
@@ -169,8 +187,9 @@ impl Sandbox {
         self.install()?;
         host::ensure_dir(CONFIG_DIR, 0o755)?;
         // The shim reads them for each new sandbox: no restart for them.
-        host::put(RUNSC_CONFIG, runsc_config(false).as_bytes(), 0o644)?;
-        host::put(HOSTNET_CONFIG, runsc_config(true).as_bytes(), 0o644)?;
+        for (handler, config, _) in RUNTIMES {
+            host::put(config, runsc_config(handler).as_bytes(), 0o644)?;
+        }
         // Before the drop-in: a restart of k3s without it on PATH loses
         // the containers of every pod on gVisor.
         link_shim()?;
@@ -529,11 +548,16 @@ fn containerd_has_runtimes() -> bool {
     })
 }
 
-/// A shim config: the `runsc` of [`VERSION`], its state beside
-/// containerd's, systemd's cgroups, which the kubelet uses, and with
-/// `hostnet` the host kernel's network stack.
-fn runsc_config(hostnet: bool) -> String {
-    let network = if hostnet { "network = \"host\"\n" } else { "" };
+/// The shim config of runtime `handler`: the `runsc` of [`VERSION`], its
+/// state beside containerd's, systemd's cgroups, which the kubelet uses,
+/// and for [`HOSTNET_HANDLER`] the host kernel's network stack, for
+/// [`WORKSPACE_HANDLER`] setuid binaries.
+fn runsc_config(handler: &str) -> String {
+    let flags = match handler {
+        HOSTNET_HANDLER => "network = \"host\"\n",
+        WORKSPACE_HANDLER => "allow-suid = \"true\"\n",
+        _ => "",
+    };
     format!(
         "# Written by uzcoded's sandbox module (#30). Rewritten as needed.\n\
          binary_name = \"{DIR}/{VERSION}/runsc\"\n\
@@ -541,7 +565,7 @@ fn runsc_config(hostnet: bool) -> String {
          \n\
          [runsc_config]\n\
          systemd-cgroup = \"true\"\n\
-         {network}"
+         {flags}"
     )
 }
 
@@ -590,7 +614,11 @@ mod tests {
         let toml: toml::Value = toml::from_str(&drop_in()).unwrap();
         assert_eq!(toml["version"].as_integer(), Some(3));
         let runtimes = &toml["plugins"]["io.containerd.cri.v1.runtime"]["containerd"]["runtimes"];
-        for (handler, config) in [("runsc", RUNSC_CONFIG), ("runsc-hostnet", HOSTNET_CONFIG)] {
+        for (handler, config) in [
+            ("runsc", RUNSC_CONFIG),
+            ("runsc-hostnet", HOSTNET_CONFIG),
+            ("runsc-workspace", WORKSPACE_CONFIG),
+        ] {
             let runtime = &runtimes[handler];
             assert_eq!(
                 runtime["runtime_type"].as_str(),
@@ -606,8 +634,8 @@ mod tests {
 
     #[test]
     fn the_shim_runs_this_releases_runsc_in_systemds_cgroups() {
-        for hostnet in [false, true] {
-            let toml: toml::Value = toml::from_str(&runsc_config(hostnet)).unwrap();
+        for (handler, _, _) in RUNTIMES {
+            let toml: toml::Value = toml::from_str(&runsc_config(handler)).unwrap();
             assert_eq!(
                 toml["binary_name"].as_str(),
                 Some(format!("{DIR}/{VERSION}/runsc").as_str())
@@ -616,7 +644,12 @@ mod tests {
             assert_eq!(flags["systemd-cgroup"].as_str(), Some("true"));
             assert_eq!(
                 flags.get("network").and_then(|n| n.as_str()),
-                hostnet.then_some("host")
+                (handler == HOSTNET_HANDLER).then_some("host")
+            );
+            // sudo works in the workspaces, and only there.
+            assert_eq!(
+                flags.get("allow-suid").and_then(|n| n.as_str()),
+                (handler == WORKSPACE_HANDLER).then_some("true")
             );
         }
     }
