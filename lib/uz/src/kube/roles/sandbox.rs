@@ -28,6 +28,19 @@
 //! Each RuntimeClass only schedules onto nodes with its label, so a pod
 //! asking for it never lands where it can't start.
 //!
+//! The services right behind the edge, which parse what internet clients
+//! send through it, run on gVisor too (#236):
+//!
+//! * Forgejo on [`HOSTNET_CLASS`] ([`Settings::forgejo_class`]): `uz
+//!   forward forgejo` reaches its web port with `kubectl port-forward`,
+//!   which the chart keeps on its Service for that. Git, the markdown
+//!   renderer, uploads and the rest of Forgejo run on gVisor's kernel; its
+//!   sockets are the host's, and only the Envoys' connections (through its
+//!   gate) and its own outgoing ones (mail, the issuer) use them.
+//! * The registry on [`CLASS`] ([`Settings::registry_class`]): nothing
+//!   reaches it but the Envoys, through its gate; its Service has the
+//!   gate's port alone, so a port-forward has nothing to talk to.
+//!
 //! * `sandbox/runtime_class`: the RuntimeClasses. The edge roles run their
 //!   pods with them ([`Settings::class`], [`Settings::hostnet_class`]) once
 //!   every node carries the label: a node without it would get no Envoy
@@ -53,6 +66,8 @@
 //!
 //! * `gvisor`: `false` keeps the edge pods on runc (at the top level for
 //!   all clusters, or under `kube.<context>` for one); default `true`.
+//! * `forgejo_gvisor`, `registry_gvisor`: `false` keeps Forgejo or the
+//!   registry on runc (default: `gvisor`'s value).
 
 use crate::configure::engine::{Plan, Task};
 use crate::configure::vars::Vars;
@@ -87,6 +102,10 @@ pub const READY: &str = "sandbox/runtime_class";
 pub struct Settings {
     /// `gvisor`: the edge pods run on gVisor.
     pub wanted: bool,
+    /// `forgejo_gvisor`: Forgejo runs on gVisor.
+    pub forgejo: bool,
+    /// `registry_gvisor`: the registry runs on gVisor.
+    pub registry: bool,
     /// The nodes without [`LABEL`]: their containerd has no gVisor yet.
     pub missing: Vec<String>,
     /// The nodes without [`HOSTNET_LABEL`].
@@ -105,8 +124,11 @@ impl Settings {
                 .map(|n| n.name.clone())
                 .collect()
         };
+        let wanted = var(vars, "gvisor")?.unwrap_or(true);
         Ok(Settings {
-            wanted: var(vars, "gvisor")?.unwrap_or(true),
+            wanted,
+            forgejo: var(vars, "forgejo_gvisor")?.unwrap_or(wanted),
+            registry: var(vars, "registry_gvisor")?.unwrap_or(wanted),
             missing: without(LABEL),
             missing_hostnet: without(HOSTNET_LABEL),
             nodes: cluster.nodes.len(),
@@ -116,18 +138,34 @@ impl Settings {
     /// The RuntimeClass the Envoys run with: [`CLASS`] when it's wanted
     /// and every node has it, else none (runc).
     pub fn class(&self) -> Option<String> {
-        self.ready(&self.missing).then(|| CLASS.to_string())
+        self.ready(self.wanted, &self.missing)
+            .then(|| CLASS.to_string())
     }
 
     /// The RuntimeClass PowerDNS and Stalwart run with: [`HOSTNET_CLASS`]
     /// when it's wanted and every node has it, else none (runc).
     pub fn hostnet_class(&self) -> Option<String> {
-        self.ready(&self.missing_hostnet)
+        self.ready(self.wanted, &self.missing_hostnet)
             .then(|| HOSTNET_CLASS.to_string())
     }
 
-    fn ready(&self, missing: &[String]) -> bool {
-        self.wanted && self.nodes > 0 && missing.is_empty()
+    /// The RuntimeClass Forgejo runs with: [`HOSTNET_CLASS`], so `uz
+    /// forward forgejo` still reaches it, when `forgejo_gvisor` and every
+    /// node has it, else none (runc).
+    pub fn forgejo_class(&self) -> Option<String> {
+        self.ready(self.forgejo, &self.missing_hostnet)
+            .then(|| HOSTNET_CLASS.to_string())
+    }
+
+    /// The RuntimeClass the registry runs with: [`CLASS`] when
+    /// `registry_gvisor` and every node has it, else none (runc).
+    pub fn registry_class(&self) -> Option<String> {
+        self.ready(self.registry, &self.missing)
+            .then(|| CLASS.to_string())
+    }
+
+    fn ready(&self, wanted: bool, missing: &[String]) -> bool {
+        wanted && self.nodes > 0 && missing.is_empty()
     }
 
     /// The RuntimeClasses, each onto the nodes with its runtime only.
@@ -160,19 +198,36 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<Arc
         .tags(&["sandbox", "security"])
         .run(move |ctx| async move {
             let outcome = apply(&ctx, &c, &Settings::manifest().to_string()).await?;
-            if !s.wanted {
-                ctx.note("gvisor is false: the edge pods run on runc");
-                return Ok(outcome);
+            for (wanted, var, pods) in [
+                (s.wanted, "gvisor", "the edge pods"),
+                (s.forgejo, "forgejo_gvisor", "Forgejo"),
+                (s.registry, "registry_gvisor", "the registry"),
+            ] {
+                if !wanted {
+                    ctx.note(&format!("{var} is false: {pods} run on runc"));
+                }
             }
-            for (class, label, missing, pods) in [
-                (CLASS, LABEL, &s.missing, "the Envoys"),
+            for (wanted, class, label, missing, pods) in [
+                (s.wanted, CLASS, LABEL, &s.missing, "the Envoys"),
                 (
+                    s.wanted,
                     HOSTNET_CLASS,
                     HOSTNET_LABEL,
                     &s.missing_hostnet,
                     "Stalwart and PowerDNS",
                 ),
+                (
+                    s.forgejo,
+                    HOSTNET_CLASS,
+                    HOSTNET_LABEL,
+                    &s.missing_hostnet,
+                    "Forgejo",
+                ),
+                (s.registry, CLASS, LABEL, &s.missing, "the registry"),
             ] {
+                if !wanted {
+                    continue;
+                }
                 if missing.is_empty() {
                     ctx.note(&format!("every node has {class}: {pods} run on it"));
                 } else {
@@ -204,6 +259,8 @@ mod tests {
         let missing: Vec<String> = missing.iter().map(|m| m.to_string()).collect();
         Settings {
             wanted,
+            forgejo: wanted,
+            registry: wanted,
             missing: missing.clone(),
             missing_hostnet: missing,
             nodes: 3,
@@ -236,6 +293,31 @@ mod tests {
         };
         assert_eq!(older.class().as_deref(), Some("gvisor"));
         assert_eq!(older.hostnet_class(), None);
+    }
+
+    #[test]
+    fn forgejo_and_the_registry_follow_gvisor_unless_told_otherwise() {
+        let on = settings(true, &[]);
+        // Forgejo keeps the host's sockets, for `uz forward forgejo`.
+        assert_eq!(on.forgejo_class().as_deref(), Some("gvisor-hostnet"));
+        assert_eq!(on.registry_class().as_deref(), Some("gvisor"));
+        let off = Settings {
+            forgejo: false,
+            ..settings(true, &[])
+        };
+        assert_eq!(off.forgejo_class(), None);
+        assert_eq!(off.registry_class().as_deref(), Some("gvisor"));
+        assert_eq!(off.class().as_deref(), Some("gvisor"));
+        assert_eq!(settings(true, &["workers-a"]).forgejo_class(), None);
+        assert_eq!(settings(true, &["workers-a"]).registry_class(), None);
+        // Each on its own, with the edge on runc.
+        let alone = Settings {
+            registry: true,
+            ..settings(false, &[])
+        };
+        assert_eq!(alone.class(), None);
+        assert_eq!(alone.registry_class().as_deref(), Some("gvisor"));
+        assert_eq!(alone.forgejo_class(), None);
     }
 
     #[test]

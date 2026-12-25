@@ -274,6 +274,13 @@ as the daemon puts gVisor's shim on k3s's PATH before it labels the node.
 the Envoys spend about five times what they did on runc per request, and
 a new connection takes a few milliseconds more (see #233 for the
 numbers).
+
+Forgejo and the registry, right behind the edge, follow them (#236):
+Forgejo onto `gvisor-hostnet`, so `uz forward forgejo` still reaches it,
+the registry onto `gvisor`. `forgejo_gvisor: false` or `registry_gvisor:
+false` keeps one of them on runc. Git spends three to four times the CPU
+there, so Forgejo packs every repository each day, which more than makes
+up for it; an image push or pull takes about a third longer.
 Falco on the host sees the sandbox's calls, not those of the programs
 inside it.
 

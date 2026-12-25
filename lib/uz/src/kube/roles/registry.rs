@@ -35,6 +35,11 @@
 //! * `registry_dns_target`, `registry_dns_zone`: as `forgejo_dns_target`
 //!   and `forgejo_dns_zone` in [`forgejo`](super::forgejo).
 //!
+//! The registry runs on gVisor's kernel (`registry_gvisor`, see
+//! [`sandbox`](super::sandbox), #236), network stack and all: it parses
+//! every push and pull from the internet, and nothing but the Envoys
+//! reaches it.
+//!
 //! The password is made once, at random, and kept in registry/registry-auth:
 //! the secret is the source of truth, so changing it is editing the secret
 //! and restarting the deployment. The htpasswd file is built from it on
@@ -47,7 +52,7 @@ use crate::kube::cluster::{CONTROL_PLANE, Cluster};
 use crate::kube::roles::envoy_gateway::{self, ISSUER, Leftovers, Site, forget_traefik};
 use crate::kube::roles::forgejo::{bytes, check_resolves, dns, volume_workers};
 use crate::kube::roles::hcloud_csi::{DRIVER, GENERIC_CLASS, PROVIDER, PROVIDER_KEY};
-use crate::kube::roles::mesh;
+use crate::kube::roles::{mesh, sandbox};
 use crate::kube::{apply, get_json, kubectl, restricted_container, restricted_pod, unset, var};
 use crate::password::{self, Charset};
 use anyhow::{Result, bail};
@@ -91,6 +96,9 @@ pub struct Settings {
     /// The CNAME target for `host`, when the role manages its record.
     pub dns_target: Option<String>,
     pub dns_zone: String,
+    /// The RuntimeClass it runs with ([`sandbox::Settings::registry_class`],
+    /// #236): gVisor, or runc without one.
+    pub runtime_class: Option<String>,
 }
 
 impl Settings {
@@ -117,6 +125,7 @@ impl Settings {
             user: var(vars, "registry_user")?.unwrap_or_else(|| "uzcode".into()),
             dns_target,
             dns_zone,
+            runtime_class: None,
         })
     }
 
@@ -209,6 +218,10 @@ impl Settings {
                 },
             },
         });
+        sandbox::put_on(
+            &mut deployment["spec"]["template"]["spec"],
+            self.runtime_class.as_deref(),
+        );
         let gate = self.gate();
         gate.add_to(&mut deployment);
         // The gate's port alone: the registry's own isn't on the pod's
@@ -271,8 +284,16 @@ impl Settings {
     }
 }
 
-pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()> {
-    let settings = Arc::new(Settings::load(vars)?);
+pub fn tasks(
+    plan: &mut Plan,
+    cluster: &Arc<Cluster>,
+    vars: &Vars,
+    runtime_class: Option<String>,
+) -> Result<()> {
+    let settings = Arc::new(Settings {
+        runtime_class,
+        ..Settings::load(vars)?
+    });
     let start = plan.tasks().len();
 
     let (c, s) = (cluster.clone(), settings.clone());
@@ -341,6 +362,8 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()>
                 envoy_gateway::READY,
                 // The gate's certificate comes from the mesh's CA.
                 "mesh/ca",
+                // Its kernel's RuntimeClass.
+                sandbox::READY,
             ])
             .run(move |ctx| async move { install(&ctx, &c, &s).await }),
     );
@@ -748,7 +771,21 @@ mod tests {
             user: "uzcode".into(),
             dns_target: None,
             dns_zone: "example.com".into(),
+            runtime_class: None,
         }
+    }
+
+    #[test]
+    fn the_registry_runs_on_gvisor_when_there_is_a_class() {
+        let spec = |s: &Settings| {
+            item(&s.manifest("10Gi"), "Deployment")["spec"]["template"]["spec"].clone()
+        };
+        assert!(spec(&settings()).get("runtimeClassName").is_none());
+        let on = Settings {
+            runtime_class: Some("gvisor".into()),
+            ..settings()
+        };
+        assert_eq!(spec(&on)["runtimeClassName"], "gvisor");
     }
 
     fn item<'a>(list: &'a Value, kind: &str) -> &'a Value {

@@ -45,8 +45,9 @@ pub fn plan(cluster: &Arc<Cluster>, vars: &Vars) -> Result<Plan> {
     roles::envoy_gateway::tasks(&mut plan, cluster, vars, sandbox.class())?;
     roles::mesh::tasks(&mut plan, cluster);
     let layout = roles::hcloud_csi::tasks(&mut plan, cluster, vars)?;
-    roles::forgejo::tasks(&mut plan, cluster, vars)?;
-    roles::registry::tasks(&mut plan, cluster, vars)?;
+    // Forgejo and the registry, right behind the edge, on gVisor too (#236).
+    roles::forgejo::tasks(&mut plan, cluster, vars, sandbox.forgejo_class())?;
+    roles::registry::tasks(&mut plan, cluster, vars, sandbox.registry_class())?;
     roles::rustfs::tasks(&mut plan, cluster, vars)?;
     roles::cnpg::tasks(&mut plan, cluster, vars)?;
     roles::console::tasks(&mut plan, cluster, vars)?;

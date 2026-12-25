@@ -137,6 +137,18 @@
 //! Repositories have no wiki, Forgejo's or an external one: the docs live
 //! in the repository.
 //!
+//! Forgejo runs on gVisor's kernel (`forgejo_gvisor`, see
+//! [`sandbox`](super::sandbox), #236): git, the markdown renderer, uploads
+//! and everything else that parses what comes in through the edge. It
+//! keeps the host's sockets (the `gvisor-hostnet` class), so `uz forward
+//! forgejo` still reaches its web port. The chart has no value for a pod's
+//! RuntimeClass, so `forgejo/kernel` puts it on the Deployment after helm;
+//! helm leaves a field it never set alone on its later upgrades. Git there
+//! spends three to four times the CPU it does on runc, so Forgejo packs
+//! every repository each day (`[cron.git_gc_repos]`): a clone of a packed
+//! one reuses its deltas, which on gVisor is still faster than runc was
+//! on loose objects.
+//!
 //! `forgejo/patch` fails when code.forgejo.org has a newer patch release
 //! of the Forgejo that runs (15.0.x for 15.0), so a security release shows
 //! up in `uz kube sync -C -t forgejo`; it names the chart that carries it.
@@ -174,8 +186,8 @@ use crate::kube::roles::hcloud_csi::{
     DRIVER, GENERIC_CLASS, LOCATION_LABEL, PROVIDER, PROVIDER_KEY, TOPOLOGY_KEY,
 };
 use crate::kube::roles::iam::keep_client;
-use crate::kube::roles::mesh;
 use crate::kube::roles::netpol;
+use crate::kube::roles::{mesh, sandbox};
 use crate::kube::{
     apply, files_dir, get_json, helm, kubectl, restricted_container, restricted_pod, unset, var,
 };
@@ -213,6 +225,8 @@ const RELEASE: &str = "forgejo";
 const CHART: &str = "oci://code.forgejo.org/forgejo-helm/forgejo";
 /// The chart version this role was written against (Forgejo 15.0.13).
 const CHART_VERSION: &str = "17.3.4";
+/// How often Forgejo runs `git gc` on every repository (`[cron.git_gc_repos]`).
+const GC_SCHEDULE: &str = "@every 24h";
 /// Where Forgejo's and its chart's releases are published.
 const FORGEJO_RELEASES: &str = "https://code.forgejo.org/api/v1/repos/forgejo/forgejo/releases";
 const CHART_RELEASES: &str =
@@ -510,6 +524,9 @@ pub struct Settings {
     /// pages; 0 is no limit.
     pub rate_limit: u32,
     pub rate_limit_expensive: u32,
+    /// The RuntimeClass Forgejo runs with ([`sandbox::Settings::forgejo_class`],
+    /// #236): gVisor with the host's sockets, or runc without one.
+    pub runtime_class: Option<String>,
 }
 
 impl Settings {
@@ -614,6 +631,7 @@ impl Settings {
                 .ok()
                 .filter(|p| !p.trim().is_empty()),
             dns_zone,
+            runtime_class: None,
         })
     }
 
@@ -1018,6 +1036,13 @@ impl Settings {
         // Anyone can report spam or abuse, and admins see the reports in
         // the site administration (#77).
         config["moderation"] = json!({"ENABLED": true});
+        // Every repository packed into one pack with a bitmap, each day:
+        // a clone then reuses the pack's deltas rather than working them
+        // out again. On gVisor (#236) git spends three to four times the
+        // CPU it does on runc, and the loose objects and many small packs
+        // pushes leave took a shallow clone of uzcode from 2.6s to 12s;
+        // packed, its server side is faster than on runc unpacked.
+        config["cron.git_gc_repos"] = json!({"ENABLED": true, "SCHEDULE": GC_SCHEDULE});
         values
     }
 
@@ -1030,9 +1055,15 @@ impl Settings {
     }
 }
 
-pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()> {
+pub fn tasks(
+    plan: &mut Plan,
+    cluster: &Arc<Cluster>,
+    vars: &Vars,
+    runtime_class: Option<String>,
+) -> Result<()> {
     let settings = Arc::new(Settings {
         traefik: cluster.traefik(),
+        runtime_class,
         ..Settings::load(vars)?
     });
     let start = plan.tasks().len();
@@ -1170,11 +1201,22 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<()>
     let (c, s) = (cluster.clone(), settings.clone());
     plan.add(
         Task::new(
+            "forgejo/kernel",
+            "Run Forgejo on gVisor's kernel, not the node's",
+        )
+        .tags(&["git", "sandbox", "security"])
+        .after(["forgejo/install", sandbox::READY])
+        .run(move |ctx| async move { kernel(&ctx, &c, &s).await }),
+    );
+
+    let (c, s) = (cluster.clone(), settings.clone());
+    plan.add(
+        Task::new(
             "forgejo/verify",
             "Check Forgejo runs on its Hetzner Volume and has its certificate",
         )
         .tags(&["git"])
-        .after(["forgejo/install"])
+        .after(["forgejo/kernel"])
         .run(move |ctx| async move { verify(&ctx, &c, &s).await }),
     );
 
@@ -1748,6 +1790,62 @@ async fn install(
     }
     traefik_middleware(ctx, cluster).await?;
     Ok(Outcome::Changed)
+}
+
+/// Puts Forgejo's pod on its RuntimeClass, or back on runc without one.
+/// The chart has no value for it, so it goes on the Deployment after helm,
+/// which leaves it there on later upgrades: the field was never helm's.
+/// `forgejo/verify` waits for the pod it starts.
+async fn kernel(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
+    let got = kubectl(ctx, cluster)
+        .args(["-n", NAMESPACE, "get", "deployment", RELEASE])
+        .args(["-o", "jsonpath={.spec.template.spec.runtimeClassName}"])
+        .any_code()
+        .read_only()
+        .output()
+        .await?;
+    let want = s.runtime_class.as_deref().unwrap_or_default();
+    let what = |class: &str| match class {
+        "" => "runc".to_string(),
+        class => format!("RuntimeClass {class}"),
+    };
+    if got.success() && got.stdout.trim() == want {
+        ctx.log(&format!("Forgejo runs on {}", what(want)));
+        return Ok(Outcome::Ok);
+    }
+    if ctx.check() {
+        return Ok(Outcome::Changed);
+    }
+    if !got.success() {
+        bail!(
+            "deployment/{RELEASE} isn't there: {}",
+            got.combined().trim()
+        );
+    }
+    kubectl(ctx, cluster)
+        .args([
+            "-n",
+            NAMESPACE,
+            "patch",
+            "deployment",
+            RELEASE,
+            "--type",
+            "merge",
+        ])
+        .args(["-p", &kernel_patch(s.runtime_class.as_deref()).to_string()])
+        .output()
+        .await?;
+    ctx.log(&format!(
+        "Forgejo moves from {} to {}",
+        what(got.stdout.trim()),
+        what(want)
+    ));
+    Ok(Outcome::Changed)
+}
+
+/// The merge patch that puts Forgejo's pod on `class`; `None` takes it off.
+fn kernel_patch(class: Option<&str>) -> Value {
+    json!({"spec": {"template": {"spec": {"runtimeClassName": class}}}})
 }
 
 /// The redirect the chart's Ingress names, while Traefik runs. Not in the
@@ -2526,7 +2624,34 @@ mod tests {
             brand: BTreeMap::new(),
             rate_limit: RATE_LIMIT,
             rate_limit_expensive: RATE_LIMIT_EXPENSIVE,
+            runtime_class: None,
         }
+    }
+
+    #[test]
+    fn every_repository_is_packed_each_day() {
+        let v = settings(None).values();
+        let gc = &v["gitea"]["config"]["cron.git_gc_repos"];
+        assert_eq!(gc["ENABLED"], true);
+        assert_eq!(gc["SCHEDULE"], GC_SCHEDULE);
+    }
+
+    #[test]
+    fn the_kernel_patch_puts_forgejo_on_its_class_or_takes_it_off() {
+        let on = kernel_patch(Some("gvisor-hostnet"));
+        assert_eq!(
+            on["spec"]["template"]["spec"]["runtimeClassName"],
+            "gvisor-hostnet"
+        );
+        // A merge patch's null removes the field: back on runc.
+        let off = kernel_patch(None);
+        assert!(off["spec"]["template"]["spec"]["runtimeClassName"].is_null());
+        assert!(
+            off["spec"]["template"]["spec"]
+                .as_object()
+                .unwrap()
+                .contains_key("runtimeClassName")
+        );
     }
 
     #[test]
