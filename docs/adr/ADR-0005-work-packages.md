@@ -147,7 +147,7 @@ Permissions in IAM (ADR-0003's `area.action`), first cut:
 | Permission | Allows |
 |---|---|
 | `work.read` | see packages, their log and links |
-| `work.propose` | create and edit proposals; drafts from issues land here under the proposer's name |
+| `work.propose` | create and edit proposals, and link packages; drafts from issues land here under the proposer's name |
 | `work.approve` | `proposal` → `backlog`, pinning the body; `dropped` |
 | `work.plan` | priority and order in the backlog |
 | `work.run` | drive's own identity: `backlog` → `in_progress` by priority, `parked`, `review`, appending updates |

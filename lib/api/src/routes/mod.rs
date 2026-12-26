@@ -13,6 +13,7 @@ mod oidc;
 mod providers;
 mod servers;
 mod tasks;
+mod work;
 mod workspaces;
 
 use std::sync::Arc;
@@ -67,6 +68,7 @@ pub fn api() -> Api {
     let api = providers::routes(api);
     let api = servers::routes(api);
     let api = tasks::routes(api);
+    let api = work::routes(api);
     workspaces::routes(api)
 }
 

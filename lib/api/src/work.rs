@@ -42,7 +42,7 @@ use std::fmt;
 
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgValueRef;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
@@ -162,7 +162,7 @@ impl EventKind {
 }
 
 /// What a link points at.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LinkKind {
     /// `owner/name#N` on the forge.
@@ -202,7 +202,7 @@ impl LinkKind {
 }
 
 /// How a package stands to another it links to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Relation {
     /// This one has to be done (or dropped) before the other starts.
@@ -1047,53 +1047,30 @@ impl Store {
     pub async fn link_work_package(&self, key: &str, actor: &Uuid, link: &Link) -> WorkResult<()> {
         let mut tx = self.work_tx().await?;
         let package = lock(&mut tx, key).await?;
-        let target_package = match link.kind {
-            LinkKind::Package => {
-                let id = package_id(&link.target);
-                if id == Some(package.id) {
-                    return Err(WorkError::Invalid(format!(
-                        "{} can't link to itself",
-                        package.key
-                    )));
-                }
-                let found: Option<i64> =
-                    sqlx::query_scalar("SELECT id FROM work_packages WHERE id = $1")
-                        .bind(id)
-                        .fetch_optional(&mut *tx)
-                        .await?;
-                Some(found.ok_or_else(|| WorkError::NotFound(link.target.clone()))?)
-            }
-            _ => None,
-        };
-        let now = Utc::now();
-        let added = sqlx::query(
-            "INSERT INTO work_package_links
-                 (package_id, kind, target, relation, target_package_id, created_by, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)
-             ON CONFLICT DO NOTHING",
-        )
-        .bind(package.id)
-        .bind(link.kind.as_str())
-        .bind(&link.target)
-        .bind(link.relation_name())
-        .bind(target_package)
-        .bind(actor)
-        .bind(now)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-        if added > 0 {
-            let note = format!("linked {}", link.describe());
-            log(
-                &mut tx,
-                package.id,
-                actor,
-                NewEvent::note(EventKind::Edit, &note),
-                now,
-            )
-            .await?;
-        }
+        add_link(&mut tx, &package, actor, link).await?;
         Ok(tx.commit().await?)
+    }
+
+    /// Drive handing `key` in for review (`in_progress` → `review`) with
+    /// its summary, and linking what it made (its commits, its session)
+    /// in the same transaction: refused, nothing is linked.
+    pub async fn review_work_package(
+        &self,
+        key: &str,
+        actor: &Uuid,
+        summary: &str,
+        links: &[Link],
+    ) -> WorkResult<WorkPackage> {
+        let mut tx = self.work_tx().await?;
+        let package = lock(&mut tx, key).await?;
+        let finish = Action::Finish {
+            summary: summary.into(),
+        };
+        apply(&mut tx, &package, actor, &finish).await?;
+        for link in links {
+            add_link(&mut tx, &package, actor, link).await?;
+        }
+        self.commit_and_read(tx, &package.key).await
     }
 
     /// Take `link` off `key`, by `actor`; whether it had it.
@@ -1144,6 +1121,58 @@ impl Store {
         .await?;
         Ok(rows.into_iter().map(Link::from).collect())
     }
+}
+
+/// Link `package`, locked in `tx`, to what `link` points at, by `actor`; a
+/// link it already has stays as it is.
+async fn add_link(tx: &mut Tx, package: &WorkPackage, actor: &Uuid, link: &Link) -> WorkResult<()> {
+    let target_package = match link.kind {
+        LinkKind::Package => {
+            let id = package_id(&link.target);
+            if id == Some(package.id) {
+                return Err(WorkError::Invalid(format!(
+                    "{} can't link to itself",
+                    package.key
+                )));
+            }
+            let found: Option<i64> =
+                sqlx::query_scalar("SELECT id FROM work_packages WHERE id = $1")
+                    .bind(id)
+                    .fetch_optional(&mut **tx)
+                    .await?;
+            Some(found.ok_or_else(|| WorkError::NotFound(link.target.clone()))?)
+        }
+        _ => None,
+    };
+    let now = Utc::now();
+    let added = sqlx::query(
+        "INSERT INTO work_package_links
+             (package_id, kind, target, relation, target_package_id, created_by, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(package.id)
+    .bind(link.kind.as_str())
+    .bind(&link.target)
+    .bind(link.relation_name())
+    .bind(target_package)
+    .bind(actor)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    if added > 0 {
+        let note = format!("linked {}", link.describe());
+        log(
+            tx,
+            package.id,
+            actor,
+            NewEvent::note(EventKind::Edit, &note),
+            now,
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

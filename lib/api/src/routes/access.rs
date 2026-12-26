@@ -139,6 +139,14 @@ impl Api {
         self.add(Method::PUT, path, need.into(), handler)
     }
 
+    pub fn patch<H, T>(self, path: &'static str, need: impl Into<Need>, handler: H) -> Self
+    where
+        H: Handler<T, Arc<App>>,
+        T: 'static,
+    {
+        self.add(Method::PATCH, path, need.into(), handler)
+    }
+
     pub fn delete<H, T>(self, path: &'static str, need: impl Into<Need>, handler: H) -> Self
     where
         H: Handler<T, Arc<App>>,
@@ -456,10 +464,13 @@ mod tests {
             let detail = answer.body["detail"].as_str().unwrap();
             assert!(detail.contains(permission), "{what}: {detail}");
 
+            // Work packages take a work role (ADR-0005), which neither a
+            // membership nor staff carry; routes::work checks who gets in.
+            let work = permission.starts_with("work.");
             let answer = call(app, method, &path, Some(&member), None).await;
-            if permission == "catalog.sync" {
+            if permission == "catalog.sync" || work {
                 assert_eq!(answer.status, StatusCode::FORBIDDEN, "{what}");
-                assert_eq!(answer.body["missing"], "catalog.sync");
+                assert_eq!(answer.body["missing"], permission);
             } else {
                 assert_ne!(
                     answer.status,
@@ -475,12 +486,17 @@ mod tests {
                 assert_eq!(answer.body["passkey"], true, "{}", answer.body);
             }
             let answer = call(app, method, &path, Some(&staff), None).await;
-            assert_ne!(
-                answer.status,
-                StatusCode::FORBIDDEN,
-                "{what}: {}",
-                answer.body
-            );
+            if work {
+                assert_eq!(answer.status, StatusCode::FORBIDDEN, "{what}");
+                assert_eq!(answer.body["missing"], permission);
+            } else {
+                assert_ne!(
+                    answer.status,
+                    StatusCode::FORBIDDEN,
+                    "{what}: {}",
+                    answer.body
+                );
+            }
             checked += 1;
         }
         assert!(checked > 20, "only {checked} routes name a permission");

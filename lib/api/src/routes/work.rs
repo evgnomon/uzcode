@@ -1,0 +1,849 @@
+// License-Identifier: HGL
+// Copyright (C) The uzcode Authors (see AUTHORS)
+
+//! /work: work packages, drive's control plane (ADR-0005).
+//!
+//! Each route names the one `work.*` permission it needs (ADR-0003), so
+//! who may make which move is decided before the handler runs; the store
+//! (`crate::work`) refuses the moves nobody may make, with a 409. Every
+//! write names its caller in the package's log, in the same transaction
+//! as the change.
+//!
+//! - reading the board and a package's log and links: `work.read`;
+//! - proposing and editing, and linking: `work.propose`;
+//! - approving (with the sha256 of the body the approver was shown) and
+//!   dropping: `work.approve`; the priority: `work.plan`;
+//! - taking the next package, parking, handing in for review and writing
+//!   updates: `work.run`, drive's own;
+//! - answering a parked decision: `work.answer`; accepting or reopening a
+//!   review: `work.accept`.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::App;
+use crate::error::{AppError, AppResult};
+use crate::extract::Client;
+use crate::routes::access::Api;
+use crate::work::{
+    self, Action, Edit, Event, Link, LinkKind, NewPackage, Relation, WorkError, WorkPackage,
+};
+
+pub fn routes(api: Api) -> Api {
+    api.get("/work", "work.read", list)
+        .post("/work", "work.propose", propose)
+        .post("/work/next", iam::WORK_RUN, next)
+        .get("/work/{key}", "work.read", show)
+        .patch("/work/{key}", "work.propose", edit)
+        .post("/work/{key}/approve", "work.approve", approve)
+        .post("/work/{key}/drop", "work.approve", drop)
+        .post("/work/{key}/plan", "work.plan", plan)
+        .post("/work/{key}/park", iam::WORK_RUN, park)
+        .post("/work/{key}/review", iam::WORK_RUN, review)
+        .post("/work/{key}/events", iam::WORK_RUN, update)
+        .post("/work/{key}/answer", "work.answer", answer)
+        .post("/work/{key}/accept", "work.accept", accept)
+        .post("/work/{key}/reopen", "work.accept", reopen)
+        .post("/work/{key}/links", "work.propose", link)
+}
+
+#[derive(Serialize)]
+struct PackagesOut {
+    packages: Vec<WorkPackage>,
+}
+
+/// A package with its log and links, and who each person in it is.
+#[derive(Serialize)]
+struct PackageOut {
+    #[serde(flatten)]
+    package: WorkPackage,
+    events: Vec<Event>,
+    links: Vec<Link>,
+    /// The username (or else the email) of everyone the package names:
+    /// its author, its approver and each event's actor.
+    people: BTreeMap<Uuid, String>,
+}
+
+#[derive(Serialize)]
+struct LinksOut {
+    links: Vec<Link>,
+}
+
+#[derive(Deserialize)]
+struct ListQuery {
+    state: Option<String>,
+}
+
+/// The board, or one column of it (`?state=backlog`), first to go first.
+async fn list(
+    State(app): State<Arc<App>>,
+    Query(query): Query<ListQuery>,
+) -> AppResult<Json<PackagesOut>> {
+    let state = match query.state.as_deref().filter(|s| !s.is_empty()) {
+        Some(name) => Some(work::State::parse(name).ok_or_else(|| {
+            AppError::bad_request(format!(
+                "there's no state {name:?} a work package can be in"
+            ))
+        })?),
+        None => None,
+    };
+    let packages = app.store.work_packages(state).await?;
+    Ok(Json(PackagesOut { packages }))
+}
+
+async fn show(State(app): State<Arc<App>>, Path(key): Path<String>) -> AppResult<Json<PackageOut>> {
+    let package = app.store.work_package(&key).await?;
+    let events = app.store.work_package_events(&key).await?;
+    let links = app.store.work_package_links(&key).await?;
+    let mut people = BTreeMap::new();
+    let named = std::iter::once(package.created_by)
+        .chain(package.approved_by)
+        .chain(events.iter().map(|e| e.actor));
+    for id in named {
+        if people.contains_key(&id) {
+            continue;
+        }
+        if let Some(who) = app.identity.subject(&app.store, &id).await?
+            && let Some(name) = who.username.or(who.email)
+        {
+            people.insert(id, name);
+        }
+    }
+    Ok(Json(PackageOut {
+        package,
+        events,
+        links,
+        people,
+    }))
+}
+
+#[derive(Deserialize)]
+struct ProposeIn {
+    title: String,
+    #[serde(default)]
+    body: String,
+    repo: String,
+    /// Setting one takes `work.plan` too.
+    #[serde(default)]
+    priority: i32,
+}
+
+/// A new proposal under the caller's name.
+async fn propose(
+    State(app): State<Arc<App>>,
+    client: Client,
+    Json(input): Json<ProposeIn>,
+) -> AppResult<(StatusCode, Json<WorkPackage>)> {
+    if input.priority != 0 {
+        client.require("work.plan")?;
+    }
+    let new = NewPackage {
+        title: &input.title,
+        body: &input.body,
+        repo: &input.repo,
+        priority: input.priority,
+    };
+    let package = app
+        .store
+        .create_work_package(&client.0.user_id, new)
+        .await?;
+    Ok((StatusCode::CREATED, Json(package)))
+}
+
+#[derive(Deserialize)]
+struct EditIn {
+    title: Option<String>,
+    body: Option<String>,
+}
+
+/// A new title or body; a new body on an approved package sends it back
+/// to `proposal`, its approval cleared.
+async fn edit(
+    State(app): State<Arc<App>>,
+    Client(client, _): Client,
+    Path(key): Path<String>,
+    Json(input): Json<EditIn>,
+) -> AppResult<Json<WorkPackage>> {
+    let edit = Edit {
+        title: input.title.as_deref(),
+        body: input.body.as_deref(),
+    };
+    Ok(Json(
+        app.store
+            .edit_work_package(&key, &client.user_id, edit)
+            .await?,
+    ))
+}
+
+/// `key` moved by `action`, made by the caller.
+async fn advance(
+    app: &App,
+    client: &Client,
+    key: &str,
+    action: Action,
+) -> AppResult<Json<WorkPackage>> {
+    Ok(Json(
+        app.store
+            .advance_work_package(key, &client.0.user_id, &action)
+            .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct ApproveIn {
+    /// The sha256 of the body the approver was shown.
+    sha: String,
+}
+
+async fn approve(
+    State(app): State<Arc<App>>,
+    client: Client,
+    Path(key): Path<String>,
+    Json(input): Json<ApproveIn>,
+) -> AppResult<Json<WorkPackage>> {
+    advance(&app, &client, &key, Action::Approve { sha: input.sha }).await
+}
+
+#[derive(Deserialize)]
+struct DropIn {
+    #[serde(default)]
+    reason: String,
+}
+
+async fn drop(
+    State(app): State<Arc<App>>,
+    client: Client,
+    Path(key): Path<String>,
+    Json(input): Json<DropIn>,
+) -> AppResult<Json<WorkPackage>> {
+    let action = Action::Drop {
+        reason: input.reason,
+    };
+    advance(&app, &client, &key, action).await
+}
+
+#[derive(Deserialize)]
+struct PlanIn {
+    priority: i32,
+}
+
+async fn plan(
+    State(app): State<Arc<App>>,
+    Client(client, _): Client,
+    Path(key): Path<String>,
+    Json(input): Json<PlanIn>,
+) -> AppResult<Json<WorkPackage>> {
+    Ok(Json(
+        app.store
+            .plan_work_package(&key, &client.user_id, input.priority)
+            .await?,
+    ))
+}
+
+/// Drive taking the top unblocked backlog package, now `in_progress`; 204
+/// when there's none.
+async fn next(State(app): State<Arc<App>>, Client(client, _): Client) -> AppResult<Response> {
+    Ok(match app.store.next_work_package(&client.user_id).await? {
+        Some(package) => Json(package).into_response(),
+        None => StatusCode::NO_CONTENT.into_response(),
+    })
+}
+
+#[derive(Deserialize)]
+struct ParkIn {
+    question: String,
+    #[serde(default)]
+    options: Vec<String>,
+}
+
+async fn park(
+    State(app): State<Arc<App>>,
+    client: Client,
+    Path(key): Path<String>,
+    Json(input): Json<ParkIn>,
+) -> AppResult<Json<WorkPackage>> {
+    let action = Action::Park {
+        question: input.question,
+        options: input.options,
+    };
+    advance(&app, &client, &key, action).await
+}
+
+/// A link as it's asked for.
+#[derive(Deserialize)]
+struct LinkIn {
+    kind: LinkKind,
+    target: String,
+    relation: Option<Relation>,
+}
+
+impl LinkIn {
+    fn checked(&self) -> Result<Link, WorkError> {
+        Link::new(self.kind, &self.target, self.relation)
+    }
+}
+
+#[derive(Deserialize)]
+struct ReviewIn {
+    summary: String,
+    /// What drive made: its commits, its session.
+    #[serde(default)]
+    links: Vec<LinkIn>,
+}
+
+/// Drive handing the package in, with its summary and what it made.
+async fn review(
+    State(app): State<Arc<App>>,
+    Client(client, _): Client,
+    Path(key): Path<String>,
+    Json(input): Json<ReviewIn>,
+) -> AppResult<Json<WorkPackage>> {
+    let links = input
+        .links
+        .iter()
+        .map(LinkIn::checked)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Json(
+        app.store
+            .review_work_package(&key, &client.user_id, &input.summary, &links)
+            .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct UpdateIn {
+    body: String,
+}
+
+/// Drive's word on how it's going.
+async fn update(
+    State(app): State<Arc<App>>,
+    Client(client, _): Client,
+    Path(key): Path<String>,
+    Json(input): Json<UpdateIn>,
+) -> AppResult<StatusCode> {
+    app.store
+        .note_work_package(&key, &client.user_id, &input.body)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct AnswerIn {
+    answer: String,
+}
+
+async fn answer(
+    State(app): State<Arc<App>>,
+    client: Client,
+    Path(key): Path<String>,
+    Json(input): Json<AnswerIn>,
+) -> AppResult<Json<WorkPackage>> {
+    let action = Action::Answer {
+        answer: input.answer,
+    };
+    advance(&app, &client, &key, action).await
+}
+
+async fn accept(
+    State(app): State<Arc<App>>,
+    client: Client,
+    Path(key): Path<String>,
+) -> AppResult<Json<WorkPackage>> {
+    advance(&app, &client, &key, Action::Accept).await
+}
+
+#[derive(Deserialize)]
+struct ReopenIn {
+    notes: String,
+}
+
+async fn reopen(
+    State(app): State<Arc<App>>,
+    client: Client,
+    Path(key): Path<String>,
+    Json(input): Json<ReopenIn>,
+) -> AppResult<Json<WorkPackage>> {
+    let action = Action::Reopen { notes: input.notes };
+    advance(&app, &client, &key, action).await
+}
+
+/// A link from the package to an issue, a PR, a commit, a session or
+/// another package; what it links to now.
+async fn link(
+    State(app): State<Arc<App>>,
+    Client(client, _): Client,
+    Path(key): Path<String>,
+    Json(input): Json<LinkIn>,
+) -> AppResult<Json<LinksOut>> {
+    let link = input.checked()?;
+    app.store
+        .link_work_package(&key, &client.user_id, &link)
+        .await?;
+    let links = app.store.work_package_links(&key).await?;
+    Ok(Json(LinksOut { links }))
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Body;
+    use axum::http::{Method, Request};
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::testing::{self, Answer};
+
+    /// Someone calling, with the roles they hold.
+    struct Caller {
+        name: &'static str,
+        id: Uuid,
+        key: String,
+        role: Option<&'static str>,
+    }
+
+    impl Caller {
+        fn holds(&self, permission: &str) -> bool {
+            iam::WORK_ROLES
+                .iter()
+                .any(|(role, held)| Some(*role) == self.role && held.contains(&permission))
+        }
+    }
+
+    struct Board {
+        app: Arc<App>,
+        callers: Vec<Caller>,
+    }
+
+    impl Board {
+        fn who(&self, name: &str) -> &Caller {
+            self.callers.iter().find(|c| c.name == name).unwrap()
+        }
+
+        async fn call(&self, by: &str, method: &Method, path: &str, body: Option<Value>) -> Answer {
+            let mut request = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("x-api-key", &self.who(by).key);
+            let body = match body {
+                Some(json) => {
+                    request = request.header("content-type", "application/json");
+                    Body::from(json.to_string())
+                }
+                None => Body::empty(),
+            };
+            testing::request_app(&self.app, request.body(body).unwrap()).await
+        }
+
+        async fn events(&self, key: &str) -> Vec<Event> {
+            self.app.store.work_package_events(key).await.unwrap()
+        }
+
+        /// `method path` with `body`: refused with a 403 naming
+        /// `permission` for everyone not holding it, leaving the log of
+        /// `key` (if any) as it was; then made by `by`, who holds it,
+        /// answering `status`.
+        async fn step(
+            &self,
+            by: &str,
+            method: Method,
+            path: &str,
+            body: Option<Value>,
+            permission: &str,
+            status: StatusCode,
+        ) -> Answer {
+            let what = format!("{method} {path}");
+            let key = path
+                .split('/')
+                .nth(2)
+                .filter(|k| work::package_id(k).is_some());
+            let before = match key {
+                Some(key) => Some(self.events(key).await),
+                None => None,
+            };
+            let mut refused = 0;
+            for caller in self.callers.iter().filter(|c| !c.holds(permission)) {
+                let answer = self.call(caller.name, &method, path, body.clone()).await;
+                assert_eq!(
+                    answer.status,
+                    StatusCode::FORBIDDEN,
+                    "{what} by {}",
+                    caller.name
+                );
+                assert_eq!(
+                    answer.body["missing"], permission,
+                    "{what} by {}",
+                    caller.name
+                );
+                refused += 1;
+            }
+            assert!(refused > 0, "{what}: nobody is refused {permission}");
+            if let (Some(key), Some(before)) = (key, before) {
+                assert_eq!(
+                    self.events(key).await,
+                    before,
+                    "{what}: refused calls left a trace"
+                );
+            }
+            assert!(
+                self.who(by).holds(permission),
+                "{by} doesn't hold {permission}"
+            );
+            let answer = self.call(by, &method, path, body).await;
+            assert_eq!(answer.status, status, "{what} by {by}: {}", answer.body);
+            answer
+        }
+
+        /// The last event on `key` is `by`'s, of `kind`.
+        async fn last_is(&self, key: &str, by: &str, kind: work::EventKind) {
+            let events = self.events(key).await;
+            let event = events.last().unwrap();
+            assert_eq!(
+                event.actor,
+                self.who(by).id,
+                "{key}'s last event: {event:?}"
+            );
+            assert_eq!(event.kind, kind, "{key}'s last event: {event:?}");
+        }
+    }
+
+    async fn board(app: &Arc<App>) -> Board {
+        let store = &app.store;
+        // The work roles are IAM's own (its migration 0007_work); the tests'
+        // stand-in for IAM gets them as lib/iam has them.
+        let pool = store.pool_for_user(&Uuid::new_v4()).await.unwrap();
+        for (role, permissions) in iam::WORK_ROLES {
+            sqlx::query("INSERT INTO roles (name, permissions, description) VALUES ($1, $2, '')")
+                .bind(role)
+                .bind(permissions)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let mut callers = Vec::new();
+        for (name, role) in [
+            ("owner", Some(iam::WORK_OWNER)),
+            ("reviewer", Some(iam::WORK_REVIEWER)),
+            ("drive", Some(iam::WORK_AGENT)),
+            ("member", None),
+        ] {
+            let id = testing::member(store, &format!("{name}@example.com")).await;
+            if let Some(role) = role {
+                testing::grant(store, &id, role).await;
+            }
+            let key = testing::session(store, &id).await;
+            callers.push(Caller {
+                name,
+                id,
+                key,
+                role,
+            });
+        }
+        Board {
+            app: app.clone(),
+            callers,
+        }
+    }
+
+    /// Every route from proposal to done, each let through only for whoever
+    /// holds its permission, and every write naming its caller in the log.
+    #[tokio::test]
+    async fn each_route_lets_in_only_whoever_holds_its_permission() {
+        use work::EventKind as K;
+        let Some(t) = testing::app(|_| {}).await else {
+            return;
+        };
+        let b = board(&t.app).await;
+        let (get, post, patch) = (Method::GET, Method::POST, Method::PATCH);
+        let ok = StatusCode::OK;
+
+        // Proposed by a reviewer; a priority with it takes work.plan.
+        let proposal = json!({"title": "Routes", "body": "add them", "repo": "uzcode/uzcode"});
+        let made = b
+            .step(
+                "reviewer",
+                post.clone(),
+                "/work",
+                Some(proposal),
+                "work.propose",
+                StatusCode::CREATED,
+            )
+            .await;
+        let key = made.body["key"].as_str().unwrap().to_string();
+        assert_eq!(made.body["state"], "proposal");
+        b.last_is(&key, "reviewer", K::Transition).await;
+        let planned = json!({"title": "Soon", "repo": "uzcode/uzcode", "priority": 3});
+        let answer = b.call("reviewer", &post, "/work", Some(planned)).await;
+        assert_eq!(answer.status, StatusCode::FORBIDDEN, "{}", answer.body);
+        assert_eq!(answer.body["missing"], "work.plan");
+
+        let path = |tail: &str| format!("/work/{key}{tail}");
+        let listed = b
+            .step("drive", get.clone(), "/work", None, "work.read", ok)
+            .await;
+        assert!(
+            listed.body["packages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["key"] == key.as_str()),
+            "{}",
+            listed.body
+        );
+        let column = b.call("drive", &get, "/work?state=backlog", None).await;
+        assert_eq!(column.body["packages"], json!([]), "{}", column.body);
+        let bad = b.call("drive", &get, "/work?state=soon", None).await;
+        assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+
+        let edited = json!({"body": "add them all"});
+        let answer = b
+            .step(
+                "reviewer",
+                patch,
+                &path(""),
+                Some(edited),
+                "work.propose",
+                ok,
+            )
+            .await;
+        assert_eq!(answer.body["body"], "add them all");
+        b.last_is(&key, "reviewer", K::Edit).await;
+
+        // Approving pins the body it was shown: the old one is refused.
+        let stale = json!({"sha": work::body_sha("add them")});
+        let answer = b.call("owner", &post, &path("/approve"), Some(stale)).await;
+        assert_eq!(answer.status, StatusCode::CONFLICT, "{}", answer.body);
+        let sha = json!({"sha": work::body_sha("add them all")});
+        let answer = b
+            .step(
+                "owner",
+                post.clone(),
+                &path("/approve"),
+                Some(sha),
+                "work.approve",
+                ok,
+            )
+            .await;
+        assert_eq!(answer.body["state"], "backlog");
+        assert_eq!(answer.body["approved_by"], b.who("owner").id.to_string());
+        b.last_is(&key, "owner", K::Transition).await;
+
+        let answer = b
+            .step(
+                "owner",
+                post.clone(),
+                &path("/plan"),
+                Some(json!({"priority": 5})),
+                "work.plan",
+                ok,
+            )
+            .await;
+        assert_eq!(answer.body["priority"], 5);
+        b.last_is(&key, "owner", K::Edit).await;
+
+        // Drive takes it, says how it's going, parks it; a person answers.
+        let taken = b
+            .step("drive", post.clone(), "/work/next", None, iam::WORK_RUN, ok)
+            .await;
+        assert_eq!(taken.body["key"], key.as_str());
+        assert_eq!(taken.body["state"], "in_progress");
+        b.last_is(&key, "drive", K::Transition).await;
+        let none = b.call("drive", &post, "/work/next", None).await;
+        assert_eq!(none.status, StatusCode::NO_CONTENT, "{}", none.body);
+
+        let update = json!({"body": "halfway"});
+        b.step(
+            "drive",
+            post.clone(),
+            &path("/events"),
+            Some(update),
+            iam::WORK_RUN,
+            StatusCode::NO_CONTENT,
+        )
+        .await;
+        b.last_is(&key, "drive", K::Update).await;
+
+        let question = json!({"question": "which way?", "options": ["left", "right"]});
+        let answer = b
+            .step(
+                "drive",
+                post.clone(),
+                &path("/park"),
+                Some(question),
+                iam::WORK_RUN,
+                ok,
+            )
+            .await;
+        assert_eq!(answer.body["state"], "parked");
+        b.last_is(&key, "drive", K::Decision).await;
+
+        let answer = b
+            .step(
+                "reviewer",
+                post.clone(),
+                &path("/answer"),
+                Some(json!({"answer": "left"})),
+                "work.answer",
+                ok,
+            )
+            .await;
+        assert_eq!(answer.body["state"], "backlog");
+        b.last_is(&key, "reviewer", K::Answer).await;
+
+        // Handed in with what it made, reopened, handed in, accepted.
+        b.call("drive", &post, "/work/next", None).await;
+        let summary = json!({
+            "summary": "added them",
+            "links": [{"kind": "commit", "target": "uzcode/uzcode@bb9e5a17"}],
+        });
+        let answer = b
+            .step(
+                "drive",
+                post.clone(),
+                &path("/review"),
+                Some(summary.clone()),
+                iam::WORK_RUN,
+                ok,
+            )
+            .await;
+        assert_eq!(answer.body["state"], "review");
+        let answer = b
+            .step(
+                "reviewer",
+                post.clone(),
+                &path("/reopen"),
+                Some(json!({"notes": "and tests"})),
+                "work.accept",
+                ok,
+            )
+            .await;
+        assert_eq!(answer.body["state"], "in_progress");
+        b.last_is(&key, "reviewer", K::Answer).await;
+        b.call("drive", &post, &path("/review"), Some(summary))
+            .await;
+        let answer = b
+            .step(
+                "reviewer",
+                post.clone(),
+                &path("/accept"),
+                None,
+                "work.accept",
+                ok,
+            )
+            .await;
+        assert_eq!(answer.body["state"], "done");
+        b.last_is(&key, "reviewer", K::Transition).await;
+
+        let issue = json!({"kind": "forgejo_issue", "target": "uzcode/uzcode#221"});
+        let answer = b
+            .step(
+                "owner",
+                post.clone(),
+                &path("/links"),
+                Some(issue),
+                "work.propose",
+                ok,
+            )
+            .await;
+        assert_eq!(
+            answer.body["links"].as_array().unwrap().len(),
+            2,
+            "{}",
+            answer.body
+        );
+        b.last_is(&key, "owner", K::Edit).await;
+
+        // The log, with the links and who everyone in it is.
+        let shown = b.step("drive", get, &path(""), None, "work.read", ok).await;
+        assert_eq!(shown.body["state"], "done");
+        let events = shown.body["events"].as_array().unwrap();
+        assert_eq!(events.len(), b.events(&key).await.len());
+        for event in events {
+            let actor = event["actor"].as_str().unwrap();
+            let name = shown.body["people"][actor].as_str().unwrap_or_default();
+            assert!(
+                name.ends_with("@example.com"),
+                "{event}: {}",
+                shown.body["people"]
+            );
+        }
+        let links: Vec<&str> = shown.body["links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["target"].as_str().unwrap())
+            .collect();
+        assert_eq!(links, ["uzcode/uzcode@bb9e5a17", "uzcode/uzcode#221"]);
+
+        // Another dropped before it's approved.
+        let other = json!({"title": "Not this", "repo": "uzcode/uzcode"});
+        let other = b.call("reviewer", &post, "/work", Some(other)).await;
+        let other = other.body["key"].as_str().unwrap().to_string();
+        let answer = b
+            .step(
+                "owner",
+                post.clone(),
+                &format!("/work/{other}/drop"),
+                Some(json!({"reason": "not needed"})),
+                "work.approve",
+                ok,
+            )
+            .await;
+        assert_eq!(answer.body["state"], "dropped");
+        b.last_is(&other, "owner", K::Transition).await;
+    }
+
+    /// A move the state machine doesn't allow is a 409, a package there
+    /// isn't a 404, and a malformed link a 400, whoever asks.
+    #[tokio::test]
+    async fn moves_the_adr_doesnt_draw_are_refused() {
+        let Some(t) = testing::app(|_| {}).await else {
+            return;
+        };
+        let b = board(&t.app).await;
+        let post = Method::POST;
+        let proposal = json!({"title": "Routes", "repo": "uzcode/uzcode"});
+        let made = b.call("owner", &post, "/work", Some(proposal)).await;
+        let key = made.body["key"].as_str().unwrap();
+
+        let answer = b
+            .call("reviewer", &post, &format!("/work/{key}/accept"), None)
+            .await;
+        assert_eq!(answer.status, StatusCode::CONFLICT, "{}", answer.body);
+        let answer = b
+            .call(
+                "drive",
+                &post,
+                &format!("/work/{key}/park"),
+                Some(json!({"question": "?"})),
+            )
+            .await;
+        assert_eq!(answer.status, StatusCode::CONFLICT, "{}", answer.body);
+        // Nothing's approved, so there's nothing to take.
+        let answer = b.call("drive", &post, "/work/next", None).await;
+        assert_eq!(answer.status, StatusCode::NO_CONTENT, "{}", answer.body);
+
+        let answer = b.call("drive", &Method::GET, "/work/WP-9999", None).await;
+        assert_eq!(answer.status, StatusCode::NOT_FOUND, "{}", answer.body);
+        let answer = b.call("drive", &Method::GET, "/work/nothing", None).await;
+        assert_eq!(answer.status, StatusCode::NOT_FOUND, "{}", answer.body);
+
+        let link = json!({"kind": "forgejo_issue", "target": "221"});
+        let answer = b
+            .call("owner", &post, &format!("/work/{key}/links"), Some(link))
+            .await;
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{}", answer.body);
+        let link = json!({"kind": "package", "target": key, "relation": "blocks"});
+        let answer = b
+            .call("owner", &post, &format!("/work/{key}/links"), Some(link))
+            .await;
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{}", answer.body);
+        assert_eq!(b.app.store.work_package_links(key).await.unwrap(), vec![]);
+    }
+}
