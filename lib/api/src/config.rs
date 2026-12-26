@@ -61,6 +61,14 @@ pub struct Settings {
     // again: how long a grant taken away may still count.
     pub iam_cache_seconds: u64,
 
+    // -- The forge ---------------------------------------------------------
+    // Where work packages tell their linked issues how they move (#224):
+    // Forgejo's address, e.g. https://git.clusterlean.com, and the token of
+    // the account that labels and comments. Unless both are set, nothing
+    // is reflected.
+    pub forgejo_url: Option<String>,
+    pub forgejo_token: Option<String>,
+
     // -- Databases ---------------------------------------------------------
     // Connection string for the **main/first** PostgreSQL instance — the one
     // a null partition key resolves to, and the one holding the
@@ -184,6 +192,9 @@ impl Settings {
                 .and_then(|s| s.trim().parse().ok())
                 .unwrap_or(60),
             cookie_domain: non_empty("COOKIE_DOMAIN"),
+            forgejo_url: non_empty("FORGEJO_URL")
+                .map(|u| u.trim().trim_end_matches('/').to_string()),
+            forgejo_token: non_empty("FORGEJO_TOKEN").map(|t| t.trim().to_string()),
             node_name,
             bind: non_empty("BIND").unwrap_or_else(|| "0.0.0.0:8000".to_string()),
             internal_url: non_empty("INTERNAL_URL").map(|u| u.trim_end_matches('/').to_string()),

@@ -785,7 +785,7 @@ async fn apply(
 }
 
 impl Store {
-    async fn work_pool(&self) -> WorkResult<PgPool> {
+    pub(crate) async fn work_pool(&self) -> WorkResult<PgPool> {
         Ok(self.pool_for_table(schema::WORK_PACKAGES).await?)
     }
 

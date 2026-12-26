@@ -116,6 +116,10 @@ The console (uzcode.ai) and its accounts:
   an identity holds) and the callback in `redirect_uris`. The console's kube role keeps both.
 - `UZCODE_AGENT_IAM_CACHE_SECONDS` — how long what IAM says an identity holds is kept, default
   60: how long a grant taken away may still count here.
+- `UZCODE_AGENT_FORGEJO_URL`, `_FORGEJO_TOKEN` — the forge whose issues work packages tell how
+  they move (#224): a `work:<state>` label and a comment per move, nothing read back. The
+  console's kube role sets both on a cluster with `forgejo_host`, the token being the
+  Forgejo account `uz-work`'s (`write:issue` only). Unset, nothing is told.
 
 A missing database is made on start, so a new deployment needs nothing done by hand.
 
@@ -247,5 +251,7 @@ The tests that need Postgres run against `make test-db` (podman, port
   partition resolution.
 - `src/store.rs` — row storage over the shards.
 - `src/tasks.rs`, `src/server_tasks.rs` — the task engine and the server workflows.
+- `src/work.rs`, `src/routes/work.rs`, `src/work_reflect.rs` — work packages (ADR-0005): the
+  store and its state machine, the `/work` routes, and telling linked Forgejo issues.
 - `../cloud/` — Hetzner and UpCloud clients (the `cloud` crate, shared with the autoscaler).
 - `src/routes/` — the JSON API.

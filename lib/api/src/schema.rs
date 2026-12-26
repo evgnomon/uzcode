@@ -279,6 +279,14 @@ pub const TABLES: &[Table] = &[
             parent: WORK_PACKAGES,
         },
     },
+    Table {
+        // How far each linked issue has been told of its package's moves.
+        name: "work_package_reflections",
+        placement: Placement::InheritsFrom {
+            column: "package_id",
+            parent: WORK_PACKAGES,
+        },
+    },
 ];
 
 pub fn placement_of(table: &str) -> Option<Placement> {

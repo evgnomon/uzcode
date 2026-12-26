@@ -28,6 +28,7 @@ use crate::models::CloudServerCreateIn;
 use crate::providers::Provider;
 use crate::store::NewServer;
 use crate::tasks::{Next, TaskContext};
+use crate::work_reflect;
 
 pub const CREATE_SERVER: &str = "create_server";
 pub const DELETE_SERVER: &str = "delete_server";
@@ -66,6 +67,8 @@ pub enum Step {
     CreateConfirming,
     DeleteRequested,
     DeleteConfirming,
+    /// A work package's moves, told to its Forgejo issues (`work_reflect`).
+    ReflectWork,
 }
 
 fn payload<T: for<'de> Deserialize<'de>>(ctx: &TaskContext) -> Result<T> {
@@ -88,6 +91,7 @@ impl Step {
             (CREATE_SERVER, CONFIRMING) => Some(Self::CreateConfirming),
             (DELETE_SERVER, REQUESTED) => Some(Self::DeleteRequested),
             (DELETE_SERVER, CONFIRMING) => Some(Self::DeleteConfirming),
+            (work_reflect::REFLECT_WORK, work_reflect::PENDING) => Some(Self::ReflectWork),
             _ => None,
         }
     }
@@ -98,6 +102,7 @@ impl Step {
             Self::CreateConfirming => create_confirming(app, ctx).await,
             Self::DeleteRequested => delete_requested(app, ctx).await,
             Self::DeleteConfirming => delete_confirming(app, ctx).await,
+            Self::ReflectWork => work_reflect::step(app, ctx).await,
         }
     }
 }

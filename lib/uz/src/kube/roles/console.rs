@@ -105,6 +105,12 @@
 //! whose first login starts the trial. The role keeps the client in
 //! iam/oidc-clients and its secret in console/iam-client, which the API
 //! reads; the API asks IAM what each identity holds with it too.
+//!
+//! On a cluster that runs Forgejo too (`forgejo_host`), work packages tell
+//! their linked issues how they move (#224): the role makes the Forgejo
+//! account `uz-work` they label and comment as, a site admin so it reaches
+//! every repo's issues, with one token that may touch issues only
+//! (`write:issue`), kept in console/forgejo-work for the API.
 
 use crate::configure::ctx::Ctx;
 use crate::configure::engine::{Outcome, Plan, Task};
@@ -115,7 +121,7 @@ use crate::kube::roles::cnpg;
 use crate::kube::roles::envoy_gateway::{
     self, ISSUER, Leftovers, Site, Staff, StaffPath, forget_traefik,
 };
-use crate::kube::roles::forgejo::{bytes, check_resolves, dns, volume_workers};
+use crate::kube::roles::forgejo::{self, bytes, check_resolves, dns, volume_workers};
 use crate::kube::roles::ha::{self, HOST_KEY, REGION_KEY};
 use crate::kube::roles::hcloud_csi::{ANY_CLASS, DRIVER, GENERIC_CLASS, PROVIDER, PROVIDER_KEY};
 use crate::kube::roles::iam::keep_client;
@@ -182,6 +188,10 @@ const API_SECRET: &str = "api-secret";
 /// The client the API is at IAM, and the secret its secret is kept in.
 const IAM_CLIENT: &str = "uzcode-console";
 const IAM_CLIENT_SECRET: &str = "iam-client";
+/// The Forgejo account work packages tell their issues as, and the secret
+/// its token is kept in.
+const WORK_ACCOUNT: &str = "uz-work";
+const FORGEJO_SECRET: &str = "forgejo-work";
 const PORT: u16 = 8080;
 const DB_PORT: u16 = 5432;
 
@@ -234,6 +244,9 @@ pub struct Settings {
     /// ([`sandbox::Settings::console_class`], #237): gVisor, or runc
     /// without one.
     pub runtime_class: Option<String>,
+    /// `forgejo_host`: Forgejo on this cluster, whose issues work packages
+    /// tell how they move (#224).
+    pub forgejo_host: Option<String>,
 }
 
 /// What only staff call on the API: writing the catalog every user shares
@@ -326,6 +339,7 @@ impl Settings {
             iam_url,
             staff_from: Vec::new(),
             runtime_class: None,
+            forgejo_host: name(var(vars, "forgejo_host")?),
         })
     }
 
@@ -599,6 +613,14 @@ impl Settings {
             // Only the console's pages call it from a browser.
             json!({"name": "UZCODE_AGENT_CORS_ORIGINS", "value": "[]"}),
         ];
+        let mut env = env;
+        if let Some(forge) = &self.forgejo_host {
+            env.push(
+                json!({"name": "UZCODE_AGENT_FORGEJO_URL", "value": format!("https://{forge}")}),
+            );
+            env.push(json!({"name": "UZCODE_AGENT_FORGEJO_TOKEN",
+                            "valueFrom": secret(FORGEJO_SECRET, "token", true)}));
+        }
         let probe = json!({"httpGet": {"path": "/health", "port": API_PORT}});
         json!({
             "apiVersion": "apps/v1",
@@ -925,6 +947,21 @@ pub fn tasks(
     let (c, s) = (cluster.clone(), settings.clone());
     plan.add(
         Task::new(
+            "console/forgejo-work",
+            "Keep the Forgejo account work packages tell their issues as (uz-work), its token in console/forgejo-work",
+        )
+        .tags(&["console"])
+        .after(["console/namespace", "forgejo/install"])
+        .when(
+            settings.forgejo_host.is_some(),
+            "forgejo_host is not set; work packages tell no issues",
+        )
+        .run(move |ctx| async move { forgejo_work(&ctx, &c, &s).await }),
+    );
+
+    let (c, s) = (cluster.clone(), settings.clone());
+    plan.add(
+        Task::new(
             "console/pull-secret",
             "Keep the login to the cluster's registry in console/registry",
         )
@@ -973,6 +1010,7 @@ pub fn tasks(
             "console/api-secret",
             "console/smtp",
             "console/iam-client",
+            "console/forgejo-work",
             "console/pull-secret",
             // cert-manager asks Let's Encrypt as soon as the Gateway is
             // there, so the name has to resolve by then.
@@ -1236,6 +1274,98 @@ async fn api_secret(ctx: &Ctx, cluster: &Cluster) -> Result<Outcome> {
         "kind": "Secret",
         "metadata": {"name": API_SECRET, "namespace": NAMESPACE},
         "stringData": {"secret_key": key},
+    });
+    kubectl(ctx, cluster)
+        .args(["create", "-f", "-"])
+        .stdin(secret.to_string())
+        .output()
+        .await?;
+    Ok(Outcome::Changed)
+}
+
+/// The Forgejo account work packages tell their issues as (#224), made
+/// once: `uz-work`, a site admin so it reaches every repo's issues, with a
+/// token that may touch issues only (`write:issue`), which is kept in
+/// console/forgejo-work for the API. A token lost from the secret is
+/// replaced with a new one; the account stays.
+async fn forgejo_work(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
+    let Some(host) = s.forgejo_host.as_deref() else {
+        return Ok(Outcome::Ok);
+    };
+    let found = kubectl(ctx, cluster)
+        .args([
+            "-n",
+            NAMESPACE,
+            "get",
+            "secret",
+            FORGEJO_SECRET,
+            "-o",
+            "name",
+        ])
+        .any_code()
+        .read_only()
+        .output()
+        .await?;
+    if found.success() {
+        return Ok(Outcome::Ok);
+    }
+    if ctx.check() {
+        return Ok(Outcome::Changed);
+    }
+    let users = forgejo::forgejo(ctx, cluster, &["admin", "user", "list"], true).await?;
+    if !forgejo::usernames(&users).iter().any(|u| u == WORK_ACCOUNT) {
+        let email = format!("{WORK_ACCOUNT}@{host}");
+        forgejo::forgejo(
+            ctx,
+            cluster,
+            &[
+                "admin",
+                "user",
+                "create",
+                "--username",
+                WORK_ACCOUNT,
+                "--email",
+                &email,
+                "--random-password",
+                "--admin",
+                "--must-change-password=false",
+            ],
+            false,
+        )
+        .await?;
+        ctx.log(&format!("made the Forgejo account {WORK_ACCOUNT}"));
+    }
+    // Token names are one per account: a new one each time it's made.
+    let made = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default();
+    let name = format!("api-{made}");
+    let out = forgejo::forgejo(
+        ctx,
+        cluster,
+        &[
+            "admin",
+            "user",
+            "generate-access-token",
+            "--username",
+            WORK_ACCOUNT,
+            "--token-name",
+            &name,
+            "--scopes",
+            "write:issue",
+            "--raw",
+        ],
+        false,
+    )
+    .await?;
+    let token = out.lines().rev().map(str::trim).find(|l| !l.is_empty());
+    let token = token.ok_or_else(|| anyhow::anyhow!("forgejo printed no access token"))?;
+    let secret = json!({
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": {"name": FORGEJO_SECRET, "namespace": NAMESPACE},
+        "stringData": {"token": token},
     });
     kubectl(ctx, cluster)
         .args(["create", "-f", "-"])
@@ -2115,6 +2245,7 @@ mod tests {
             iam_url: "https://iam.clusterlean.com".into(),
             staff_from: vec!["198.51.100.7".parse().unwrap()],
             runtime_class: None,
+            forgejo_host: None,
         }
     }
 
@@ -2424,6 +2555,41 @@ mod tests {
         );
         let route = item(&m, "HTTPRoute", API);
         assert_eq!(route["spec"]["rules"][0]["backendRefs"][0]["name"], API);
+    }
+
+    /// With Forgejo on the cluster, the API tells work packages' issues
+    /// how they move, with uz-work's token (#224); without, it's not told
+    /// where any forge is.
+    #[test]
+    fn the_api_reaches_forgejo_on_the_same_cluster() {
+        let env = |s: &Settings| {
+            let m = s.manifest("10Gi", None, &Bootstrap::Fresh);
+            item(&m, "StatefulSet", API)["spec"]["template"]["spec"]["containers"][0]["env"]
+                .as_array()
+                .unwrap()
+                .clone()
+        };
+        let none = env(&settings());
+        assert!(
+            !none
+                .iter()
+                .any(|e| e["name"].as_str().unwrap().contains("FORGEJO"))
+        );
+        let with = Settings {
+            forgejo_host: Some("git.clusterlean.com".into()),
+            ..settings()
+        };
+        let env = env(&with);
+        let get = |name: &str| env.iter().find(|e| e["name"] == name).unwrap();
+        assert_eq!(
+            get("UZCODE_AGENT_FORGEJO_URL")["value"],
+            "https://git.clusterlean.com"
+        );
+        let token = &get("UZCODE_AGENT_FORGEJO_TOKEN")["valueFrom"]["secretKeyRef"];
+        assert_eq!(token["name"], FORGEJO_SECRET);
+        assert_eq!(token["key"], "token");
+        // Until it's made, the API runs without it.
+        assert_eq!(token["optional"], true);
     }
 
     #[test]

@@ -23,6 +23,8 @@ mod testing;
 // The board's store (#219); the routes under /work come with #221.
 #[cfg_attr(not(test), allow(dead_code))]
 mod work;
+// Work packages, back to Forgejo, one way (#224).
+mod work_reflect;
 
 use std::sync::Arc;
 use std::time::Duration;

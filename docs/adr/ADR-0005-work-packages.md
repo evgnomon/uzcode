@@ -187,6 +187,17 @@ When a package linked to issues changes state, the API updates each issue
 package, its state and, at `review` and `done`, its commits. Nothing
 flows back: the board never reads issue text or comments.
 
+As built: a `reflect_work` task per write that may have moved a package
+or linked an issue. The package's log is the outbox and
+`work_package_reflections` keeps how far each issue has been told, so a
+task stopped half way says only what's left, and an advisory lock per
+package keeps two tasks from both saying it. An issue carries one
+`work:*` label per package linking it; one linked late hears only where
+the package is now. It's said as the Forgejo account `uz-work`, a site
+admin (so private repos' issues are in reach) whose only token may touch
+issues alone (`write:issue`); the console's kube role makes both on a
+cluster with `forgejo_host` and keeps the token in console/forgejo-work.
+
 ### Where the code lives
 
 - **`lib/api`**: the tables (`work_packages`, `work_package_events`,

@@ -2043,7 +2043,12 @@ async fn verify(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
 }
 
 /// `forgejo` on the command line of the running pod.
-async fn forgejo(ctx: &Ctx, cluster: &Cluster, args: &[&str], read_only: bool) -> Result<String> {
+pub(super) async fn forgejo(
+    ctx: &Ctx,
+    cluster: &Cluster,
+    args: &[&str],
+    read_only: bool,
+) -> Result<String> {
     let cmd = kubectl(ctx, cluster)
         .args([
             "-n",
@@ -2062,7 +2067,7 @@ async fn forgejo(ctx: &Ctx, cluster: &Cluster, args: &[&str], read_only: bool) -
 
 /// The usernames in `forgejo admin user list`'s table, which may have log
 /// lines above it.
-fn usernames(table: &str) -> Vec<String> {
+pub(super) fn usernames(table: &str) -> Vec<String> {
     table
         .lines()
         .skip_while(|l| {

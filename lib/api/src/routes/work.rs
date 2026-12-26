@@ -17,6 +17,9 @@
 //!   updates: `work.run`, drive's own;
 //! - answering a parked decision: `work.answer`; accepting or reopening a
 //!   review: `work.accept`.
+//!
+//! A write that may have moved a package, or linked it to an issue, queues
+//! telling its Forgejo issues (`crate::work_reflect`, #224) once it's made.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -35,6 +38,7 @@ use crate::routes::access::Api;
 use crate::work::{
     self, Action, Edit, Event, Link, LinkKind, NewPackage, Relation, WorkError, WorkPackage,
 };
+use crate::work_reflect;
 
 pub fn routes(api: Api) -> Api {
     api.get("/work", "work.read", list)
@@ -175,25 +179,27 @@ async fn edit(
         title: input.title.as_deref(),
         body: input.body.as_deref(),
     };
-    Ok(Json(
-        app.store
-            .edit_work_package(&key, &client.user_id, edit)
-            .await?,
-    ))
+    let package = app
+        .store
+        .edit_work_package(&key, &client.user_id, edit)
+        .await?;
+    work_reflect::queue(&app, &client.user_id, &package.key).await;
+    Ok(Json(package))
 }
 
 /// `key` moved by `action`, made by the caller.
 async fn advance(
-    app: &App,
+    app: &Arc<App>,
     client: &Client,
     key: &str,
     action: Action,
 ) -> AppResult<Json<WorkPackage>> {
-    Ok(Json(
-        app.store
-            .advance_work_package(key, &client.0.user_id, &action)
-            .await?,
-    ))
+    let package = app
+        .store
+        .advance_work_package(key, &client.0.user_id, &action)
+        .await?;
+    work_reflect::queue(app, &client.0.user_id, &package.key).await;
+    Ok(Json(package))
 }
 
 #[derive(Deserialize)]
@@ -251,7 +257,10 @@ async fn plan(
 /// when there's none.
 async fn next(State(app): State<Arc<App>>, Client(client, _): Client) -> AppResult<Response> {
     Ok(match app.store.next_work_package(&client.user_id).await? {
-        Some(package) => Json(package).into_response(),
+        Some(package) => {
+            work_reflect::queue(&app, &client.user_id, &package.key).await;
+            Json(package).into_response()
+        }
         None => StatusCode::NO_CONTENT.into_response(),
     })
 }
@@ -310,11 +319,12 @@ async fn review(
         .iter()
         .map(LinkIn::checked)
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(Json(
-        app.store
-            .review_work_package(&key, &client.user_id, &input.summary, &links)
-            .await?,
-    ))
+    let package = app
+        .store
+        .review_work_package(&key, &client.user_id, &input.summary, &links)
+        .await?;
+    work_reflect::queue(&app, &client.user_id, &package.key).await;
+    Ok(Json(package))
 }
 
 #[derive(Deserialize)]
@@ -387,6 +397,9 @@ async fn link(
     app.store
         .link_work_package(&key, &client.user_id, &link)
         .await?;
+    if link.kind == LinkKind::ForgejoIssue {
+        work_reflect::queue(&app, &client.user_id, &key).await;
+    }
     let links = app.store.work_package_links(&key).await?;
     Ok(Json(LinksOut { links }))
 }
