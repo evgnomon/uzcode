@@ -17,10 +17,11 @@ headings, paragraphs, "- " lists, **bold**, `code` and bare https:// links.
 
 ## Who we are
 
-uzcode.ai is run by **Clusterlean AB** **[fill in: org number, registered
-address]**, which decides what is kept about you here and why: in GDPR
-terms, the controller. To ask about your data, or to have it corrected,
-sent to you or deleted, reach us at **[fill in: privacy contact]**.
+uzcode.ai is run by **Clusterlean AB** (organisationsnummer 559361-2913,
+Nordanväg 3A, 222 28 Lund, Sweden), which decides what is kept about you
+here and why: in GDPR terms, the controller. To ask about your data, or to
+have it corrected, sent to you or deleted, reach us through the contact
+form at https://clusterlean.com/#contact and say it's about your privacy.
 
 We keep as little as we can. uzcode.ai helps you get a cluster of your
 own running; once it runs, your people and your data live on your hosts
@@ -112,4 +113,4 @@ complain to the Swedish Authority for Privacy Protection
 When this notice changes, the date below changes too, and we'll tell you
 by mail if it's something that matters to you.
 
-**[fill in: date it goes live]**
+**Last changed: 26 December 2026**
