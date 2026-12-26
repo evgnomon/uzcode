@@ -137,9 +137,16 @@ struct ProposeIn {
     /// Setting one takes `work.plan` too.
     #[serde(default)]
     priority: i32,
+    /// The model that drafted it from issues (`uz work draft`, #225); it
+    /// then links them in `links`.
+    drafted_with: Option<String>,
+    /// What it links to from the start.
+    #[serde(default)]
+    links: Vec<LinkIn>,
 }
 
-/// A new proposal under the caller's name.
+/// A new proposal under the caller's name, with its first links; one
+/// drafted from issues names the model that wrote it.
 async fn propose(
     State(app): State<Arc<App>>,
     client: Client,
@@ -148,16 +155,26 @@ async fn propose(
     if input.priority != 0 {
         client.require("work.plan")?;
     }
+    let links = input
+        .links
+        .iter()
+        .map(LinkIn::checked)
+        .collect::<Result<Vec<_>, _>>()?;
     let new = NewPackage {
         title: &input.title,
         body: &input.body,
         repo: &input.repo,
         priority: input.priority,
+        drafted_with: input.drafted_with.as_deref(),
+        links: &links,
     };
     let package = app
         .store
         .create_work_package(&client.0.user_id, new)
         .await?;
+    if links.iter().any(|l| l.kind == LinkKind::ForgejoIssue) {
+        work_reflect::queue(&app, &client.0.user_id, &package.key).await;
+    }
     Ok((StatusCode::CREATED, Json(package)))
 }
 
@@ -595,6 +612,41 @@ mod tests {
         let answer = b.call("reviewer", &post, "/work", Some(planned)).await;
         assert_eq!(answer.status, StatusCode::FORBIDDEN, "{}", answer.body);
         assert_eq!(answer.body["missing"], "work.plan");
+
+        // Drafted from issues (#225): under the caller's name, marked with
+        // the model, linked to its issues; drafted from none is refused.
+        let drafted = json!({
+            "title": "Drafted", "body": "from the issue", "repo": "uzcode/uzcode",
+            "drafted_with": "a-model",
+            "links": [{"kind": "forgejo_issue", "target": "uzcode/uzcode#225"}],
+        });
+        let made = b
+            .step(
+                "reviewer",
+                post.clone(),
+                "/work",
+                Some(drafted),
+                "work.propose",
+                StatusCode::CREATED,
+            )
+            .await;
+        assert_eq!(made.body["state"], "proposal");
+        assert_eq!(made.body["drafted_with"], "a-model");
+        assert_eq!(made.body["created_by"], b.who("reviewer").id.to_string());
+        let drafted_key = made.body["key"].as_str().unwrap();
+        let shown = b
+            .call("reviewer", &get, &format!("/work/{drafted_key}"), None)
+            .await;
+        assert_eq!(
+            shown.body["links"],
+            json!([{"kind": "forgejo_issue", "target": "uzcode/uzcode#225", "relation": null}]),
+            "{}",
+            shown.body
+        );
+        let unlinked =
+            json!({"title": "Drafted", "repo": "uzcode/uzcode", "drafted_with": "a-model"});
+        let answer = b.call("reviewer", &post, "/work", Some(unlinked)).await;
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{}", answer.body);
 
         let path = |tail: &str| format!("/work/{key}{tail}");
         let listed = b

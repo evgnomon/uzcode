@@ -55,11 +55,11 @@ events = {}
 links = {}
 
 
-def package(n, title, state, priority, body=""):
+def package(n, title, state, priority, body="", drafted_with=None):
     key = f"WP-{n}"
     packages[key] = {"id": n, "key": key, "title": title, "body": body or f"Do {title}.", "repo": "uzcode/uzcode",
                      "state": state, "priority": priority, "created_by": ME, "approved_by": None, "approved_at": None,
-                     "approved_sha": None, "created_at": AT, "updated_at": AT}
+                     "approved_sha": None, "drafted_with": drafted_with, "created_at": AT, "updated_at": AT}
     events[key] = [event(key, "transition", ME, packages[key]["body"], None, state)]
     links[key] = []
     return packages[key]
@@ -76,7 +76,7 @@ def moved(key, kind, actor, body, to, options=None):
     p["state"] = to
 
 
-package(1, "a proposal", "proposal", 0, "Line one.\nLine two, with ünïcode.")
+package(1, "a proposal", "proposal", 0, "Line one.\nLine two, with ünïcode.", "a-model (openrouter)")
 package(2, "first in line", "backlog", 5)
 package(3, "second in line", "backlog", 1)
 package(4, "a question", "parked", 0)

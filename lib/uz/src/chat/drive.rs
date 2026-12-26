@@ -1762,6 +1762,40 @@ fn fj_token(host: &str) -> Option<String> {
     keys["hosts"][host]["token"].as_str().map(String::from)
 }
 
+/// Issue `n` of `repo` and all its comments, as the forge has them: on
+/// `host` when given (with forgejo-cli's token for it, or `UZ_DRIVE_TOKEN`
+/// when it's drive's own forge), else on the forge drive reads. For
+/// `uz work draft`, which hands them only to a model with no tools.
+pub async fn read_issue(host: Option<&str>, repo: &str, n: u64) -> Result<(Value, Vec<Value>)> {
+    let own = forge();
+    let other;
+    let forge = match (host, &own) {
+        (None, Ok(forge)) => *forge,
+        (Some(host), Ok(forge)) if forge.host().eq_ignore_ascii_case(host) => *forge,
+        (Some(host), _) => {
+            let token = fj_token(host).with_context(|| {
+                format!("no token for {host}: log in there with fj (fj -H {host} auth login)")
+            })?;
+            other = Forge {
+                base: format!("https://{host}"),
+                owner: None,
+                name: None,
+                token: token.trim().to_string(),
+            };
+            &other
+        }
+        (None, Err(err)) => {
+            bail!("{err:#}; or give the issue as its URL, https://<forge>/{repo}/issues/{n}")
+        }
+    };
+    let issue = forge.issue(repo, n).await?;
+    if !issue["pull_request"].is_null() {
+        bail!("{repo}#{n} is a pull request, not an issue");
+    }
+    let comments = forge.comments(repo, n).await?;
+    Ok((issue, comments))
+}
+
 /// The base URL, and the owner and name when given, of a forge written as
 /// `host`, `host/owner` or `host/owner/name`, as an https URL, as
 /// `git@host:owner/name.git` or as `ssh://git@host:port/owner/name`.

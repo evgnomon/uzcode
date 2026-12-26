@@ -771,6 +771,21 @@ if the body is still the one you read. The API is `--api` (`UZ_API`,
 `api:`), else `api.<console_host>` of your cluster; IAM is `--iam-host`,
 else its `iam_host`.
 
+Already talked it through on an issue? Let a model turn it into a brief:
+
+```sh
+uz work draft uzcode/uzcode#225 uzcode/uzcode#226   # one or more proposals, linked back
+uz work draft '#225' --repo uzcode/uzcode --dry-run  # just print them
+```
+
+The model gets the issues and their comments and nothing else: no tools,
+text in and text out, so whatever someone wrote in an issue can't make it
+do anything. The proposals land under your name (it takes `work.propose`),
+marked with the model that drafted them, and wait for someone with
+`work.approve` to read them like any other. The issues are read with your
+own forge token (forgejo-cli's); the model is the one `uz agent` starts on,
+or `--model` (`UZ_DRAFT_MODEL`, `draft_model:`).
+
 ### Cloud VMs
 
 `uz vm` takes the same commands and size options to Hetzner Cloud or UpCloud

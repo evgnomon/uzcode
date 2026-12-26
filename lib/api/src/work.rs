@@ -447,12 +447,16 @@ pub struct WorkPackage {
     pub approved_at: Option<DateTime<Utc>>,
     /// The sha256 of the body as it was approved.
     pub approved_sha: Option<String>,
+    /// The model that drafted it from Forgejo issues (`uz work draft`),
+    /// so its approver knows its words came from issue text; `None` for
+    /// one a person wrote.
+    pub drafted_with: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
 
 const PACKAGE: &str = "id, key, title, body, repo, state, priority, created_by, approved_by, \
-                       approved_at, approved_sha, created_at, updated_at";
+                       approved_at, approved_sha, drafted_with, created_at, updated_at";
 
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow, Serialize)]
 pub struct Event {
@@ -578,12 +582,17 @@ impl Link {
 }
 
 /// A new proposal.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct NewPackage<'a> {
     pub title: &'a str,
     pub body: &'a str,
     pub repo: &'a str,
     pub priority: i32,
+    /// The model that drafted it from issues; it then links at least one
+    /// issue in `links`, the ones it was drafted from.
+    pub drafted_with: Option<&'a str>,
+    /// What it links to from the start, made in the same transaction.
+    pub links: &'a [Link],
 }
 
 /// What an edit changes; `None` keeps it.
@@ -799,7 +808,9 @@ impl Store {
         self.work_package(key).await
     }
 
-    /// A new proposal by `actor`.
+    /// A new proposal by `actor`, with its first links. A drafted one
+    /// (`drafted_with`) links the issues it was drafted from, or is
+    /// refused.
     pub async fn create_work_package(
         &self,
         actor: &Uuid,
@@ -812,12 +823,34 @@ impl Store {
                 "the repo is owner/name on the forge, not {repo:?}"
             )));
         }
+        let drafted_with = match new.drafted_with.map(str::trim) {
+            Some("") => {
+                return Err(WorkError::Invalid(
+                    "a drafted package names the model that drafted it".into(),
+                ));
+            }
+            Some(model) if model.len() > 200 => {
+                return Err(WorkError::Invalid(
+                    "a model's name is 200 characters at most".into(),
+                ));
+            }
+            Some(model) => {
+                if !new.links.iter().any(|l| l.kind == LinkKind::ForgejoIssue) {
+                    return Err(WorkError::Invalid(
+                        "a drafted package links the issues it was drafted from".into(),
+                    ));
+                }
+                Some(model)
+            }
+            None => None,
+        };
         let now = Utc::now();
         let mut tx = self.work_tx().await?;
         let package: WorkPackage = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "INSERT INTO work_packages
-                 (title, body, repo, state, priority, created_by, created_at, updated_at)
-             VALUES ($1, $2, $3, 'proposal', $4, $5, $6, $6)
+                 (title, body, repo, state, priority, created_by, drafted_with,
+                  created_at, updated_at)
+             VALUES ($1, $2, $3, 'proposal', $4, $5, $6, $7, $7)
              RETURNING {PACKAGE}"
         )))
         .bind(title)
@@ -825,6 +858,7 @@ impl Store {
         .bind(repo)
         .bind(new.priority)
         .bind(actor)
+        .bind(drafted_with)
         .bind(now)
         .fetch_one(&mut *tx)
         .await?;
@@ -833,6 +867,9 @@ impl Store {
             ..NewEvent::note(EventKind::Transition, new.body)
         };
         log(&mut tx, package.id, actor, event, now).await?;
+        for link in new.links {
+            add_link(&mut tx, &package, actor, link).await?;
+        }
         tx.commit().await?;
         Ok(package)
     }
@@ -1321,7 +1358,7 @@ mod tests {
             title,
             body: "do the thing",
             repo: "uzcode/uzcode",
-            priority: 0,
+            ..NewPackage::default()
         }
     }
 
@@ -1583,6 +1620,69 @@ mod tests {
             store.work_package("WP-999999").await,
             Err(WorkError::NotFound(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn a_drafted_proposal_names_its_model_and_links_its_issues() {
+        let Some(t) = crate::testing::app(|_| {}).await else {
+            return;
+        };
+        let store = &t.app.store;
+        let person = Uuid::new_v4();
+        let issues = [
+            Link::new(LinkKind::ForgejoIssue, "uzcode/uzcode#225", None).unwrap(),
+            Link::new(LinkKind::ForgejoIssue, "uzcode/uzcode#222", None).unwrap(),
+        ];
+        let drafted = store
+            .create_work_package(
+                &person,
+                NewPackage {
+                    drafted_with: Some("a-model"),
+                    links: &issues,
+                    ..new_package("drafted")
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(drafted.state, State::Proposal);
+        assert_eq!(drafted.created_by, person);
+        assert_eq!(drafted.drafted_with.as_deref(), Some("a-model"));
+        assert_eq!(
+            store.work_package_links(&drafted.key).await.unwrap(),
+            issues.to_vec()
+        );
+        let events = store.work_package_events(&drafted.key).await.unwrap();
+        assert_eq!(events.len(), 3);
+        assert!(events.iter().all(|e| e.actor == person));
+
+        // The mark stays through an approval: it says where the words began.
+        let approved = approve(store, &drafted.key, &person).await;
+        assert_eq!(approved.drafted_with.as_deref(), Some("a-model"));
+
+        // Drafted from nothing, or by no model: refused, nothing made.
+        let commit = [Link::new(LinkKind::Commit, "uzcode/uzcode@abcdef1", None).unwrap()];
+        for (model, links) in [(Some("a-model"), &commit[..]), (Some(" "), &issues[..])] {
+            let refused = store
+                .create_work_package(
+                    &person,
+                    NewPackage {
+                        drafted_with: model,
+                        links,
+                        ..new_package("refused")
+                    },
+                )
+                .await;
+            assert!(matches!(refused, Err(WorkError::Invalid(_))), "{model:?}");
+        }
+        let made = store.work_packages(None).await.unwrap();
+        assert!(made.iter().all(|p| p.title != "refused"));
+
+        // One a person wrote isn't marked.
+        let written = store
+            .create_work_package(&person, new_package("written"))
+            .await
+            .unwrap();
+        assert_eq!(written.drafted_with, None);
     }
 
     #[tokio::test]

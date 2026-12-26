@@ -180,6 +180,18 @@ linked back to them. They land in `proposal` under the name of whoever
 asked for the draft, and nothing runs until someone with `work.approve`
 has read and approved them.
 
+As built: `uz work draft <repo#n>...` runs on the caller's machine. It
+reads the issues with the caller's own forge token, fences their text in
+with a marker nobody could have known in advance, and makes one request
+with no tools offered, on the model `uz agent` starts on (or
+`--model`). What comes back is held to what was asked: a proposal links
+only issues that were read and goes only to their repos. `POST /work`
+takes the links and `drafted_with` (the model) with the proposal, in one
+transaction, and refuses a drafted proposal that links no issue. The
+mark stays through edits and approval, and `uz work show` and the
+console say it next to the body, so the approver knows the words are a
+model's, written from text anyone could have put there.
+
 ### Back to Forgejo, one way
 
 When a package linked to issues changes state, the API updates each issue

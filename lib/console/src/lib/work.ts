@@ -50,6 +50,9 @@ export type WorkPackage = {
   approved_at: string | null;
   /** The sha256 of the body as it was approved. */
   approved_sha: string | null;
+  /** The model that drafted it from Forgejo issues (`uz work draft`): its
+   * words came from issue text. Null for one a person wrote. */
+  drafted_with?: string | null;
   created_at: string;
   updated_at: string;
 };

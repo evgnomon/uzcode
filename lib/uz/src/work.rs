@@ -31,6 +31,8 @@ use sha2::{Digest, Sha256};
 
 use crate::login::{self, Login};
 
+pub mod draft;
+
 /// IAM's client for `uz work`: public, back to the loopback address, for
 /// whoever holds `work.read`.
 pub const CLIENT_ID: &str = "uz-work";
@@ -246,6 +248,17 @@ impl Board {
         self.call(Method::POST, "/work", Some(body)).await
     }
 
+    /// What the caller may do: the permissions the API says they hold.
+    pub async fn permissions(&self) -> Result<Vec<String>> {
+        let account = self.call(Method::GET, "/account", None).await?;
+        Ok(account["permissions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p.as_str().map(String::from))
+            .collect())
+    }
+
     pub async fn edit(&self, key: &str, body: Value) -> Result<Value> {
         self.call(Method::PATCH, &package_path(key)?, Some(body))
             .await
@@ -336,12 +349,17 @@ pub fn list_text(answer: &Value) -> String {
         .iter()
         .map(|p| {
             format!(
-                "{:width$}  {:<11}  {:>4}  {}  ({})\n",
+                "{:width$}  {:<11}  {:>4}  {}  ({}){}\n",
                 text(&p["key"]),
                 text(&p["state"]),
                 p["priority"].as_i64().unwrap_or(0),
                 text(&p["title"]),
                 text(&p["repo"]),
+                if p["drafted_with"].is_string() {
+                    "  drafted"
+                } else {
+                    ""
+                },
             )
         })
         .collect()
@@ -394,6 +412,11 @@ pub fn head_text(answer: &Value, people: &BTreeMap<String, String>) -> String {
         who(people, &answer["created_by"]),
         when(&answer["created_at"]),
     );
+    if let Some(model) = answer["drafted_with"].as_str() {
+        out += &format!(
+            "drafted by {model} from its issues: the words are a model's, from issue text\n"
+        );
+    }
     match answer["approved_sha"].as_str() {
         Some(approved) => {
             out += &format!(
@@ -644,6 +667,23 @@ mod tests {
         assert!(link_body("mentions", "x").is_err());
         assert_eq!(state_name("In-Progress").unwrap(), "in_progress");
         assert!(state_name("later").is_err());
+    }
+
+    #[test]
+    fn a_drafted_package_says_a_model_wrote_it() {
+        let mut p = package();
+        assert!(!show_text(&p).contains("drafted"));
+        p["drafted_with"] = json!("a-model (openrouter)");
+        let out = show_text(&p);
+        assert!(
+            out.contains("proposed by ada, 2026-12-25 10:00 UTC\ndrafted by a-model (openrouter) from its issues"),
+            "{out}"
+        );
+        let out = list_text(&json!({"packages": [p]}));
+        assert_eq!(
+            out,
+            "WP-3  parked          5  uz work  (uzcode/uzcode)  drafted\n"
+        );
     }
 
     #[test]

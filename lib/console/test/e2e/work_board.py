@@ -37,6 +37,7 @@ async def main():
         # The board: a column per state, the backlog first to go first.
         check("the board has its columns", await until(lambda: cdp.js("document.querySelectorAll('[data-column]').length"), 7) == 7)
         check("the backlog goes by priority", await until(lambda: column("backlog"), ["WP-2", "WP-3"]) == ["WP-2", "WP-3"], str(await column("backlog")))
+        check("a drafted proposal is marked so", await until(exists("[data-column=proposal] [data-package=WP-1] [data-testid=drafted-mark]"), True))
         check("the menu has the board", await cdp.js("!!document.querySelector('nav[aria-label=Site] a[href=\"/work\"]')"))
 
         # Reorder: up past one with a higher priority takes one more.
@@ -48,6 +49,7 @@ async def main():
         await goto("/work?wp=WP-1")
         check("a proposal shows its body", await until(lambda: cdp.js("document.querySelector('[data-testid=body]')?.innerText"), BODY) == BODY)
         check("says it isn't approved", await until(has("Not approved yet"), True))
+        check("says a model drafted it", await until(has("Drafted by a-model (openrouter) from its issues"), True))
         ready = "[...document.querySelectorAll('button')].some(b => b.innerText.trim() === 'Approve' && !b.disabled)"
         check("Approve is there once the body's sha256 is", await until(lambda: cdp.js(ready), True))
         check("Approve asks again", await button("Approve"))

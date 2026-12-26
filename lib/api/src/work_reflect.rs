@@ -615,6 +615,7 @@ mod tests {
             approved_by: None,
             approved_at: None,
             approved_sha: None,
+            drafted_with: None,
             created_at: now,
             updated_at: now,
         };
@@ -697,7 +698,7 @@ mod tests {
             title: "reflect status",
             body: "do it",
             repo: "uzcode/uzcode",
-            priority: 0,
+            ..NewPackage::default()
         };
         let package = store.create_work_package(&person, new).await.unwrap();
         let key = package.key.as_str();
@@ -830,7 +831,7 @@ mod tests {
             title: "queued",
             body: "",
             repo: "uzcode/uzcode",
-            priority: 0,
+            ..NewPackage::default()
         };
         let package = store.create_work_package(&person, new).await.unwrap();
         // No issue, no task.

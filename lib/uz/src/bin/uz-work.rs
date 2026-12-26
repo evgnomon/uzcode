@@ -75,6 +75,28 @@ enum Command {
         #[arg(long, default_value_t = 0, allow_negative_numbers = true)]
         priority: i32,
     },
+    /// Draft proposals from Forgejo issues: a model with no tools reads
+    /// them and their comments and writes one or more proposals, linked
+    /// to them, under your name (takes work.propose). They're marked as
+    /// drafted, and nothing runs until someone with work.approve approves
+    /// them.
+    Draft {
+        /// owner/name#N, its URL, or #N with --repo.
+        #[arg(required = true, value_name = "ISSUE")]
+        issues: Vec<String>,
+        /// owner/name for a bare #N, and where the proposals go [default:
+        /// the repository of their issues].
+        #[arg(long)]
+        repo: Option<String>,
+        /// The model to draft with, a name or an alias as `uz agent model`
+        /// takes it [default: UZ_DRAFT_MODEL, else draft_model: in
+        /// config.yaml, else the model uz agent starts on].
+        #[arg(long = "draft-model", visible_alias = "model", value_name = "MODEL")]
+        model: Option<String>,
+        /// Print the proposals instead of proposing them.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// A new title or body; a new body on an approved package sends it
     /// back to proposal, its approval cleared.
     Edit {
@@ -143,6 +165,8 @@ const EXAMPLES: &str = "Examples:
   uz work                                   the board
   uz work list --state backlog
   uz work propose --repo uzcode/uzcode --title 'uz work' --body-file brief.md
+  uz work draft uzcode/uzcode#225 uzcode/uzcode#226   proposals from issues, under your name
+  uz work draft '#225' --repo uzcode/uzcode --dry-run
   uz work show WP-3
   uz work approve WP-3                      shows the body and its sha256, then asks
   uz work approve WP-3 --sha 3f2a9c01b4d7   approves only that body
@@ -239,6 +263,12 @@ async fn run(cli: Cli) -> Result<()> {
                 work::body_sha(made["body"].as_str().unwrap_or_default()),
             )
         }
+        Command::Draft {
+            issues,
+            repo,
+            model,
+            dry_run,
+        } => draft(&board, issues, repo, model, dry_run).await?,
         Command::Edit {
             key,
             title,
@@ -383,4 +413,93 @@ async fn run(cli: Cli) -> Result<()> {
     };
     print!("{out}");
     Ok(())
+}
+
+/// `uz work draft`: reads the issues, has a model with no tools write
+/// proposals from them, and proposes each under the caller's name.
+async fn draft(
+    board: &Board,
+    issues: Vec<String>,
+    repo: Option<String>,
+    model: Option<String>,
+    dry_run: bool,
+) -> Result<String> {
+    use uz::work::draft::{self, IssueRef, Thread};
+    let refs = issues
+        .iter()
+        .map(|i| IssueRef::parse(i, repo.as_deref()))
+        .collect::<Result<Vec<_>>>()?;
+    // Before the model is paid for: whether the API takes proposals from you.
+    if !dry_run
+        && !board
+            .permissions()
+            .await?
+            .iter()
+            .any(|p| p == "work.propose")
+    {
+        bail!(
+            "you don't hold work.propose at {}: drafts land as proposals under your name",
+            board.api()
+        );
+    }
+    let mut threads: Vec<Thread> = Vec::new();
+    for issue in refs {
+        if threads.iter().any(|t| t.issue.target() == issue.target()) {
+            continue;
+        }
+        let (data, comments) = uz::chat::read_issue(issue.host.as_deref(), &issue.repo, issue.n)
+            .await
+            .with_context(|| format!("reading {}", issue.target()))?;
+        threads.push(Thread {
+            issue,
+            data,
+            comments,
+        });
+    }
+    let marker = draft::marker(&threads);
+    let model = uz::flag::value(model, "--draft-model");
+    eprintln!(
+        "drafting from {} with no tools...",
+        threads
+            .iter()
+            .map(|t| t.issue.target())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let written = uz::chat::text_only(
+        draft::SYSTEM,
+        &draft::prompt(&threads, &marker),
+        model.as_deref(),
+    )
+    .await?;
+    let drafts = draft::parse(&written.text, &threads, repo.as_deref())?;
+    let drafted_with = format!("{} ({})", written.model, written.provider);
+    if dry_run {
+        return Ok(format!(
+            "{} drafted by {drafted_with}, not proposed:\n\n{}",
+            drafts.len(),
+            draft::text_of(&drafts)
+        ));
+    }
+    let mut out = String::new();
+    let mut keys = Vec::new();
+    for d in &drafts {
+        let made = board.propose(draft::request(d, &drafted_with)).await?;
+        let key = made["key"].as_str().unwrap_or("?").to_string();
+        out += &format!(
+            "Proposed {key}: {}\n  in {}, from {}, body sha256 {}\n",
+            d.title,
+            d.repo,
+            d.issues.join(", "),
+            &work::body_sha(&d.body)[..12],
+        );
+        keys.push(key);
+    }
+    out += &format!(
+        "Drafted by {drafted_with} from the issues' text, as proposals under your name. \
+         Nothing runs until someone with work.approve has read and approved each \
+         (uz work show {key}, uz work approve {key}).\n",
+        key = keys.first().map_or("WP-N", String::as_str),
+    );
+    Ok(out)
 }

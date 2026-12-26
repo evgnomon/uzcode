@@ -181,6 +181,11 @@ function Column({
             <div className="mt-1 flex items-center justify-between gap-2 text-xs text-muted-foreground">
               <span className="truncate font-mono" title={`Priority ${p.priority}, in ${p.repo}`}>
                 {p.repo} · {p.priority}
+                {p.drafted_with ? (
+                  <span className="ml-1 font-sans" title={`Drafted by ${p.drafted_with} from its issues`} data-testid="drafted-mark">
+                    · drafted
+                  </span>
+                ) : null}
               </span>
               {reorderable && packages.length > 1 ? (
                 <span className="flex shrink-0 gap-1">
@@ -324,6 +329,15 @@ function PackageView({ wp, permissions, onChanged }: { wp: WorkDetail; permissio
           </span>
         </div>
       </header>
+
+      {wp.drafted_with ? (
+        <Notice>
+          <span data-testid="drafted">
+            Drafted by <code>{wp.drafted_with}</code> from its issues: the words are a model's, written from issue text anyone could
+            have put there. Read the body before approving it.
+          </span>
+        </Notice>
+      ) : null}
 
       {decision ? (
         <Notice>

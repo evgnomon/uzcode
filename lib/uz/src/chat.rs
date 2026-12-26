@@ -218,7 +218,7 @@ static AI: AtomicBool = AtomicBool::new(false);
 /// model; set once at start, by `uz` or [`start_with`].
 pub static NO_SUBAGENTS: AtomicBool = AtomicBool::new(false);
 /// `--drive`: uz suggests what's next and follows a milestone; see [`drive`].
-pub use drive::DRIVE;
+pub use drive::{DRIVE, read_issue};
 
 /// Whether subagents are on: the `task` tool, and compaction on a faster model.
 fn subagents() -> bool {
@@ -1198,6 +1198,64 @@ async fn send_on(provider: &Provider, body: &Value) -> Result<Value> {
         Kind::Claude => claude::send(&provider.key, body).await,
         Kind::Copilot => copilot::send(&provider.key, body).await,
     }
+}
+
+/// What [`text_only`] got back, and from which model.
+pub struct Written {
+    pub text: String,
+    /// The model's id, as its provider names it.
+    pub model: String,
+    /// The provider's name in `agent.yaml`.
+    pub provider: String,
+}
+
+/// One request with no tools: `system` and `user` in, the model's text
+/// out. For reading text it mustn't take orders from (`uz work draft`
+/// reads Forgejo issues anyone can write): no tool is offered, so nothing
+/// the text says can run anything. On the model a session would start on
+/// (`UZ_MODEL`, `model:` in `agent.yaml`, the provider's default), or on
+/// `model` (a name, an alias or a tier as `uz agent model` takes them).
+pub async fn text_only(system: &str, user: &str, model: Option<&str>) -> Result<Written> {
+    let providers = providers::usable();
+    let start = start_provider(&providers)
+        .cloned()
+        .ok_or_else(|| anyhow!("{}", no_provider()))?;
+    let pool = pool(&providers, false).await;
+    let prefer = Prefer::load();
+    let (provider, model) = match model.map(str::trim).filter(|m| !m.is_empty()) {
+        Some(name) => {
+            let choice = choice_named(&pool, name, &prefer, &start.name)
+                .ok_or_else(|| anyhow!("no provider here serves a model {name}"))?;
+            let provider = named(&providers, &choice.provider)
+                .cloned()
+                .ok_or_else(|| anyhow!("{}", no_provider()))?;
+            (provider, choice.model)
+        }
+        None => {
+            let model = start_model(&start, &pool, &prefer);
+            (start, model)
+        }
+    };
+    let body = json!({
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
+        "reasoning": {"effort": "medium"},
+    });
+    let value = send_on(&provider, &body).await?;
+    let text = value["choices"][0]["message"]["content"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .ok_or_else(|| anyhow!("{model} on {} wrote nothing", provider.label()))?;
+    Ok(Written {
+        text,
+        model,
+        provider: provider.name,
+    })
 }
 
 /// The request streamed to `provider`: the reply comes as OpenAI's SSE
