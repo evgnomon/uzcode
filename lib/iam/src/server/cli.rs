@@ -19,19 +19,13 @@
 //! config.yaml), else the cluster's `iam_host` in the user config (under
 //! `kube: <context>:`, kubectl's context or `--context`).
 
-use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
-use rand::RngCore;
 use reqwest::{Method, StatusCode};
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use uz::login::{Kept, Login};
 
 use super::command::{self, Command};
 
@@ -41,9 +35,6 @@ pub const CLIENT_ID: &str = "uz";
 
 /// The port of IAM's name that serves the management API, to the mesh.
 pub const STAFF_PORT: u16 = 8443;
-
-/// How long the browser has to come back.
-const LOGIN_WAIT: Duration = Duration::from_secs(300);
 
 pub const USAGE: &str = "       uz iam login | logout
        uz iam roles [NAME] | groups [NAME]
@@ -172,233 +163,28 @@ fn find_iam(host: Option<String>, context: Option<String>) -> Result<Iam> {
     }
 }
 
-/// The tokens kept for one IAM.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct Kept {
-    access_token: String,
-    /// When the access token runs out.
-    expires_at: DateTime<Utc>,
-    refresh_token: Option<String>,
-}
-
-fn kept_path(iam: &Iam) -> Result<PathBuf> {
-    let cache = match std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
-        Some(dir) => PathBuf::from(dir),
-        None => PathBuf::from(std::env::var_os("HOME").context("HOME isn't set")?).join(".cache"),
-    };
-    Ok(cache.join("uzcode/iam").join(format!("{}.json", iam.name)))
-}
-
-fn load(iam: &Iam) -> Option<Kept> {
-    let text = std::fs::read_to_string(kept_path(iam).ok()?).ok()?;
-    serde_json::from_str(&text).ok()
-}
-
-fn keep(iam: &Iam, kept: &Kept) -> Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-    let path = kept_path(iam)?;
-    if let Some(dir) = path.parent() {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-            .with_context(|| format!("making {}", dir.display()))?;
+/// How `uz iam` logs in at `iam`: as [`CLIENT_ID`], with a passkey touch,
+/// its tokens kept under IAM's name (see [`uz::login`]).
+fn login_at(iam: &Iam) -> Login {
+    Login {
+        issuer: iam.public.clone(),
+        client_id: CLIENT_ID.into(),
+        keep_as: iam.name.clone(),
+        passkey: true,
+        tool: "uz iam".into(),
     }
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&path)
-        .with_context(|| format!("writing {}", path.display()))?;
-    file.write_all(serde_json::to_string(kept)?.as_bytes())?;
-    Ok(())
+}
+
+async fn login(http: &reqwest::Client, iam: &Iam) -> Result<Kept> {
+    login_at(iam).login(http).await
+}
+
+async fn token(http: &reqwest::Client, iam: &Iam) -> Result<Kept> {
+    login_at(iam).token(http).await
 }
 
 fn forget(iam: &Iam) -> Result<bool> {
-    match std::fs::remove_file(kept_path(iam)?) {
-        Ok(()) => Ok(true),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(err.into()),
-    }
-}
-
-fn random_token() -> String {
-    let mut bytes = [0u8; 32];
-    rand::rng().fill_bytes(&mut bytes);
-    URL_SAFE_NO_PAD.encode(bytes)
-}
-
-/// What IAM's token endpoint answered, as kept.
-fn kept_of(answer: &Value) -> Result<Kept> {
-    let access_token = answer["access_token"]
-        .as_str()
-        .context("IAM's answer has no access token")?
-        .to_string();
-    let seconds = answer["expires_in"].as_i64().unwrap_or(600);
-    Ok(Kept {
-        access_token,
-        // A little early, so a token never runs out on the way.
-        expires_at: Utc::now() + chrono::Duration::seconds(seconds - 30),
-        refresh_token: answer["refresh_token"].as_str().map(str::to_string),
-    })
-}
-
-/// The one request the browser comes back with: its path and query.
-async fn callback(listener: tokio::net::TcpListener) -> Result<url::Url> {
-    loop {
-        let (mut stream, _) = listener.accept().await?;
-        let mut buf = vec![0u8; 8192];
-        let mut len = 0;
-        while len < buf.len() {
-            let n = stream.read(&mut buf[len..]).await?;
-            if n == 0 {
-                break;
-            }
-            len += n;
-            if buf[..len].windows(4).any(|w| w == b"\r\n\r\n") {
-                break;
-            }
-        }
-        let head = String::from_utf8_lossy(&buf[..len]);
-        let target = head
-            .lines()
-            .next()
-            .and_then(|line| line.split_whitespace().nth(1))
-            .unwrap_or("/");
-        let url = url::Url::parse(&format!("http://127.0.0.1{target}"))?;
-        if url.path() != "/callback" {
-            let _ = stream
-                .write_all(
-                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                )
-                .await;
-            continue;
-        }
-        let page = "<!doctype html><meta charset=utf-8><title>uz iam</title>\
-                    <p>Back to the terminal: uz iam has what it needs. You may close this tab.</p>";
-        let answer = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\
-             Connection: close\r\n\r\n{page}",
-            page.len()
-        );
-        let _ = stream.write_all(answer.as_bytes()).await;
-        return Ok(url);
-    }
-}
-
-/// Logs in at IAM in the browser, with a passkey touch, and keeps the
-/// tokens.
-async fn login(http: &reqwest::Client, iam: &Iam) -> Result<Kept> {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .context("listening on the loopback address for IAM's answer")?;
-    let redirect = format!(
-        "http://127.0.0.1:{}/callback",
-        listener.local_addr()?.port()
-    );
-    let (state, verifier) = (random_token(), random_token());
-    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-    let query = url::form_urlencoded::Serializer::new(String::new())
-        .append_pair("response_type", "code")
-        .append_pair("client_id", CLIENT_ID)
-        .append_pair("redirect_uri", &redirect)
-        .append_pair("scope", "openid")
-        .append_pair("state", &state)
-        .append_pair("code_challenge", &challenge)
-        .append_pair("code_challenge_method", "S256")
-        .append_pair("acr_values", "phr")
-        .finish();
-    let to = format!("{}/oauth/authorize?{query}", iam.public);
-    eprintln!("Touch your passkey at IAM in the browser; if it doesn't open, go to:\n  {to}");
-    let opener = if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
-    };
-    let _ = std::process::Command::new(opener)
-        .arg(&to)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
-    let back = tokio::time::timeout(LOGIN_WAIT, callback(listener))
-        .await
-        .context("no answer from the browser in 5 minutes")??;
-    let param = |name: &str| {
-        back.query_pairs()
-            .find(|(k, _)| k == name)
-            .map(|(_, v)| v.into_owned())
-    };
-    if param("state").as_deref() != Some(state.as_str()) {
-        bail!("that answer is for another login");
-    }
-    if let Some(error) = param("error") {
-        bail!(
-            "IAM said no: {}",
-            param("error_description").unwrap_or(error)
-        );
-    }
-    let code = param("code").context("IAM's answer has no code")?;
-    let answer = http
-        .post(format!("{}/oauth/token", iam.public))
-        .form(&[
-            ("grant_type", "authorization_code"),
-            ("code", &code),
-            ("redirect_uri", &redirect),
-            ("client_id", CLIENT_ID),
-            ("code_verifier", &verifier),
-        ])
-        .timeout(Duration::from_secs(30))
-        .send()
-        .await
-        .context("swapping the code at IAM")?;
-    let status = answer.status();
-    let body: Value = answer.json().await.unwrap_or(Value::Null);
-    if !status.is_success() {
-        bail!("IAM wouldn't swap the code ({status}): {body}");
-    }
-    let kept = kept_of(&body)?;
-    keep(iam, &kept)?;
-    Ok(kept)
-}
-
-/// New tokens for the kept refresh token; `None` when IAM won't.
-async fn refresh(http: &reqwest::Client, iam: &Iam, kept: &Kept) -> Result<Option<Kept>> {
-    let Some(token) = &kept.refresh_token else {
-        return Ok(None);
-    };
-    let answer = http
-        .post(format!("{}/oauth/token", iam.public))
-        .form(&[
-            ("grant_type", "refresh_token"),
-            ("refresh_token", token.as_str()),
-            ("client_id", CLIENT_ID),
-        ])
-        .timeout(Duration::from_secs(30))
-        .send()
-        .await
-        .context("refreshing the token at IAM")?;
-    if !answer.status().is_success() {
-        return Ok(None);
-    }
-    let kept = kept_of(&answer.json().await?)?;
-    keep(iam, &kept)?;
-    Ok(Some(kept))
-}
-
-/// A live token: the kept one, refreshed, or a new login.
-async fn token(http: &reqwest::Client, iam: &Iam) -> Result<Kept> {
-    if let Some(kept) = load(iam) {
-        if kept.expires_at > Utc::now() {
-            return Ok(kept);
-        }
-        if let Some(kept) = refresh(http, iam, &kept).await? {
-            return Ok(kept);
-        }
-    }
-    login(http, iam).await
+    login_at(iam).forget()
 }
 
 /// One call to the management API with `kept`.

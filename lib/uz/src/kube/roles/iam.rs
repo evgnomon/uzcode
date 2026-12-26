@@ -71,7 +71,9 @@
 //! role adds its own (#171). The issuer is `https://<iam_host>`. This role
 //! adds `uz`, the client of `uz iam` on staff's machines: public (no
 //! secret, PKCE), back to the loopback address, for `iam.manage`, whose
-//! tokens manage only after a passkey touch (#186).
+//! tokens manage only after a passkey touch (#186); and `uz-work`, the
+//! client of `uz work` (#222), the same but for `work.read`, whose access
+//! tokens the API takes.
 
 use crate::configure::ctx::Ctx;
 use crate::configure::engine::{Outcome, Plan, Task};
@@ -629,6 +631,19 @@ pub fn tasks(
         .run(move |ctx| async move { put_client(&ctx, &c, UZ_CLIENT_ID, uz_client()).await }),
     );
 
+    let c = cluster.clone();
+    plan.add(
+        Task::new(
+            "iam/uz-work-client",
+            "Keep uz work's client (public, back to the loopback address) in iam/oidc-clients",
+        )
+        .tags(&["iam"])
+        .after(["iam/namespace"])
+        .run(move |ctx| async move {
+            put_client(&ctx, &c, UZ_WORK_CLIENT_ID, uz_work_client()).await
+        }),
+    );
+
     let (c, s) = (cluster.clone(), settings.clone());
     plan.add(
         Task::new(
@@ -1146,6 +1161,20 @@ fn uz_client() -> Value {
         "public": true,
         "redirect_uris": ["http://127.0.0.1/callback"],
         "permission": "iam.manage",
+    })
+}
+
+/// `uz work`'s client (#222): public, with no secret, back to the loopback
+/// address on any port, for whoever holds `work.read`. The API takes its
+/// access tokens next to the console's, so a package's log names the
+/// person at the terminal.
+pub const UZ_WORK_CLIENT_ID: &str = "uz-work";
+
+fn uz_work_client() -> Value {
+    json!({
+        "public": true,
+        "redirect_uris": ["http://127.0.0.1/callback"],
+        "permission": "work.read",
     })
 }
 

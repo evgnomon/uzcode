@@ -169,6 +169,10 @@ path = "src/bin/uz-workspace.rs"
 name = "uz-try"
 path = "src/bin/uz-try.rs"
 
+[[bin]]
+name = "uz-work"
+path = "src/bin/uz-work.rs"
+
 [dependencies]
 aes = "0.9"
 ansible_vault = { path = "../ansible_vault" }
@@ -213,7 +217,7 @@ futures-util = "0.3.34"
 ignore.workspace = true
 regex.workspace = true
 rustls-platform-verifier = "0.7"
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 mail-send = { version = "0.6", default-features = false, features = ["builder", "tls12"] }
 mime_guess = "2"
 axum = { workspace = true, default-features = false, features = ["http1", "tokio", "ws", "query"] }

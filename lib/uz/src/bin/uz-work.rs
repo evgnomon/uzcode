@@ -1,0 +1,386 @@
+// License-Identifier: HGL
+// Copyright (C) The uzcode Authors (see AUTHORS)
+
+//! `uz-work`: `uz work`, see [`uz::work`].
+
+use std::io::{IsTerminal, Read, Write};
+use std::process::ExitCode;
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use serde_json::{Value, json};
+use uz::work::{self, Board, Where};
+
+/// Work packages, drive's control plane, from your terminal.
+///
+/// A package holds what drive is asked to do (its body), its log and its
+/// links. You propose one, someone approves exactly the body they read,
+/// drive takes it from the backlog, and you answer what it parks and
+/// accept what it hands in. Every step goes through the API with your own
+/// login at IAM, so the log names you, and IAM's work.* permissions decide
+/// what you may do.
+#[derive(Parser)]
+#[command(name = "uz work", bin_name = "uz work", version = env!("UZCODE_VERSION"), after_help = EXAMPLES)]
+struct Cli {
+    /// The API [default: UZ_API, else api: in config.yaml, else
+    /// https://api.<console_host> of the cluster].
+    #[arg(long, value_name = "URL", global = true)]
+    api: Option<String>,
+    /// IAM, where you log in [default: UZ_IAM_HOST, else iam_host: in
+    /// config.yaml, else the cluster's iam_host].
+    #[arg(long, value_name = "NAME", global = true)]
+    iam_host: Option<String>,
+    /// IAM's client uz work logs in as [default: UZ_IAM_CLIENT, else
+    /// iam_client: in config.yaml, else uz-work].
+    #[arg(long, value_name = "ID", global = true)]
+    iam_client: Option<String>,
+    /// The kubeconfig context whose cluster to use [default: the current
+    /// one].
+    #[arg(long, value_name = "NAME", env = "UZ_KUBE_CONTEXT", global = true)]
+    context: Option<String>,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// The board, first to go first [default].
+    #[command(visible_alias = "ls")]
+    List {
+        /// Only packages in this state: proposal, backlog, in_progress,
+        /// parked, review, done or dropped.
+        #[arg(long)]
+        state: Option<String>,
+    },
+    /// A package: its body, its approval (who, when, sha256), the decision
+    /// it waits on, its links and its log.
+    Show { key: String },
+    /// Propose a package under your name.
+    Propose {
+        /// What it's called.
+        #[arg(long)]
+        title: String,
+        /// owner/name on the forge, where the work is done [default:
+        /// UZ_REPO, else repo: in config.yaml].
+        #[arg(long)]
+        repo: Option<String>,
+        /// The body: what drive is asked to do.
+        #[arg(long, conflicts_with = "body_file")]
+        body: Option<String>,
+        /// The body from a file, `-` for stdin.
+        #[arg(long, value_name = "FILE")]
+        body_file: Option<String>,
+        /// Where it goes in the backlog, higher first (takes work.plan).
+        #[arg(long, default_value_t = 0, allow_negative_numbers = true)]
+        priority: i32,
+    },
+    /// A new title or body; a new body on an approved package sends it
+    /// back to proposal, its approval cleared.
+    Edit {
+        key: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long, conflicts_with = "body_file")]
+        body: Option<String>,
+        /// The body from a file, `-` for stdin.
+        #[arg(long, value_name = "FILE")]
+        body_file: Option<String>,
+    },
+    /// Show the body and its sha256, and approve exactly that into the
+    /// backlog: asks on a terminal, else takes --sha.
+    Approve {
+        key: String,
+        /// The sha256 of the body you read (its first 12 hex digits do):
+        /// approves only if the body is still that one.
+        #[arg(long)]
+        sha: Option<String>,
+    },
+    /// Set a package's priority in the backlog, higher first.
+    Plan {
+        key: String,
+        #[arg(allow_negative_numbers = true)]
+        priority: i32,
+    },
+    /// Answer the decision a parked package waits on, sending it back to
+    /// the backlog; without an answer, show the question.
+    Answer {
+        key: String,
+        /// The answer.
+        text: Vec<String>,
+        /// Answer with one of the decision's options, by its number.
+        #[arg(long, value_name = "N", conflicts_with = "text")]
+        option: Option<usize>,
+    },
+    /// Accept what drive handed in for review: done.
+    Accept { key: String },
+    /// Send a review back to drive, with notes on what's left.
+    Reopen {
+        key: String,
+        #[arg(required = true)]
+        notes: Vec<String>,
+    },
+    /// Give a package up, from any state before done.
+    Drop { key: String, reason: Vec<String> },
+    /// Link a package to an issue, a PR, a commit, a session or another
+    /// package.
+    Link {
+        key: String,
+        /// issue, pr, commit, session, blocks or relates.
+        kind: String,
+        /// owner/name#N (issue, pr), owner/name@sha (commit), a session's
+        /// id, or WP-N (blocks, relates).
+        target: String,
+    },
+    /// Log in at IAM in the browser (the other commands do it when they
+    /// need to).
+    Login,
+    /// Forget the kept token.
+    Logout,
+}
+
+const EXAMPLES: &str = "Examples:
+  uz work                                   the board
+  uz work list --state backlog
+  uz work propose --repo uzcode/uzcode --title 'uz work' --body-file brief.md
+  uz work show WP-3
+  uz work approve WP-3                      shows the body and its sha256, then asks
+  uz work approve WP-3 --sha 3f2a9c01b4d7   approves only that body
+  uz work plan WP-3 10
+  uz work answer WP-3 --option 2
+  uz work accept WP-3
+  uz work reopen WP-3 the tests are missing
+  uz work link WP-3 issue uzcode/uzcode#222
+  uz work link WP-3 blocks WP-4";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--summary") {
+        println!(
+            "work packages, drive's control plane: propose, approve, answer, accept, from your terminal"
+        );
+        return ExitCode::SUCCESS;
+    }
+    let cli = Cli::parse();
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("uz work: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(run(cli)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("uz work: {err:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `--body` or `--body-file` (`-` for stdin), if either is given.
+fn body_of(body: Option<String>, file: Option<String>) -> Result<Option<String>> {
+    Ok(match (body, file) {
+        (Some(body), _) => Some(body),
+        (None, Some(file)) if file == "-" => {
+            let mut body = String::new();
+            std::io::stdin()
+                .read_to_string(&mut body)
+                .context("reading the body from stdin")?;
+            Some(body)
+        }
+        (None, Some(file)) => {
+            Some(std::fs::read_to_string(&file).with_context(|| format!("reading {file}"))?)
+        }
+        (None, None) => None,
+    })
+}
+
+/// Asks `question` on the terminal; yes only for y or yes.
+fn confirm(question: &str) -> Result<bool> {
+    eprint!("{question} [y/N] ");
+    std::io::stderr().flush()?;
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    Ok(matches!(
+        line.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
+async fn run(cli: Cli) -> Result<()> {
+    // The API and IAM over rustls, with the pure-Rust provider.
+    let _ = rustls_graviola::default_provider().install_default();
+    let at = Where::find(cli.api, cli.iam_host, cli.iam_client, cli.context)?;
+    let board = Board::new(at)?;
+    let out = match cli.command.unwrap_or(Command::List { state: None }) {
+        Command::List { state } => {
+            let state = state.as_deref().map(work::state_name).transpose()?;
+            work::list_text(&board.list(state.as_deref()).await?)
+        }
+        Command::Show { key } => work::show_text(&board.show(&key).await?),
+        Command::Propose {
+            title,
+            repo,
+            body,
+            body_file,
+            priority,
+        } => {
+            let repo = uz::flag::value(repo, "--repo")
+                .context("which repository is it for? pass --repo owner/name")?;
+            let body = body_of(body, body_file)?.unwrap_or_default();
+            let made = board
+                .propose(json!({"title": title, "body": body, "repo": repo, "priority": priority}))
+                .await?;
+            format!(
+                "Proposed {}: {}\nIts body's sha256 is {}; it needs an approval before drive takes it.\n",
+                made["key"].as_str().unwrap_or("?"),
+                made["title"].as_str().unwrap_or("?"),
+                work::body_sha(made["body"].as_str().unwrap_or_default()),
+            )
+        }
+        Command::Edit {
+            key,
+            title,
+            body,
+            body_file,
+        } => {
+            let body = body_of(body, body_file)?;
+            if title.is_none() && body.is_none() {
+                bail!("say what changes: --title, --body or --body-file");
+            }
+            let mut change = serde_json::Map::new();
+            if let Some(title) = title {
+                change.insert("title".into(), json!(title));
+            }
+            if let Some(body) = body {
+                change.insert("body".into(), json!(body));
+            }
+            work::moved_text(&board.edit(&key, Value::Object(change)).await?)
+        }
+        Command::Approve { key, sha } => {
+            let package = board.show(&key).await?;
+            print!("{}", work::approve_text(&package));
+            let body = package["body"].as_str().unwrap_or_default();
+            let sha = match sha {
+                Some(given) => work::approve_sha(body, &given)?,
+                None if std::io::stdin().is_terminal() => {
+                    let sha = work::body_sha(body);
+                    let key = package["key"].as_str().unwrap_or("it");
+                    if !confirm(&format!(
+                        "Approve {key} with the body above (sha256 {})?",
+                        &sha[..12]
+                    ))? {
+                        bail!("not approved");
+                    }
+                    sha
+                }
+                None => bail!(
+                    "nobody here to ask: approve the body above with --sha {}",
+                    work::body_sha(body)
+                ),
+            };
+            work::moved_text(&board.post(&key, "approve", json!({"sha": sha})).await?)
+        }
+        Command::Plan { key, priority } => {
+            let package = board
+                .post(&key, "plan", json!({"priority": priority}))
+                .await?;
+            format!(
+                "{} has priority {} now\n",
+                package["key"].as_str().unwrap_or("?"),
+                package["priority"]
+            )
+        }
+        Command::Answer { key, text, option } => {
+            let answer = match option {
+                Some(n) => {
+                    let package = board.show(&key).await?;
+                    let decision = work::pending(&package).with_context(|| {
+                        format!(
+                            "{} isn't waiting for an answer",
+                            work::package_key(&key).unwrap_or(key.clone())
+                        )
+                    })?;
+                    let options = decision["options"].as_array().cloned().unwrap_or_default();
+                    match n.checked_sub(1).and_then(|i| options.get(i)) {
+                        Some(option) => option.as_str().unwrap_or_default().to_string(),
+                        None => bail!(
+                            "there's no option {n}; the decision is:\n{}",
+                            work::decision_text(decision)
+                        ),
+                    }
+                }
+                None if text.is_empty() => {
+                    let package = board.show(&key).await?;
+                    match work::pending(&package) {
+                        Some(decision) => bail!(
+                            "{} waits on:\n{}answer with text, or --option N",
+                            package["key"].as_str().unwrap_or("it"),
+                            work::decision_text(decision)
+                        ),
+                        None => bail!(
+                            "{} isn't waiting for an answer: it's {}",
+                            package["key"].as_str().unwrap_or("it"),
+                            package["state"].as_str().unwrap_or("?")
+                        ),
+                    }
+                }
+                None => text.join(" "),
+            };
+            work::moved_text(
+                &board
+                    .post(&key, "answer", json!({"answer": answer}))
+                    .await?,
+            )
+        }
+        Command::Accept { key } => work::moved_text(&board.post(&key, "accept", json!({})).await?),
+        Command::Reopen { key, notes } => work::moved_text(
+            &board
+                .post(&key, "reopen", json!({"notes": notes.join(" ")}))
+                .await?,
+        ),
+        Command::Drop { key, reason } => work::moved_text(
+            &board
+                .post(&key, "drop", json!({"reason": reason.join(" ")}))
+                .await?,
+        ),
+        Command::Link { key, kind, target } => {
+            let answer = board
+                .post(&key, "links", work::link_body(&kind, &target)?)
+                .await?;
+            let links: Vec<String> = answer["links"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|l| {
+                    let kind = l["relation"].as_str().unwrap_or_else(|| {
+                        match l["kind"].as_str().unwrap_or("?") {
+                            "forgejo_issue" => "issue",
+                            other => other,
+                        }
+                    });
+                    format!("  {kind:<8} {}\n", l["target"].as_str().unwrap_or("?"))
+                })
+                .collect();
+            format!("{} links to:\n{}", work::package_key(&key)?, links.concat())
+        }
+        Command::Login => {
+            board.login().await?;
+            format!(
+                "Logged in at {} for uz work on {}.\n",
+                board.iam(),
+                board.api()
+            )
+        }
+        Command::Logout => {
+            if board.logout()? {
+                format!("Forgot the token for {}.\n", board.iam())
+            } else {
+                format!("There was no token for {}.\n", board.iam())
+            }
+        }
+    };
+    print!("{out}");
+    Ok(())
+}

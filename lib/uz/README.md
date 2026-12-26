@@ -748,6 +748,29 @@ uses it too: started in a tmux tab, uz names the tab after your task, in the
 same reply as its first look around, so you can tell your sessions apart at a
 glance and it costs no extra round trip.
 
+### Work packages: `uz work`
+
+When drive works for you, `uz work` is where you tell it what to do, from a
+terminal. A work package holds the prompt (its body), its log and its links
+to issues, PRs, commits, sessions and other packages. You propose one,
+someone approves exactly the body they read, drive takes it from the
+backlog, and you answer what it parks and accept what it hands in:
+
+```sh
+uz work propose --repo uzcode/uzcode --title 'uz work' --body-file brief.md
+uz work approve WP-3          # shows the body and its sha256, then asks
+uz work answer WP-3 --option 2
+uz work accept WP-3
+```
+
+Each step is a call to the API with your own login at IAM (the browser
+opens the first time; the token is kept and refreshed), so the package's
+log names you and IAM's `work.*` permissions decide what you may do.
+Nobody at the terminal? `uz work approve WP-3 --sha <sha256>` approves only
+if the body is still the one you read. The API is `--api` (`UZ_API`,
+`api:`), else `api.<console_host>` of your cluster; IAM is `--iam-host`,
+else its `iam_host`.
+
 ### Cloud VMs
 
 `uz vm` takes the same commands and size options to Hetzner Cloud or UpCloud

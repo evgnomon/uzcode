@@ -52,6 +52,7 @@ pub mod group;
 pub mod groups;
 pub mod http;
 pub mod kube;
+pub mod login;
 pub mod logs;
 pub mod mail;
 pub mod openrouter;
@@ -64,6 +65,7 @@ pub mod secret;
 pub mod tries;
 pub mod usage;
 pub mod vm;
+pub mod work;
 pub mod workspace;
 
 use std::fmt;

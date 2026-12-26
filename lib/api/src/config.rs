@@ -53,6 +53,10 @@ pub struct Settings {
     // both).
     pub iam_client_id: String,
     pub iam_client_secret: String,
+    // The public clients of programs people run on their own machines
+    // whose access tokens the API takes too, comma-separated: `uz work`'s
+    // `uz-work` (#222) unless set; empty takes none.
+    pub iam_cli_clients: Vec<String>,
     // How long what IAM says an identity holds is kept before it's asked
     // again: how long a grant taken away may still count.
     pub iam_cache_seconds: u64,
@@ -169,6 +173,13 @@ impl Settings {
             iam_client_id: non_empty("IAM_CLIENT_ID")
                 .unwrap_or_else(|| "uzcode-console".to_string()),
             iam_client_secret: var("IAM_CLIENT_SECRET").unwrap_or_default(),
+            iam_cli_clients: var("IAM_CLI_CLIENTS")
+                .unwrap_or_else(|| "uz-work".to_string())
+                .split(',')
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .map(str::to_string)
+                .collect(),
             iam_cache_seconds: non_empty("IAM_CACHE_SECONDS")
                 .and_then(|s| s.trim().parse().ok())
                 .unwrap_or(60),
@@ -201,11 +212,17 @@ mod tests {
     /// default (#205).
     #[test]
     fn the_default_iam_is_the_consoles_own() {
-        assert_eq!(default_iam_url("https://uzcode.ai"), "https://iam.uzcode.ai");
+        assert_eq!(
+            default_iam_url("https://uzcode.ai"),
+            "https://iam.uzcode.ai"
+        );
         assert_eq!(
             default_iam_url("https://console.mycompany.com"),
             "https://iam.mycompany.com"
         );
-        assert_eq!(default_iam_url("http://localhost:8080"), "http://localhost:8100");
+        assert_eq!(
+            default_iam_url("http://localhost:8080"),
+            "http://localhost:8100"
+        );
     }
 }

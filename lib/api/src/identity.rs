@@ -75,6 +75,9 @@ pub struct Identity {
     /// The issuer: IAM's address.
     issuer: String,
     client_id: String,
+    /// The public clients of programs on people's own machines whose
+    /// access tokens count as ours too (`uz-work`).
+    cli_clients: Vec<String>,
     ttl: Duration,
     subjects: Mutex<HashMap<Uuid, (Instant, Option<Subject>)>>,
     /// For the tests: the identities deleted at the stand-in IAM.
@@ -116,6 +119,7 @@ impl Identity {
             }),
             issuer: settings.iam_url.clone(),
             client_id: settings.iam_client_id.clone(),
+            cli_clients: settings.iam_cli_clients.clone(),
             ttl: Duration::from_secs(settings.iam_cache_seconds),
             subjects: Mutex::new(HashMap::new()),
             #[cfg(test)]
@@ -130,6 +134,7 @@ impl Identity {
             source: Source::Local,
             issuer: settings.iam_url.clone(),
             client_id: settings.iam_client_id.clone(),
+            cli_clients: settings.iam_cli_clients.clone(),
             ttl: Duration::ZERO,
             subjects: Mutex::new(HashMap::new()),
             deleted: Mutex::default(),
@@ -337,7 +342,7 @@ impl Identity {
     /// What a live access token IAM made out to this client says; `None`
     /// for any other token.
     pub async fn access(&self, token: &str) -> Result<Option<Access>> {
-        let Some(claims) = self.verify(token).await? else {
+        let Some(claims) = self.verify_for(token, true).await? else {
             return Ok(None);
         };
         if claims.get("token_use").and_then(Value::as_str) != Some("access") {
@@ -369,6 +374,14 @@ impl Identity {
     /// The claims of a token IAM signed for this client that hasn't run
     /// out: its key one of IAM's, its issuer IAM and its audience us.
     async fn verify(&self, token: &str) -> Result<Option<Map<String, Value>>> {
+        self.verify_for(token, false).await
+    }
+
+    /// The same, with `cli` an access token made out to one of the
+    /// programs people run on their own machines (`uz work`, as the public
+    /// client `uz-work`, #222) counting too. Only for access tokens: a
+    /// login to the console takes an ID token for the console alone.
+    async fn verify_for(&self, token: &str, cli: bool) -> Result<Option<Map<String, Value>>> {
         let Some(kid) = oidc::kid(token) else {
             return Ok(None);
         };
@@ -381,10 +394,15 @@ impl Identity {
         let now = Utc::now().timestamp();
         let live = claims.get("exp").and_then(Value::as_i64) > Some(now);
         let ours = claims.get("iss").and_then(Value::as_str) == Some(&self.issuer);
+        let is_us = |aud: &Value| {
+            aud.as_str().is_some_and(|aud| {
+                aud == self.client_id || (cli && self.cli_clients.iter().any(|c| c == aud))
+            })
+        };
         let for_us = match claims.get("aud") {
-            Some(Value::String(aud)) => *aud == self.client_id,
-            Some(Value::Array(auds)) => auds.iter().any(|a| *a == *self.client_id),
-            _ => false,
+            Some(Value::Array(auds)) => auds.iter().any(is_us),
+            Some(aud) => is_us(aud),
+            None => false,
         };
         Ok((live && ours && for_us).then_some(claims))
     }
@@ -689,9 +707,16 @@ mod tests {
             access.permissions,
             iam::Permissions::from(["hosts.list".to_string()])
         );
+        // uz work's own client (#222) counts for an access token, not for
+        // a login to the console.
+        let cli = token(&|c| c["aud"] = json!("uz-work"));
+        assert_eq!(iam.access(&cli).await.unwrap().unwrap().user_id, ada);
+        assert!(iam.verify(&cli).await.unwrap().is_none());
         for wrong in [
             &(|c: &mut Value| c["iss"] = json!("https://elsewhere")) as &dyn Fn(&mut Value),
             &|c| c["aud"] = json!("forgejo"),
+            &|c| c["aud"] = json!("uz"),
+            &|c| c["aud"] = json!(["forgejo", "uz"]),
             &|c| c["token_use"] = json!("id"),
             &|c| c["exp"] = json!(now - 1),
         ] {

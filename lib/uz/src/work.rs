@@ -1,0 +1,655 @@
+// License-Identifier: HGL
+// Copyright (C) The uzcode Authors (see AUTHORS)
+
+//! `uz work`: work packages, drive's control plane (ADR-0005), from a
+//! terminal. Every command is a call to the API's `/work` routes with an
+//! access token from the user's own login at IAM, so the API names them in
+//! the package's log and its permissions (`work.*`) decide what they may do.
+//!
+//! The login is IAM's public client `uz-work` (PKCE, back to the loopback
+//! address, see [`crate::login`]); the API takes tokens made out to it next
+//! to the console's. Its tokens are kept in
+//! `~/.cache/uzcode/iam/<iam>.uz-work.json` and refreshed from there.
+//!
+//! Where things are, each a flag three ways (see [`crate::flag`]):
+//!
+//! - the API: `--api` (`UZ_API`, `api:`), else `https://api.<console_host>`
+//!   of the cluster in the user config;
+//! - IAM: `--iam-host` (`UZ_IAM_HOST`, `iam_host:`), else the cluster's
+//!   `iam_host`;
+//! - the client: `--iam-client` (`UZ_IAM_CLIENT`, `iam_client:`), else
+//!   `uz-work`.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use chrono::{DateTime, Utc};
+use reqwest::{Method, StatusCode};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::login::{self, Login};
+
+/// IAM's client for `uz work`: public, back to the loopback address, for
+/// whoever holds `work.read`.
+pub const CLIENT_ID: &str = "uz-work";
+
+/// The kinds of link `uz work link` takes, and what each is to the API.
+pub const LINK_KINDS: [(&str, &str, Option<&str>); 6] = [
+    ("issue", "forgejo_issue", None),
+    ("pr", "pr", None),
+    ("commit", "commit", None),
+    ("session", "session", None),
+    ("blocks", "package", Some("blocks")),
+    ("relates", "package", Some("relates")),
+];
+
+/// The states a package can be in, in the board's order.
+pub const STATES: [&str; 7] = [
+    "proposal",
+    "backlog",
+    "in_progress",
+    "parked",
+    "review",
+    "done",
+    "dropped",
+];
+
+/// The sha256 of a body, in hex, as the API pins an approval with.
+pub fn body_sha(body: &str) -> String {
+    Sha256::digest(body.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Where the API and IAM are, as the flags or the user config say.
+pub struct Where {
+    pub api: String,
+    pub iam: String,
+    pub client: String,
+}
+
+impl Where {
+    /// From the flags given on the command line (each else from `UZ_*` or
+    /// the user config), else the cluster `context` (kubectl's current
+    /// one when `None`) in the user config.
+    pub fn find(
+        api: Option<String>,
+        iam_host: Option<String>,
+        iam_client: Option<String>,
+        context: Option<String>,
+    ) -> Result<Where> {
+        let api = crate::flag::value(api, "--api");
+        let iam = crate::flag::value(iam_host, "--iam-host");
+        let client =
+            crate::flag::value(iam_client, "--iam-client").unwrap_or_else(|| CLIENT_ID.to_string());
+        let (api, iam) = match (api, iam) {
+            (Some(api), Some(iam)) => (api, iam),
+            (api, iam) => {
+                let context = match context {
+                    Some(context) => context,
+                    None => crate::kube::cluster::current_context()?,
+                };
+                let vars =
+                    crate::configure::vars::Vars::load(crate::configure::vars::LoadOptions {
+                        profile: None,
+                        extra: Vec::new(),
+                        roles_dir: None,
+                        config_file: None,
+                        overlay: vec!["kube".into(), context.clone()],
+                    })?;
+                let named = |key: &str| -> Result<Option<String>> {
+                    Ok(crate::kube::var::<String>(&vars, key)?
+                        .map(|v| v.trim().to_string())
+                        .filter(|v| !v.is_empty()))
+                };
+                let api = match api {
+                    Some(api) => api,
+                    None => match named("console_host")? {
+                        Some(host) => format!("api.{host}"),
+                        None => bail!(
+                            "no console_host for {context}, so no API: set it under kube: \
+                             {context}: in ~/.config/uzcode/kube.yaml, or pass --api URL"
+                        ),
+                    },
+                };
+                let iam = match iam {
+                    Some(iam) => iam,
+                    None => named("iam_host")?.with_context(|| {
+                        format!(
+                            "no iam_host for {context}: set it under kube: {context}: in \
+                             ~/.config/uzcode/kube.yaml, or pass --iam-host IAM_HOST"
+                        )
+                    })?,
+                };
+                (api, iam)
+            }
+        };
+        Ok(Where {
+            api: login::address(&api)?,
+            iam: login::address(&iam)?,
+            client,
+        })
+    }
+}
+
+/// The board on one API, with the user's login at IAM.
+pub struct Board {
+    api: String,
+    login: Login,
+    http: reqwest::Client,
+}
+
+impl Board {
+    pub fn new(at: Where) -> Result<Board> {
+        let keep_as = format!("{}.{}", login::keep_name(&at.iam)?, at.client);
+        Ok(Board {
+            api: at.api,
+            login: Login {
+                issuer: at.iam,
+                client_id: at.client,
+                keep_as,
+                passkey: false,
+                tool: "uz work".into(),
+            },
+            http: reqwest::Client::new(),
+        })
+    }
+
+    pub fn api(&self) -> &str {
+        &self.api
+    }
+
+    pub fn iam(&self) -> &str {
+        &self.login.issuer
+    }
+
+    pub async fn login(&self) -> Result<()> {
+        self.login.login(&self.http).await.map(|_| ())
+    }
+
+    pub fn logout(&self) -> Result<bool> {
+        self.login.forget()
+    }
+
+    /// One call with `token`: the status and the body (`null` for none).
+    async fn send(
+        &self,
+        token: &str,
+        method: &Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<(StatusCode, Value)> {
+        let mut request = self
+            .http
+            .request(method.clone(), format!("{}{path}", self.api))
+            .bearer_auth(token)
+            .timeout(Duration::from_secs(30));
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        let answer = request
+            .send()
+            .await
+            .with_context(|| format!("calling {}{path}", self.api))?;
+        let status = answer.status();
+        let text = answer.text().await.unwrap_or_default();
+        let value = if text.trim().is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_str(&text).unwrap_or(Value::String(text))
+        };
+        Ok((status, value))
+    }
+
+    /// Calls the API, logging in again once when the token won't do.
+    pub async fn call(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value> {
+        let mut token = self.login.token(&self.http).await?.access_token;
+        let mut fresh = false;
+        loop {
+            let (status, answer) = self.send(&token, &method, path, body.as_ref()).await?;
+            if status == StatusCode::UNAUTHORIZED && !fresh {
+                token = self.login.login(&self.http).await?.access_token;
+                fresh = true;
+                continue;
+            }
+            if status.is_success() {
+                return Ok(answer);
+            }
+            match answer["detail"].as_str() {
+                Some(detail) => bail!("{detail}"),
+                None => bail!("{} answered {status}: {answer}", self.api),
+            }
+        }
+    }
+
+    pub async fn list(&self, state: Option<&str>) -> Result<Value> {
+        let path = match state {
+            Some(state) => format!("/work?state={state}"),
+            None => "/work".to_string(),
+        };
+        self.call(Method::GET, &path, None).await
+    }
+
+    pub async fn show(&self, key: &str) -> Result<Value> {
+        self.call(Method::GET, &package_path(key)?, None).await
+    }
+
+    pub async fn post(&self, key: &str, action: &str, body: Value) -> Result<Value> {
+        let path = format!("{}/{action}", package_path(key)?);
+        self.call(Method::POST, &path, Some(body)).await
+    }
+
+    pub async fn propose(&self, body: Value) -> Result<Value> {
+        self.call(Method::POST, "/work", Some(body)).await
+    }
+
+    pub async fn edit(&self, key: &str, body: Value) -> Result<Value> {
+        self.call(Method::PATCH, &package_path(key)?, Some(body))
+            .await
+    }
+}
+
+/// A package's key as the API takes it: `WP-3`, `wp-3` or `3`.
+pub fn package_key(key: &str) -> Result<String> {
+    let key = key.trim();
+    let number = key
+        .strip_prefix("WP-")
+        .or_else(|| key.strip_prefix("wp-"))
+        .unwrap_or(key);
+    match number.parse::<u64>() {
+        Ok(n) if n > 0 && number.bytes().all(|b| b.is_ascii_digit()) => Ok(format!("WP-{n}")),
+        _ => bail!("{key:?} isn't a work package: they're WP-N"),
+    }
+}
+
+fn package_path(key: &str) -> Result<String> {
+    Ok(format!("/work/{}", package_key(key)?))
+}
+
+/// What `uz work link KEY KIND TARGET` sends.
+pub fn link_body(kind: &str, target: &str) -> Result<Value> {
+    let Some((_, api_kind, relation)) = LINK_KINDS.iter().find(|(name, ..)| *name == kind) else {
+        let kinds: Vec<&str> = LINK_KINDS.iter().map(|(name, ..)| *name).collect();
+        bail!("a link is one of {}, not {kind:?}", kinds.join(", "));
+    };
+    let target = if *api_kind == "package" {
+        package_key(target)?
+    } else {
+        target.trim().to_string()
+    };
+    Ok(json!({"kind": api_kind, "target": target, "relation": relation}))
+}
+
+/// A state as the API takes it (`in-progress` is `in_progress`).
+pub fn state_name(given: &str) -> Result<String> {
+    let name = given.trim().to_lowercase().replace('-', "_");
+    if STATES.contains(&name.as_str()) {
+        Ok(name)
+    } else {
+        bail!("a work package is {}, not {given:?}", STATES.join(", "))
+    }
+}
+
+fn text(value: &Value) -> &str {
+    value.as_str().unwrap_or("")
+}
+
+fn when(value: &Value) -> String {
+    value
+        .as_str()
+        .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+        .map(|t| {
+            t.with_timezone(&Utc)
+                .format("%Y-%m-%d %H:%M UTC")
+                .to_string()
+        })
+        .unwrap_or_else(|| "?".into())
+}
+
+fn indent(body: &str, by: &str) -> String {
+    body.lines()
+        .map(|line| {
+            if line.is_empty() {
+                "\n".to_string()
+            } else {
+                format!("{by}{line}\n")
+            }
+        })
+        .collect()
+}
+
+/// The board, a package a line, first to go first.
+pub fn list_text(answer: &Value) -> String {
+    let packages = answer["packages"].as_array().cloned().unwrap_or_default();
+    if packages.is_empty() {
+        return "No work packages.\n".into();
+    }
+    let width = packages
+        .iter()
+        .map(|p| text(&p["key"]).len())
+        .max()
+        .unwrap_or(0);
+    packages
+        .iter()
+        .map(|p| {
+            format!(
+                "{:width$}  {:<11}  {:>4}  {}  ({})\n",
+                text(&p["key"]),
+                text(&p["state"]),
+                p["priority"].as_i64().unwrap_or(0),
+                text(&p["title"]),
+                text(&p["repo"]),
+            )
+        })
+        .collect()
+}
+
+/// Who `id` is, as the package's `people` say.
+fn who<'a>(people: &'a BTreeMap<String, String>, id: &'a Value) -> &'a str {
+    let id = text(id);
+    people.get(id).map_or(id, String::as_str)
+}
+
+/// The decision a parked package waits on: the last `decision` in its log.
+pub fn pending(answer: &Value) -> Option<&Value> {
+    if answer["state"] != "parked" {
+        return None;
+    }
+    answer["events"]
+        .as_array()?
+        .iter()
+        .rev()
+        .find(|e| e["kind"] == "decision")
+}
+
+/// A decision's question and its options, numbered.
+pub fn decision_text(event: &Value) -> String {
+    let mut out = indent(text(&event["body"]), "  ");
+    for (n, option) in event["options"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        out += &format!("  {}. {}\n", n + 1, text(option));
+    }
+    out
+}
+
+/// The head of a package: what, where, who proposed it, and its approval
+/// against the body as it is now.
+pub fn head_text(answer: &Value, people: &BTreeMap<String, String>) -> String {
+    let body = text(&answer["body"]);
+    let sha = body_sha(body);
+    let mut out = format!(
+        "{}: {}\n{}, priority {}, in {}\nproposed by {}, {}\n",
+        text(&answer["key"]),
+        text(&answer["title"]),
+        text(&answer["state"]),
+        answer["priority"].as_i64().unwrap_or(0),
+        text(&answer["repo"]),
+        who(people, &answer["created_by"]),
+        when(&answer["created_at"]),
+    );
+    match answer["approved_sha"].as_str() {
+        Some(approved) => {
+            out += &format!(
+                "approved by {}, {}, sha256 {approved}\n",
+                who(people, &answer["approved_by"]),
+                when(&answer["approved_at"]),
+            );
+            if approved != sha {
+                out += &format!(
+                    "the body has changed since it was approved: its sha256 is {sha} now\n"
+                );
+            }
+        }
+        None => out += &format!("not approved; the body's sha256 is {sha}\n"),
+    }
+    out
+}
+
+fn people_of(answer: &Value) -> BTreeMap<String, String> {
+    answer["people"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(id, name)| (id.clone(), text(name).to_string()))
+        .collect()
+}
+
+/// A package as `uz work show` prints it: the head, the body, the
+/// decision it waits on, its links and its log.
+pub fn show_text(answer: &Value) -> String {
+    let people = people_of(answer);
+    let mut out = head_text(answer, &people);
+    let body = text(&answer["body"]);
+    out += "\n";
+    out += &if body.trim().is_empty() {
+        "  (no body)\n".to_string()
+    } else {
+        indent(body, "  ")
+    };
+    if let Some(decision) = pending(answer) {
+        out += &format!(
+            "\nwaiting for an answer (uz work answer {}):\n",
+            text(&answer["key"])
+        );
+        out += &decision_text(decision);
+    }
+    let links = answer["links"].as_array().cloned().unwrap_or_default();
+    if !links.is_empty() {
+        out += "\nlinks:\n";
+        for link in &links {
+            let kind = match (text(&link["kind"]), link["relation"].as_str()) {
+                (_, Some(relation)) => relation,
+                ("forgejo_issue", None) => "issue",
+                (kind, None) => kind,
+            };
+            out += &format!("  {kind:<8} {}\n", text(&link["target"]));
+        }
+    }
+    let events = answer["events"].as_array().cloned().unwrap_or_default();
+    if !events.is_empty() {
+        out += "\nlog:\n";
+        for event in &events {
+            let moved = match (event["from_state"].as_str(), event["to_state"].as_str()) {
+                (Some(from), Some(to)) => format!(" {from} -> {to}"),
+                (None, Some(to)) => format!(" -> {to}"),
+                _ => String::new(),
+            };
+            out += &format!(
+                "  {}  {}  {}{moved}\n",
+                when(&event["at"]),
+                who(&people, &event["actor"]),
+                text(&event["kind"]),
+            );
+            out += &indent(text(&event["body"]), "      ");
+            for (n, option) in event["options"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
+                out += &format!("      {}. {}\n", n + 1, text(option));
+            }
+        }
+    }
+    out
+}
+
+/// What `approve` shows before it sends the sha: the head and the body
+/// exactly as they'll be pinned.
+pub fn approve_text(answer: &Value) -> String {
+    let people = people_of(answer);
+    let body = text(&answer["body"]);
+    format!(
+        "{}\n{}\n--- end of the body; its sha256 is {}\n",
+        head_text(answer, &people),
+        body,
+        body_sha(body)
+    )
+}
+
+/// The sha to approve `body` with, given `--sha`: the body's own sha256,
+/// if `given` is it or at least its first 12 hex digits.
+pub fn approve_sha(body: &str, given: &str) -> Result<String> {
+    let sha = body_sha(body);
+    let given = given.trim().to_ascii_lowercase();
+    if given.len() < 12 {
+        bail!("--sha takes the body's sha256, or at least its first 12 hex digits");
+    }
+    if !sha.starts_with(&given) {
+        bail!(
+            "the body isn't the one you read: its sha256 is {sha} now, not {given}; read it \
+             again with uz work show"
+        );
+    }
+    Ok(sha)
+}
+
+/// A line on where a package is after a move.
+pub fn moved_text(answer: &Value) -> String {
+    format!(
+        "{} is {} now: {}\n",
+        text(&answer["key"]),
+        text(&answer["state"]),
+        text(&answer["title"])
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn package() -> Value {
+        json!({
+            "id": 3, "key": "WP-3", "title": "uz work", "body": "Do it.\n\nWell.",
+            "repo": "uzcode/uzcode", "state": "parked", "priority": 5,
+            "created_by": "u-ada", "created_at": "2026-12-25T10:00:00Z",
+            "approved_by": "u-bob", "approved_at": "2026-12-25T11:00:00Z",
+            "approved_sha": body_sha("Do it.\n\nWell."),
+            "events": [
+                {"kind": "transition", "actor": "u-ada", "body": "", "options": null,
+                 "from_state": null, "to_state": "proposal", "at": "2026-12-25T10:00:00Z"},
+                {"kind": "decision", "actor": "u-drive", "body": "Which way?",
+                 "options": ["left", "right"], "from_state": "in_progress",
+                 "to_state": "parked", "at": "2026-12-25T12:00:00Z"},
+            ],
+            "links": [
+                {"kind": "forgejo_issue", "target": "uzcode/uzcode#222", "relation": null},
+                {"kind": "package", "target": "WP-4", "relation": "blocks"},
+            ],
+            "people": {"u-ada": "ada", "u-bob": "bob", "u-drive": "uz-drive"},
+        })
+    }
+
+    #[test]
+    fn the_sha_is_the_apis() {
+        // lib/api's store::hash: sha256 of the bytes, lower-case hex.
+        assert_eq!(
+            body_sha(""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+
+    #[test]
+    fn show_names_every_person_and_the_approval() {
+        let out = show_text(&package());
+        assert!(
+            out.starts_with("WP-3: uz work\nparked, priority 5, in uzcode/uzcode\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("proposed by ada, 2026-12-25 10:00 UTC\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!(
+                "approved by bob, 2026-12-25 11:00 UTC, sha256 {}\n",
+                body_sha("Do it.\n\nWell.")
+            )),
+            "{out}"
+        );
+        assert!(!out.contains("has changed"), "{out}");
+        assert!(out.contains("\n  Do it.\n\n  Well.\n"), "{out}");
+        assert!(out.contains("waiting for an answer (uz work answer WP-3):\n  Which way?\n  1. left\n  2. right\n"), "{out}");
+        assert!(
+            out.contains("  issue    uzcode/uzcode#222\n  blocks   WP-4\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("2026-12-25 10:00 UTC  ada  transition -> proposal\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("2026-12-25 12:00 UTC  uz-drive  decision in_progress -> parked\n      Which way?\n      1. left\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn show_says_when_the_body_changed_since() {
+        let mut p = package();
+        p["body"] = json!("Do something else.");
+        let out = show_text(&p);
+        assert!(
+            out.contains(&format!(
+                "the body has changed since it was approved: its sha256 is {} now\n",
+                body_sha("Do something else.")
+            )),
+            "{out}"
+        );
+        p["approved_sha"] = Value::Null;
+        p["state"] = json!("proposal");
+        let out = show_text(&p);
+        assert!(out.contains("not approved; the body's sha256 is"), "{out}");
+        assert!(!out.contains("waiting for an answer"), "{out}");
+    }
+
+    #[test]
+    fn approve_sends_the_sha_of_what_was_read() {
+        let body = "Do it.";
+        let sha = body_sha(body);
+        assert_eq!(approve_sha(body, &sha).unwrap(), sha);
+        assert_eq!(approve_sha(body, &sha[..12].to_uppercase()).unwrap(), sha);
+        assert!(approve_sha(body, &sha[..8]).is_err());
+        let err = approve_sha("Do it!", &sha).unwrap_err().to_string();
+        assert!(err.contains("isn't the one you read"), "{err}");
+        let out = approve_text(&package());
+        assert!(
+            out.contains("\nDo it.\n\nWell.\n--- end of the body; its sha256 is "),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn keys_links_and_states() {
+        assert_eq!(package_key("wp-12").unwrap(), "WP-12");
+        assert_eq!(package_key("7").unwrap(), "WP-7");
+        for bad in ["WP-", "WP-0", "x", "WP-+1"] {
+            assert!(package_key(bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            link_body("issue", "uzcode/uzcode#222").unwrap(),
+            json!({"kind": "forgejo_issue", "target": "uzcode/uzcode#222", "relation": null})
+        );
+        assert_eq!(
+            link_body("blocks", "wp-4").unwrap(),
+            json!({"kind": "package", "target": "WP-4", "relation": "blocks"})
+        );
+        assert!(link_body("mentions", "x").is_err());
+        assert_eq!(state_name("In-Progress").unwrap(), "in_progress");
+        assert!(state_name("later").is_err());
+    }
+
+    #[test]
+    fn the_board_is_a_package_a_line() {
+        let out = list_text(&json!({"packages": [package()]}));
+        assert_eq!(out, "WP-3  parked          5  uz work  (uzcode/uzcode)\n");
+        assert_eq!(list_text(&json!({"packages": []})), "No work packages.\n");
+    }
+}

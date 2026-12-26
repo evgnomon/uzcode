@@ -197,7 +197,10 @@ flows back: the board never reads issue text or comments.
 - **`lib/console`**: the board, columns per state, actions shown only to
   whoever holds the permission (#223).
 - **`uz work`**: the command line for the same, through the API with the
-  user's IAM login (#222).
+  user's IAM login (#222): IAM's public client `uz-work` (PKCE, back to
+  the loopback address, for whoever holds `work.read`), whose access
+  tokens the API takes next to the console's (`IAM_CLI_CLIENTS`); never
+  for a login to the console itself.
 - **`lib/uz/src/chat/drive.rs`**: takes its work from `/work/next` and
   writes back to the package (milestone "No prompt reaches drive without
   a named approver", #226–#231).
