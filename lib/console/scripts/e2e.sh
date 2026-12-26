@@ -8,7 +8,8 @@
 #   e2e.sh [mock|journey]   (both, by default)
 #
 # mock:    the pages against test/e2e/mock_api.py, the console on :8080
-#          and the mock on :8000: split panes, workspace power, admin shell.
+#          and the mock on :8000: split panes, workspace power, admin shell,
+#          the work packages board.
 # journey: a new user's whole journey (test/e2e/journey.py) against the
 #          real API and IAM built from this checkout, on a Postgres of their
 #          own in podman, with IAM's mail going to its log; the console on
@@ -57,6 +58,7 @@ mock() {
     python3 test/e2e/split_panes.py
     python3 test/e2e/workspace_power.py
     python3 test/e2e/admin_shell.py
+    python3 test/e2e/work_board.py
 }
 
 journey() {

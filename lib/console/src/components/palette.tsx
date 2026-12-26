@@ -48,7 +48,7 @@ function useCommands(onLogout: () => void): Command[] {
   const { path } = useLocation();
   const [theme, setTheme] = useTheme();
   const member = me ? Boolean(me.user) : null;
-  const pages: Command[] = HOTKEYS.filter((k) => k.href && forWho(k, member)).map((k) => {
+  const pages: Command[] = HOTKEYS.filter((k) => k.href && forWho(k, member, me?.permissions)).map((k) => {
     // A page that needs a membership you haven't got: locked, to the upgrade.
     const closed = isLocked(k, me);
     return {

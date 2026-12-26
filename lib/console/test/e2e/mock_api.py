@@ -3,9 +3,12 @@
 """
 A stand-in for lib/api on :8000, for the browser tests: an account, a
 cluster with one workspace that can be stopped, started and joined by new
-ones, tickets, and a fake shell on each socket that echoes and ends on
-`exit`. GET /_log tells what it saw.
+ones, tickets, a fake shell on each socket that echoes and ends on
+`exit`, and a work package board with one package in each state that
+moves as it's told. GET /_log tells what it saw; POST /_permissions sets
+what the account holds.
 """
+import hashlib
 import itertools
 import json
 
@@ -29,11 +32,110 @@ async def cors(request, handler):
     return resp
 
 
+WORK_OWNER = ["work.read", "work.propose", "work.approve", "work.plan", "work.answer", "work.accept"]
+permissions = list(WORK_OWNER)
+
+
 async def account(_):
     return web.json_response(
         {"user": {"email": "t@example.com", "username": "t"}, "subscribed": False,
-         "membership": {"state": "waived", "until": None}}
+         "membership": {"state": "waived", "until": None}, "permissions": permissions}
     )
+
+
+async def set_permissions(request):
+    permissions[:] = await request.json()
+    return web.Response(status=204)
+
+
+ME, DRIVE = "00000000-0000-0000-0000-000000000001", "00000000-0000-0000-0000-000000000002"
+AT = "2026-12-26T09:00:00Z"
+packages = {}
+events = {}
+links = {}
+
+
+def package(n, title, state, priority, body=""):
+    key = f"WP-{n}"
+    packages[key] = {"id": n, "key": key, "title": title, "body": body or f"Do {title}.", "repo": "uzcode/uzcode",
+                     "state": state, "priority": priority, "created_by": ME, "approved_by": None, "approved_at": None,
+                     "approved_sha": None, "created_at": AT, "updated_at": AT}
+    events[key] = [event(key, "transition", ME, packages[key]["body"], None, state)]
+    links[key] = []
+    return packages[key]
+
+
+def event(key, kind, actor, body, before, after, options=None):
+    return {"id": sum(map(len, events.values())) + 1, "package_id": int(key[3:]), "kind": kind, "actor": actor,
+            "body": body, "options": options, "from_state": before, "to_state": after, "at": AT}
+
+
+def moved(key, kind, actor, body, to, options=None):
+    p = packages[key]
+    events[key].append(event(key, kind, actor, body, p["state"], to, options))
+    p["state"] = to
+
+
+package(1, "a proposal", "proposal", 0, "Line one.\nLine two, with ünïcode.")
+package(2, "first in line", "backlog", 5)
+package(3, "second in line", "backlog", 1)
+package(4, "a question", "parked", 0)
+moved("WP-4", "decision", DRIVE, "Which way?", "parked", ["Left", "Right"])
+package(5, "handed in", "review", 0)
+moved("WP-5", "summary", DRIVE, "Did it all.", "review")
+links["WP-5"] = [{"kind": "commit", "target": "uzcode/uzcode@17e48a25aabbccdd", "relation": None},
+                 {"kind": "forgejo_issue", "target": "uzcode/uzcode#223", "relation": None},
+                 {"kind": "session", "target": "s-123", "relation": None}]
+package(6, "all done", "done", 0)
+package(7, "also handed in", "review", 0)
+moved("WP-7", "summary", DRIVE, "Done as asked.", "review")
+
+
+async def work_list(_):
+    return web.json_response({"packages": sorted(packages.values(), key=lambda p: (-p["priority"], p["id"]))})
+
+
+async def work_show(request):
+    key = request.match_info["key"]
+    if key not in packages:
+        return web.json_response({"detail": f"There's no work package {key}."}, status=404)
+    return web.json_response({**packages[key], "events": events[key], "links": links[key],
+                              "people": {ME: "t", DRIVE: "uz-drive"}})
+
+
+async def work_propose(request):
+    body = await request.json()
+    n = max(p["id"] for p in packages.values()) + 1
+    log.append(f"propose {body['title']} {body['repo']}")
+    return web.json_response(package(n, body["title"], "proposal", 0, body.get("body", "")), status=201)
+
+
+async def work_move(request):
+    key, act = request.match_info["key"], request.match_info["act"]
+    body = await request.json() if request.can_read_body else {}
+    p = packages[key]
+    if act == "approve":
+        log.append(f"approve {key} {body['sha']}")
+        if body["sha"] != hashlib.sha256(p["body"].encode()).hexdigest():
+            return web.json_response({"detail": "The body changed since you read it."}, status=409)
+        p.update(approved_by=ME, approved_at=AT, approved_sha=body["sha"])
+        moved(key, "transition", ME, body["sha"], "backlog")
+    elif act == "plan":
+        log.append(f"plan {key} {body['priority']}")
+        p["priority"] = body["priority"]
+    elif act == "answer":
+        log.append(f"answer {key} {body['answer']}")
+        moved(key, "answer", ME, body["answer"], "backlog")
+    elif act == "accept":
+        log.append(f"accept {key}")
+        moved(key, "transition", ME, "", "done")
+    elif act == "reopen":
+        log.append(f"reopen {key} {body['notes']}")
+        moved(key, "answer", ME, body["notes"], "in_progress")
+    elif act == "drop":
+        log.append(f"drop {key} {body.get('reason', '')}")
+        moved(key, "transition", ME, body.get("reason", ""), "dropped")
+    return web.json_response(p)
 
 
 def workspace(name, user, state):
@@ -147,5 +249,10 @@ app.router.add_post("/hosts/{host}/shell", admin_ticket)
 app.router.add_post("/workspaces/{host}/{ws}/{act:stop|start}", power)
 app.router.add_post("/workspaces/{host}/{ws}", make)
 app.router.add_get("/workspaces/shell", shell)
+app.router.add_get("/work", work_list)
+app.router.add_post("/work", work_propose)
+app.router.add_get("/work/{key}", work_show)
+app.router.add_post("/work/{key}/{act:approve|plan|answer|accept|reopen|drop}", work_move)
 app.router.add_get("/_log", get_log)
+app.router.add_post("/_permissions", set_permissions)
 web.run_app(app, host="localhost", port=8000, print=None)

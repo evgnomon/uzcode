@@ -101,6 +101,8 @@ test("the account is for the logged in, the login for the others", async () => {
   assert.equal((await get("/hosts", "uz_session=good")).status, 200);
   assert.equal((await get("/groups")).headers.get("location"), "/login?next=/groups");
   assert.equal((await get("/groups", "uz_session=good")).status, 200);
+  assert.equal((await get("/work?wp=WP-1")).headers.get("location"), "/login?next=/work%3Fwp%3DWP-1");
+  assert.equal((await get("/work", "uz_session=good")).status, 200);
   assert.equal((await get("/workspaces")).headers.get("location"), "/login?next=/workspaces");
   assert.equal(
     (await get("/workspaces?host=h&ws=dev")).headers.get("location"),

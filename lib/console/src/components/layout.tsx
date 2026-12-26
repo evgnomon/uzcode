@@ -81,7 +81,7 @@ function SiteMenu({ hotkeys, onClose, onLogout }: { hotkeys: boolean; onClose?: 
   };
 
   const member = me ? Boolean(me.user) : null;
-  const pages = HOTKEYS.filter((k) => k.href && forWho(k, member));
+  const pages = HOTKEYS.filter((k) => k.href && forWho(k, member, me?.permissions));
 
   return (
     <details
@@ -281,7 +281,7 @@ export function problem(err: unknown): ReactNode {
 function Footer() {
   const { me } = useMe();
   const { path } = useLocation();
-  const keys = HOTKEYS.filter((k) => forWho(k, me ? Boolean(me.user) : null));
+  const keys = HOTKEYS.filter((k) => forWho(k, me ? Boolean(me.user) : null, me?.permissions));
   return (
     <footer className="border-t py-5 text-xs">
       {/* The landing page's one way to the why: HGL/z and AGI live on /why. */}

@@ -14,6 +14,7 @@ import { GoLogIn } from "@/pages/login";
 import { NotFound } from "@/pages/not-found";
 import { Pricing } from "@/pages/pricing";
 import { Why } from "@/pages/why";
+import { Work } from "@/pages/work";
 import { Workspaces } from "@/pages/workspaces";
 
 export interface Page {
@@ -42,6 +43,7 @@ export const PAGES: Record<string, Page> = {
   "/hosts": { title: "Your hosts · uzcode.ai", render: () => <Hosts /> },
   "/groups": { title: "Your node groups · uzcode.ai", render: () => <Groups /> },
   "/workspaces": { title: "Your workspaces · uzcode.ai", render: () => <Workspaces />, fill: true },
+  "/work": { title: "Work packages · uzcode.ai", render: () => <Work /> },
   "/access": { title: "You need access · uzcode.ai", render: () => <Access /> },
 };
 

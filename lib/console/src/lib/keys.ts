@@ -24,6 +24,8 @@ export type Hotkey = {
   for?: "members" | "visitors";
   /** Other words the command palette (Ctrl+Shift+P) finds it by. */
   keywords?: string;
+  /** Only for who holds this permission (lib/iam's name). */
+  needs?: string;
 };
 
 /** The console's keys, in the order the footer lists them. */
@@ -35,15 +37,19 @@ export const HOTKEYS: Hotkey[] = [
   { key: "o", label: "Hosts", href: "/hosts", for: "members", keywords: "machines servers nodes" },
   { key: "g", label: "Groups", href: "/groups", for: "members", keywords: "node groups autoscaler nodes cost rotate cluster" },
   { key: "w", label: "Workspaces", href: "/workspaces", for: "members", keywords: "shells terminal ws" },
+  { key: "k", label: "Work", href: "/work", for: "members", needs: "work.read", keywords: "work packages board drive backlog approve review" },
   { key: "a", label: "Account", href: "/account", for: "members", keywords: "profile settings billing" },
   { key: "l", label: "Log in", href: "/login", for: "visitors", keywords: "sign in" },
   { key: "s", label: "Sign up", href: "/signup", for: "visitors", keywords: "register create account" },
   { key: "t", label: "Theme" },
 ];
 
-/** Whether a key is for whoever is looking; null until the page knows. */
-export const forWho = (k: Hotkey, member: boolean | null) =>
-  !k.for || (member !== null && member === (k.for === "members"));
+/**
+ * Whether a key is for whoever is looking (`member` is null until the page
+ * knows), holding `permissions`.
+ */
+export const forWho = (k: Hotkey, member: boolean | null, permissions?: readonly string[]) =>
+  (!k.for || (member !== null && member === (k.for === "members"))) && (!k.needs || Boolean(permissions?.includes(k.needs)));
 
 /**
  * Whether a key's page needs a membership `me` hasn't got: it's shown
@@ -73,7 +79,7 @@ export function useHotkeys() {
       const hot = HOTKEYS.find((k) => k.key === e.key);
       if (!hot) return;
       // The keys of pages that aren't for you right now don't go anywhere.
-      if (!forWho(hot, me ? Boolean(me.user) : null)) return;
+      if (!forWho(hot, me ? Boolean(me.user) : null, me?.permissions)) return;
       e.preventDefault();
       if (!hot.href) {
         setTheme(nextTheme(theme));

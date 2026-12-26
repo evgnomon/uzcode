@@ -28,6 +28,7 @@ import {
 import { filter, opensPalette, score } from "../src/lib/palette.js";
 import { presetPermissions } from "../src/lib/api-keys.js";
 import { staffUrl } from "../src/lib/staff.js";
+import { columns, eventText, lastOf, linkHref, linkLabel, linkText, moves, packageKey, reorder, sha256, workHref, type WorkEvent, type WorkPackage } from "../src/lib/work.js";
 import { daysLeft, locked, lockedPage, trialNote, UPGRADE, type Membership } from "../src/lib/membership.js";
 import { clusterCost, decisionsOf, liveNodes, money, monthName, nodeLook, rotatePath, sizeText } from "../src/lib/groups.js";
 import {
@@ -399,4 +400,75 @@ test("what only staff do is on the API's staff port, unless it runs without the 
   assert.equal(staffUrl("https://api.uzcode.ai/"), "https://api.uzcode.ai:8443");
   assert.equal(staffUrl("http://localhost:8000"), "http://localhost:8000");
   assert.equal(staffUrl("https://api.example:9000"), "https://api.example:9000");
+});
+
+test("the board's columns go by priority, then age, and a package's moves by permission and state", () => {
+  const wp = (id: number, state: WorkPackage["state"], priority: number) => ({ id, key: `WP-${id}`, state, priority }) as WorkPackage;
+  const cols = columns([wp(1, "backlog", 0), wp(2, "backlog", 5), wp(3, "proposal", 0), wp(4, "backlog", 5)]);
+  assert.deepEqual(cols.backlog.map((p) => p.key), ["WP-2", "WP-4", "WP-1"]);
+  assert.deepEqual(cols.proposal.map((p) => p.key), ["WP-3"]);
+  assert.deepEqual(cols.done, []);
+  const owner = ["work.read", "work.propose", "work.approve", "work.plan", "work.answer", "work.accept"];
+  assert.deepEqual(moves("proposal", owner), { approve: true, drop: true, plan: true, answer: false, accept: false });
+  assert.deepEqual(moves("parked", owner), { approve: false, drop: true, plan: true, answer: true, accept: false });
+  assert.deepEqual(moves("review", ["work.read", "work.accept"]), { approve: false, drop: false, plan: false, answer: false, accept: true });
+  assert.deepEqual(moves("done", owner), { approve: false, drop: false, plan: false, answer: false, accept: false });
+  assert.deepEqual(moves("proposal", ["work.read"]), { approve: false, drop: false, plan: false, answer: false, accept: false });
+  assert.deepEqual(moves("review", undefined).accept, false);
+  assert.equal(packageKey(new URLSearchParams("wp=WP-12")), "WP-12");
+  for (const bad of ["wp=12", "wp=WP-0", "wp=WP-1x", "wp=../x", ""]) assert.equal(packageKey(new URLSearchParams(bad)), null, bad);
+  assert.equal(workHref("WP-3"), "/work?wp=WP-3");
+});
+
+test("a reorder is one priority when one does it, else the column renumbered", () => {
+  const col = (...ps: [number, number][]) => ps.map(([id, priority]) => ({ id, key: `WP-${id}`, priority }));
+  // Up past a lower one: one more; under an older one of the same, as high.
+  assert.deepEqual(reorder(col([5, 3], [2, 1]), 1, 0), [{ key: "WP-2", priority: 4 }]);
+  assert.deepEqual(reorder(col([1, 3], [6, 3], [5, 1]), 2, 1), [{ key: "WP-5", priority: 3 }]);
+  assert.deepEqual(reorder(col([2, 3], [5, 1]), 1, 0), [{ key: "WP-5", priority: 4 }]);
+  // To the bottom, and back to the top.
+  assert.deepEqual(reorder(col([1, 3], [2, 2], [3, 1]), 0, 2), [{ key: "WP-1", priority: 0 }]);
+  assert.deepEqual(reorder(col([1, 3], [2, 2], [3, 1]), 2, 0), [{ key: "WP-3", priority: 4 }]);
+  // Between two of the same priority that one can't come between: all of them.
+  const tied = col([1, 4], [2, 4], [5, 0]);
+  assert.deepEqual(reorder(tied, 2, 1), [
+    { key: "WP-1", priority: 3 },
+    { key: "WP-5", priority: 2 },
+    { key: "WP-2", priority: 1 },
+  ]);
+  assert.deepEqual(reorder(tied, 1, 1), []);
+  assert.deepEqual(reorder(tied, 0, 3), []);
+  // Whatever it gives, the column reads in the new order.
+  for (const [from, to] of [[0, 1], [1, 0], [2, 0], [0, 2], [1, 2], [2, 1]] as const) {
+    const before = col([1, 4], [2, 4], [3, 4]);
+    const want = before.map((p) => p.key);
+    want.splice(to, 0, want.splice(from, 1)[0]!);
+    const changes = new Map(reorder(before, from, to).map((c) => [c.key, c.priority]));
+    const after = before.map((p) => ({ ...p, priority: changes.get(p.key) ?? p.priority }));
+    after.sort((a, b) => b.priority - a.priority || a.id - b.id);
+    assert.deepEqual(after.map((p) => p.key), want, `${from} to ${to}`);
+  }
+});
+
+test("a package's links go to the forge, its log says who did what", async () => {
+  assert.equal(linkHref({ kind: "forgejo_issue", target: "uzcode/uzcode#223", relation: null }), "https://git.clusterlean.com/uzcode/uzcode/issues/223");
+  assert.equal(linkHref({ kind: "pr", target: "uzcode/uzcode#7", relation: null }), "https://git.clusterlean.com/uzcode/uzcode/pulls/7");
+  const commit = { kind: "commit", target: "uzcode/uzcode@17e48a25aabbccdd", relation: null } as const;
+  assert.equal(linkHref(commit), "https://git.clusterlean.com/uzcode/uzcode/commit/17e48a25aabbccdd");
+  assert.equal(linkText(commit), "uzcode/uzcode@17e48a25aa");
+  assert.equal(linkHref({ kind: "package", target: "WP-4", relation: "blocks" }), "/work?wp=WP-4");
+  assert.equal(linkLabel({ kind: "package", target: "WP-4", relation: "blocks" }), "Blocks");
+  assert.equal(linkHref({ kind: "session", target: "2026-12-26-abc", relation: null }), null);
+  const ev = (kind: WorkEvent["kind"], from: WorkEvent["from_state"], to: WorkEvent["to_state"]) =>
+    ({ id: 0, kind, from_state: from, to_state: to, body: "", options: null }) as unknown as WorkEvent;
+  assert.equal(eventText(ev("transition", null, "proposal")), "proposed it");
+  assert.equal(eventText(ev("transition", "proposal", "backlog")), "approved it");
+  assert.equal(eventText(ev("transition", "review", "done")), "accepted it");
+  assert.equal(eventText(ev("answer", "review", "in_progress")), "reopened it");
+  assert.equal(eventText(ev("answer", "parked", "backlog")), "answered");
+  assert.equal(eventText(ev("edit", "backlog", "proposal")), "edited it, back to proposal");
+  const log = [ev("decision", "in_progress", "parked"), ev("answer", "parked", "backlog"), { ...ev("decision", "in_progress", "parked"), id: 9 }];
+  assert.equal(lastOf(log, "decision")?.id, 9);
+  assert.equal(lastOf(log, "summary"), null);
+  assert.equal(await sha256("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
 });

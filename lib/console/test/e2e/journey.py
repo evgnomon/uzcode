@@ -17,7 +17,9 @@ make a workspace, work in its shell with
 split panes, stop and start it, open the admin shell on the bastion
 (which the real host records in its session logs), and close the
 workspace. Once the fake host's cluster is up, they see its node
-groups, their cost and what the autoscaler did, and rotate a node. In
+groups, their cost and what the autoscaler did, and rotate a node. As a
+work owner, they propose a package on the board, approve it and drop it,
+each move under their name. In
 the trial every page has a bar with the days left; once it's over, an
 open hosts page says it needs hosts.list, the locked pages send them to
 the account to upgrade, and their host still calls home. No page may
@@ -493,6 +495,37 @@ async def main():
             check("in the trial, the bar says the days left and offers Upgrade",
                   await soon(lambda: cdp.js(f"/7 days left in your trial/.test({bar}?.innerText ?? '') && !!{bar}.querySelector('a[href=\"/account?upgrade=1\"]')")),
                   str(await cdp.js(f"{bar}?.innerText")))
+
+            # The work packages board (#223): not in the menu without work.read;
+            # as a work owner, a package proposed and approved here, each move
+            # under their name, then dropped.
+            check("without work.read, the menu has no board", not await cdp.js("!!document.querySelector('nav[aria-label=Site] a[href=\"/work\"]')"))
+            iam("grant", EMAIL, "role", "work-owner")
+            await goto("/work")
+            check("a work owner sees the board", await soon(lambda: cdp.js("document.querySelectorAll('[data-column]').length === 7")),
+                  await cdp.js("document.body.innerText.slice(0, 400)"))
+            check("and may propose", await soon(lambda: button("Propose a package")))
+            proposal = 'form[aria-label="Propose a package"]'
+            await fill(f"{proposal} input", f"e2e package {TAG}")
+            await fill(f"{proposal} input[list]", "uzcode/e2e")
+            await fill(f"{proposal} textarea", "Walk the board.")
+            await button("Propose it", f"document.querySelector('{proposal}')")
+            check("the proposal gets its page", await soon(lambda: cdp.js("document.querySelector('[data-package]')?.dataset.state === 'proposal'")),
+                  await cdp.js("document.body.innerText.slice(0, 400)"))
+            check("proposed under their name", await soon(has(f"{USER} proposed it")))
+            await soon(lambda: cdp.js("[...document.querySelectorAll('button')].some(b => b.innerText.trim() === 'Approve' && !b.disabled)"))
+            key = await cdp.js("document.querySelector('[data-package]').dataset.package")
+            await button("Approve")
+            check("Approve asks again, then approves the body as it reads", await soon(lambda: button(f"Approve {key} as it reads")))
+            check("it's in the backlog, approved by them", await soon(lambda: cdp.js("document.querySelector('[data-package]')?.dataset.state === 'backlog'"))
+                  and await soon(has(f"Approved by {USER}")), await cdp.js("document.body.innerText.slice(0, 600)"))
+            check("drop asks why", await button("Drop…"))
+            await fill('form[aria-label="Drop"] input', "only a test")
+            await soon(lambda: button(f"Drop {key}", "document.querySelector('form[aria-label=Drop]')"))
+            check("and drops it, the log saying who", await soon(lambda: cdp.js("document.querySelector('[data-package]')?.dataset.state === 'dropped'"))
+                  and await soon(has(f"{USER} dropped it")), await cdp.js("document.body.innerText.slice(0, 800)"))
+            await no_uz("the work packages board")
+            await goto("/hosts")
 
             # The trial is over (moved to the past): a page still open says what's
             # missing, the locked pages send to the account to upgrade, and the
