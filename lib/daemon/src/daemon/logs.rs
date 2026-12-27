@@ -26,11 +26,15 @@
 //! is how the role sees the edge's logs are in before it takes
 //! vl-collector off the ingress nodes.
 //!
-//! Every other node sends its runtime detector's events alone (#31): when
+//! Every other node sends a part of its journal (#31, #253): when
 //! VictoriaLogs' Service also says [`RUNTIME_ANNOTATION`] (`*`, every
 //! node), the journal entries of Falco ([`RUNTIME_IDENTIFIER`], run by the
-//! runtime module) go there from every node, the ingress nodes' with the
-//! rest of their journal. Falco's JSON is taken apart: its message is the
+//! runtime module), kube-bench, `k3s.service` (or `k3s-agent.service`),
+//! `uzcode.service`, systemd's own (`systemd.unit`, `systemd.exit_code`
+//! and `systemd.exit_status` say which unit and how it exited) and the
+//! kernel's go there from every node ([`RUNTIME_MATCHES`]), the ingress
+//! nodes' with the rest of their journal. The kubelet's volume noise is
+//! dropped and k3s's flood of 503s held to a few a minute ([`NOISE`]). Falco's JSON is taken apart: its message is the
 //! line, and its rule, priority, tags and output fields are fields
 //! (`falco.rule`, `falco.k8s.pod.name`, ...), which `vmalert-logs` alerts
 //! on.
@@ -82,9 +86,37 @@ pub const RUNTIME_ANNOTATION: &str = "uzcode.ai/runtime-events";
 /// the runtime module).
 pub const RUNTIME_IDENTIFIER: &str = "falco";
 
-/// What every node sends under [`RUNTIME_ANNOTATION`]: Falco's events and
-/// kube-bench's results (the bench module, #32).
-const RUNTIME_IDENTIFIERS: &[&str] = &[RUNTIME_IDENTIFIER, super::bench::IDENTIFIER];
+/// What every node sends under [`RUNTIME_ANNOTATION`], as `journalctl`
+/// matches (`+` between groups that are or-ed): Falco's events and
+/// kube-bench's results (the bench module, #32); k3s, the daemon and
+/// systemd's own lines about units (#253), so a k3s that died can be read
+/// without a debug pod on its node; and the kernel's (the OOM killer).
+const RUNTIME_MATCHES: &[&str] = &[
+    "SYSLOG_IDENTIFIER=falco",
+    "SYSLOG_IDENTIFIER=kube-bench",
+    "+",
+    "_SYSTEMD_UNIT=k3s.service",
+    "_SYSTEMD_UNIT=k3s-agent.service",
+    "_SYSTEMD_UNIT=uzcode.service",
+    "+",
+    "_TRANSPORT=kernel",
+    "+",
+    "_PID=1",
+];
+
+/// Journal lines that come by the hundred and say nothing, each with how
+/// many a minute go through on a node; the rest of the minute's are
+/// dropped. A line is one when it holds all of a rule's words.
+const NOISE: &[(&[&str], u32)] = &[
+    // The kubelet's volume reconciler, at info, for every pod it mounts.
+    (&["reconciler_common.go"], 0),
+    (&["operationExecutor.VerifyControllerAttachedVolume"], 0),
+    // k3s turning callers away while its apiserver isn't up: thousands
+    // a minute then; a few say it happened.
+    (&["Sending HTTP/", " 503 response"], 5),
+    // AppArmor's audit mode, a line for every exec it watches.
+    (&["apparmor=\"AUDIT\""], 5),
+];
 
 /// Where the kubelet keeps the containers' logs.
 pub const PODS_DIR: &str = "/var/log/pods";
@@ -125,7 +157,9 @@ enum Scope {
     /// The containers' logs and the whole journal: a zone named by
     /// [`ANNOTATION`].
     All,
-    /// The runtime detector's journal entries alone ([`RUNTIME_ANNOTATION`]).
+    /// The journal entries of the runtime detector, kube-bench, k3s, the
+    /// daemon, systemd and the kernel ([`RUNTIME_ANNOTATION`],
+    /// [`RUNTIME_MATCHES`]).
     Runtime,
 }
 
@@ -174,7 +208,10 @@ impl Module for Logs {
                 Some(t) if t.scope == Scope::All => {
                     eprintln!("logs: sending this node's logs and journal to {}", t.url)
                 }
-                Some(t) => eprintln!("logs: sending this node's Falco events to {}", t.url),
+                Some(t) => eprintln!(
+                    "logs: sending this node's Falco events, k3s, uzcoded, systemd and kernel journal to {}",
+                    t.url
+                ),
                 None if self.sending.is_some() => eprintln!("logs: no longer sending logs"),
                 None => {}
             }
@@ -385,7 +422,7 @@ fn ship_loop(shared: &Shared) {
         }
         journal.only(match target.scope {
             Scope::All => None,
-            Scope::Runtime => Some(RUNTIME_IDENTIFIERS),
+            Scope::Runtime => Some(RUNTIME_MATCHES),
         });
         if let Err(e) = journal.read(&mut batch) {
             problem.get_or_insert(e);
@@ -878,8 +915,9 @@ struct Journal {
     in_flight: usize,
     follower: Option<(Child, Receiver<String>)>,
     dirty: bool,
-    /// Only these identifiers' entries, or all of them.
+    /// Only the entries these `journalctl` matches take, or all of them.
     only: Option<&'static [&'static str]>,
+    noise: Noise,
 }
 
 impl Journal {
@@ -892,14 +930,15 @@ impl Journal {
             follower: None,
             dirty: false,
             only: None,
+            noise: Noise::default(),
         }
     }
 
-    /// Follow only `identifiers`' entries from now on, or all of them.
-    fn only(&mut self, identifiers: Option<&'static [&'static str]>) {
-        if self.only != identifiers {
+    /// Follow only the entries `matches` take from now on, or all of them.
+    fn only(&mut self, matches: Option<&'static [&'static str]>) {
+        if self.only != matches {
             self.pause();
-            self.only = identifiers;
+            self.only = matches;
         }
     }
 
@@ -918,10 +957,7 @@ impl Journal {
             Some(c) => cmd.arg(format!("--after-cursor={c}")),
             None => cmd.arg(format!("--lines={FIRST_JOURNAL}")),
         };
-        // Matches of one field are or-ed.
-        for id in self.only.unwrap_or_default() {
-            cmd.arg(format!("SYSLOG_IDENTIFIER={id}"));
-        }
+        cmd.args(self.only.unwrap_or_default());
         let mut child = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -971,7 +1007,9 @@ impl Journal {
                             .and_then(journal_record)
                         {
                             self.read_cursor = Some(cursor.clone());
-                            self.pending.push((cursor, record));
+                            if self.noise.keep(&record) {
+                                self.pending.push((cursor, record));
+                            }
                         }
                     }
                     Err(TryRecvError::Empty) => break,
@@ -1012,6 +1050,40 @@ impl Journal {
     }
 }
 
+/// How many of each [`NOISE`] rule's lines went through in the minute.
+#[derive(Default)]
+struct Noise {
+    /// Per rule: the minute (of the lines' own time) and the count in it.
+    seen: Vec<(String, u32)>,
+}
+
+impl Noise {
+    /// Whether `record` goes: it isn't noise, or its rule has room left
+    /// in its minute.
+    fn keep(&mut self, record: &Map<String, Value>) -> bool {
+        let message = record["_msg"].as_str().unwrap_or_default();
+        let Some(rule) = NOISE
+            .iter()
+            .position(|(words, _)| words.iter().all(|w| message.contains(w)))
+        else {
+            return true;
+        };
+        // `2026-01-01T00:00`, of an RFC 3339 time.
+        let minute = record
+            .get("_time")
+            .and_then(Value::as_str)
+            .and_then(|t| t.get(..16))
+            .unwrap_or_default();
+        self.seen.resize(NOISE.len(), (String::new(), 0));
+        let (at, count) = &mut self.seen[rule];
+        if at != minute {
+            (*at, *count) = (minute.to_string(), 0);
+        }
+        *count += 1;
+        *count <= NOISE[rule].1
+    }
+}
+
 /// An entry of `journalctl --output=json` as a record, with its cursor.
 fn journal_record(entry: &Value) -> Option<(String, Map<String, Value>)> {
     let cursor = entry["__CURSOR"].as_str()?.to_string();
@@ -1037,6 +1109,10 @@ fn journal_record(entry: &Value) -> Option<(String, Map<String, Value>)> {
         ("_TRANSPORT", "journal.transport"),
         ("_PID", "journal.pid"),
         ("PRIORITY", "journal.priority"),
+        // systemd's own lines about a unit: which, and how it exited.
+        ("UNIT", "systemd.unit"),
+        ("EXIT_CODE", "systemd.exit_code"),
+        ("EXIT_STATUS", "systemd.exit_status"),
     ] {
         if let Some(v) = entry[field].as_str() {
             r.insert(name.into(), json!(v));
@@ -1477,7 +1553,7 @@ mod tests {
         let mut other = entry.clone();
         other["SYSLOG_IDENTIFIER"] = json!("k3s");
         assert!(!journal_record(&other).unwrap().1.contains_key("bench.id"));
-        assert!(RUNTIME_IDENTIFIERS.contains(&"kube-bench"));
+        assert!(RUNTIME_MATCHES.contains(&"SYSLOG_IDENTIFIER=kube-bench"));
     }
 
     #[test]
@@ -1502,6 +1578,68 @@ mod tests {
         named["items"][0]["metadata"]["annotations"][RUNTIME_ANNOTATION] = json!("worker");
         assert_eq!(pick(&named, "worker").unwrap().1, Scope::Runtime);
         assert_eq!(pick(&named, ""), None);
+    }
+
+    #[test]
+    fn every_node_sends_k3s_the_daemon_systemd_and_the_kernel() {
+        let groups: Vec<&[&str]> = RUNTIME_MATCHES.split(|m| *m == "+").collect();
+        for wanted in [
+            "SYSLOG_IDENTIFIER=falco",
+            "_SYSTEMD_UNIT=k3s.service",
+            "_SYSTEMD_UNIT=k3s-agent.service",
+            "_SYSTEMD_UNIT=uzcode.service",
+            "_TRANSPORT=kernel",
+            "_PID=1",
+        ] {
+            assert!(groups.iter().any(|g| g.contains(&wanted)), "{wanted}");
+        }
+        // journalctl ands the fields of a group: one field each.
+        for g in &groups {
+            let fields: BTreeSet<&str> = g.iter().filter_map(|m| m.split('=').next()).collect();
+            assert_eq!(fields.len(), 1, "{g:?}");
+        }
+    }
+
+    #[test]
+    fn systemd_says_how_a_unit_exited() {
+        let entry = json!({
+            "__CURSOR": "c",
+            "__REALTIME_TIMESTAMP": "0",
+            "MESSAGE": "k3s.service: Main process exited, code=exited, status=1/FAILURE",
+            "SYSLOG_IDENTIFIER": "systemd",
+            "_PID": "1",
+            "UNIT": "k3s.service",
+            "EXIT_CODE": "exited",
+            "EXIT_STATUS": "1",
+        });
+        let (_, r) = journal_record(&entry).unwrap();
+        assert_eq!(r["systemd.unit"], "k3s.service");
+        assert_eq!(r["systemd.exit_code"], "exited");
+        assert_eq!(r["systemd.exit_status"], "1");
+    }
+
+    #[test]
+    fn noise_is_dropped_or_held_to_a_few_a_minute() {
+        let line = |time: &str, msg: &str| {
+            let mut r = Map::new();
+            r.insert("_time".into(), json!(time));
+            r.insert("_msg".into(), json!(msg));
+            r
+        };
+        let mut noise = Noise::default();
+        let volume = "I0105 10:00:00.1 1 reconciler_common.go:258] \"operationExecutor.VerifyControllerAttachedVolume started\"";
+        assert!(!noise.keep(&line("2026-01-05T10:00:00.1Z", volume)));
+        let refused = "Sending HTTP/2.0 503 response to 10.0.0.2:4431: runtime core not ready";
+        let kept = (0..100)
+            .filter(|_| noise.keep(&line("2026-01-05T10:00:30.0Z", refused)))
+            .count();
+        assert_eq!(kept, 5);
+        assert!(noise.keep(&line("2026-01-05T10:01:00.0Z", refused)));
+        assert!(noise.keep(&line("2026-01-05T10:01:00.0Z", "leaderelection lost")));
+        assert!(noise.keep(&line(
+            "2026-01-05T10:01:00.0Z",
+            "Sending HTTP/2.0 200 response"
+        )));
     }
 
     #[test]

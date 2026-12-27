@@ -85,6 +85,13 @@
 //! database through `kubectl exec` (`uz-iam iam`, #207), which IAM's
 //! server writes in its audit log ([`break_glass_rules`]).
 //!
+//! Every node sends its k3s, `uzcoded`, systemd and kernel journal too
+//! (#253), tagged with its `host` and `journal.identifier` (`k3s`,
+//! `uzcoded`, `systemd`, `kernel`), so `host:controllers-*
+//! journal.identifier:k3s "leaderelection lost"` reads why a k3s died, and
+//! `vmalert-logs` fires `K3sExited` when one exits on its own
+//! ([`k3s_rules`]).
+//!
 //! Neither namespace takes a connection but what its pods need (#24,
 //! [`netpol`]): VictoriaLogs takes vl-collector's writes and every node's
 //! host's ([`netpol::hosts`]), the stores and both vmalerts take the API
@@ -769,7 +776,7 @@ impl Settings {
                     "remoteRead": {"url": metrics_url},
                     "extraArgs": {"rule.defaultRuleType": "vlogs"},
                     "service": {"annotations": scrape(ALERTS_PORT)},
-                    "config": {"alerts": {"groups": [runtime_rules(), bench_rules(), break_glass_rules()]}},
+                    "config": {"alerts": {"groups": [runtime_rules(), bench_rules(), break_glass_rules(), k3s_rules()]}},
                     // On the workers, with VictoriaLogs: not the controllers.
                     "podSecurityContext": pod_sc,
                     "securityContext": container_sc,
@@ -1084,6 +1091,44 @@ pub fn break_glass_rules() -> Value {
                 "description": "uz kube logs --since 1h 'kubernetes.pod_namespace:=iam' \
                     '\"audit: break-glass\"' shows who changed what; uz iam show EMAIL \
                     lists it for the account",
+            },
+        }],
+    })
+}
+
+/// How far back `K3sExited` looks: wider than its interval, so a line a
+/// node sends late (its k3s was down, and VictoriaLogs' address with it)
+/// still fires it.
+const K3S_EXIT_WINDOW: &str = "10m";
+
+/// `vmalert-logs`' group for k3s (#253): `K3sExited` for every node whose
+/// k3s (or k3s-agent) exited on its own, as systemd says in the journal
+/// every node sends (`Main process exited`, which systemd writes only for
+/// an exit that isn't clean: a stop or a restart doesn't fire it). One
+/// alert per node and exit status; it goes once [`K3S_EXIT_WINDOW`] passes
+/// without another.
+pub fn k3s_rules() -> Value {
+    let expr = format!(
+        "_time:{K3S_EXIT_WINDOW} journal.identifier:=systemd \
+         systemd.unit:~\"^k3s(-agent)?[.]service$\" \"Main process exited\" \
+         | stats by (host, systemd.unit, systemd.exit_code, systemd.exit_status) count() as exits \
+         | filter exits:>0 \
+         | rename systemd.unit as unit, systemd.exit_code as code, systemd.exit_status as status"
+    );
+    json!({
+        "name": "k3s",
+        "type": "vlogs",
+        "interval": "1m",
+        "rules": [{
+            "alert": "K3sExited",
+            "expr": expr,
+            "labels": {"severity": "warning"},
+            "annotations": {
+                "summary": "{{ $labels.unit }} on {{ $labels.host }} exited \
+                    ({{ $labels.code }}, status {{ $labels.status }}), \
+                    {{ $value }} times in the last 10 minutes",
+                "description": "uz kube logs --since 1h 'host:={{ $labels.host }}' \
+                    'journal.identifier:=k3s' shows what k3s said before it went",
             },
         }],
     })
@@ -3150,6 +3195,26 @@ mod tests {
         );
         // No change, no row, no alert.
         assert!(expr.ends_with("| filter changes:>0"), "{expr}");
+    }
+
+    #[test]
+    fn a_k3s_that_exits_alerts_through_victoria_logs() {
+        let v = settings(Some("http://agent:8080")).values(release(LOG_ALERTS));
+        let group = &v["server"]["config"]["alerts"]["groups"][3];
+        assert_eq!(group["name"], "k3s");
+        assert_eq!(group["type"], "vlogs");
+        let rule = &group["rules"][0];
+        assert_eq!(rule["alert"], "K3sExited");
+        let expr = rule["expr"].as_str().unwrap();
+        assert!(
+            expr.starts_with(&format!(
+                "_time:{K3S_EXIT_WINDOW} journal.identifier:=systemd systemd.unit:~"
+            )),
+            "{expr}"
+        );
+        assert!(expr.contains("\"Main process exited\""), "{expr}");
+        assert!(expr.contains("| stats by (host, systemd.unit, "), "{expr}");
+        assert!(expr.contains("| filter exits:>0"), "{expr}");
     }
 
     #[test]
