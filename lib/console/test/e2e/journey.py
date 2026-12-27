@@ -268,7 +268,8 @@ async def main():
                 "hasUserVerification": True, "isUserVerified": True, "automaticPresenceSimulation": True,
             }))["authenticatorId"]
             made = 'form[aria-label="New admin passkey"]'
-            check("the account page makes admin passkeys", await soon(exists(made)), await cdp.js("document.body.innerText.slice(0, 800)"))
+            # Its button waits for the passkeys there are, which it must not make again.
+            check("the account page makes admin passkeys", await soon(exists(f"{made} button[type=submit]:not(:disabled)")), await cdp.js("document.body.innerText.slice(0, 800)"))
             await fill("#passkey-name", "e2e laptop")
             await button("Make a passkey", f"document.querySelector('{made}')")
             check("the new passkey is listed", await soon(lambda: cdp.js(
@@ -361,6 +362,7 @@ async def main():
             iam("grant", EMAIL, "group", "staff")
             cloud = FakeCloud(API)
             await cloud.start()
+            staff_key = None
             try:
                 check("the hosts page offers a new host", await soon(lambda: button("New host")))
                 tokens = 'form[aria-label="Your provider token"]'
@@ -373,9 +375,9 @@ async def main():
                 # Chromium's virtual authenticator for the security key, and
                 # back to the hosts page, whose provider token is kept.
                 await cdp("WebAuthn.enable")
-                await cdp("WebAuthn.addVirtualAuthenticator", options={
+                staff_key = (await cdp("WebAuthn.addVirtualAuthenticator", options={
                     "protocol": "ctap2", "transport": "usb", "hasResidentKey": False,
-                    "hasUserVerification": True, "isUserVerified": True, "automaticPresenceSimulation": True})
+                    "hasUserVerification": True, "isUserVerified": True, "automaticPresenceSimulation": True}))["authenticatorId"]
                 check("staff are sent to touch a passkey first", await soon(lambda: at_iam("passkey"), 20), await cdp.js("location.href"))
                 await click("#passkey-go")
                 check("they add one", await soon(lambda: cdp.js("document.querySelector('#passkey-go')?.innerText === 'Touch it'"), 15),
@@ -406,6 +408,12 @@ async def main():
             finally:
                 await cloud.stop()
                 iam("revoke", EMAIL, "group", "staff")
+                # The security key goes again: with two authenticators,
+                # Chromium asks both for the admin shell's touch below, and
+                # this one, without the admin passkey, has it wait on a
+                # choice nobody makes in headless.
+                if staff_key:
+                    await cdp("WebAuthn.removeVirtualAuthenticator", authenticatorId=staff_key)
 
         # The workspaces page waits for its cluster, and offers a workspace once it's there.
         await goto("/workspaces")

@@ -39,9 +39,15 @@ class Cdp:
 
     async def pump(self):
         async for msg in self.ws:
+            if msg.type != aiohttp.WSMsgType.TEXT:
+                continue
             m = json.loads(msg.data)
             if "id" in m and m["id"] in self.waiting:
-                self.waiting.pop(m["id"]).set_result(m)
+                # An answer after its call gave up waiting is dropped, not
+                # the end of the pump (and of every answer after it).
+                fut = self.waiting.pop(m["id"])
+                if not fut.done():
+                    fut.set_result(m)
             elif m.get("method") == "Runtime.consoleAPICalled":
                 self.console.append(" ".join(str(a.get("value", a.get("description", ""))) for a in m["params"]["args"]))
             elif m.get("method") == "Page.javascriptDialogOpening" and m["params"].get("type") == "beforeunload":
@@ -49,7 +55,9 @@ class Cdp:
                 self.dialogs.append("beforeunload")
                 asyncio.ensure_future(self("Page.handleJavaScriptDialog", accept=True))
             elif m.get("method") == "Runtime.exceptionThrown":
-                self.console.append("EXC " + json.dumps(m["params"]["exceptionDetails"])[:400])
+                d = m["params"]["exceptionDetails"]
+                said = (d.get("exception") or {}).get("description") or d.get("text", "")
+                self.console.append(f"EXC {said[:1500]} at {d.get('url', '')}:{d.get('lineNumber')}:{d.get('columnNumber')}")
 
     async def __call__(self, method, **params):
         self.n += 1
@@ -111,8 +119,13 @@ async def browser(url, port, cookie=True):
     (cdp, http). Logged in to the mock API with a session cookie, unless
     `cookie` is False."""
     prof = tempfile.mkdtemp()
+    # SwiftShader is for WebGL2, which the shells' restty draws with. Pages
+    # are rastered on the CPU all the same: rastered through SwiftShader, a
+    # status dot's 2 s breath (animate-ring) kept its 16 threads busy, ten
+    # cores' worth, and the page answered nothing (#256).
     chrome = subprocess.Popen(
-        [CHROME, f"--remote-debugging-port={port}", f"--user-data-dir={prof}", "--enable-unsafe-swiftshader", "--use-angle=swiftshader", "--window-size=1400,900", "about:blank"],
+        [CHROME, f"--remote-debugging-port={port}", f"--user-data-dir={prof}", "--enable-unsafe-swiftshader", "--use-angle=swiftshader",
+         "--disable-gpu-rasterization", "--window-size=1400,900", "about:blank"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
