@@ -113,7 +113,8 @@ fn run(cli: Cli) -> Result<bool> {
         host,
         dmarc_policy,
         pinned: var::<String>(&vars, "mail_node")?,
-        egress_group: var::<String>(&vars, "mail_egress_group")?.unwrap_or_else(|| "workers".into()),
+        egress_group: var::<String>(&vars, "mail_egress_group")?
+            .unwrap_or_else(|| "workers".into()),
         domains: cli.domains,
         check: cli.check,
         yes: cli.yes,

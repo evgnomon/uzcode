@@ -532,7 +532,14 @@ async fn read_key(
     bucket: &Bucket,
 ) -> Result<Keys> {
     let name = bucket.reader();
-    let reader = user_with(creds, uuid, users, &name, &os::reader_policy(&bucket.bucket)).await?;
+    let reader = user_with(
+        creds,
+        uuid,
+        users,
+        &name,
+        &os::reader_policy(&bucket.bucket),
+    )
+    .await?;
     let in_vault = vault_read_keys(context).context("the read key lives in the vault")?;
     let known = [Keys::read_from_env(), in_vault]
         .into_iter()
@@ -559,7 +566,11 @@ async fn read_key(
         }
     };
     until_ok("the read key", || snapshots(bucket, &read)).await?;
-    for old in reader.access_keys.iter().filter(|id| **id != read.access_key) {
+    for old in reader
+        .access_keys
+        .iter()
+        .filter(|id| **id != read.access_key)
+    {
         os::delete_access_key(creds, uuid, &name, old).await?;
         println!("deleted {name}'s old access key {old}");
     }

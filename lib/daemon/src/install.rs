@@ -470,7 +470,9 @@ fn bastion(name: &str, address: &str, builds: &mut Builds) -> Result<()> {
     result.with_ctx(|| format!("install on bastion {name}"))?;
     let started = std::time::Instant::now();
     while started.elapsed() < ROLLOUT_WAIT {
-        let active = target.output("systemctl is-active uzcode").unwrap_or_default();
+        let active = target
+            .output("systemctl is-active uzcode")
+            .unwrap_or_default();
         if active == "active" && runs(&target) {
             println!("{name}: runs the new uzcoded");
             return Ok(());

@@ -413,7 +413,6 @@ pub fn context_for(kubeconfig: &Value, ids: &[String]) -> Option<String> {
         .map(|(name, _)| name.to_string())
 }
 
-
 /// The kubeconfig kubectl here reads first: `$KUBECONFIG`'s first file,
 /// else ~/.kube/config.
 pub fn local_kubeconfig() -> Option<PathBuf> {
@@ -548,11 +547,21 @@ mod tests {
     #[test]
     fn a_bastion_is_reached_at_its_mesh_address() {
         let groups = "groups:\n  gate:\n    role: bastion\n    mesh:\n      address: 10.10.0.1\n";
-        assert_eq!(bastion_address(groups, "gate").unwrap().as_deref(), Some("10.10.0.1"));
+        assert_eq!(
+            bastion_address(groups, "gate").unwrap().as_deref(),
+            Some("10.10.0.1")
+        );
         assert_eq!(bastion_address(GROUPS, "bastion").unwrap(), None, "no mesh");
-        assert_eq!(bastion_address(GROUPS, "controllers").unwrap(), None, "not a bastion");
+        assert_eq!(
+            bastion_address(GROUPS, "controllers").unwrap(),
+            None,
+            "not a bastion"
+        );
         assert_eq!(bastion_address(groups, "nope").unwrap(), None);
-        assert_eq!(any_bastion_address(groups).unwrap().as_deref(), Some("10.10.0.1"));
+        assert_eq!(
+            any_bastion_address(groups).unwrap().as_deref(),
+            Some("10.10.0.1")
+        );
         assert_eq!(any_bastion_address(GROUPS).unwrap(), None, "no mesh");
     }
 

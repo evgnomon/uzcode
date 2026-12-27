@@ -87,7 +87,9 @@ impl Cloudflare {
             Some(token) if !token.trim().is_empty() => Ok(Cloudflare {
                 token: token.trim().to_string(),
             }),
-            _ => bail!("CLOUDFLARE_API_TOKEN is not set, nor {VAULT_FIELD} in the default store\n{HINT}"),
+            _ => bail!(
+                "CLOUDFLARE_API_TOKEN is not set, nor {VAULT_FIELD} in the default store\n{HINT}"
+            ),
         }
     }
 

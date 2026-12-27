@@ -415,7 +415,11 @@ mod tests {
         let b = Bucket::default_for("core");
         assert_eq!(
             (b.user(), b.reader(), b.setup_user()),
-            ("core-etcd".into(), "core-etcd-read".into(), "core-etcd-setup".into())
+            (
+                "core-etcd".into(),
+                "core-etcd-read".into(),
+                "core-etcd-setup".into()
+            )
         );
         assert!(snapshots(&[(PROBE.to_string(), 0)], "").is_empty());
     }

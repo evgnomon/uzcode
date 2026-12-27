@@ -76,7 +76,8 @@ pub fn needs() -> Vec<Need> {
                 &[],
             );
             if let Some(path) = &account.password_secret {
-                need.places.push((account.secret_store.clone(), path.clone()));
+                need.places
+                    .push((account.secret_store.clone(), path.clone()));
             }
             list.push(need);
         }
@@ -165,7 +166,11 @@ pub fn check(needs: &[Need]) -> Vec<Found> {
 fn unattended_secrets(name: &str) -> Result<Value, String> {
     let store = Store::open(name).map_err(|e| format!("{e:#}"))?;
     if !store.secret_file.is_file() {
-        return Err(format!("{} has no {}", store_label(name), store.secret_file.display()));
+        return Err(format!(
+            "{} has no {}",
+            store_label(name),
+            store.secret_file.display()
+        ));
     }
     match store.unattended() {
         Ok(true) => store.get().map_err(|e| format!("{e:#}")),
@@ -221,11 +226,19 @@ mod tests {
         let found = check(std::slice::from_ref(&need));
         let (text, missing) = report(&[need], &found);
         assert_eq!(missing, 1);
-        assert!(text.contains("missing  mail a (UZ_TEST_NEEDS_UNSET)"), "{text}");
+        assert!(
+            text.contains("missing  mail a (UZ_TEST_NEEDS_UNSET)"),
+            "{text}"
+        );
         assert!(text.contains("no password_secret"), "{text}");
         assert_eq!(
-            Need::new("h", "", &["HCLOUD_TOKEN"], &[("r", "hetzner.prod"), ("", "hetzner.prod")])
-                .wanted(),
+            Need::new(
+                "h",
+                "",
+                &["HCLOUD_TOKEN"],
+                &[("r", "hetzner.prod"), ("", "hetzner.prod")]
+            )
+            .wanted(),
             "HCLOUD_TOKEN or hetzner.prod in store 'r' or hetzner.prod in the default store"
         );
     }

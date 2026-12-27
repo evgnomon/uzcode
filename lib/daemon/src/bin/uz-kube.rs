@@ -2843,7 +2843,10 @@ fn etcd_forget(via: &Node, old: &Leaving) -> Result<()> {
         old.name, member.name
     );
     let stand_in = stand_in_node(&member);
-    kubectl(&via.target, &["delete", "node", &member.name, "--ignore-not-found"])?;
+    kubectl(
+        &via.target,
+        &["delete", "node", &member.name, "--ignore-not-found"],
+    )?;
     via.target
         .output_as_root(&sh_args(
             "printf %s \"$1\" | k3s kubectl create -f -",
@@ -2851,7 +2854,10 @@ fn etcd_forget(via: &Node, old: &Leaving) -> Result<()> {
         ))
         .with_ctx(|| format!("make a stand-in Node for etcd member {}", member.name))?;
     let removed = wait_removed(&via.target, &old.name, &member.name, &member.name);
-    let deleted = kubectl(&via.target, &["delete", "node", &member.name, "--ignore-not-found"]);
+    let deleted = kubectl(
+        &via.target,
+        &["delete", "node", &member.name, "--ignore-not-found"],
+    );
     removed?;
     deleted?;
     if etcd_member(&etcd_members(&via.target)?, &old.addresses(), &old.names()).is_some() {
@@ -3792,7 +3798,10 @@ users:
         assert_eq!(meta["annotations"][ETCD_ADDRESS_ANNOTATION], "2001:db8::2");
         assert_eq!(meta["annotations"][ETCD_REMOVE_ANNOTATION], "true");
         assert_eq!(node["spec"]["unschedulable"], true);
-        assert_eq!(jsonpath_key(ETCD_REMOVE_ANNOTATION), "etcd\\.k3s\\.cattle\\.io/remove");
+        assert_eq!(
+            jsonpath_key(ETCD_REMOVE_ANNOTATION),
+            "etcd\\.k3s\\.cattle\\.io/remove"
+        );
     }
 
     #[test]

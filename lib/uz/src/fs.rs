@@ -287,8 +287,8 @@ impl Store {
     /// or written over stays as an older version. Once on, a bucket's
     /// versioning can only be suspended, never turned off.
     pub async fn enable_versioning(&self, bucket: &str) -> Result<()> {
-        let body = b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>"
-            .to_vec();
+        let body =
+            b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>".to_vec();
         let md5 = base64::engine::general_purpose::STANDARD.encode(md5::Md5::digest(&body));
         self.call_with(
             Method::PUT,
@@ -305,7 +305,12 @@ impl Store {
     /// never on.
     pub async fn versioning(&self, bucket: &str) -> Result<String> {
         let text = self
-            .call(Method::GET, &format!("/{bucket}"), &[("versioning", "")], Vec::new())
+            .call(
+                Method::GET,
+                &format!("/{bucket}"),
+                &[("versioning", "")],
+                Vec::new(),
+            )
             .await?
             .text()
             .await?;
@@ -357,7 +362,10 @@ impl Store {
     /// is: to show a key may not do something (403).
     pub async fn status_of(&self, method: Method, bucket: &str, key: &str) -> Result<StatusCode> {
         let path = format!("/{bucket}/{key}");
-        Ok(self.send(method, &path, &[], Vec::new(), &[]).await?.status())
+        Ok(self
+            .send(method, &path, &[], Vec::new(), &[])
+            .await?
+            .status())
     }
 
     /// The days after which `bucket`'s objects expire, if a rule says so.

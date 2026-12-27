@@ -480,7 +480,10 @@ mod tests {
         assert_eq!(kube_of(&json!({})), None);
         assert_eq!(kube_of(&json!({"kube": null})), None);
         // Settings that don't hold together are not taken.
-        assert_eq!(kube_of(&json!({"kube": {"agent": true, "enabled": true}})), None);
+        assert_eq!(
+            kube_of(&json!({"kube": {"agent": true, "enabled": true}})),
+            None
+        );
         assert_eq!(kube_of(&json!({"kube": "single"})), None);
     }
 

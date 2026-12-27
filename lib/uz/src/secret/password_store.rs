@@ -58,7 +58,13 @@ pub fn may_prompt() -> bool {
 /// or passphrase is an error saying so, at once.
 fn decrypt_quietly(asc: &Path) -> Result<Zeroizing<Vec<u8>>> {
     let out = Command::new("gpg")
-        .args(["--batch", "--quiet", "--pinentry-mode", "error", "--decrypt"])
+        .args([
+            "--batch",
+            "--quiet",
+            "--pinentry-mode",
+            "error",
+            "--decrypt",
+        ])
         .arg(asc)
         .stdin(Stdio::null())
         .output()
