@@ -83,6 +83,9 @@ pub struct Identity {
     /// For the tests: the identities deleted at the stand-in IAM.
     #[cfg(test)]
     deleted: Mutex<std::collections::HashSet<Uuid>>,
+    /// For the tests: drive's identity at the stand-in IAM.
+    #[cfg(test)]
+    drive: Mutex<Option<Uuid>>,
 }
 
 enum Source {
@@ -124,6 +127,8 @@ impl Identity {
             subjects: Mutex::new(HashMap::new()),
             #[cfg(test)]
             deleted: Mutex::default(),
+            #[cfg(test)]
+            drive: Mutex::default(),
         }
     }
 
@@ -138,7 +143,14 @@ impl Identity {
             ttl: Duration::ZERO,
             subjects: Mutex::new(HashMap::new()),
             deleted: Mutex::default(),
+            drive: Mutex::default(),
         }
+    }
+
+    /// Make `id` drive's identity at the tests' stand-in IAM.
+    #[cfg(test)]
+    pub fn set_drive(&self, id: &Uuid) {
+        *self.drive.lock().unwrap() = Some(*id);
     }
 
     /// Delete `id` at the tests' stand-in IAM: from now on it has no such
@@ -305,7 +317,28 @@ impl Identity {
         Ok(subject)
     }
 
-    async fn ask(&self, iam: &Iam, id: &Uuid) -> Result<Option<Subject>> {
+    /// What IAM says drive's identity ([`iam::DRIVE_USERNAME`]) is and
+    /// holds now, asked by its name, since its id differs in every IAM;
+    /// `None` when IAM has no drive.
+    pub async fn drive(&self, store: &Store) -> Result<Option<Subject>> {
+        let subject = match &self.source {
+            Source::Iam(iam) => self.ask(iam, iam::DRIVE_USERNAME).await?,
+            #[cfg(test)]
+            Source::Local => {
+                let id = *self.drive.lock().unwrap();
+                match id {
+                    Some(id) => local_subject(store, &id).await?,
+                    None => None,
+                }
+            }
+        };
+        if let Some(subject) = &subject {
+            self.heard(store, &subject.id, Some(subject)).await;
+        }
+        Ok(subject)
+    }
+
+    async fn ask(&self, iam: &Iam, id: impl std::fmt::Display) -> Result<Option<Subject>> {
         let answer = iam
             .http
             .get(format!("{}/oauth/subjects/{id}", self.issuer))

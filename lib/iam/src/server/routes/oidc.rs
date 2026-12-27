@@ -534,7 +534,8 @@ async fn userinfo(State(app): State<Arc<App>>, headers: HeaderMap) -> AppResult<
 /// What an identity is and holds now, for a site that may ask
 /// ([`oidc::Client::subjects`]), with its secret: its email and username,
 /// its permissions and its membership. A 404 when there's no such
-/// identity, so the site's own credentials for it stop working.
+/// identity, so the site's own credentials for it stop working. Drive's
+/// identity may be asked for by its username, [`iam::DRIVE_USERNAME`].
 async fn subject(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
@@ -555,8 +556,11 @@ async fn subject(
             "Unknown client, the wrong secret, or one that may not ask.",
         ));
     }
+    // Drive's identity by its name too: its id differs in every IAM, and
+    // the site issuing its key (#230) has only the name to go by.
     let who = match id.parse::<Uuid>() {
         Ok(id) => app.store.who(&id).await?,
+        Err(_) if id == iam::DRIVE_USERNAME => app.store.who_named(&id).await?,
         Err(_) => None,
     };
     let Some(who) = who else {

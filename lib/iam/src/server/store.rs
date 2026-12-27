@@ -130,6 +130,16 @@ impl Store {
         Ok(())
     }
 
+    /// Who goes by `username`, if anyone does.
+    pub async fn who_named(&self, username: &str) -> Result<Option<Who>> {
+        Ok(
+            sqlx::query_as("SELECT id, email, username FROM users WHERE username = $1")
+                .bind(username)
+                .fetch_optional(&self.pool)
+                .await?,
+        )
+    }
+
     /// Who `user_id` is, if there's such a user.
     pub async fn who(&self, user_id: &Uuid) -> Result<Option<Who>> {
         Ok(

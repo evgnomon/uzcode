@@ -165,6 +165,16 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Issue uz-drive's API key (takes work.approve) and keep it as
+    /// drive_api_key: in agent.yaml, where uz --drive reads it: from then
+    /// on drive takes approved packages from the board. It can run work
+    /// and read the board, nothing else, and every key it had before is
+    /// revoked.
+    DriveKey {
+        /// Print the key instead of keeping it in agent.yaml.
+        #[arg(long)]
+        print: bool,
+    },
     /// Log in at IAM in the browser (the other commands do it when they
     /// need to).
     Login,
@@ -187,7 +197,8 @@ const EXAMPLES: &str = "Examples:
   uz work reopen WP-3 the tests are missing
   uz work link WP-3 issue uzcode/uzcode#222
   uz work link WP-3 blocks WP-4
-  uz work session WP-3                      what ran in its latest session";
+  uz work session WP-3                      what ran in its latest session
+  uz work drive-key                         a new API key for uz --drive, kept in agent.yaml";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -375,6 +386,30 @@ async fn run(cli: Cli) -> Result<()> {
                     .post(&key, "answer", json!({"answer": answer}))
                     .await?,
             )
+        }
+        Command::DriveKey { print } => {
+            let issued = board
+                .call(reqwest::Method::POST, "/work/drive-key", None)
+                .await?;
+            let key = issued["api_key"]
+                .as_str()
+                .context("the API gave no key back")?;
+            let revoked = issued["revoked"].as_u64().unwrap_or(0);
+            let revoked = match revoked {
+                0 => String::new(),
+                n => format!(", and revoked the {n} it had before"),
+            };
+            if print {
+                println!("{key}");
+                format!("Issued uz-drive's API key{revoked}\n")
+            } else {
+                let path = uz::providers::save_drive_key(key)?;
+                format!(
+                    "Issued uz-drive's API key{revoked}; it's in {} as drive_api_key:. \
+                     uz --drive takes approved packages from the board now.\n",
+                    path.display()
+                )
+            }
         }
         Command::Accept { key } => work::moved_text(&board.post(&key, "accept", json!({})).await?),
         Command::Reopen { key, notes } => work::moved_text(

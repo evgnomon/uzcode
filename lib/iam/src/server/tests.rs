@@ -1466,6 +1466,17 @@ async fn the_console_logs_anyone_in_and_asks_what_they_hold() {
     assert_eq!(wrong.status, StatusCode::UNAUTHORIZED);
     let nobody = subject(&t, &uuid::Uuid::new_v4().to_string(), console).await;
     assert_eq!(nobody.status, StatusCode::NOT_FOUND);
+    // Drive's identity by its name too (#230), and nobody else's.
+    let drive = subject(&t, iam::DRIVE_USERNAME, console).await;
+    assert_eq!(drive.status, StatusCode::OK, "{}", drive.body);
+    assert_eq!(drive.body["username"], iam::DRIVE_USERNAME);
+    assert_eq!(drive.body["permissions"], json!(["work.read", "work.run"]));
+    assert_eq!(
+        subject(&t, "ada", console).await.status,
+        StatusCode::NOT_FOUND
+    );
+    let drive_without = subject(&t, iam::DRIVE_USERNAME, None).await;
+    assert_eq!(drive_without.status, StatusCode::UNAUTHORIZED);
 
     // Logging out at IAM goes back to the console, and only to an
     // address it listed.

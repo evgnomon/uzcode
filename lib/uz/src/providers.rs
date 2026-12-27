@@ -241,6 +241,9 @@ pub struct Settings {
     pub voice_language: Option<String>,
     /// The words to expect; `None` turns the guessing of them off.
     pub voice_terms: Option<Vec<String>>,
+    /// uz-drive's API key, `drive_api_key:`, as `uz work drive-key` saved
+    /// it (uzcode/uzcode#230).
+    pub drive_api_key: Option<String>,
 }
 
 impl Default for Settings {
@@ -263,6 +266,7 @@ impl Default for Settings {
             voice_model: None,
             voice_language: None,
             voice_terms: Some(Vec::new()),
+            drive_api_key: None,
         }
     }
 }
@@ -295,6 +299,7 @@ struct File {
     fetch: Fetch,
     #[serde(default)]
     voice: Voice,
+    drive_api_key: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -402,6 +407,7 @@ pub fn parse_settings(text: &str) -> Result<Settings> {
         voice_model: some(file.voice.model),
         voice_language: some(file.voice.language),
         voice_terms,
+        drive_api_key: some(file.drive_api_key),
     })
 }
 
@@ -609,6 +615,14 @@ pub fn save_key(name: &str, kind: Kind, key: &str) -> Result<PathBuf> {
 pub fn save_choice(provider: &str, model: &str) -> Result<PathBuf> {
     update(|top| {
         set_choice(top, provider, model);
+        Ok(())
+    })
+}
+
+/// Keeps `key` as uz-drive's API key, `drive_api_key:`.
+pub fn save_drive_key(key: &str) -> Result<PathBuf> {
+    update(|top| {
+        top.insert("drive_api_key".into(), key.into());
         Ok(())
     })
 }

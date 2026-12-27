@@ -19,7 +19,10 @@
 //!   name, and attaching each turn's session and the commits it pushed
 //!   (#229): `work.run`, drive's own; reading a session back: `work.read`;
 //! - answering a parked decision: `work.answer`; accepting or reopening a
-//!   review: `work.accept`.
+//!   review: `work.accept`;
+//! - issuing drive's API key (#230): `work.approve`, since it's what lets
+//!   approved packages run; the key carries `work.read` and `work.run`
+//!   only, and the ones drive had before are revoked.
 //!
 //! A write that may have moved a package, or linked it to an issue, queues
 //! telling its Forgejo issues (`crate::work_reflect`, #224) once it's made.
@@ -47,6 +50,7 @@ use crate::work_reflect;
 pub fn routes(api: Api) -> Api {
     api.get("/work", "work.read", list)
         .post("/work", "work.propose", propose)
+        .post("/work/drive-key", "work.approve", drive_key)
         .post("/work/next", iam::WORK_RUN, next)
         .post("/work/proposals", iam::WORK_RUN, suggest)
         .get("/work/{key}", "work.read", show)
@@ -63,6 +67,85 @@ pub fn routes(api: Api) -> Api {
         .post("/work/{key}/accept", "work.accept", accept)
         .post("/work/{key}/reopen", "work.accept", reopen)
         .post("/work/{key}/links", "work.propose", link)
+}
+
+#[derive(Serialize)]
+struct DriveKeyOut {
+    /// Shown this once.
+    api_key: String,
+    label: String,
+    /// How many of drive's keys were revoked for it.
+    revoked: usize,
+}
+
+/// A new API key for drive's identity (`uz-drive`, #230), which nobody can
+/// log in as to make one: it carries `work.read` and `work.run` only, is
+/// labelled with who issued it, and revokes the keys drive had. Refused
+/// while IAM has no drive, or drive holds any of the people's work powers.
+async fn drive_key(
+    State(app): State<Arc<App>>,
+    client: Client,
+) -> AppResult<(StatusCode, Json<DriveKeyOut>)> {
+    let Some(drive) = app.identity.drive(&app.store).await? else {
+        return Err(AppError::not_found(format!(
+            "IAM has no {}: its migration 0007_work makes it",
+            iam::DRIVE_USERNAME
+        )));
+    };
+    let carries: iam::Permissions = ["work.read", iam::WORK_RUN].map(String::from).into();
+    if let Some(power) = iam::run_apart(&drive.permissions) {
+        return Err(AppError::new(
+            StatusCode::CONFLICT,
+            format!(
+                "{} holds {power}, a person's work power: take it away at IAM first",
+                iam::DRIVE_USERNAME
+            ),
+        ));
+    }
+    if !drive.permissions.contains(iam::WORK_RUN) {
+        return Err(AppError::new(
+            StatusCode::CONFLICT,
+            format!(
+                "{} doesn't hold {}: grant it {} at IAM first",
+                iam::DRIVE_USERNAME,
+                iam::WORK_RUN,
+                iam::WORK_AGENT
+            ),
+        ));
+    }
+    app.store
+        .mirror(&drive.id, drive.email.as_deref(), drive.username.as_deref())
+        .await?;
+    let mut revoked = 0;
+    for key in app.store.list_api_keys(&drive.id).await? {
+        if app
+            .store
+            .revoke_api_key_for_user(&drive.id, &key.id)
+            .await?
+        {
+            revoked += 1;
+        }
+    }
+    let by = client
+        .0
+        .username
+        .clone()
+        .or(client.0.email.clone())
+        .unwrap_or_else(|| client.0.user_id.to_string());
+    let label = format!("drive, issued by {by}");
+    let api_key = app
+        .store
+        .issue_api_key(&drive.id, &label, &carries, None)
+        .await?;
+    tracing::info!(%by, revoked, "Issued drive's API key");
+    Ok((
+        StatusCode::CREATED,
+        Json(DriveKeyOut {
+            api_key,
+            label,
+            revoked,
+        }),
+    ))
 }
 
 #[derive(Serialize)]
@@ -1143,5 +1226,84 @@ mod tests {
             .await;
         assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{}", answer.body);
         assert_eq!(b.app.store.work_package_links(key).await.unwrap(), vec![]);
+    }
+
+    /// Drive's key (#230): only someone with work.approve issues it, it
+    /// runs work and reads the board but does nothing else, and a new one
+    /// revokes the one before.
+    #[tokio::test]
+    async fn drive_key_is_issued_by_an_approver_and_runs_work_only() {
+        let Some(t) = testing::app(|_| {}).await else {
+            return;
+        };
+        let b = board(&t.app).await;
+        let post = Method::POST;
+        let none = b.call("owner", &post, "/work/drive-key", None).await;
+        assert_eq!(none.status, StatusCode::NOT_FOUND, "{}", none.body);
+
+        let drive = b.who("drive").id;
+        t.app.identity.set_drive(&drive);
+        let issued = b
+            .step(
+                "owner",
+                post.clone(),
+                "/work/drive-key",
+                None,
+                "work.approve",
+                StatusCode::CREATED,
+            )
+            .await;
+        assert_eq!(issued.body["label"], "drive, issued by owner@example.com");
+        assert_eq!(issued.body["revoked"], 0);
+        let first = issued.body["api_key"].as_str().unwrap().to_string();
+        let held = t.app.store.get_api_key(&first).await.unwrap().unwrap();
+        assert_eq!(held.user_id, drive);
+
+        let with = |key: &str, method: Method, path: &str, body: Option<Value>| {
+            let mut request = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("x-api-key", key);
+            let body = match body {
+                Some(json) => {
+                    request = request.header("content-type", "application/json");
+                    Body::from(json.to_string())
+                }
+                None => Body::empty(),
+            };
+            testing::request_app(&t.app, request.body(body).unwrap())
+        };
+        let next = with(&first, post.clone(), "/work/next", None).await;
+        assert_eq!(next.status, StatusCode::NO_CONTENT, "{}", next.body);
+        let board_read = with(&first, Method::GET, "/work", None).await;
+        assert_eq!(board_read.status, StatusCode::OK, "{}", board_read.body);
+        let proposal = json!({"title": "Mine", "repo": "uzcode/uzcode"});
+        let propose = with(&first, post.clone(), "/work", Some(proposal)).await;
+        assert_eq!(propose.status, StatusCode::FORBIDDEN, "{}", propose.body);
+        let again = with(&first, post.clone(), "/work/drive-key", None).await;
+        assert_eq!(again.status, StatusCode::FORBIDDEN, "{}", again.body);
+
+        // A new key revokes the one before.
+        let second = b.call("owner", &post, "/work/drive-key", None).await;
+        assert_eq!(second.status, StatusCode::CREATED, "{}", second.body);
+        assert_eq!(second.body["revoked"], 1);
+        let old = with(&first, post.clone(), "/work/next", None).await;
+        assert_eq!(old.status, StatusCode::UNAUTHORIZED, "{}", old.body);
+        let new = second.body["api_key"].as_str().unwrap();
+        let next = with(new, post.clone(), "/work/next", None).await;
+        assert_eq!(next.status, StatusCode::NO_CONTENT, "{}", next.body);
+
+        // Not once drive no longer runs work.
+        testing::revoke(&t.app.store, &drive, iam::WORK_AGENT).await;
+        let refused = b.call("owner", &post, "/work/drive-key", None).await;
+        assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+        assert!(
+            refused.body["detail"]
+                .as_str()
+                .unwrap()
+                .contains("work.run"),
+            "{}",
+            refused.body
+        );
     }
 }

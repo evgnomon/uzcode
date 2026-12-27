@@ -13,7 +13,9 @@
 //!
 //! Drive calls the API as `uz-drive` (`work.run` and `work.read` only),
 //! with its API key in `UZ_DRIVE_API_KEY` (or `drive_api_key:` under
-//! `uz:`; not on the command line, where a key would show in `ps`). The API
+//! `uz:`; not on the command line, where a key would show in `ps`), else
+//! `drive_api_key:` in agent.yaml, where `uz work drive-key` keeps the one
+//! a person with `work.approve` issued for it (#230). The API
 //! is `--api` (`UZ_API`, `api:`), else `https://api.<console_host>` of the
 //! cluster in the user config, as for `uz work`.
 
@@ -44,11 +46,12 @@ pub(super) fn runner() -> Result<&'static Runner> {
 
 fn find_runner() -> Result<Runner> {
     let key = crate::flag::value(None, "--drive-api-key")
+        .or_else(|| crate::providers::settings().drive_api_key.clone())
         .map(|k| k.trim().to_string())
         .filter(|k| !k.is_empty())
         .context(
-            "drive has no API key: UZ_DRIVE_API_KEY (or drive_api_key: under uz:) holds \
-             uz-drive's",
+            "drive has no API key: `uz work drive-key` issues uz-drive's (it's kept as \
+             drive_api_key: in agent.yaml; UZ_DRIVE_API_KEY wins over it)",
         )?;
     let api = match crate::flag::value(None, "--api") {
         Some(api) => crate::login::address(&api)?,
