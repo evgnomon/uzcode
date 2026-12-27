@@ -470,11 +470,12 @@ pub struct Group {
     /// on its Floating IP, so no inventory host is kept for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh: Option<BastionMesh>,
-    /// Controllers: the API takes ID tokens from this OpenID Connect
-    /// issuer, uzcode.ai's, for its admins (#140): what kubectl in an admin
-    /// shell on the bastion logs in with, so no credential is kept there.
-    /// Part of the template, so the controllers are replaced, one at a
-    /// time, when it changes.
+    /// Controllers: the API takes ID tokens for its admins (#140) from the
+    /// controllers' own signer, which signs them only after a touch of one
+    /// of the admins' passkeys (#152): what kubectl in an admin shell on
+    /// the bastion logs in with, so no credential is kept there. Part of
+    /// the template (but its passkeys), so the controllers are replaced,
+    /// one at a time, when it changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oidc: Option<Oidc>,
     /// The Go soft memory limit its nodes' k3s runs with (`GOMEMLIMIT`,
@@ -486,11 +487,15 @@ pub struct Group {
     pub memory_limit: Option<String>,
 }
 
-/// [`Group::oidc`] (`uz_daemon::kube::Oidc`, the same shape): the issuer,
-/// what a token is made out to, and the accounts that are cluster-admins.
+/// [`Group::oidc`] (`uz_daemon::kube::Oidc`, the same shape, and the
+/// passkeys): what a token is made out to, the accounts that are
+/// cluster-admins, and their passkeys.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Oidc {
-    /// e.g. `https://api.uzcode.ai`.
+    /// An issuer outside the cluster (e.g. `https://api.uzcode.ai`) the
+    /// API server takes admin tokens from too, until a token of the
+    /// controllers' signer has worked; left out, the signer's only.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub issuer: String,
     /// A token's `aud` [default: kubernetes, what uzcode.ai's admin shells
     /// carry].
@@ -499,6 +504,51 @@ pub struct Oidc {
     /// The uzcode.ai accounts (their ids, a token's `sub`) bound to
     /// cluster-admin; nobody else's token is taken.
     pub admins: Vec<String>,
+    /// The site the admins' passkeys are made and touched on [default:
+    /// uzcode.ai].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rp_id: Option<String>,
+    /// The admins' passkeys (#152): the controllers' signer signs a token
+    /// only for a touch of one of these. `uz kube group passkeys pull`
+    /// takes the ones made on uzcode.ai in, `uz kube group apply` delivers
+    /// them (the kube-system Secret `uzcode-admin-passkeys`). Not part of
+    /// the template: a new one replaces no controller.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub passkeys: Vec<Passkey>,
+}
+
+/// The site admin passkeys are made on when `rp_id` doesn't say.
+pub const PASSKEY_SITE: &str = "uzcode.ai";
+
+/// One admin's passkey (`uz_daemon::signer::Passkey`, the same shape).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Passkey {
+    /// The credential's id, base64url.
+    pub id: String,
+    /// Its public key: P-256, SubjectPublicKeyInfo DER in base64url.
+    pub public_key: String,
+    /// The admin it logs in (one of `admins`).
+    pub admin: String,
+    /// What it's on.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+}
+
+impl Oidc {
+    /// The site its passkeys are made and touched on.
+    pub fn site(&self) -> &str {
+        self.rp_id.as_deref().unwrap_or(PASSKEY_SITE)
+    }
+
+    /// Without the passkeys: what goes in the template, and in a new
+    /// controller's kube.toml (the passkeys go in a Secret).
+    pub fn without_passkeys(&self) -> Oidc {
+        Oidc {
+            rp_id: None,
+            passkeys: Vec::new(),
+            ..self.clone()
+        }
+    }
 }
 
 fn default_oidc_client_id() -> String {
@@ -646,7 +696,7 @@ impl Group {
         });
         // Only when set, so the groups without one keep their nodes.
         if let Some(oidc) = &self.oidc {
-            template["oidc"] = json!(oidc);
+            template["oidc"] = json!(oidc.without_passkeys());
         }
         if let Some(limit) = &self.memory_limit {
             template["memory_limit"] = json!(limit);
@@ -879,7 +929,7 @@ pub fn check_group(name: &str, group: &Group) -> Result<()> {
             return fail("oidc is for the controllers' group only".into());
         }
         let issuer = oidc.issuer.strip_prefix("https://").unwrap_or_default();
-        if issuer.is_empty() || oidc.issuer.ends_with('/') {
+        if !oidc.issuer.is_empty() && (issuer.is_empty() || oidc.issuer.ends_with('/')) {
             return fail(format!(
                 "oidc: issuer {:?} should be an https:// URL without a trailing slash",
                 oidc.issuer
@@ -898,6 +948,25 @@ pub fn check_group(name: &str, group: &Group) -> Result<()> {
         };
         if let Some(bad) = oidc.admins.iter().find(|a| !fine(a)) {
             return fail(format!("oidc: admin {bad:?} isn't an account id"));
+        }
+        let b64url = |s: &str| {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        };
+        for p in &oidc.passkeys {
+            if !b64url(&p.id) || !b64url(&p.public_key) {
+                return fail(format!(
+                    "oidc: passkey {:?} needs its id and public_key in base64url",
+                    p.name
+                ));
+            }
+            if !oidc.admins.contains(&p.admin) {
+                return fail(format!(
+                    "oidc: passkey {:?} is for {:?}, who isn't one of the admins",
+                    p.name, p.admin
+                ));
+            }
         }
     }
     if let Some(limit) = &group.memory_limit
@@ -1254,6 +1323,40 @@ pub fn tokens_secret(credentials: &BTreeMap<String, Value>) -> Value {
         "type": "Opaque",
         "metadata": {"name": TOKENS, "namespace": NAMESPACE, "labels": {MANAGED_BY: MANAGER}},
         "data": data,
+    })
+}
+
+/// The kube-system Secret the controllers' token signer reads the admins'
+/// passkeys from (`uz_daemon::signer::PASSKEYS_SECRET`, #152).
+pub const PASSKEYS_SECRET: &str = "uzcode-admin-passkeys";
+pub const PASSKEYS_KEY: &str = "passkeys.json";
+
+/// The controllers group's `oidc`, if it has one.
+pub fn controllers_oidc(groups: &Groups) -> Option<&Oidc> {
+    groups
+        .values()
+        .find(|g| g.role == Role::Controller)
+        .and_then(|g| g.oidc.as_ref())
+}
+
+/// The Secret with the admins' passkeys, as the controllers' signer takes
+/// them (`uz_daemon::signer::Passkeys`): none is a Secret too, so a
+/// passkey taken out of the config goes from the cluster.
+pub fn passkeys_secret(oidc: &Oidc) -> Value {
+    use base64::Engine;
+    let passkeys = json!({"rp_id": oidc.site(), "passkeys": oidc.passkeys});
+    json!({
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "type": "Opaque",
+        "metadata": {
+            "name": PASSKEYS_SECRET,
+            "namespace": "kube-system",
+            "labels": {MANAGED_BY: MANAGER},
+        },
+        "data": {
+            PASSKEYS_KEY: base64::engine::general_purpose::STANDARD.encode(passkeys.to_string()),
+        },
     })
 }
 
@@ -2112,6 +2215,41 @@ mod tests {
             "turning it on replaces them"
         );
         assert!(check_group("controllers", &controllers).is_ok());
+        // Its passkeys aren't: a new one replaces no controller (#152).
+        let turned_on = controllers.template();
+        let mut keyed = controllers.clone();
+        keyed.oidc.as_mut().unwrap().passkeys = vec![Passkey {
+            id: "aWQ".into(),
+            public_key: "a2V5".into(),
+            admin: "0d6a2c1e-6b8e-4f43-9d8e-2b1f0c9a7e11".into(),
+            name: "laptop".into(),
+        }];
+        assert_eq!(keyed.template(), turned_on);
+        assert!(check_group("controllers", &keyed).is_ok());
+        let secret = passkeys_secret(keyed.oidc.as_ref().unwrap());
+        assert_eq!(secret["metadata"]["namespace"], "kube-system");
+        let said: Value = {
+            use base64::Engine;
+            let raw = secret["data"][PASSKEYS_KEY].as_str().unwrap();
+            serde_json::from_slice(
+                &base64::engine::general_purpose::STANDARD
+                    .decode(raw)
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        assert_eq!(said["rp_id"], PASSKEY_SITE);
+        assert_eq!(
+            said["passkeys"][0]["admin"],
+            "0d6a2c1e-6b8e-4f43-9d8e-2b1f0c9a7e11"
+        );
+        let mut stranger = keyed.clone();
+        stranger.oidc.as_mut().unwrap().passkeys[0].admin = "bob".into();
+        assert!(err("controllers", &stranger).contains("isn't one of the admins"));
+        // The signer's alone needs no issuer.
+        let mut signer_only = controllers.clone();
+        signer_only.oidc.as_mut().unwrap().issuer = String::new();
+        assert!(check_group("controllers", &signer_only).is_ok());
         let mut bad = controllers.clone();
         bad.oidc.as_mut().unwrap().admins = vec!["ada\", true]".into()];
         assert!(err("controllers", &bad).contains("oidc"));

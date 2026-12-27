@@ -37,6 +37,11 @@
 //! token for the console account, which kubectl in that shell logs in to
 //! the cluster with (#140); the API sends a fresh one before it runs out,
 //! as `{"type": "token", "session": 7, "kube_token": "..."}`.
+//!
+//! On a controller it carries the admins' token signer's work too
+//! ([`crate::signer`], #152): `{"type": "signer", "request": 9, "do":
+//! "challenge"}` (or `"sign"` with an `"assertion"`, `"refresh"` with a
+//! `"session"`), answered `{"type": "done", "request": 9, "result": {...}}`.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -116,7 +121,7 @@ pub(crate) fn kubectl(args: &[&str]) -> Result<String> {
 }
 
 /// kubectl with `input` on its stdin, for `apply -f -`.
-fn kubectl_stdin(args: &[&str], input: &str) -> Result<String> {
+pub(crate) fn kubectl_stdin(args: &[&str], input: &str) -> Result<String> {
     let mut child = Command::new(K3S)
         .arg("kubectl")
         .args(args)
@@ -1375,6 +1380,15 @@ fn carry_shells(
 /// Do what a text frame from the API asks; the answer to send back, if any.
 fn from_api(sessions: &mut HashMap<u32, Session>, up: &Sender<Up>, text: &str) -> Option<Value> {
     let message: Value = serde_json::from_str(text).ok()?;
+    if message["type"] == "signer" {
+        let request = message["request"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())?;
+        return Some(match crate::signer::handle(&message) {
+            Ok(result) => json!({"type": "done", "request": request, "result": result}),
+            Err(e) => json!({"type": "done", "request": request, "error": e.to_string()}),
+        });
+    }
     if message["type"] == "group" {
         let request = message["request"]
             .as_u64()

@@ -199,11 +199,15 @@ export function noClose(w: Workspace): string | null {
   return null;
 }
 
-/** The shell's WebSocket on the API at `api`, paid for with `ticket`. */
-export function shellSocketUrl(api: string, ticket: string): string {
+/**
+ * The shell's WebSocket on the API at `api`, paid for with `ticket`; an
+ * admin shell's with its passkey's `assertion` too (lib/passkeys.ts).
+ */
+export function shellSocketUrl(api: string, ticket: string, assertion?: string): string {
   const url = new URL("/workspaces/shell", api);
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
   url.searchParams.set("ticket", ticket);
+  if (assertion) url.searchParams.set("assertion", assertion);
   return url.toString();
 }
 

@@ -419,7 +419,10 @@ impl ControllerJoin {
                 )
             })?;
         let mut join = first.clone();
-        join.oidc = group.oidc.clone();
+        join.oidc = group
+            .oidc
+            .as_ref()
+            .map(crate::kube::groups::Oidc::without_passkeys);
         for other in chosen {
             for san in &other.tls_san {
                 if !join.tls_san.contains(san) {
@@ -1293,6 +1296,13 @@ floating_ips:
             issuer: "https://api.uzcode.ai".into(),
             client_id: "kubernetes".into(),
             admins: vec!["ada".into()],
+            rp_id: None,
+            passkeys: vec![crate::kube::groups::Passkey {
+                id: "aWQ".into(),
+                public_key: "a2V5".into(),
+                admin: "ada".into(),
+                name: "laptop".into(),
+            }],
         });
         let join_oidc = ControllerJoin::of(&with, &entries, &["cp-1"]).unwrap();
         let node_oidc = Node {
@@ -1310,6 +1320,8 @@ floating_ips:
             Some("kubernetes")
         );
         assert_eq!(parsed["kube"]["oidc"]["admins"][0].as_str(), Some("ada"));
+        // Its passkeys go in a Secret, not kube.toml (#152).
+        assert!(parsed["kube"]["oidc"].get("passkeys").is_none());
         // The API's IP is the group's, and reaches fsn1.
         assert_eq!(
             parsed["address"]["floating_ips"][0].as_str(),

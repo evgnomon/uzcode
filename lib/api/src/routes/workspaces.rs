@@ -35,6 +35,8 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
 use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
@@ -89,6 +91,7 @@ pub fn routes(api: Api) -> Api {
         .post("/workspaces/act", Need::Public, act_relayed)
         .get("/hosts/connect", Need::Public, connect)
         .post("/hosts/{host_id}/shell", "shell.admin", admin_ticket)
+        .post("/hosts/signer", Need::Public, crate::signer::relayed)
 }
 
 /// A workspace name `uz ws` takes: a DNS label once `ws-` is in front.
@@ -283,6 +286,8 @@ async fn ticket(
     Ok(Json(ShellTicketOut {
         ticket: ticket.encode(&app.settings.secret_key),
         expires_at: ticket.expires_at as f64,
+        passkey: None,
+        no_kubectl: None,
     }))
 }
 
@@ -314,10 +319,24 @@ async fn admin_ticket(
         .clone()
         .or(client.username.clone())
         .unwrap_or_else(|| client.user_id.to_string());
+    // Its kubectl's tokens come from the cluster's controllers, for a
+    // touch of an admin's passkey on their challenge (#152); without
+    // them, the shell opens without kubectl.
+    let challenge = json!({"do": "challenge"});
+    let (passkey, no_kubectl) =
+        match crate::signer::ask(&app, client.user_id, &host, challenge).await {
+            Ok(passkey) => (Some(passkey), None),
+            Err(err) => (
+                None,
+                Some(err.detail.as_str().unwrap_or_default().to_string()),
+            ),
+        };
     let ticket = Ticket::admin(client.user_id, host.id, &who);
     Ok(Json(ShellTicketOut {
         ticket: ticket.encode_for(ADMIN_SHELL, &app.settings.secret_key),
         expires_at: ticket.expires_at as f64,
+        passkey,
+        no_kubectl,
     }))
 }
 
@@ -520,7 +539,7 @@ async fn act_here(
     let request = app.relay.next_session();
     let asked = link.ask(request, act, &ticket.workspace);
     match tokio::time::timeout(Duration::from_secs(ACT_SECONDS), asked).await {
-        Ok(Ok(Ok(()))) => Ok(()),
+        Ok(Ok(Ok(_))) => Ok(()),
         Ok(Ok(Err(why))) => Err(AppError::bad_gateway(why)),
         Ok(Err(_)) => Err(AppError::bad_gateway(format!(
             "{host_name} went away before it said whether it was done; look again in a minute."
@@ -570,6 +589,10 @@ async fn act_relayed(
 struct ShellQuery {
     #[serde(default)]
     ticket: String,
+    /// An admin shell's: the passkey's assertion on the signer's
+    /// challenge, JSON in base64url.
+    #[serde(default)]
+    assertion: String,
 }
 
 /// The browser's shell: served here when the host's relay socket is here,
@@ -603,6 +626,7 @@ async fn shell(
         }
         // An admin shell needs shell.admin, now and not only when its
         // ticket was made: its ID tokens are for the cluster's admins.
+        let mut signer = None;
         if admin {
             match app
                 .store
@@ -613,17 +637,36 @@ async fn shell(
                 Ok(_) => return AppError::missing(KUBE_PERMISSION).into_response(),
                 Err(err) => return AppError::from(err).into_response(),
             }
+            // With a passkey's assertion, which the cluster's token signer
+            // takes for the shell's kubectl tokens (#152); without, the
+            // shell has no kubectl.
+            if !query.assertion.is_empty() {
+                let assertion = URL_SAFE_NO_PAD
+                    .decode(query.assertion.trim_end_matches('='))
+                    .ok()
+                    .and_then(|j| serde_json::from_slice::<Value>(&j).ok())
+                    .filter(Value::is_object);
+                let Some(assertion) = assertion else {
+                    return AppError::bad_request(
+                        "That passkey assertion isn't one; open the shell again.",
+                    )
+                    .into_response();
+                };
+                let bastion = match app.store.get_host(&ticket.user_id, &ticket.host_id).await {
+                    Ok(Some(host)) => host,
+                    Ok(None) => return AppError::not_found("No such host.").into_response(),
+                    Err(err) => return AppError::from(err).into_response(),
+                };
+                signer = Some(AdminShell { bastion, assertion });
+            }
         }
         let session = app.relay.next_session();
-        // An admin shell's kubectl logs in to the cluster with ID tokens
-        // for the account, minted here for this session only (#140).
-        let kube = admin
-            .then(|| crate::oidc::KubeTokens::new(key, &app.settings.public_url, ticket.user_id));
         if admin {
             tracing::info!(host = %ticket.host_id, who = %ticket.who(), session, "admin shell");
         }
         let app = app.clone();
-        return upgrade.on_upgrade(move |ws| serve_shell(app, link, session, ticket, kube, ws));
+        return upgrade
+            .on_upgrade(move |ws| serve_shell(app, link, session, ticket, admin, signer, ws));
     }
 
     let gone = || host_gone().into_response();
@@ -638,7 +681,7 @@ async fn shell(
     let Some(url) = host.relay_url.filter(|url| *url != app.relay.internal_url) else {
         return gone();
     };
-    match hand_on(&url, &query.ticket).await {
+    match hand_on(&url, &query.ticket, &query.assertion).await {
         Ok(upstream) => upgrade.on_upgrade(move |ws| pipe(ws, upstream)),
         Err(tungstenite::Error::Http(answer)) => {
             let status =
@@ -662,14 +705,19 @@ type Upstream =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 /// The same shell, opened on the instance at `url`.
-async fn hand_on(url: &str, ticket: &str) -> Result<Upstream, tungstenite::Error> {
+async fn hand_on(url: &str, ticket: &str, assertion: &str) -> Result<Upstream, tungstenite::Error> {
     use tungstenite::client::IntoClientRequest;
     let ws_url = match url.split_once("://") {
         Some(("https", rest)) => format!("wss://{rest}"),
         Some((_, rest)) => format!("ws://{rest}"),
         None => format!("ws://{url}"),
     };
-    let mut request = format!("{ws_url}/workspaces/shell?ticket={ticket}").into_client_request()?;
+    let mut url = format!("{ws_url}/workspaces/shell?ticket={ticket}");
+    if !assertion.is_empty() {
+        // base64url: nothing in it to escape.
+        url.push_str(&format!("&assertion={assertion}"));
+    }
+    let mut request = url.into_client_request()?;
     request
         .headers_mut()
         .insert(RELAYED, axum::http::HeaderValue::from_static("1"));
@@ -763,6 +811,13 @@ fn page_error(message: &str) -> Message {
     )
 }
 
+/// An admin shell's way to its kubectl's tokens: the bastion, and the
+/// passkey's assertion the cluster's token signer takes (#152).
+struct AdminShell {
+    bastion: HostRow,
+    assertion: Value,
+}
+
 /// One shell, between the page and the host's relay socket here: in the
 /// ticket's workspace, or an admin shell on the host.
 async fn serve_shell(
@@ -770,10 +825,10 @@ async fn serve_shell(
     link: Arc<HostLink>,
     session: u32,
     ticket: Ticket,
-    kube: Option<crate::oidc::KubeTokens>,
+    admin: bool,
+    signer: Option<AdminShell>,
     ws: WebSocket,
 ) {
-    let admin = kube.is_some();
     let (mut sink, mut stream) = ws.split();
 
     // restty says the page's size as soon as it is connected.
@@ -801,37 +856,56 @@ async fn serve_shell(
         let _ = sink.send(page_error(&why)).await;
         return;
     }
-    // The account's ID token for the cluster, while it holds shell.admin:
-    // `None` once it doesn't, and the shell ends.
-    let kube_token = async |kube: &crate::oidc::KubeTokens| -> Option<String> {
+    // Whether the account holds shell.admin still: the shell ends once
+    // it doesn't.
+    let holds = async || -> bool {
         match app
             .store
             .user_permissions(&app.identity, &ticket.user_id)
             .await
         {
-            Ok(held) => kube.mint(&held),
+            Ok(held) => held.contains(KUBE_PERMISSION),
             Err(err) => {
                 tracing::warn!(user = %ticket.user_id, "reading permissions for an admin shell: {err:#}");
-                None
+                false
             }
         }
     };
-    let open = match &kube {
-        Some(kube) => match kube_token(kube).await {
-            Some(token) => Some(token),
-            None => {
-                let _ = sink.send(page_error(&lost_admin())).await;
-                link.end_session(session);
-                return;
+    // The kubectl token the cluster's signer gives for the passkey's
+    // assertion, and the session that trades for fresh ones.
+    let mut admin_session = String::new();
+    if admin && !holds().await {
+        let _ = sink.send(page_error(&lost_admin())).await;
+        link.end_session(session);
+        return;
+    }
+    let token = match &signer {
+        Some(signer) => {
+            let sign = json!({"do": "sign", "assertion": signer.assertion});
+            match crate::signer::ask(&app, ticket.user_id, &signer.bastion, sign).await {
+                Ok(signed) => {
+                    admin_session = signed["session"].as_str().unwrap_or_default().to_string();
+                    signed["token"].as_str().map(str::to_string)
+                }
+                Err(err) => {
+                    let why = err.detail.as_str().unwrap_or("The cluster didn't sign.");
+                    let _ = sink.send(page_error(why)).await;
+                    link.end_session(session);
+                    return;
+                }
             }
-        },
+        }
         None => None,
     };
-    link.send(if let Some(token) = open {
-        json!({
+    link.send(if admin {
+        let mut open = json!({
             "type": "open", "session": session, "host": true, "who": ticket.who(),
-            "cols": cols, "rows": rows, "kube_token": token,
-        })
+            "cols": cols, "rows": rows,
+        });
+        if let Some(token) = token {
+            open["kube_token"] = json!(token);
+        }
+        open
     } else {
         json!({
             "type": "open", "session": session, "workspace": ticket.workspace,
@@ -839,20 +913,31 @@ async fn serve_shell(
         })
     });
 
-    let every = Duration::from_secs(crate::oidc::KUBE_TOKEN_REFRESH_SECONDS);
+    let every = Duration::from_secs(crate::signer::REFRESH_SECONDS);
     let mut refresh = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
     let mut page_left = false;
     loop {
         tokio::select! {
             _ = refresh.tick(), if admin => {
-                if let Some(kube) = &kube {
-                    let Some(token) = kube_token(kube).await else {
+                if let Some(signer) = &signer {
+                    if !holds().await {
                         let _ = sink.send(page_error(&lost_admin())).await;
                         break;
-                    };
-                    link.send(json!({
-                        "type": "token", "session": session, "kube_token": token,
-                    }));
+                    }
+                    let fresh = json!({"do": "refresh", "session": admin_session});
+                    match crate::signer::ask(&app, ticket.user_id, &signer.bastion, fresh).await {
+                        Ok(refreshed) => {
+                            let token = refreshed["token"].as_str().unwrap_or_default();
+                            link.send(json!({
+                                "type": "token", "session": session, "kube_token": token,
+                            }));
+                        }
+                        // A controller away for a moment: the token the
+                        // shell has lasts past the next try.
+                        Err(err) => tracing::warn!(
+                            session, "refreshing an admin shell's token: {}", err.detail
+                        ),
+                    }
                 }
             }
             down = rx.recv() => match down {
@@ -1021,7 +1106,7 @@ async fn from_host(app: &App, host: &HostRow, link: &HostLink, text: &str) {
             };
             let done = match value["error"].as_str().filter(|e| !e.is_empty()) {
                 Some(why) => Err(clip(why, 512)),
-                None => Ok(()),
+                None => Ok(value["result"].clone()),
             };
             link.answer(request, done);
         }
@@ -1450,6 +1535,14 @@ mod tests {
             json!([{"name": "shell", "status": "off"}]),
         )
         .await;
+        // The cluster's controller, whose token signer gives the shell's
+        // kubectl its tokens (#152).
+        let (controller, controller_secret) =
+            register("cp-1", "m-cp", json!([{"name": "signer", "status": "ok"}])).await;
+        b.store
+            .set_host_groups(&user, &controller.id, Some(&json!({"groups": []})), "k1")
+            .await
+            .unwrap();
 
         let call = |path: String| {
             let request = Request::builder()
@@ -1491,9 +1584,45 @@ mod tests {
             format!("Bearer {secret}").parse().unwrap(),
         );
         let (mut daemon, _) = connect_async(request).await.unwrap();
+        // The controller on the same instance: the ticket's instance hands
+        // the challenge on to it.
+        let mut request = format!("ws://{a_addr}/hosts/connect")
+            .into_client_request()
+            .unwrap();
+        request.headers_mut().insert(
+            header::AUTHORIZATION,
+            format!("Bearer {controller_secret}").parse().unwrap(),
+        );
+        let (signer, _) = connect_async(request).await.unwrap();
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let heard = asked.clone();
+        tokio::spawn(async move {
+            let (mut tx, mut rx) = signer.split();
+            while let Some(Ok(W::Text(text))) = rx.next().await {
+                let ask: Value = serde_json::from_str(text.as_str()).unwrap();
+                heard.lock().unwrap().push(ask.clone());
+                let mut done = json!({"type": "done", "request": ask["request"]});
+                match (ask["type"].as_str(), ask["do"].as_str()) {
+                    (Some("signer"), Some("challenge")) => {
+                        done["result"] =
+                            json!({"challenge": "c1", "rp_id": "localhost", "allow": ["k"]});
+                    }
+                    (Some("signer"), Some("sign")) if ask["assertion"]["id"] == "k" => {
+                        done["result"] = json!({"token": "T1", "session": "S1"});
+                    }
+                    _ => done["error"] = json!("That passkey isn't one of this cluster's admins'."),
+                }
+                tx.send(W::Text(done.to_string().into())).await.unwrap();
+            }
+        });
         for _ in 0..50 {
-            let row = b.store.get_host(&user, &bastion.id).await.unwrap().unwrap();
-            if row.relay_url.is_some() {
+            let row = |id| {
+                let b = b.clone();
+                async move { b.store.get_host(&user, &id).await.unwrap().unwrap() }
+            };
+            if row(bastion.id).await.relay_url.is_some()
+                && row(controller.id).await.relay_url.is_some()
+            {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1516,15 +1645,47 @@ mod tests {
             .iter()
             .map(|h| (h["name"].as_str().unwrap(), h["shell"].as_bool().unwrap()))
             .collect();
-        assert_eq!(shells, [("bastion-1", true), ("web-1", false)]);
+        assert_eq!(
+            shells,
+            [("bastion-1", true), ("cp-1", false), ("web-1", false)]
+        );
 
         let issued = call(format!("/hosts/{}/shell", bastion.id)).await;
         assert_eq!(issued.status, StatusCode::OK, "{}", issued.body);
         let ticket = issued.body["ticket"].as_str().unwrap().to_string();
         // Not good for a workspace's actions.
         assert!(Ticket::decode(&ticket, &b.settings.secret_key).is_none());
+        // With the signer's challenge for a passkey.
+        assert_eq!(issued.body["passkey"]["challenge"], "c1");
+        assert_eq!(issued.body["passkey"]["allow"], json!(["k"]));
 
-        let shell_url = format!("ws://{b_addr}/workspaces/shell?ticket={ticket}");
+        // No touch: the shell opens, its kubectl with no token.
+        let bare = format!("ws://{b_addr}/workspaces/shell?ticket={ticket}");
+        let (mut page, _) = connect_async(&bare).await.unwrap();
+        let resize = json!({"type": "resize", "cols": 80, "rows": 24}).to_string();
+        page.send(W::Text(resize.into())).await.unwrap();
+        let open = match daemon.next().await {
+            Some(Ok(W::Text(text))) => serde_json::from_str::<Value>(text.as_str()).unwrap(),
+            other => panic!("wanted the open, got {other:?}"),
+        };
+        assert_eq!(
+            (&open["type"], &open["host"]),
+            (&json!("open"), &json!(true))
+        );
+        assert!(open.get("kube_token").is_none(), "{open}");
+        drop(page);
+        loop {
+            match daemon.next().await {
+                Some(Ok(W::Text(text))) if text.as_str().contains("\"close\"") => break,
+                Some(Ok(_)) => {}
+                other => panic!("wanted the close, got {other:?}"),
+            }
+        }
+        let issued = call(format!("/hosts/{}/shell", bastion.id)).await;
+        let ticket = issued.body["ticket"].as_str().unwrap().to_string();
+        let assertion = URL_SAFE_NO_PAD.encode(json!({"id": "k", "signature": "s"}).to_string());
+        let shell_url =
+            format!("ws://{b_addr}/workspaces/shell?ticket={ticket}&assertion={assertion}");
         let (mut page, _) = connect_async(&shell_url).await.unwrap();
         let resize = json!({"type": "resize", "cols": 120, "rows": 40}).to_string();
         page.send(W::Text(resize.into())).await.unwrap();
@@ -1541,12 +1702,12 @@ mod tests {
         );
         assert!(open.get("workspace").is_none());
         assert_eq!(open["cols"], 120);
-        // With an ID token for the account, which kubectl there logs in with.
-        let claims = crate::oidc::Keys::new(&b.settings.secret_key)
-            .verify(open["kube_token"].as_str().unwrap())
-            .unwrap();
-        assert_eq!(claims["sub"], user.to_string());
-        assert_eq!(claims["aud"], crate::oidc::KUBE_CLIENT_ID);
+        // With the token the cluster's signer gave for the assertion, which
+        // kubectl there logs in with.
+        assert_eq!(open["kube_token"], "T1");
+        let signed = asked.lock().unwrap().clone();
+        assert_eq!(signed.last().unwrap()["do"], "sign");
+        assert_eq!(signed.last().unwrap()["assertion"]["signature"], "s");
 
         let session = open["session"].as_u64().unwrap() as u32;
         let mut frame = session.to_be_bytes().to_vec();

@@ -10,6 +10,7 @@ mod auth;
 pub(crate) mod groups;
 mod hosts;
 mod oidc;
+mod passkeys;
 mod providers;
 mod servers;
 mod tasks;
@@ -65,6 +66,7 @@ pub fn api() -> Api {
     let api = groups::routes(api);
     let api = hosts::routes(api);
     let api = oidc::routes(api);
+    let api = passkeys::routes(api);
     let api = providers::routes(api);
     let api = servers::routes(api);
     let api = tasks::routes(api);

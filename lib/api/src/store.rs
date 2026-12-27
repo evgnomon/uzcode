@@ -279,6 +279,19 @@ pub struct GroupsRow {
     pub groups: Json<Value>,
 }
 
+/// A passkey an owner registered for their clusters' admin tokens (#152):
+/// its public half only.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct AdminPasskey {
+    /// The credential's id, base64url.
+    pub id: String,
+    pub user_id: Uuid,
+    /// P-256, SubjectPublicKeyInfo DER in base64url.
+    pub public_key: String,
+    pub name: String,
+    pub created_at: DateTime<Utc>,
+}
+
 /// What a host says about itself when it registers.
 pub struct NewHost<'a> {
     pub name: &'a str,
@@ -1505,6 +1518,62 @@ impl Store {
         .bind(user_id)
         .fetch_all(&pool)
         .await?)
+    }
+
+    /// The user's controllers whose admins' token signer is on (#152; the
+    /// daemon's `signer` module), found by the user alone.
+    pub async fn signers_of(&self, user_id: &Uuid) -> Result<Vec<GroupsRow>> {
+        let pool = self.pool_for_user(user_id).await?;
+        Ok(sqlx::query_as(
+            "SELECT id, name, cluster_id, last_seen_at, relay_url, groups FROM hosts
+             WHERE user_id = $1 AND groups IS NOT NULL AND cluster_id <> ''
+               AND modules @> '[{\"name\": \"signer\", \"status\": \"ok\"}]'
+             ORDER BY id",
+        )
+        .bind(user_id)
+        .fetch_all(&pool)
+        .await?)
+    }
+
+    /// The passkeys `user_id` registered for their clusters' admin tokens
+    /// (#152), oldest first.
+    pub async fn admin_passkeys(&self, user_id: &Uuid) -> Result<Vec<AdminPasskey>> {
+        let pool = self.pool_for_user(user_id).await?;
+        Ok(sqlx::query_as(
+            "SELECT id, user_id, public_key, name, created_at FROM admin_passkeys
+             WHERE user_id = $1 ORDER BY created_at, id",
+        )
+        .bind(user_id)
+        .fetch_all(&pool)
+        .await?)
+    }
+
+    /// Keep `passkey`; false when its id is taken already.
+    pub async fn add_admin_passkey(&self, passkey: &AdminPasskey) -> Result<bool> {
+        let pool = self.pool_for_user(&passkey.user_id).await?;
+        let added = sqlx::query(
+            "INSERT INTO admin_passkeys (id, user_id, public_key, name, created_at)
+             VALUES ($1, $2, $3, $4, $5) ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(&passkey.id)
+        .bind(passkey.user_id)
+        .bind(&passkey.public_key)
+        .bind(&passkey.name)
+        .bind(passkey.created_at)
+        .execute(&pool)
+        .await?;
+        Ok(added.rows_affected() == 1)
+    }
+
+    /// Forget `user_id`'s passkey `id`; whether it was there.
+    pub async fn remove_admin_passkey(&self, user_id: &Uuid, id: &str) -> Result<bool> {
+        let pool = self.pool_for_user(user_id).await?;
+        let removed = sqlx::query("DELETE FROM admin_passkeys WHERE user_id = $1 AND id = $2")
+            .bind(user_id)
+            .bind(id)
+            .execute(&pool)
+            .await?;
+        Ok(removed.rows_affected() == 1)
     }
 
     /// The node groups `host_id` last said its cluster has.

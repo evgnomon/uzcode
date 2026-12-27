@@ -37,6 +37,7 @@ pub mod relay;
 pub mod runtime;
 pub mod sandbox;
 pub mod shell;
+pub mod signer;
 pub mod ssh;
 
 use std::os::unix::net::UnixStream;
@@ -83,6 +84,9 @@ fn modules() -> Vec<Box<dyn Module>> {
         // start (#30).
         Box::new(sandbox::Sandbox::default()),
         Box::new(kube::Kube::default()),
+        // After kube: it keeps its key in the cluster, and the API server
+        // it points kube at checks the admins' tokens with it (#152).
+        Box::new(signer::Signer::default()),
         // After kube: it reads the Nodes with kube-proxy's credentials.
         Box::new(egress::Egress::default()),
         // After kube too: it asks the cluster where its logs go.

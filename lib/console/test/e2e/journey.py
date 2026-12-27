@@ -258,6 +258,27 @@ async def main():
             status, body = await asyncio.to_thread(api, "GET", "/servers", key)
             check("and gets 403 naming servers.list on the servers", status == 403 and body.get("missing") == "servers.list", f"{status} {body}")
 
+            # A passkey for the clusters' admin tokens (#152): made here, and
+            # listed for `uz kube group passkeys` by its public half.
+            await goto("/account")
+            # Chromium's virtual authenticator for it: one on this machine.
+            await cdp("WebAuthn.enable")
+            authenticator = (await cdp("WebAuthn.addVirtualAuthenticator", options={
+                "protocol": "ctap2", "transport": "internal", "hasResidentKey": True,
+                "hasUserVerification": True, "isUserVerified": True, "automaticPresenceSimulation": True,
+            }))["authenticatorId"]
+            made = 'form[aria-label="New admin passkey"]'
+            check("the account page makes admin passkeys", await soon(exists(made)), await cdp.js("document.body.innerText.slice(0, 800)"))
+            await fill("#passkey-name", "e2e laptop")
+            await button("Make a passkey", f"document.querySelector('{made}')")
+            check("the new passkey is listed", await soon(lambda: cdp.js(
+                "[...document.querySelectorAll('[data-testid=admin-passkey]')].some(li => li.innerText.includes('e2e laptop'))")),
+                await cdp.js("document.body.innerText.slice(0, 1200)"))
+            # The cluster's signer takes it as `uz kube group passkeys` would deliver it.
+            held = (await cdp("WebAuthn.getCredentials", authenticatorId=authenticator))["credentials"]
+            admin_passkeys = [c["credentialId"].replace("+", "-").replace("/", "_").rstrip("=") for c in held]
+            check("the passkey is on the authenticator", len(admin_passkeys) == 1, str(held))
+
             # Logging in to Forgejo needs login.forgejo (#167), which a trial
             # doesn't give: IAM says what's needed, and Forgejo gets no code.
             forgejo = "http://git.e2e.test/user/oauth2/uzcode/callback"
@@ -280,6 +301,8 @@ async def main():
         # removed from the page first.
         await goto("/hosts")
         host = RealHost(API) if HOST == "real" else KeptHost(API) if HOST == "kept" else FakeHost(API)
+        if not SITE:
+            host.admin_passkeys = admin_passkeys
         if HOST == "kept":
             await host.ready()
         row = lambda name: f"[...document.querySelectorAll('li > button[aria-expanded]')].find(b => b.innerText.includes({name!r}))"
@@ -470,6 +493,9 @@ async def main():
         await picker()
         check("the bastion's admin shell is offered", await click('button[title^="An admin shell on e2e-box"]'))
         check("it opens on the host as you", await soon(lambda: host.saw("admin", EMAIL), quick), host.log)
+        if HOST == "fake":
+            check("its kubectl has the token the cluster signed for the passkey's touch",
+                  await soon(lambda: host.saw("kube", "token", "e2e-kube-token"), quick), host.log)
         await asyncio.sleep(2)
         await focus_terminal()
         await enter(f"echo admin-{TAG}-$((2+3)) | tee -a ~/.e2e-$$")

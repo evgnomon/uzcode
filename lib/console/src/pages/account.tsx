@@ -12,6 +12,7 @@ import { TEAM_PRICE } from "@/content";
 import { apiUrl, isMember, useMe, type Me } from "@/lib/api";
 import { accountUrl, membershipUrl } from "@/lib/login";
 import { daysLeft, locked, plural } from "@/lib/membership";
+import { AdminPasskeys } from "@/pages/admin-passkeys";
 import { ApiKeys } from "@/pages/api-keys";
 import { Link, navigate, useLocation } from "@/lib/router";
 
@@ -138,6 +139,7 @@ export function Account() {
           </CardContent>
         </Card>
         <ApiKeys have={me.permissions ?? []} />
+        <AdminPasskeys have={me.permissions ?? []} label={me.user.username ?? me.user.email} />
         <h2 className="mb-3 text-base">Your data</h2>
         <p className="mb-3 text-muted-foreground">
           Your account lives at clusterlean.com. See everything we keep on you there, download it as one file, or delete

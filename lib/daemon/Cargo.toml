@@ -42,6 +42,10 @@ ansible_vault = { path = "../ansible_vault" }
 workspace_spec = { path = "../workspace_spec" }
 base64 = "0.23"
 libc.workspace = true
+# The admins' token signer (src/signer.rs): ES256 tokens, WebAuthn
+# assertions, and the certificate it serves its keys with.
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8", "std"] }
+rcgen = { version = "0.14", default-features = false }
 reqwest = { workspace = true, features = ["blocking", "json", "rustls-no-provider"] }
 rustls-graviola = "0.4"
 # ring is the fallback for CPUs graviola can't run on (see src/tls.rs).

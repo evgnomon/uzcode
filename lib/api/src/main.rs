@@ -16,6 +16,7 @@ mod relay;
 mod routes;
 mod schema;
 mod server_tasks;
+mod signer;
 mod store;
 mod tasks;
 #[cfg(test)]

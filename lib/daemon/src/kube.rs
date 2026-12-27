@@ -317,8 +317,12 @@ pub fn gomemlimit(settings: &Settings, total: u64) -> Result<Option<String>> {
 /// `oidc` in groups.yaml (`uz::kube::groups::Oidc`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Oidc {
-    /// The issuer, e.g. `https://api.uzcode.ai`: the API server reads its
-    /// keys from there (`/.well-known/openid-configuration`).
+    /// An issuer outside the cluster, e.g. `https://api.uzcode.ai`, that
+    /// the API server takes admin tokens from too (it reads its keys from
+    /// its `/.well-known/openid-configuration`) until a token of the
+    /// controllers' own signer has worked ([`crate::signer`], #152). Left
+    /// out, the signer's only.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub issuer: String,
     /// What a token has to be made out to (its `aud`) [default:
     /// kubernetes, what uzcode.ai's admin shells carry].
@@ -352,7 +356,8 @@ pub const ADMINS_BINDING: &str = "uzcode-admins";
 impl Oidc {
     pub fn validate(&self) -> Result<()> {
         let host = self.issuer.strip_prefix("https://").unwrap_or_default();
-        if host.is_empty() || self.issuer.ends_with('/') || self.issuer.contains(['?', '#']) {
+        let bad = host.is_empty() || self.issuer.ends_with('/') || self.issuer.contains(['?', '#']);
+        if !self.issuer.is_empty() && bad {
             bail!(
                 "oidc issuer {:?} should be an https:// URL without a trailing slash",
                 self.issuer
@@ -376,34 +381,73 @@ impl Oidc {
         Ok(())
     }
 
-    /// The API server's AuthenticationConfiguration: tokens from the
-    /// issuer made out to the client id, for one of the admins only, named
-    /// by `sub`.
-    pub fn authentication_config(&self) -> String {
+    /// The API server's AuthenticationConfiguration: tokens made out to
+    /// the client id, for one of the admins only, named by `sub`, from the
+    /// controllers' signer when it is up here (`signer`, [`crate::signer`])
+    /// and from [`Oidc::issuer`] until a token of the signer's has worked.
+    pub fn authentication_config(&self, signer: Option<&crate::signer::Local>) -> String {
         // CEL's strings in double quotes; an admin has none (validate).
         let admins: Vec<String> = self.admins.iter().map(|a| format!("\"{a}\"")).collect();
-        let config = serde_json::json!({
-            "apiVersion": "apiserver.config.k8s.io/v1",
-            "kind": "AuthenticationConfiguration",
-            "jwt": [{
-                "issuer": {"url": self.issuer, "audiences": [self.client_id]},
+        let entry = |issuer: serde_json::Value, from: &str| {
+            serde_json::json!({
+                "issuer": issuer,
                 "claimValidationRules": [{
                     "expression": format!("claims.sub in [{}]", admins.join(", ")),
-                    "message": format!(
-                        "only the cluster's admins log in with a token from {}",
-                        self.issuer
-                    ),
+                    "message": format!("only the cluster's admins log in with a token from {from}"),
                 }],
                 "claimMappings": {
                     "username": {"claim": "sub", "prefix": OIDC_PREFIX},
                     "groups": {"claim": "groups", "prefix": OIDC_PREFIX},
                 },
-            }],
+            })
+        };
+        let mut jwt = Vec::new();
+        if let Some(signer) = signer {
+            jwt.push(entry(
+                serde_json::json!({
+                    "url": crate::signer::ISSUER,
+                    "discoveryURL": crate::signer::DISCOVERY_URL,
+                    "certificateAuthority": signer.ca,
+                    "audiences": [self.client_id],
+                }),
+                "the controllers' signer",
+            ));
+        }
+        let outside = !self.issuer.is_empty() && self.issuer != crate::signer::ISSUER;
+        if outside && !signer.is_some_and(|s| s.proven) {
+            jwt.push(entry(
+                serde_json::json!({"url": self.issuer, "audiences": [self.client_id]}),
+                &self.issuer,
+            ));
+        }
+        let config = serde_json::json!({
+            "apiVersion": "apiserver.config.k8s.io/v1",
+            "kind": "AuthenticationConfiguration",
+            "jwt": jwt,
         });
         format!(
             "# Written by the uzcode daemon from {SETTINGS_PATH} (the controllers group's oidc).\n{}",
             serde_yaml::to_string(&config).unwrap_or_default()
         )
+    }
+
+    /// Who the API server takes admin tokens from, for the journal.
+    pub fn issuers(&self, signer: Option<&crate::signer::Local>) -> String {
+        let config: serde_yaml::Value =
+            serde_yaml::from_str(&self.authentication_config(signer)).unwrap_or_default();
+        let urls: Vec<&str> = config["jwt"]
+            .as_sequence()
+            .map(|jwt| {
+                jwt.iter()
+                    .filter_map(|j| j["issuer"]["url"].as_str())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if urls.is_empty() {
+            "nobody".into()
+        } else {
+            urls.join(" and ")
+        }
     }
 
     /// The admins, bound to cluster-admin.
@@ -2060,10 +2104,45 @@ mod tests {
         );
 
         let config: serde_yaml::Value =
-            serde_yaml::from_str(&oidc.authentication_config()).unwrap();
+            serde_yaml::from_str(&oidc.authentication_config(None)).unwrap();
         assert_eq!(config["kind"], "AuthenticationConfiguration");
         let jwt = &config["jwt"][0];
         assert_eq!(jwt["issuer"]["url"], "https://api.uzcode.ai");
+        assert_eq!(config["jwt"].as_sequence().unwrap().len(), 1);
+        // With the signer up here, its tokens too, from its own keys on
+        // the loopback; once one of them worked, its only.
+        let mut local = crate::signer::Local {
+            ca: "-----BEGIN CERTIFICATE-----\n".into(),
+            proven: false,
+        };
+        let both: serde_yaml::Value =
+            serde_yaml::from_str(&oidc.authentication_config(Some(&local))).unwrap();
+        assert_eq!(both["jwt"][0]["issuer"]["url"], crate::signer::ISSUER);
+        assert_eq!(
+            both["jwt"][0]["issuer"]["discoveryURL"],
+            crate::signer::DISCOVERY_URL
+        );
+        assert_eq!(
+            both["jwt"][0]["issuer"]["certificateAuthority"],
+            local.ca.as_str()
+        );
+        assert_eq!(
+            both["jwt"][0]["claimValidationRules"][0]["expression"],
+            jwt["claimValidationRules"][0]["expression"]
+        );
+        assert_eq!(both["jwt"][1]["issuer"]["url"], "https://api.uzcode.ai");
+        local.proven = true;
+        let signer: serde_yaml::Value =
+            serde_yaml::from_str(&oidc.authentication_config(Some(&local))).unwrap();
+        assert_eq!(signer["jwt"].as_sequence().unwrap().len(), 1);
+        assert_eq!(signer["jwt"][0]["issuer"]["url"], crate::signer::ISSUER);
+        assert_eq!(oidc.issuers(Some(&local)), crate::signer::ISSUER);
+        let signer_only = Oidc {
+            issuer: String::new(),
+            ..oidc.clone()
+        };
+        signer_only.validate().unwrap();
+        assert_eq!(signer_only.issuers(None), "nobody");
         assert_eq!(jwt["issuer"]["audiences"][0], "kubernetes");
         assert_eq!(
             jwt["claimValidationRules"][0]["expression"],

@@ -18,6 +18,9 @@
 //! - `{"type": "group", "request": 9, "group": "ci", "node": "ci-x", "do":
 //!   "rotate"}`: rotate a node group, or one node of it (no `node` for
 //!   all), as `uz kube group rotate` would (#97)
+//! - `{"type": "signer", "request": 9, "do": "challenge"}` (or `"sign"`
+//!   with an `"assertion"`, `"refresh"` with a `"session"`): ask the
+//!   admins' token signer on a controller ([`crate::signer`], #152)
 //!
 //! and the daemon answers with binary frames, the session's number in four
 //! bytes (big endian) and then what the terminal printed, and text frames
@@ -27,7 +30,7 @@
 //! - `{"type": "groups", "cluster_id": "...", "status": {...}}`: what the
 //!   cluster's autoscaler says about its node groups (`null` for none);
 //! - `{"type": "done", "request": 9}`, or with `"error": "..."`: how an
-//!   [`Act`] went.
+//!   [`Act`] went; the signer's answer is in its `"result"`.
 //!
 //! The browser's side is restty's own PTY protocol, as `uz agent serve`
 //! speaks it: output in binary frames, keys and sizes as JSON text.
@@ -37,7 +40,8 @@
 //! Their `open` has `"host": true` and `"who"`, the account it is for (its
 //! email, else its username), in place of a workspace, and
 //! `"kube_token"`, an ID token for the account that kubectl there logs in
-//! to the cluster with (#140; [`crate::oidc::KubeTokens`]). A fresh one
+//! to the cluster with (#140), which the cluster's controllers signed for
+//! the admin's passkey touch ([`crate::signer`], #152). A fresh one
 //! follows before it runs out: `{"type": "token", "session": 7,
 //! "kube_token": "..."}`.
 //!
@@ -145,7 +149,9 @@ impl Act {
 }
 
 /// How a host did an [`Act`]: why it didn't, if it didn't.
-pub type Done = Result<(), String>;
+/// How a host answered: what it said (`result`, `null` for an [`Act`]), or
+/// why it couldn't.
+pub type Done = Result<serde_json::Value, String>;
 
 /// What a shell's browser side is told by its host.
 pub enum Down {
@@ -217,6 +223,24 @@ impl HostLink {
             }
             _ => {}
         }
+        if !self.send(message) {
+            lock(&self.asks).remove(&request);
+        }
+        rx
+    }
+
+    /// Ask the admins' token signer on this controller (#152; see
+    /// [`crate::signer`]) for `message` (its `"do"` and what that takes),
+    /// as request `request`; its answer comes on the receiver.
+    pub fn ask_signer(
+        &self,
+        request: u32,
+        mut message: serde_json::Value,
+    ) -> oneshot::Receiver<Done> {
+        let (tx, rx) = oneshot::channel();
+        lock(&self.asks).insert(request, tx);
+        message["type"] = serde_json::json!("signer");
+        message["request"] = serde_json::json!(request);
         if !self.send(message) {
             lock(&self.asks).remove(&request);
         }

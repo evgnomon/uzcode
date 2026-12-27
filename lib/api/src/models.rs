@@ -205,6 +205,14 @@ pub struct ShellTicketOut {
     /// Good once, for a minute: `GET /workspaces/shell?ticket=...`.
     pub ticket: String,
     pub expires_at: f64,
+    /// An admin shell's: the cluster's token signer's challenge, for one
+    /// of the admins' passkeys to sign (`challenge`, `rp_id`, `allow`,
+    /// #152); the assertion goes with the ticket (`&assertion=...`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub passkey: Option<serde_json::Value>,
+    /// An admin shell's without one: why its kubectl gets no token.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_kubectl: Option<String>,
 }
 
 #[derive(Serialize)]

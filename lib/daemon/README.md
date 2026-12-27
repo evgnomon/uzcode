@@ -205,6 +205,25 @@ opens the API (6443), lets pods reach their host, and lets the other
 nodes in - nothing else. k3s runs as its own `k3s.service`, so
 restarting or upgrading the daemon never takes your cluster down.
 
+### Admin tokens, signed on the controllers
+
+kubectl in an admin shell from uzcode.ai logs in with a short-lived ID
+token, and here's the nice part: nobody outside your controllers can
+make one. When the controllers group has `oidc`, each controller's
+daemon runs the token signer. Its key is made on a controller and kept
+in the kube-system Secret `uzcode-signer`, so it never leaves them, and
+the API server reads its public half from the signer on its own host
+(`https://127.0.0.1:6449`, with a certificate made there).
+
+The signer signs only for a fresh touch of one of your admin passkeys, on
+a challenge it issued just then. You make the passkey on uzcode.ai
+(Account, Admin passkeys); `uz kube group passkeys pull` takes it into
+groups.yaml next to `oidc.admins`, and `uz kube group apply` delivers it.
+A token lasts 15 minutes, and the shell trades its session for fresh ones
+without another touch for up to 12 hours. Until the first of its tokens
+works against the API server, the API server takes tokens from the
+`oidc.issuer` you had too; from then on, only the signer's.
+
 ### The edge's logs
 
 The ingress nodes are where the internet knocks first, so nothing there

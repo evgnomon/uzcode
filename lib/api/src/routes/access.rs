@@ -77,9 +77,11 @@ pub const PUBLIC: &[(&str, &str)] = &[
     ("GET", "/auth/membership"),
     // Off to the account at IAM: its data, and deleting it.
     ("GET", "/auth/account"),
-    // What the clusters check an admin shell's tokens with.
+    // The API's issuer: what a client checks its tokens with.
     ("GET", "/.well-known/openid-configuration"),
     ("GET", "/oauth/jwks"),
+    // The public halves of an owner's admin passkeys, for `uz` (#152).
+    ("GET", "/admin-passkeys"),
     // A host, with its enrollment token or its own secret.
     ("POST", "/hosts/register"),
     ("POST", "/hosts/heartbeat"),
@@ -87,6 +89,7 @@ pub const PUBLIC: &[(&str, &str)] = &[
     // A signed ticket, good for one thing, made by a route that checked.
     ("GET", "/workspaces/shell"),
     ("POST", "/workspaces/act"),
+    ("POST", "/hosts/signer"),
 ];
 
 /// The routes any account may call, with no permission, as `(method, path)`.

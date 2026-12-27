@@ -475,11 +475,12 @@ fn oidc(settings: &Settings) -> Result<()> {
         }
         return Ok(());
     };
-    let config = oidc.authentication_config();
+    let signer = crate::signer::Local::load();
+    let config = oidc.authentication_config(signer.as_ref());
     if host::put(kube::AUTHN_CONFIG_PATH, config.as_bytes(), 0o600)? {
         eprintln!(
             "kube: the API takes ID tokens from {} for {} (cluster-admin)",
-            oidc.issuer,
+            oidc.issuers(signer.as_ref()),
             oidc.admins.join(", ")
         );
     }
@@ -1066,7 +1067,7 @@ fn systemctl_ok(args: &[&str]) -> bool {
 /// next tick. The firewall's settings decide whether SSH and the API are
 /// locked, which the node says.
 #[derive(PartialEq, Eq)]
-struct Stamp([Option<SystemTime>; 4], bool);
+struct Stamp([Option<SystemTime>; 5], bool);
 
 impl Stamp {
     fn now() -> Stamp {
@@ -1077,6 +1078,8 @@ impl Stamp {
                 mtime(config::DEFAULT_PATH),
                 mtime(crate::firewall::SETTINGS_PATH),
                 mtime(crate::address::SETTINGS_PATH),
+                // The signer up, or proven: whose tokens the API takes.
+                mtime(crate::signer::LOCAL_PATH),
             ],
             SERVER.active() || AGENT.active(),
         )

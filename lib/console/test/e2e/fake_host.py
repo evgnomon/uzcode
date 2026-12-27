@@ -15,9 +15,12 @@ pseudo-terminal in a scratch directory. `events` says what it was asked,
 `output` what each shell printed. As a controller it hands on its
 cluster's node groups as the autoscaler would say them (#97), and
 rotating a node marks it and brings its successor, as the autoscaler
-would start to.
+would start to. And as a controller it is its cluster's token signer
+(lib/daemon's signer.rs, #152): it hands out a challenge, takes the
+console's passkey assertion on it, and signs a stand-in kubectl token.
 """
 import asyncio
+import base64
 import fcntl
 import json
 import os
@@ -51,6 +54,9 @@ class FakeHost:
         self.decisions = [{"at": made, "type": "Normal", "reason": "NodeCreated", "group": "workers", "message": "made e2e-w-2 in fsn1"}]
         self.http = None
         self.ws = None
+        self.challenges = set()
+        # The admins' passkeys, as the user config delivers them (#152).
+        self.admin_passkeys = []
 
     @property
     def controller(self):
@@ -94,6 +100,7 @@ class FakeHost:
         modules = [{"name": "relay", "status": "ok"}, {"name": "kube", "status": "ok" if self.controller else "off"}]
         body = {"version": "e2e", "uptime_seconds": 60, "modules": modules}
         if self.controller:
+            modules.append({"name": "signer", "status": "ok"})
             if self.bastion:
                 modules.append({"name": "shell", "status": "ok"})
             body.update(workspaces=self.listing(), cluster_id=CLUSTER)
@@ -134,9 +141,13 @@ class FakeHost:
             await self.act(m)
         elif kind == "group":
             await self.rotate(m)
+        elif kind == "signer":
+            await self.sign(m)
         elif kind == "open":
             who = f"admin {m.get('who', '')}" if m.get("host") else f"ws {m.get('workspace')}"
             self.events.append(f"open {m['session']} {who}")
+            if m.get("kube_token"):
+                self.events.append(f"kube token {m['kube_token']}")
             if not m.get("host") and self.spaces.get(m.get("workspace"), ("",))[0] != "running":
                 await self.ws.send_str(json.dumps({"type": "closed", "session": m["session"], "reason": "it isn't running"}))
                 return
@@ -149,6 +160,34 @@ class FakeHost:
         elif kind == "close" and m.get("session") in self.shells:
             self.events.append(f"close {m['session']}")
             self.shells.pop(m["session"]).kill()
+
+    async def sign(self, m):
+        """The signer's side: a challenge, a token for a passkey's assertion
+        on it (the touch checked as far as a stand-in can), a fresh token."""
+        do, done = m.get("do"), {"type": "done", "request": m.get("request")}
+        self.events.append(f"signer {do}")
+        if do == "challenge":
+            challenge = base64.urlsafe_b64encode(os.urandom(32)).rstrip(b"=").decode()
+            self.challenges.add(challenge)
+            done["result"] = {"challenge": challenge, "rp_id": "localhost", "allow": self.admin_passkeys}
+        elif do == "sign":
+            a = m.get("assertion") or {}
+            try:
+                raw = a.get("clientDataJSON", "")
+                said = json.loads(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)))
+            except ValueError:
+                said = {}
+            mine = a.get("id") in self.admin_passkeys
+            if mine and said.get("type") == "webauthn.get" and said.get("challenge") in self.challenges and a.get("signature"):
+                self.challenges.discard(said["challenge"])
+                done["result"] = {"token": "e2e-kube-token", "session": "e2e-session"}
+            else:
+                done["error"] = "That isn't a passkey's touch on a challenge of mine."
+        elif do == "refresh":
+            done["result"] = {"token": "e2e-kube-token-2"}
+        else:
+            done["error"] = f"can't {do}"
+        await self.ws.send_str(json.dumps(done))
 
     async def act(self, m):
         name, do = m.get("workspace", ""), m.get("do", "")

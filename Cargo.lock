@@ -5991,6 +5991,8 @@ dependencies = [
  "base64 0.23.1",
  "cel",
  "libc",
+ "p256",
+ "rcgen",
  "reqwest",
  "rustls",
  "rustls-graviola",

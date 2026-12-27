@@ -1,10 +1,10 @@
 // License-Identifier: HGL
 // Copyright (C) The uzcode Authors (see AUTHORS)
 
-//! OpenID Connect discovery and keys, for the clusters' API servers: an
-//! admin shell's kubectl logs in to its cluster with ID tokens the API
-//! mints for the host's owner ([`crate::oidc::KubeTokens`], #140), and the
-//! API server checks them against these keys.
+//! OpenID Connect discovery and keys of the API's own issuer, for the
+//! clients that check its tokens. An admin shell's kubectl doesn't log in
+//! with them any more: its tokens come from the cluster's controllers,
+//! after a passkey touch (`crate::signer`, #152).
 //!
 //! Sites log people in with IAM now (iam.clusterlean.com, #171), not here:
 //! there's no authorization or token endpoint.
@@ -51,8 +51,8 @@ mod tests {
     use super::*;
     use crate::testing::{self, Browser};
 
-    /// What a cluster's API server reads to check an admin shell's tokens,
-    /// and nothing that logs anyone in.
+    /// What a client reads to check the API's tokens, and nothing that
+    /// logs anyone in.
     #[tokio::test]
     async fn the_clusters_find_the_keys_and_nothing_else() {
         let Some(t) = testing::app(|_| {}).await else {

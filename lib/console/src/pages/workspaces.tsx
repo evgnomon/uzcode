@@ -23,6 +23,7 @@ import { problem, TopBar } from "@/components/layout";
 import { apiUrl, del, get, isMember, post, useMe } from "@/lib/api";
 import { UPGRADE } from "@/lib/membership";
 import { hostsPath, kubeState, providerLabel, type HostList } from "@/lib/hosts";
+import { touch, type PasskeyChallenge } from "@/lib/passkeys";
 import { navigate, useLocation, useTitle } from "@/lib/router";
 import {
   ADMIN,
@@ -1171,11 +1172,23 @@ function Pane({
       ended.delete(pane);
       patch(pane, { life: { phase: "opening" }, status: "Connecting…" });
       try {
-        const { ticket } = await post<{ ticket: string }>(ticketPath(host, ws));
+        const { ticket, passkey } = await post<{ ticket: string; passkey?: PasskeyChallenge }>(ticketPath(host, ws));
+        // An admin shell's kubectl gets its token from the cluster for a
+        // touch of your passkey (#152).
+        let assertion: string | undefined;
+        if (passkey) {
+          patch(pane, { status: "Touch your passkey for kubectl…" });
+          try {
+            assertion = await touch(passkey);
+          } catch (err) {
+            if (!(err instanceof DOMException)) throw err;
+            throw new Error("No passkey touched, so no admin shell; open it again to try once more.");
+          }
+        }
         const p = made?.pane(pane);
         if (gone || !p || closing.has(pane)) return;
         p.clearScreen();
-        p.connectPty(shellSocketUrl(apiUrl(), ticket));
+        p.connectPty(shellSocketUrl(apiUrl(), ticket, assertion));
       } catch (err) {
         end(pane, (err as Error).message);
       }

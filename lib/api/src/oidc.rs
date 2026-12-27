@@ -1,26 +1,27 @@
 // License-Identifier: HGL
 // Copyright (C) The uzcode Authors (see AUTHORS)
 
-//! OpenID Connect's tokens, as the API makes and checks them: the key it
-//! signs the admin shells' ID tokens for the clusters with
-//! ([`KubeTokens`], #140), and checking a token against a key of IAM's
-//! (`identity`).
+//! OpenID Connect's tokens, as the API checks them: against a key of
+//! IAM's (`identity`), and the API's own issuer key, which it publishes
+//! (`/oauth/jwks`) for other clients.
 //!
 //! - Tokens are ES256 JWTs. The key is made from the API's secret key, so
-//!   every instance signs with the same one and nothing new is kept.
+//!   every instance has the same one and nothing new is kept.
+//! - The API signs no admin tokens for the clusters: their controllers do,
+//!   after a passkey touch (`crate::signer`, #152), so the API's secret
+//!   makes nobody a cluster-admin.
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::Utc;
 use hmac::{Hmac, Mac};
-use p256::ecdsa::signature::{Signer, Verifier};
+use p256::ecdsa::signature::Verifier;
 use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use uuid::Uuid;
 
-/// The key tokens are signed with.
+/// The API's issuer key.
 pub struct Keys {
+    #[cfg_attr(not(test), allow(dead_code))]
     signing: SigningKey,
     verifying: VerifyingKey,
     kid: String,
@@ -67,6 +68,7 @@ impl Keys {
     }
 
     /// `claims`, as a signed JWT.
+    #[cfg(test)]
     pub fn sign(&self, claims: &Value) -> String {
         let header = json!({"alg": "ES256", "typ": "JWT", "kid": self.kid});
         let input = format!(
@@ -74,6 +76,7 @@ impl Keys {
             URL_SAFE_NO_PAD.encode(header.to_string()),
             URL_SAFE_NO_PAD.encode(claims.to_string())
         );
+        use p256::ecdsa::signature::Signer;
         let signature: Signature = self.signing.sign(input.as_bytes());
         format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature.to_bytes()))
     }
@@ -129,57 +132,9 @@ pub fn jwk_key(jwk: &Value) -> Option<VerifyingKey> {
     VerifyingKey::from_encoded_point(&point).ok()
 }
 
-/// What an admin shell's ID tokens need besides owning the host (#167).
+/// What an admin shell needs besides owning the host (#167): its
+/// kubectl is a cluster-admin.
 pub const KUBE_PERMISSION: &str = "shell.admin";
-
-/// What the ID tokens an admin shell carries are made out to (#140): a
-/// cluster's API server takes them for its admins when its controllers'
-/// `oidc` names this issuer, this client id and the account.
-pub const KUBE_CLIENT_ID: &str = "kubernetes";
-/// How long one works. The shell gets a fresh one every
-/// [`KUBE_TOKEN_REFRESH_SECONDS`], so it never runs out while the shell is
-/// open, and it is worth little once the shell is closed.
-pub const KUBE_TOKEN_SECONDS: i64 = 900;
-pub const KUBE_TOKEN_REFRESH_SECONDS: u64 = 300;
-
-/// What mints an admin shell's ID tokens for the cluster: the issuer's
-/// key and the account the shell is for.
-pub struct KubeTokens {
-    keys: Keys,
-    issuer: String,
-    user_id: Uuid,
-}
-
-impl KubeTokens {
-    pub fn new(secret_key: &str, issuer: &str, user_id: Uuid) -> KubeTokens {
-        KubeTokens {
-            keys: Keys::new(secret_key),
-            issuer: issuer.to_string(),
-            user_id,
-        }
-    }
-
-    /// A token good for [`KUBE_TOKEN_SECONDS`] from now: who (`sub`, the
-    /// account's id) for kubectl, nothing more. `groups` says it comes
-    /// from the host's owner: only they open an admin shell. `None` unless
-    /// the account holds [`KUBE_PERMISSION`] now (`held`, its permissions
-    /// as lib/iam reads them).
-    pub fn mint(&self, held: &iam::Permissions) -> Option<String> {
-        if !held.contains(KUBE_PERMISSION) {
-            return None;
-        }
-        let now = Utc::now().timestamp();
-        Some(self.keys.sign(&json!({
-            "iss": self.issuer,
-            "sub": self.user_id.to_string(),
-            "aud": KUBE_CLIENT_ID,
-            "groups": ["owner"],
-            "iat": now,
-            "nbf": now - 30,
-            "exp": now + KUBE_TOKEN_SECONDS,
-        })))
-    }
-}
 
 /// What PKCE's S256 makes of a verifier.
 pub fn s256(verifier: &str) -> String {
@@ -218,26 +173,6 @@ mod tests {
                 .len(),
             32
         );
-    }
-
-    #[test]
-    fn an_admin_shells_token_is_for_the_cluster_and_short_lived() {
-        let ada = Uuid::new_v4();
-        let tokens = KubeTokens::new("a secret", "https://api.uzcode.ai", ada);
-        assert!(tokens.mint(&iam::Permissions::new()).is_none());
-        let held = iam::Permissions::from([KUBE_PERMISSION.to_string()]);
-        let claims = Keys::new("a secret")
-            .verify(&tokens.mint(&held).unwrap())
-            .unwrap();
-        assert_eq!(claims["iss"], "https://api.uzcode.ai");
-        assert_eq!(claims["sub"], ada.to_string());
-        assert_eq!(claims["aud"], KUBE_CLIENT_ID);
-        let (iat, exp) = (
-            claims["iat"].as_i64().unwrap(),
-            claims["exp"].as_i64().unwrap(),
-        );
-        assert_eq!(exp - iat, KUBE_TOKEN_SECONDS);
-        assert!(KUBE_TOKEN_REFRESH_SECONDS as i64 * 2 < KUBE_TOKEN_SECONDS);
     }
 
     #[test]

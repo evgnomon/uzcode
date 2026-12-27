@@ -2,6 +2,7 @@
 // Copyright (C) The uzcode Authors (see AUTHORS)
 
 import { test } from "node:test";
+import { fromB64, toB64 } from "../src/lib/passkeys.js";
 import assert from "node:assert/strict";
 import { withApi } from "../server/app.js";
 import { load } from "../server/config.js";
@@ -257,6 +258,8 @@ test("a shell is a page of its own, paid for with a ticket", () => {
   assert.equal(ticketPath("h-1", "dev"), "/workspaces/h-1/dev/shell");
   assert.equal(shellSocketUrl("https://api.uzcode.ai", "a.b-c_d"), "wss://api.uzcode.ai/workspaces/shell?ticket=a.b-c_d");
   assert.equal(shellSocketUrl("http://localhost:8000", "t"), "ws://localhost:8000/workspaces/shell?ticket=t");
+  // An admin shell's carries its passkey's assertion (#152).
+  assert.equal(shellSocketUrl("http://localhost:8000", "t", "eyJh"), "ws://localhost:8000/workspaces/shell?ticket=t&assertion=eyJh");
   assert.equal(noShell(w), null);
   // Stopped, it says to start it, which the page's Start button does: no `uz` in it.
   assert.equal(noShell({ ...w, state: "stopped" }), "Stopped. Start it for a shell.");
@@ -500,4 +503,11 @@ test("a package's links go to the forge, its log says who did what", async () =>
   assert.equal(lastOf(log, "decision")?.id, 9);
   assert.equal(lastOf(log, "summary"), null);
   assert.equal(await sha256("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+});
+
+test("passkeys' bytes go to and from base64url, as the API and the controllers read them", () => {
+  const bytes = Uint8Array.from([0, 251, 255, 62, 63, 1]);
+  assert.equal(toB64(bytes), "APv_Pj8B");
+  assert.deepEqual([...fromB64("APv_Pj8B")], [...bytes]);
+  assert.deepEqual([...fromB64(toB64(new Uint8Array(33).fill(7)))], [...new Uint8Array(33).fill(7)]);
 });

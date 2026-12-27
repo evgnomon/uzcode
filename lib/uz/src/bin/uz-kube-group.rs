@@ -60,6 +60,19 @@ enum Command {
     Save,
     /// Check the groups in the user config, touching nothing.
     Check,
+    /// The admins' passkeys (#152): the ones each admin of the controllers
+    /// group's `oidc` made on uzcode.ai (Account, Admin passkeys), and
+    /// whether the user config has them. The controllers' signer gives an
+    /// admin's kubectl a token only after a touch of one the config has
+    /// and `apply` delivered. `pull` takes the new ones into groups.yaml.
+    Passkeys {
+        /// `pull`: take the new ones into groups.yaml.
+        #[arg(value_parser = ["pull"])]
+        action: Option<String>,
+        /// Where uzcode.ai's API is.
+        #[arg(long, env = "UZ_API_URL", default_value = "https://api.uzcode.ai")]
+        api: String,
+    },
     /// Make a new node of GROUP: a server that joins the cluster by itself
     /// on first boot. Its user-data installs uzcoded and hands it a join
     /// bundle (a one-hour, single-use token, a controller, its zone, group
@@ -175,6 +188,7 @@ Examples:
   uz kube group check           is groups.yaml right?
   uz kube group apply           deliver it to the cluster
   uz kube group save            take back what the cluster has
+  uz kube group passkeys pull   take the admins' new passkeys from uzcode.ai
   uz kube group add ci          one more node of ci, joining on first boot
   uz kube group add workers --provider upcloud --location de-fra1
   uz kube group remove ci-3f9a1c   drain it, delete its node and server
@@ -244,6 +258,7 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Apply { no_tokens } => apply(&context, no_tokens).await,
         Command::Save => save(&context).await,
         Command::Check => check(&context),
+        Command::Passkeys { action, api } => passkeys(&context, &api, action.is_some()).await,
         Command::Add {
             group,
             provider,
@@ -364,6 +379,94 @@ async fn verify(context: &str, dry_run: bool, only: &[String], place: Option<&st
                 .join(", ")
         )
     }
+}
+
+/// The admins' passkeys on uzcode.ai, and with `pull`, the new ones taken
+/// into groups.yaml.
+async fn passkeys(context: &str, api: &str, pull: bool) -> Result<()> {
+    let path = path(context)?;
+    let mut groups = read_groups(&path)?;
+    let Some(oidc) = groups
+        .values_mut()
+        .find(|g| g.role == groups::Role::Controller)
+        .and_then(|g| g.oidc.as_mut())
+    else {
+        bail!(
+            "the controllers group in {} has no oidc: no admins, so no passkeys",
+            path.display()
+        );
+    };
+    let api = api.trim_end_matches('/');
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()?;
+    let mut new = Vec::new();
+    for admin in oidc.admins.clone() {
+        let url = format!("{api}/admin-passkeys");
+        let listed: Value = client
+            .get(&url)
+            .query(&[("admin", admin.as_str())])
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .with_context(|| format!("asking {url} for {admin}'s passkeys"))?
+            .json()
+            .await?;
+        let site = listed["rp_id"].as_str().unwrap_or_default();
+        if site != oidc.site() {
+            eprintln!(
+                "warning: {api} makes passkeys for {site}, not {}; leaving them",
+                oidc.site()
+            );
+            continue;
+        }
+        for p in listed["passkeys"].as_array().into_iter().flatten() {
+            let field = |k: &str| p[k].as_str().unwrap_or_default().to_string();
+            let made = chrono::DateTime::from_timestamp(p["created_at"].as_i64().unwrap_or(0), 0)
+                .map(|t| t.format("%Y-%m-%d %H:%M UTC").to_string())
+                .unwrap_or_default();
+            let id = field("id");
+            let kept = oidc.passkeys.iter().any(|k| k.id == id);
+            println!(
+                "{}  {admin}  {:20} made {made}  {id}",
+                if kept {
+                    "in the config"
+                } else {
+                    "new          "
+                },
+                field("name"),
+            );
+            if !kept {
+                new.push(groups::Passkey {
+                    id,
+                    public_key: field("public_key"),
+                    admin: admin.clone(),
+                    name: field("name"),
+                });
+            }
+        }
+    }
+    if new.is_empty() {
+        println!("nothing new on {api}");
+        return Ok(());
+    }
+    if !pull {
+        println!(
+            "{} new: `uz kube group passkeys pull` takes them into {}",
+            new.len(),
+            path.display()
+        );
+        return Ok(());
+    }
+    let count = new.len();
+    oidc.passkeys.extend(new);
+    check_groups(&groups)?;
+    write_groups(&path, &groups)?;
+    println!(
+        "took {count} passkey(s) into {}; `uz kube group apply` delivers them",
+        path.display()
+    );
+    Ok(())
 }
 
 /// The SSH public key new servers take: yours.
@@ -624,8 +727,20 @@ async fn apply(context: &str, no_tokens: bool) -> Result<()> {
             items.push(groups::tokens_secret(&credentials));
         }
     }
+    // The admins' passkeys, for the controllers' token signer (#152).
+    let oidc = groups::controllers_oidc(&groups);
+    if let Some(oidc) = oidc {
+        items.push(groups::passkeys_secret(oidc));
+    }
     let list = json!({"apiVersion": "v1", "kind": "List", "items": items});
     kubectl_stdin(context, &["apply", "-f", "-"], &list.to_string()).await?;
+    if let Some(oidc) = oidc {
+        println!(
+            "delivered {} admin passkey(s) to the controllers (kube-system/{})",
+            oidc.passkeys.len(),
+            groups::PASSKEYS_SECRET
+        );
+    }
     println!(
         "delivered {} group(s) to {context} ({NAMESPACE}/{CONFIG})",
         groups.len()
