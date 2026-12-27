@@ -92,7 +92,9 @@ any more. A group has:
   `rotate_window`;
 - Floating IPs, each with what it's for (`ingress`, `bastion`, `api`,
   `egress`);
-- settings hosts carry today, like the API's allow-list (#60).
+- settings hosts carry today, like the API's allow-list (#60) and the
+  Go memory limit k3s runs with (`memory_limit`: a size, a share like
+  `60%`, or `off`; left out, 60% of a controller's memory, #252).
 
 Every node is disposable: controllers, workers, `ci`, `workspace`, ingress
 and the bastion. A node killed forcefully (its server is gone, or it's

@@ -384,6 +384,7 @@ fn run(settings: &Settings) -> Result<()> {
         oidc(settings)?;
     }
     restart |= host::put(kube::K3S_CONFIG_PATH, body.as_bytes(), 0o600)?;
+    restart |= memory(settings, role)?;
 
     if let Some(why) = needs_install(settings, role) {
         eprintln!("kube: {why}; installing k3s");
@@ -490,6 +491,42 @@ fn oidc(settings: &Settings) -> Result<()> {
         0o600,
     )?;
     Ok(())
+}
+
+/// Keep k3s's Go heap under the share of the host's memory the settings
+/// say ([`kube::gomemlimit`], #252): a drop-in on its unit setting
+/// `GOMEMLIMIT`, taken out when there's no limit. Reports whether k3s has
+/// to restart for it.
+fn memory(settings: &Settings, role: &Role) -> Result<bool> {
+    let meminfo = fs::read_to_string("/proc/meminfo").ctx("read /proc/meminfo")?;
+    let total = kube::mem_total(&meminfo).ok_or_else(|| err!("no MemTotal in /proc/meminfo"))?;
+    let path = kube::memory_drop_in(role.unit_path);
+    let changed = match kube::gomemlimit(settings, total)? {
+        Some(limit) => {
+            host::ensure_dir(&format!("{}.d", role.unit_path), 0o755)?;
+            let changed = host::put(&path, kube::memory_drop_in_body(&limit).as_bytes(), 0o644)?;
+            if changed {
+                eprintln!(
+                    "kube: k3s {} keeps its Go heap under GOMEMLIMIT={limit} (of {} MiB)",
+                    role.exec,
+                    total >> 20
+                );
+            }
+            changed
+        }
+        None => match fs::remove_file(&path) {
+            Ok(()) => {
+                eprintln!("kube: k3s {} runs without a memory limit", role.exec);
+                true
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => bail!("remove {path}: {e}"),
+        },
+    };
+    if changed {
+        host::systemctl(&["daemon-reload"])?;
+    }
+    Ok(changed)
 }
 
 /// Put the annotations `notes` on this host's node; its name, as k3s
@@ -915,6 +952,10 @@ fn off(settings: &Settings, force: bool) -> Result<()> {
             sh(role.uninstall, &[])?;
         }
         let _ = fs::remove_file(kube::K3S_CONFIG_PATH);
+        for unit in [SERVER.unit_path, AGENT.unit_path] {
+            let _ = fs::remove_file(kube::memory_drop_in(unit));
+            let _ = fs::remove_dir(format!("{unit}.d"));
+        }
         eprintln!("kube: k3s uninstalled");
         return Ok(());
     }

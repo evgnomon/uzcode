@@ -483,6 +483,9 @@ struct Kube<'a> {
     labels: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     oidc: Option<&'a crate::kube::groups::Oidc>,
+    /// The group's `memory_limit` (#252); left out, the daemon's default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    memory_limit: Option<&'a str>,
 }
 
 /// `uz_daemon::address::Settings`.
@@ -536,6 +539,7 @@ fn encode(
             node_name: &node.name,
             labels: node.labels(),
             oidc: controller.and_then(|c| c.oidc.as_ref()),
+            memory_limit: node.group.memory_limit.as_deref(),
         },
         address: (!floating_ips.is_empty()).then_some(Address { floating_ips }),
     };
@@ -1272,6 +1276,17 @@ floating_ips:
         assert_eq!(kube["no_traefik"].as_bool(), Some(true));
         assert!(kube.get("zone").is_none());
         assert!(kube.get("oidc").is_none());
+        assert!(kube.get("memory_limit").is_none());
+        // The group's memory limit goes to the new node, as kube.toml has it.
+        let mut limited = g.clone();
+        limited.memory_limit = Some("2GiB".into());
+        let node_limited = Node {
+            group: &limited,
+            ..node.clone()
+        };
+        let parsed: toml::Value =
+            toml::from_str(&controller_bundle(&node_limited, &c, &join).unwrap()).unwrap();
+        assert_eq!(parsed["kube"]["memory_limit"].as_str(), Some("2GiB"));
         // The group's oidc goes to the new controller, as kube.toml has it.
         let mut with = g.clone();
         with.oidc = Some(crate::kube::groups::Oidc {
@@ -1290,7 +1305,10 @@ floating_ips:
             parsed["kube"]["oidc"]["issuer"].as_str(),
             Some("https://api.uzcode.ai")
         );
-        assert_eq!(parsed["kube"]["oidc"]["client_id"].as_str(), Some("kubernetes"));
+        assert_eq!(
+            parsed["kube"]["oidc"]["client_id"].as_str(),
+            Some("kubernetes")
+        );
         assert_eq!(parsed["kube"]["oidc"]["admins"][0].as_str(), Some("ada"));
         // The API's IP is the group's, and reaches fsn1.
         assert_eq!(

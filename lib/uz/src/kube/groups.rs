@@ -477,6 +477,13 @@ pub struct Group {
     /// time, when it changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oidc: Option<Oidc>,
+    /// The Go soft memory limit its nodes' k3s runs with (`GOMEMLIMIT`,
+    /// #252): a size (`2200MiB`, `2GiB`), a share of the node's memory
+    /// (`60%`) or `off`. Left out, a controller keeps 60% of its memory and
+    /// a worker none (`uz_daemon::kube::gomemlimit`). Part of the template
+    /// when set, so the nodes are replaced, one at a time, when it changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_limit: Option<String>,
 }
 
 /// [`Group::oidc`] (`uz_daemon::kube::Oidc`, the same shape): the issuer,
@@ -641,6 +648,9 @@ impl Group {
         if let Some(oidc) = &self.oidc {
             template["oidc"] = json!(oidc);
         }
+        if let Some(limit) = &self.memory_limit {
+            template["memory_limit"] = json!(limit);
+        }
         Sha256::digest(template.to_string().as_bytes())
             .iter()
             .take(5)
@@ -751,6 +761,39 @@ fn provider(name: &str) -> Result<cloud::Provider> {
     cloud::Provider::parse(name).map_err(|e| anyhow::anyhow!("{e}"))
 }
 
+/// Whether `limit` is a [`Group::memory_limit`] the daemon takes: `off`,
+/// a share `1%` to `100%`, or a whole size in B, KiB, MiB, GiB or TiB of
+/// 128MiB or more (`uz_daemon::kube::Settings::validate`, the same).
+fn memory_limit_ok(limit: &str) -> bool {
+    let limit = limit.trim();
+    if limit == "off" {
+        return true;
+    }
+    if let Some(share) = limit.strip_suffix('%') {
+        return share
+            .trim()
+            .parse::<u64>()
+            .is_ok_and(|s| (1..=100).contains(&s));
+    }
+    let digits = limit
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(limit.len());
+    let (number, unit) = limit.split_at(digits);
+    let scale: u64 = match unit {
+        "" | "B" => 1,
+        "KiB" => 1 << 10,
+        "MiB" => 1 << 20,
+        "GiB" => 1 << 30,
+        "TiB" => 1 << 40,
+        _ => return false,
+    };
+    number
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(scale))
+        .is_some_and(|b| b >= 128 << 20)
+}
+
 /// Whether one group makes sense on its own.
 pub fn check_group(name: &str, group: &Group) -> Result<()> {
     check_name(name)?;
@@ -856,6 +899,14 @@ pub fn check_group(name: &str, group: &Group) -> Result<()> {
         if let Some(bad) = oidc.admins.iter().find(|a| !fine(a)) {
             return fail(format!("oidc: admin {bad:?} isn't an account id"));
         }
+    }
+    if let Some(limit) = &group.memory_limit
+        && !memory_limit_ok(limit)
+    {
+        return fail(format!(
+            "memory_limit {limit:?} should be a size (2200MiB, 2GiB), a share of the node's \
+             memory (60%) or off"
+        ));
     }
     if let Some(mesh) = &group.mesh {
         if group.role != Role::Bastion {
@@ -1663,6 +1714,7 @@ mod tests {
             api_from: None,
             mesh: None,
             oidc: None,
+            memory_limit: None,
         }
     }
 
@@ -2066,6 +2118,30 @@ mod tests {
         let mut workers = group(Role::Worker, 1, vec![offer("hetzner", &["fsn1"])]);
         workers.oidc = Some(oidc);
         assert!(err("workers", &workers).contains("oidc"));
+    }
+
+    #[test]
+    fn a_memory_limit_is_part_of_the_template_once_set() {
+        let mut controllers = group(
+            Role::Controller,
+            3,
+            vec![offer("hetzner", &["nbg1", "fsn1", "hel1"])],
+        );
+        let before = controllers.template();
+        for fine in ["60%", "2200MiB", "2GiB", "off"] {
+            controllers.memory_limit = Some(fine.into());
+            assert!(check_group("controllers", &controllers).is_ok(), "{fine}");
+            assert_ne!(controllers.template(), before, "{fine} replaces them");
+        }
+        for bad in ["2G", "0%", "101%", "64MiB", "lots"] {
+            controllers.memory_limit = Some(bad.into());
+            assert!(
+                err("controllers", &controllers).contains("memory_limit"),
+                "{bad}"
+            );
+        }
+        controllers.memory_limit = None;
+        assert_eq!(controllers.template(), before);
     }
 
     #[test]

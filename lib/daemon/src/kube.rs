@@ -222,6 +222,94 @@ pub struct Settings {
     /// the API takes no one but k3s's own certificates and tokens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oidc: Option<Oidc>,
+    /// The Go soft memory limit k3s runs with (`GOMEMLIMIT`, #252): a
+    /// size (`2200MiB`, `2GiB`), a share of the host's memory (`60%`), or
+    /// `off`. Empty, a controller takes [`SERVER_MEMORY_SHARE`] of its
+    /// memory and a worker none ([`gomemlimit`]). From the node group's
+    /// `memory_limit` in groups.yaml.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub memory_limit: String,
+}
+
+/// The share of a controller's memory its k3s keeps its Go heap under
+/// when [`Settings::memory_limit`] says nothing (#252): the API server
+/// grows to most of a small node's memory otherwise, until the node
+/// stalls and k3s loses its leases.
+pub const SERVER_MEMORY_SHARE: u64 = 60;
+
+/// The systemd drop-in that gives k3s its `GOMEMLIMIT`, for the unit at
+/// `unit_path`: a drop-in, because the k3s installer rewrites the unit and
+/// its `.env` file each time it runs.
+pub fn memory_drop_in(unit_path: &str) -> String {
+    format!("{unit_path}.d/uzcode-memory.conf")
+}
+
+/// The drop-in's body for `GOMEMLIMIT=limit`.
+pub fn memory_drop_in_body(limit: &str) -> String {
+    format!(
+        "# Written by the uzcode daemon from memory_limit in {SETTINGS_PATH} (#252).\n\
+         [Service]\nEnvironment=GOMEMLIMIT={limit}\n"
+    )
+}
+
+/// The host's memory in bytes, from /proc/meminfo's text.
+pub fn mem_total(meminfo: &str) -> Option<u64> {
+    let line = meminfo.lines().find(|l| l.starts_with("MemTotal:"))?;
+    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kib * 1024)
+}
+
+/// What a [`Settings::memory_limit`] asks for on a host with `total`
+/// bytes of memory: `None` for no limit, else the bytes.
+fn memory_bytes(limit: &str, total: u64) -> Result<Option<u64>> {
+    let limit = limit.trim();
+    if limit == "off" {
+        return Ok(None);
+    }
+    if let Some(share) = limit.strip_suffix('%') {
+        let share: u64 = share
+            .trim()
+            .parse()
+            .ok()
+            .filter(|s| (1..=100).contains(s))
+            .ok_or_else(|| err!("memory_limit {limit:?}: a share is 1% to 100%"))?;
+        return Ok(Some(total / 100 * share));
+    }
+    let digits = limit
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(limit.len());
+    let (number, unit) = limit.split_at(digits);
+    let scale: u64 = match unit {
+        "" | "B" => 1,
+        "KiB" => 1 << 10,
+        "MiB" => 1 << 20,
+        "GiB" => 1 << 30,
+        "TiB" => 1 << 40,
+        _ => bail!(
+            "memory_limit {limit:?} should be a size (2200MiB, 2GiB), a share of the host's \
+             memory (60%) or off"
+        ),
+    };
+    let bytes = number
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(scale))
+        .ok_or_else(|| err!("memory_limit {limit:?} is not a size"))?;
+    if bytes < 128 << 20 {
+        bail!("memory_limit {limit:?} is less than k3s runs in (128MiB at the least)");
+    }
+    Ok(Some(bytes))
+}
+
+/// The `GOMEMLIMIT` k3s runs with under `settings` on a host with `total`
+/// bytes of memory, in MiB as Go reads it (`2306MiB`); `None` for none.
+pub fn gomemlimit(settings: &Settings, total: u64) -> Result<Option<String>> {
+    let bytes = match settings.memory_limit.as_str() {
+        "" if settings.agent => None,
+        "" => Some(total / 100 * SERVER_MEMORY_SHARE),
+        limit => memory_bytes(limit, total)?,
+    };
+    Ok(bytes.map(|b| format!("{}MiB", b >> 20)))
 }
 
 /// Who the API server takes ID tokens from ([`Settings::oidc`]), and who
@@ -1349,6 +1437,9 @@ impl Settings {
                 bail!("only a controller takes OpenID Connect tokens; a worker serves no API");
             }
             oidc.validate()?;
+        }
+        if !self.memory_limit.is_empty() {
+            memory_bytes(&self.memory_limit, 1 << 40)?;
         }
         Ok(())
     }
@@ -3140,6 +3231,59 @@ mod tests {
         assert_eq!(
             Settings::parse(&settings.encode().unwrap()).unwrap(),
             settings
+        );
+    }
+
+    #[test]
+    fn a_controller_keeps_its_go_heap_under_most_of_its_memory() {
+        let meminfo = "MemTotal:        3934292 kB\nMemFree:          123456 kB\n";
+        let total = mem_total(meminfo).unwrap();
+        assert_eq!(total, 3934292 * 1024);
+        let controller = Settings {
+            enabled: true,
+            ..Settings::default()
+        };
+        // 60% of a 3.8 GiB cx23.
+        assert_eq!(
+            gomemlimit(&controller, total).unwrap().as_deref(),
+            Some("2305MiB")
+        );
+        let worker = Settings {
+            agent: true,
+            ..controller.clone()
+        };
+        assert_eq!(gomemlimit(&worker, total).unwrap(), None);
+        let with = |limit: &str, s: &Settings| Settings {
+            memory_limit: limit.into(),
+            ..s.clone()
+        };
+        assert_eq!(
+            gomemlimit(&with("2GiB", &worker), total)
+                .unwrap()
+                .as_deref(),
+            Some("2048MiB")
+        );
+        assert_eq!(
+            gomemlimit(&with("50%", &controller), total)
+                .unwrap()
+                .as_deref(),
+            Some("1921MiB")
+        );
+        assert_eq!(gomemlimit(&with("off", &controller), total).unwrap(), None);
+        for bad in ["2G", "0%", "101%", "64MiB", "lots", "-1MiB"] {
+            assert!(with(bad, &controller).validate().is_err(), "{bad}");
+        }
+        let limited = with("2200MiB", &controller);
+        assert_eq!(
+            Settings::parse(&limited.encode().unwrap()).unwrap(),
+            limited
+        );
+        assert_eq!(
+            memory_drop_in("/etc/systemd/system/k3s.service"),
+            "/etc/systemd/system/k3s.service.d/uzcode-memory.conf"
+        );
+        assert!(
+            memory_drop_in_body("2305MiB").ends_with("[Service]\nEnvironment=GOMEMLIMIT=2305MiB\n")
         );
     }
 }
