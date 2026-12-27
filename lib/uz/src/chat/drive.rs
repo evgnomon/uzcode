@@ -159,8 +159,38 @@ pub(super) fn on() -> bool {
     DRIVE.load(Ordering::Relaxed)
 }
 
+/// One of drive's own lines. Silent, it carries the time, and goes in
+/// `~/.local/state/uzcode/drive.log` too, so a run can be followed later.
 fn note(text: &str) {
-    out::notice(&format!("drive: {text}"));
+    if !silent() {
+        return out::notice(&format!("drive: {text}"));
+    }
+    let now = chrono::Local::now();
+    out::notice(&format!("{} drive: {text}", now.format("%H:%M:%S")));
+    if let Some(file) = super::state_dir().map(|d| d.join("drive.log")) {
+        use std::io::Write;
+        let _ = std::fs::create_dir_all(file.parent().unwrap_or(Path::new("/")));
+        if let Ok(mut log) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&file)
+        {
+            let _ = writeln!(log, "{} {text}", now.format("%Y-%m-%d %H:%M:%S"));
+        }
+    }
+}
+
+/// How many packages the board has in each column that matters, for the
+/// log of a look at it: `backlog 0 · proposal 6 · parked 1 · review 0`.
+fn counts(board: &[Value]) -> String {
+    ["backlog", "in_progress", "proposal", "parked", "review"]
+        .iter()
+        .map(|state| {
+            let n = board.iter().filter(|p| p["state"] == *state).count();
+            format!("{state} {n}")
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 /// The next line uz sends on its own, and how.
@@ -262,6 +292,10 @@ pub(super) struct Drive {
     board_said: bool,
     /// uz said it waits for the board, and does.
     board_waiting: bool,
+    /// What the last look at the board saw, by column ([`counts`]).
+    looked: Option<String>,
+    /// When the turn uz sent last began, for how long it took.
+    since: Option<std::time::Instant>,
 }
 
 impl Drive {
@@ -284,6 +318,7 @@ impl Drive {
     /// goes on the package, and a package still in progress is handed in
     /// for review with the reply as the summary.
     pub(super) async fn turn_over(&mut self, reply: &str, trail: Option<Trail>) {
+        self.took("ended");
         if let Some((key, title)) = self.package.take() {
             if let (Some(trail), Ok(runner)) = (trail, packages::runner()) {
                 attach(runner, &key, trail).await;
@@ -296,6 +331,7 @@ impl Drive {
     /// The user stopped what uz sent, or it failed: the prompt is theirs.
     /// The session so far goes on the package.
     pub(super) async fn stopped(&mut self, trail: Option<Trail>) {
+        self.took("stopped");
         self.hold = true;
         self.board_waiting = false;
         self.suggest = false;
@@ -327,6 +363,7 @@ impl Drive {
             // A run goes on without anyone at the terminal: a question
             // after it would hold the board until someone came by.
             self.suggest = false;
+            self.since = Some(std::time::Instant::now());
             return Some(step);
         }
         if let Some(run) = self.run.take() {
@@ -348,7 +385,14 @@ impl Drive {
         if self.hold || (!silent() && packages::runner().is_err()) {
             return None;
         }
-        if !std::mem::replace(&mut self.board_waiting, true) {
+        if silent() {
+            // Every look, for following a run later.
+            let seen = self.looked.take().unwrap_or_else(|| "not read".into());
+            note(&format!(
+                "nothing to run ({seen}); looking again in {} minutes",
+                POLL.as_secs() / 60
+            ));
+        } else if !std::mem::replace(&mut self.board_waiting, true) {
             note(&format!(
                 "nothing on the board for uz; it looks again every {} minutes (Esc stops)",
                 POLL.as_secs() / 60
@@ -379,6 +423,7 @@ impl Drive {
             }
         };
         self.board_said = false;
+        self.looked = Some(counts(&board));
         let column = |state: &str| -> Vec<Value> {
             board
                 .iter()
@@ -541,6 +586,23 @@ impl Drive {
             }
         };
         self.record(key, title, &state);
+    }
+
+    /// Silent, how long the turn uz sent took, as it `ended` or was
+    /// stopped.
+    fn took(&mut self, how: &str) {
+        if let Some(since) = self.since.take()
+            && silent()
+        {
+            let what = match &self.package {
+                Some((key, _)) => format!("the turn on {key}"),
+                None => "the turn".into(),
+            };
+            note(&format!(
+                "{what} {how} after {}",
+                super::elapsed(since.elapsed().as_secs())
+            ));
+        }
     }
 
     /// Keeps where a package turn ended, for the review and the digest.
@@ -1499,6 +1561,20 @@ mod tests {
 
     fn comment(login: &str, body: &str) -> Value {
         json!({"user": {"login": login}, "body": body})
+    }
+
+    #[test]
+    fn a_look_at_the_board_is_logged_by_column() {
+        let board = [
+            json!({"key": "WP-1", "state": "done"}),
+            json!({"key": "WP-2", "state": "proposal"}),
+            json!({"key": "WP-3", "state": "proposal"}),
+            json!({"key": "WP-4", "state": "parked"}),
+        ];
+        assert_eq!(
+            counts(&board),
+            "backlog 0 · in_progress 0 · proposal 2 · parked 1 · review 0"
+        );
     }
 
     #[test]
