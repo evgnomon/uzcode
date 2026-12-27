@@ -133,6 +133,25 @@ impl Runner {
             .map(drop)
     }
 
+    /// Attaches a turn's session to a package, with the commits it pushed
+    /// (`owner/name@sha`) and what ran: links and an update, as drive.
+    pub(super) async fn trace(
+        &self,
+        key: &str,
+        session: &str,
+        agent: &str,
+        export: &Value,
+        ran: &str,
+        commits: &[String],
+    ) -> Result<()> {
+        let path = format!("/work/{}/sessions", package_key(key)?);
+        let body = json!({
+            "session": session, "agent": agent, "export": export, "ran": ran,
+            "commits": commits,
+        });
+        self.call(Method::POST, &path, Some(body)).await.map(drop)
+    }
+
     /// The board, or one column of it, first to go first.
     pub(super) async fn list(&self, state: Option<&str>) -> Result<Vec<Value>> {
         let path = match state {
@@ -366,10 +385,12 @@ pub(super) fn prompt(package: &Value) -> String {
          package waits for an answer on the board.\n\n\
          Do what the body asks, and only that: name anything else it would need in your \
          summary, and when it's more than one session, do the first part and name the rest \
-         there; uz's review turn proposes it as a package of its own. Finish it the way a task ends here: build, commit, push, with \
-         `Work-Package: {key}` as the last line of each commit message (a commit may close \
-         a linked issue with a Fixes line). Then end your turn with a short summary of what \
-         changed: uz clears the context and takes the next package.\n",
+         there; uz's review turn proposes it as a package of its own. Finish it the way a \
+         task ends here: build, commit, push. uz adds the trailers to each commit itself \
+         (`Work-Package: {key}`, `Approved-by`, `Approved-sha`, `Agent` and a `Refs` for \
+         each linked issue) and links the pushed ones to {key}; a commit may close a linked \
+         issue with a Fixes line. Then end your turn with a short summary of what changed: \
+         uz attaches the session to {key}, clears the context and takes the next package.\n",
         text(&package["title"]),
         who(package, &package["approved_by"]),
         text(&package["approved_at"]).get(..10).unwrap_or("?"),

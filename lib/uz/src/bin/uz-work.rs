@@ -154,6 +154,17 @@ enum Command {
         /// id, or WP-N (blocks, relates).
         target: String,
     },
+    /// What ran in a session drive attached to a package: each line it
+    /// was sent, each command and file, and its replies.
+    Session {
+        key: String,
+        /// The session, as the package's links name it [default: its
+        /// latest].
+        session: Option<String>,
+        /// The export as it's kept, as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Log in at IAM in the browser (the other commands do it when they
     /// need to).
     Login,
@@ -175,7 +186,8 @@ const EXAMPLES: &str = "Examples:
   uz work accept WP-3
   uz work reopen WP-3 the tests are missing
   uz work link WP-3 issue uzcode/uzcode#222
-  uz work link WP-3 blocks WP-4";
+  uz work link WP-3 blocks WP-4
+  uz work session WP-3                      what ran in its latest session";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -394,6 +406,20 @@ async fn run(cli: Cli) -> Result<()> {
                 })
                 .collect();
             format!("{} links to:\n{}", work::package_key(&key)?, links.concat())
+        }
+        Command::Session { key, session, json } => {
+            let session = match session {
+                Some(session) => session,
+                None => work::sessions(&board.show(&key).await?)
+                    .last()
+                    .map(|s| s.to_string())
+                    .with_context(|| format!("{key} has no session attached yet"))?,
+            };
+            let answer = board.session(&key, &session).await?;
+            match json {
+                true => format!("{}\n", serde_json::to_string_pretty(&answer["export"])?),
+                false => work::session_text(&work::package_key(&key)?, &answer),
+            }
         }
         Command::Login => {
             board.login().await?;

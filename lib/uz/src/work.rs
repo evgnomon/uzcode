@@ -239,6 +239,12 @@ impl Board {
         self.call(Method::GET, &package_path(key)?, None).await
     }
 
+    /// A session drive attached to `key`, export and all.
+    pub async fn session(&self, key: &str, session: &str) -> Result<Value> {
+        let path = format!("{}/sessions/{session}", package_path(key)?);
+        self.call(Method::GET, &path, None).await
+    }
+
     pub async fn post(&self, key: &str, action: &str, body: Value) -> Result<Value> {
         let path = format!("{}/{action}", package_path(key)?);
         self.call(Method::POST, &path, Some(body)).await
@@ -474,6 +480,12 @@ pub fn show_text(answer: &Value) -> String {
             };
             out += &format!("  {kind:<8} {}\n", text(&link["target"]));
         }
+        if let Some(session) = sessions(answer).last() {
+            out += &format!(
+                "  what ran in a session: uz work session {} {session}\n",
+                text(&answer["key"])
+            );
+        }
     }
     let events = answer["events"].as_array().cloned().unwrap_or_default();
     if !events.is_empty() {
@@ -499,6 +511,82 @@ pub fn show_text(answer: &Value) -> String {
             {
                 out += &format!("      {}. {}\n", n + 1, text(option));
             }
+        }
+    }
+    out
+}
+
+/// The sessions drive attached to a package, oldest first.
+pub fn sessions(answer: &Value) -> Vec<&str> {
+    answer["links"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|l| l["kind"] == "session")
+        .map(|l| text(&l["target"]))
+        .collect()
+}
+
+/// The most lines of a tool's output `uz work session` prints.
+const OUTPUT_LINES: usize = 8;
+
+/// A session as `uz work session` prints it: each line sent, each command
+/// and file the model ran or wrote with the start of what came back, and
+/// its replies.
+pub fn session_text(key: &str, answer: &Value) -> String {
+    let mut out = format!(
+        "{key} session {} on {}, attached {}\n",
+        text(&answer["session"]),
+        text(&answer["agent"]),
+        when(&answer["created_at"]),
+    );
+    for m in answer["export"]["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let content = match &m["content"] {
+            Value::String(s) => s.clone(),
+            Value::Array(parts) => parts
+                .iter()
+                .filter_map(|p| p["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        };
+        match text(&m["role"]) {
+            "user" => out += &format!("\n> {}\n", indent(content.trim(), "  ").trim()),
+            "assistant" => {
+                if !content.trim().is_empty() {
+                    out += &format!("\n{}", indent(content.trim(), ""));
+                }
+                for call in m["tool_calls"].as_array().into_iter().flatten() {
+                    let name = text(&call["function"]["name"]);
+                    let args: Value = call["function"]["arguments"]
+                        .as_str()
+                        .and_then(|a| serde_json::from_str(a).ok())
+                        .unwrap_or_default();
+                    let arg = |k: &str| text(&args[k]).to_string();
+                    out += &match name {
+                        "bash" => format!("\n$ {}\n", arg("command")),
+                        "write_file" | "edit_file" | "read_file" => {
+                            format!("\n{name} {}\n", arg("path"))
+                        }
+                        "task" => format!("\ntask {}: {}\n", arg("kind"), arg("prompt")),
+                        _ => format!("\n{name} {args}\n"),
+                    };
+                }
+            }
+            "tool" => {
+                let lines: Vec<&str> = content.lines().collect();
+                for line in lines.iter().take(OUTPUT_LINES) {
+                    out += &format!("  | {line}\n");
+                }
+                if lines.len() > OUTPUT_LINES {
+                    out += &format!("  | … {} more lines\n", lines.len() - OUTPUT_LINES);
+                }
+            }
+            _ => {}
         }
     }
     out
@@ -684,6 +772,28 @@ mod tests {
             out,
             "WP-3  parked          5  uz work  (uzcode/uzcode)  drafted\n"
         );
+    }
+
+    #[test]
+    fn a_session_shows_what_was_asked_and_what_ran() {
+        let call = json!({"function": {"name": "bash", "arguments": "{\"command\":\"make\"}"}});
+        let answer = json!({
+            "session": "20261227-101500", "agent": "uz m", "created_at": "2026-12-27T10:15:00Z",
+            "export": {"messages": [
+                {"role": "user", "content": "[uz --drive] Work on WP-3"},
+                {"role": "assistant", "content": "", "tool_calls": [call]},
+                {"role": "tool", "content": "ok\n".repeat(10)},
+                {"role": "assistant", "content": "Done."},
+            ]},
+        });
+        let out = session_text("WP-3", &answer);
+        assert!(out.starts_with("WP-3 session 20261227-101500 on uz m, attached 2026-12-27"));
+        assert!(out.contains("> [uz --drive] Work on WP-3"), "{out}");
+        assert!(out.contains("$ make\n  | ok\n"), "{out}");
+        assert!(out.contains("  | … 2 more lines\n\nDone."), "{out}");
+        let mut p = package();
+        p["links"] = json!([{"kind": "session", "target": "20261227-101500"}]);
+        assert!(show_text(&p).contains("uz work session WP-3 20261227-101500"));
     }
 
     #[test]

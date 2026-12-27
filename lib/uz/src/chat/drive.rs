@@ -77,6 +77,9 @@ use super::guard::{self, Kind, Refusal};
 use super::out;
 
 mod packages;
+mod trace;
+
+pub(super) use trace::set_agent;
 
 /// `--drive` is on; set once at start.
 pub static DRIVE: AtomicBool = AtomicBool::new(false);
@@ -211,6 +214,14 @@ impl Run {
     }
 }
 
+/// A turn's session, for the package it was on to keep (#229).
+pub(super) struct Trail {
+    /// Its name, its file's: `20261227-101500`.
+    pub session: String,
+    /// The conversation as `uz agent export` writes it.
+    pub export: Value,
+}
+
 /// The driver: what it sends next.
 #[derive(Default)]
 pub(super) struct Drive {
@@ -253,21 +264,29 @@ impl Drive {
         self.suggest = true;
     }
 
-    /// A turn uz sent ran to its end, `reply` its last word: a package
-    /// still in progress is handed in for review with it as the summary.
-    pub(super) async fn turn_over(&mut self, reply: &str) {
+    /// A turn uz sent ran to its end, `reply` its last word: the session
+    /// goes on the package, and a package still in progress is handed in
+    /// for review with the reply as the summary.
+    pub(super) async fn turn_over(&mut self, reply: &str, trail: Option<Trail>) {
         if let Some((key, title)) = self.package.take() {
+            if let (Some(trail), Ok(runner)) = (trail, packages::runner()) {
+                attach(runner, &key, trail).await;
+            }
             self.after_package(&key, &title, Some(reply)).await;
         }
         set_package(None);
     }
 
     /// The user stopped what uz sent, or it failed: the prompt is theirs.
-    pub(super) async fn stopped(&mut self) {
+    /// The session so far goes on the package.
+    pub(super) async fn stopped(&mut self, trail: Option<Trail>) {
         self.hold = true;
         self.board_waiting = false;
         self.suggest = false;
         if let Some((key, title)) = self.package.take() {
+            if let (Some(trail), Ok(runner)) = (trail, packages::runner()) {
+                attach(runner, &key, trail).await;
+            }
             note(&format!(
                 "stopped working on {key}; it stays in progress on the board"
             ));
@@ -449,6 +468,7 @@ impl Drive {
             }
             self.package = Some((key.clone(), title));
             set_package(Some(key));
+            trace::begin(&package);
             let yes = granted(&packages::exchanges(&package));
             if !yes.is_empty() {
                 let what: Vec<&str> = yes.iter().map(|k| k.what()).collect();
@@ -516,6 +536,35 @@ impl Drive {
     }
 }
 
+/// Attaches a turn's session to `key`, with the commits it pushed and
+/// what ran (#229).
+async fn attach(runner: &packages::Runner, key: &str, trail: Trail) {
+    let made = trace::made(key);
+    let export = trace::export(&trail.export);
+    let ran = trace::ran(&trail.export, &made);
+    let commits: Vec<String> = made
+        .iter()
+        .filter(|m| m.pushed)
+        .map(|m| m.target.clone())
+        .collect();
+    let agent = trace::agent();
+    match runner
+        .trace(key, &trail.session, &agent, &export, &ran, &commits)
+        .await
+    {
+        Ok(()) => note(&format!(
+            "{key}: session {} attached, {} pushed commit{} linked",
+            trail.session,
+            commits.len(),
+            if commits.len() == 1 { "" } else { "s" }
+        )),
+        Err(err) => note(&format!(
+            "{key}: attaching session {} failed: {err:#}",
+            trail.session
+        )),
+    }
+}
+
 /// The packages `list` names, each with its log and who everyone in it
 /// is; one whose log can't be read as the list has it.
 async fn shown(runner: &packages::Runner, list: &[Value]) -> Vec<Value> {
@@ -528,6 +577,9 @@ async fn shown(runner: &packages::Runner, list: &[Value]) -> Vec<Value> {
 
 /// The turn is on work package `key` now (or on none).
 fn set_package(key: Option<String>) {
+    if key.is_none() {
+        trace::end();
+    }
     GRANTED.lock().unwrap_or_else(|e| e.into_inner()).clear();
     REFUSED.lock().unwrap_or_else(|e| e.into_inner()).clear();
     *PACKAGE.lock().unwrap_or_else(|e| e.into_inner()) = key;
@@ -1130,6 +1182,7 @@ fn write_shims(dir: &Path, path: &[PathBuf]) -> bool {
 /// next.
 pub(super) fn quiet_env(env: &mut Vec<(OsString, OsString)>) {
     quiet_env_in(env, alone(), shim_dir().as_deref(), |k| std::env::var_os(k));
+    trace::env(env);
 }
 
 fn quiet_env_in(

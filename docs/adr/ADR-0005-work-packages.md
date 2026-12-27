@@ -117,6 +117,25 @@ edges. Accountability is per package, not per line: every commit drive
 makes names its package and the person who approved it (#229), and the
 package's log says who did what.
 
+As built (#229): while a turn is on a package, drive points git's
+`core.hooksPath` at hooks of its own through the commands' environment
+(`GIT_CONFIG_COUNT`/`KEY`/`VALUE`, so no repo's config changes).
+`prepare-commit-msg`, which `--no-verify` doesn't skip, adds the
+trailers `Work-Package: WP-42`, `Approved-by: <login>`, `Approved-sha:
+<sha256>`, `Agent: uz <model>` and a `Refs: owner/name#N` for each linked
+issue; `post-commit` notes the commit; each then runs the repo's own
+hook, and every other hook name is only the repo's own. It's code, not
+something the model has to remember. After each turn, stopped or not,
+drive attaches the session (`POST /work/{key}/sessions`, `work.run`): the
+export as `uz agent export` writes it, each tool output cut to 2000
+characters, kept in `work_package_sessions`; a `session` link; a
+`commit` link for each commit it noted that carries the package's
+trailer and is on a remote; and an `update` listing the commands it ran,
+the files it wrote and the commits. `uz work show` then has who proposed
+and approved it, the body in their words, its log and links, and `uz
+work session WP-42` reads what ran (`GET /work/{key}/sessions/{id}`,
+`work.read`).
+
 ### Many to many
 
 An issue can become several packages, and a package can cover several
@@ -235,7 +254,7 @@ cluster with `forgejo_host` and keeps the token in console/forgejo-work.
 ### Where the code lives
 
 - **`lib/api`**: the tables (`work_packages`, `work_package_events`,
-  `work_package_links`) and the store with the state machine (#219), the
+  `work_package_links`, `work_package_sessions`) and the store with the state machine (#219), the
   routes under `/work` (#221), and the Forgejo reflection as a resumable
   task (`lib/api/src/tasks.rs`).
 - **`lib/iam`**: the `work.*` permissions and their roles (#220).

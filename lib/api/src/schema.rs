@@ -280,6 +280,14 @@ pub const TABLES: &[Table] = &[
         },
     },
     Table {
+        // The sessions drive ran on a package, as exported.
+        name: "work_package_sessions",
+        placement: Placement::InheritsFrom {
+            column: "package_id",
+            parent: WORK_PACKAGES,
+        },
+    },
+    Table {
         // How far each linked issue has been told of its package's moves.
         name: "work_package_reflections",
         placement: Placement::InheritsFrom {

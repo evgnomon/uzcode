@@ -862,19 +862,21 @@ async fn run(
             if let Some(wait) = step.wait {
                 if !wait_or_stop(wait).await {
                     note!("stopped");
-                    drive.stopped().await;
+                    drive.stopped(None).await;
                 }
                 continue;
             }
             drive::suggesting(step.suggesting);
             drive::set_alone(step.alone);
+            drive::set_agent(&session.model);
             let went = send_line(&mut session, &step.line, None, &mut shown).await;
             drive::set_alone(false);
             drive::suggesting(false);
+            let trail = session.trail();
             if went {
-                drive.turn_over(&session.last_reply()).await;
+                drive.turn_over(&session.last_reply(), trail).await;
             } else {
-                drive.stopped().await;
+                drive.stopped(trail).await;
             }
             continue;
         }
@@ -3096,6 +3098,18 @@ impl Session {
         exported.updated = Some(chrono::Local::now().to_rfc3339());
         write_session(&path, &exported)?;
         Ok(path)
+    }
+
+    /// This session for the work package its turn was on (#229): saved,
+    /// its name and its export; `None` before its first line.
+    fn trail(&mut self) -> Option<drive::Trail> {
+        self.save();
+        let session = match &self.saved_as {
+            Some(path) => session_name(path),
+            None => self.started?.format("%Y%m%d-%H%M%S").to_string(),
+        };
+        let export = serde_json::to_value(self.exported()).ok()?;
+        Some(drive::Trail { session, export })
     }
 
     /// The conversation as a session file holds it. A tool call still

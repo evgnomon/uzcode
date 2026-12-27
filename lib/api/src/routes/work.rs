@@ -16,7 +16,8 @@
 //! - taking the next package, parking (one in progress, or a coming one
 //!   from the backlog), handing in for review, writing updates and
 //!   proposing what its triage and review found missing, under its own
-//!   name: `work.run`, drive's own;
+//!   name, and attaching each turn's session and the commits it pushed
+//!   (#229): `work.run`, drive's own; reading a session back: `work.read`;
 //! - answering a parked decision: `work.answer`; accepting or reopening a
 //!   review: `work.accept`.
 //!
@@ -38,7 +39,8 @@ use crate::error::{AppError, AppResult};
 use crate::extract::Client;
 use crate::routes::access::Api;
 use crate::work::{
-    self, Action, Edit, Event, Link, LinkKind, NewPackage, Relation, WorkError, WorkPackage,
+    self, Action, Edit, Event, Link, LinkKind, NewPackage, Relation, Trace, WorkError, WorkPackage,
+    WorkSession,
 };
 use crate::work_reflect;
 
@@ -55,6 +57,8 @@ pub fn routes(api: Api) -> Api {
         .post("/work/{key}/park", iam::WORK_RUN, park)
         .post("/work/{key}/review", iam::WORK_RUN, review)
         .post("/work/{key}/events", iam::WORK_RUN, update)
+        .post("/work/{key}/sessions", iam::WORK_RUN, trace)
+        .get("/work/{key}/sessions/{session}", "work.read", session)
         .post("/work/{key}/answer", "work.answer", answer)
         .post("/work/{key}/accept", "work.accept", accept)
         .post("/work/{key}/reopen", "work.accept", reopen)
@@ -402,6 +406,56 @@ async fn update(
         .note_work_package(&key, &client.user_id, &input.body)
         .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct TraceIn {
+    /// The session's name, like 20261227-101500.
+    session: String,
+    /// `uz <model>`.
+    agent: String,
+    /// The conversation as `uz agent export` writes it.
+    export: serde_json::Value,
+    /// What ran, in a few lines.
+    #[serde(default)]
+    ran: String,
+    /// The commits it pushed, `owner/name@sha`.
+    #[serde(default)]
+    commits: Vec<String>,
+}
+
+/// Drive's trace of a turn: its session, linked with the export kept, the
+/// commits it pushed, linked, and an update saying what ran.
+async fn trace(
+    State(app): State<Arc<App>>,
+    Client(client, _): Client,
+    Path(key): Path<String>,
+    Json(input): Json<TraceIn>,
+) -> AppResult<StatusCode> {
+    let commits = input
+        .commits
+        .iter()
+        .map(|c| Link::new(LinkKind::Commit, c, None))
+        .collect::<Result<Vec<_>, _>>()?;
+    let trace = Trace {
+        session: &input.session,
+        agent: &input.agent,
+        export: &input.export,
+        ran: &input.ran,
+        commits: &commits,
+    };
+    app.store
+        .trace_work_package(&key, &client.user_id, &trace)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// A session attached to a package, export and all.
+async fn session(
+    State(app): State<Arc<App>>,
+    Path((key, session)): Path<(String, String)>,
+) -> AppResult<Json<WorkSession>> {
+    Ok(Json(app.store.work_package_session(&key, &session).await?))
 }
 
 #[derive(Deserialize)]
@@ -976,6 +1030,71 @@ mod tests {
         assert_eq!(answer.body["state"], "backlog", "{}", answer.body);
         let taken = b.call("drive", &post, "/work/next", None).await;
         assert_eq!(taken.body["key"], key.as_str());
+    }
+
+    /// Drive's trace of a turn (#229): its session, kept as exported, and
+    /// the commits it pushed, linked, with an update naming them, as
+    /// drive; anyone who reads the board reads the session back.
+    #[tokio::test]
+    async fn drive_attaches_its_session_and_commits() {
+        use work::EventKind as K;
+        let Some(t) = testing::app(|_| {}).await else {
+            return;
+        };
+        let b = board(&t.app).await;
+        let post = Method::POST;
+        let made = json!({"title": "Trace", "body": "trailers", "repo": "uzcode/uzcode"});
+        let made = b.call("owner", &post, "/work", Some(made)).await;
+        let key = made.body["key"].as_str().unwrap().to_string();
+        let path = |tail: &str| format!("/work/{key}{tail}");
+        let sha = json!({"sha": work::body_sha("trailers")});
+        b.call("owner", &post, &path("/approve"), Some(sha)).await;
+        b.call("drive", &post, "/work/next", None).await;
+
+        let export = json!({"uzcode_session": 1, "model": "m", "messages": []});
+        let trace = json!({
+            "session": "20261227-101500", "agent": "uz anthropic/claude-opus-5.5",
+            "export": export, "ran": "2 commands", "commits": ["uzcode/uzcode@ABCDEF1234"],
+        });
+        b.step(
+            "drive",
+            post.clone(),
+            &path("/sessions"),
+            Some(trace),
+            iam::WORK_RUN,
+            StatusCode::NO_CONTENT,
+        )
+        .await;
+        b.last_is(&key, "drive", K::Update).await;
+        let events = b.events(&key).await;
+        assert_eq!(
+            events.last().unwrap().body,
+            "session 20261227-101500 on uz anthropic/claude-opus-5.5\n2 commands"
+        );
+        let links = b.app.store.work_package_links(&key).await.unwrap();
+        let targets: Vec<_> = links.iter().map(|l| (l.kind, l.target.as_str())).collect();
+        assert!(targets.contains(&(LinkKind::Session, "20261227-101500")));
+        assert!(targets.contains(&(LinkKind::Commit, "uzcode/uzcode@abcdef1234")));
+
+        let read = b
+            .step(
+                "reviewer",
+                Method::GET,
+                &path("/sessions/20261227-101500"),
+                None,
+                "work.read",
+                StatusCode::OK,
+            )
+            .await;
+        assert_eq!(read.body["export"], export);
+        assert_eq!(read.body["created_by"], b.who("drive").id.to_string());
+        let none = b
+            .call("reviewer", &Method::GET, &path("/sessions/nothing"), None)
+            .await;
+        assert_eq!(none.status, StatusCode::NOT_FOUND, "{}", none.body);
+        let bad = json!({"session": "s", "agent": "uz m", "export": {}, "commits": ["nope"]});
+        let bad = b.call("drive", &post, &path("/sessions"), Some(bad)).await;
+        assert_eq!(bad.status, StatusCode::BAD_REQUEST, "{}", bad.body);
     }
 
     /// A move the state machine doesn't allow is a 409, a package there

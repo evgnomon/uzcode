@@ -1161,6 +1161,114 @@ impl Store {
         .await?;
         Ok(rows.into_iter().map(Link::from).collect())
     }
+
+    /// Drive's trace of one turn on `key`, by `actor`, in one transaction:
+    /// the session as exported, linked as a `session`; the commits it
+    /// pushed, each linked as a `commit`; and an `update` saying what ran.
+    /// A session attached again (its turn went on after a stop) replaces
+    /// its export. A closed package takes it too: the trace is history.
+    pub async fn trace_work_package(
+        &self,
+        key: &str,
+        actor: &Uuid,
+        trace: &Trace<'_>,
+    ) -> WorkResult<()> {
+        let session = Link::new(LinkKind::Session, trace.session, None)?;
+        let agent = trace.agent.trim();
+        if agent.is_empty() || agent.len() > 200 {
+            return Err(WorkError::Invalid(
+                "a session names the agent it ran on: uz and its model".into(),
+            ));
+        }
+        if let Some(other) = trace.commits.iter().find(|l| l.kind != LinkKind::Commit) {
+            return Err(WorkError::Invalid(format!(
+                "a session's trace links commits, not a {} link",
+                other.kind
+            )));
+        }
+        if !trace.export.is_object() {
+            return Err(WorkError::Invalid(
+                "a session's export is the object uz agent export writes".into(),
+            ));
+        }
+        let mut tx = self.work_tx().await?;
+        let package = lock(&mut tx, key).await?;
+        let now = Utc::now();
+        sqlx::query(
+            "INSERT INTO work_package_sessions
+                 (package_id, session, agent, export, created_by, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT (package_id, session)
+             DO UPDATE SET agent = $3, export = $4, created_by = $5, created_at = $6",
+        )
+        .bind(package.id)
+        .bind(&session.target)
+        .bind(agent)
+        .bind(trace.export)
+        .bind(actor)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        add_link(&mut tx, &package, actor, &session).await?;
+        for commit in trace.commits {
+            add_link(&mut tx, &package, actor, commit).await?;
+        }
+        let ran = trace.ran.trim();
+        let body = match ran.is_empty() {
+            true => format!("session {} on {agent}", session.target),
+            false => format!("session {} on {agent}\n{ran}", session.target),
+        };
+        log(
+            &mut tx,
+            package.id,
+            actor,
+            NewEvent::note(EventKind::Update, &body),
+            now,
+        )
+        .await?;
+        Ok(tx.commit().await?)
+    }
+
+    /// The session `session` attached to `key`, export and all.
+    pub async fn work_package_session(&self, key: &str, session: &str) -> WorkResult<WorkSession> {
+        let package = self.work_package(key).await?;
+        let pool = self.work_pool().await?;
+        sqlx::query_as(
+            "SELECT session, agent, export, created_by, created_at FROM work_package_sessions
+             WHERE package_id = $1 AND session = $2",
+        )
+        .bind(package.id)
+        .bind(session)
+        .fetch_optional(&pool)
+        .await?
+        .ok_or_else(|| WorkError::NotFound(format!("{} session {session}", package.key)))
+    }
+}
+
+/// One turn of drive on a package, as it attaches it.
+#[derive(Debug, Clone, Copy)]
+pub struct Trace<'a> {
+    /// The session's name, like `20261227-101500`.
+    pub session: &'a str,
+    /// `uz <model>`.
+    pub agent: &'a str,
+    /// The conversation as `uz agent export` writes it.
+    pub export: &'a serde_json::Value,
+    /// What ran, in a few lines: the update's body after its first line.
+    pub ran: &'a str,
+    /// The commits it pushed, `commit` links.
+    pub commits: &'a [Link],
+}
+
+/// A session attached to a package.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow, Serialize)]
+pub struct WorkSession {
+    pub session: String,
+    pub agent: String,
+    pub export: serde_json::Value,
+    /// Who attached it: drive's identity.
+    pub created_by: Uuid,
+    pub created_at: DateTime<Utc>,
 }
 
 /// Link `package`, locked in `tx`, to what `link` points at, by `actor`; a
