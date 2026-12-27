@@ -61,14 +61,21 @@ fn find_runner() -> Result<Runner> {
         Some(api) => crate::login::address(&api)?,
         None => crate::work::Where::find(None, None, None, None)?.api,
     };
-    Ok(Runner {
-        api,
-        key,
-        http: reqwest::Client::new(),
-    })
+    Ok(Runner::new(api, key))
 }
 
 impl Runner {
+    fn new(api: String, key: String) -> Runner {
+        // With the model lists cached, this is the first client uz makes, so
+        // the provider is installed here too, see `kube::cloudflare::client`.
+        let _ = rustls_graviola::default_provider().install_default();
+        Runner {
+            api,
+            key,
+            http: reqwest::Client::new(),
+        }
+    }
+
     /// One call; `None` for a 204.
     async fn call(&self, method: Method, path: &str, body: Option<Value>) -> Result<Option<Value>> {
         let mut request = self
@@ -687,6 +694,13 @@ mod tests {
                 {"kind": "answer", "actor": "u-ada", "body": "index", "at": "2026-05-03T08:00:00Z"},
             ],
         })
+    }
+
+    #[test]
+    fn a_runner_needs_no_client_made_before_it() {
+        // Panics when no TLS provider is installed.
+        let runner = Runner::new("https://api.example.com".into(), "key".into());
+        assert_eq!(runner.api, "https://api.example.com");
     }
 
     #[test]

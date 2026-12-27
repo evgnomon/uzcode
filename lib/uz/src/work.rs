@@ -147,6 +147,8 @@ pub struct Board {
 impl Board {
     pub fn new(at: Where) -> Result<Board> {
         let keep_as = format!("{}.{}", login::keep_name(&at.iam)?, at.client);
+        // graviola is pure Rust, see `kube::cloudflare::client`.
+        let _ = rustls_graviola::default_provider().install_default();
         Ok(Board {
             api: at.api,
             login: Login {
