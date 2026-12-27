@@ -326,7 +326,7 @@ pub const RELEASES: &[Release] = &[
         chart: "vm/victoria-metrics-alert",
         version: "0.50.0",
         step: "log-alerts",
-        title: "Run vmalert against VictoriaLogs: alerts on Falco's events, kube-bench's regressions and IAM's break-glass changes",
+        title: "Run vmalert against VictoriaLogs: alerts on Falco's events, kube-bench's regressions, IAM's break-glass changes and k3s's exits",
         daemon: false,
     },
     Release {

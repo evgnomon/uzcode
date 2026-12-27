@@ -218,6 +218,19 @@ with the zones that ship this way, and the daemon finds it with
 kube-proxy's read-only credentials. `uz kube logs --node ingress-1` shows
 them next to everything else.
 
+Every other node sends the part of its journal you need when k3s falls
+over: `k3s.service` (or `k3s-agent.service`), the daemon, systemd's own
+lines and the kernel's, so reading why a controller's k3s died takes a
+query, not a debug pod:
+
+```sh
+uz kube logs --since 1d 'host:controllers-*' 'journal.identifier:k3s' '"leaderelection lost"'
+```
+
+The kubelet's volume chatter is left out, and k3s's floods of 503s are
+held to a few lines a minute. When systemd says k3s exited on its own,
+`vmalert-logs` fires `K3sExited`, with the node and the exit status.
+
 It remembers how far it got in `/var/lib/uzcode/logs.json`, and only once
 VictoriaLogs took the lines, so a restart or a rotated file loses nothing
 and sends nothing twice.
