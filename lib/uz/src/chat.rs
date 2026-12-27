@@ -220,7 +220,7 @@ static AI: AtomicBool = AtomicBool::new(false);
 pub static NO_SUBAGENTS: AtomicBool = AtomicBool::new(false);
 /// `--drive`: uz suggests what's next and runs approved work packages; see
 /// [`drive`].
-pub use drive::{DRIVE, read_issue};
+pub use drive::{DRIVE, SILENT, read_issue};
 
 /// Whether subagents are on: the `task` tool, and compaction on a faster model.
 fn subagents() -> bool {
@@ -870,7 +870,9 @@ async fn run(
             drive::suggesting(step.suggesting);
             drive::set_alone(step.alone);
             drive::set_agent(&session.model);
+            out::mute(step.alone && drive::silent());
             let went = send_line(&mut session, &step.line, None, &mut shown).await;
+            out::mute(false);
             drive::set_alone(false);
             drive::suggesting(false);
             let trail = session.trail();
@@ -5589,6 +5591,7 @@ fn start_with(start: Start) -> ExitCode {
     crate::claude::LONG_CACHE.store(has("--long-cache"), Ordering::Relaxed);
     NO_SUBAGENTS.store(has("--no-subagents"), Ordering::Relaxed);
     DRIVE.store(has("--drive"), Ordering::Relaxed);
+    SILENT.store(has("--silent"), Ordering::Relaxed);
     let search = [
         ("--parallel", Search::Parallel),
         ("--exa", Search::Exa),

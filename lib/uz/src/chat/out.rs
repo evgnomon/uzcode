@@ -9,7 +9,7 @@
 use std::io::{IsTerminal, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::process::ExitStatus;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,6 +23,26 @@ static PRINTED: AtomicU64 = AtomicU64::new(0);
 
 fn printed() {
     PRINTED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// A turn whose output nobody reads is running (`uz --drive --silent`):
+/// only [`notice`] prints.
+static MUTED: AtomicBool = AtomicBool::new(false);
+
+/// Mutes the chat's output (`true`) or turns it back on.
+pub(super) fn mute(on: bool) {
+    MUTED.store(on, Ordering::Relaxed);
+}
+
+fn muted() -> bool {
+    MUTED.load(Ordering::Relaxed)
+}
+
+/// A status line that prints even while the output is muted: drive's own.
+pub(super) fn notice(text: &str) {
+    let muted = MUTED.swap(false, Ordering::Relaxed);
+    note(text);
+    MUTED.store(muted, Ordering::Relaxed);
 }
 
 /// The reply's highlighting, when stdout is a terminal and NO_COLOR is unset.
@@ -40,6 +60,9 @@ pub(super) fn tty() -> bool {
 /// turning (subagents note what they do while it does); it comes back on
 /// the line after.
 pub(super) fn note(text: &str) {
+    if muted() {
+        return;
+    }
     printed();
     if headless::on() {
         return headless::emit(json!({"type": "note", "text": text}));
@@ -74,6 +97,9 @@ impl Call {
     /// note); otherwise the outcome comes on a line of its own, the title
     /// again in front.
     pub(super) fn done(self, status: ExitStatus) {
+        if muted() {
+            return;
+        }
         let color = tty() && std::env::var_os("NO_COLOR").is_none();
         let outcome = outcome(status, self.since.elapsed(), color);
         if headless::on() {
@@ -120,6 +146,9 @@ fn outcome(status: ExitStatus, took: Duration, color: bool) -> String {
 
 /// Text that is already laid out, like a list of models.
 pub(super) fn raw(text: &str) {
+    if muted() {
+        return;
+    }
     printed();
     if headless::on() {
         return headless::emit(json!({"type": "raw", "text": headless::plain(text)}));
@@ -129,6 +158,9 @@ pub(super) fn raw(text: &str) {
 
 /// A piece of the model's reply as it streams in.
 pub(super) fn text(text: &str) {
+    if muted() {
+        return;
+    }
     printed();
     if headless::on() {
         return headless::emit(json!({"type": "text", "text": text}));
@@ -143,6 +175,9 @@ pub(super) fn text(text: &str) {
 /// What the reply's highlighting still holds back, printed: the reply ended
 /// or was stopped.
 pub(super) fn text_end() {
+    if muted() {
+        return;
+    }
     if let Some(hl) = HL.as_ref() {
         print!("{}", hl.lock().unwrap().finish());
         let _ = std::io::stdout().flush();
@@ -151,6 +186,9 @@ pub(super) fn text_end() {
 
 /// The model's reply is complete.
 pub(super) fn reply_end() {
+    if muted() {
+        return;
+    }
     printed();
     if headless::on() {
         return headless::emit(json!({"type": "reply_end"}));
@@ -161,6 +199,9 @@ pub(super) fn reply_end() {
 
 /// What a command prints, as it comes or as job_output reads it.
 pub(super) fn output(job: usize, bytes: &[u8]) {
+    if muted() {
+        return;
+    }
     printed();
     if headless::on() {
         let text = headless::plain(&String::from_utf8_lossy(bytes));
@@ -173,6 +214,9 @@ pub(super) fn output(job: usize, bytes: &[u8]) {
 
 /// A file about to be written or edited, from `before` to `after`.
 pub(super) fn diff(path: &str, before: &str, after: &str) {
+    if muted() {
+        return;
+    }
     printed();
     if headless::on() {
         let text = super::diff::render(before, after, false);

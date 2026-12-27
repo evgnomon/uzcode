@@ -27,6 +27,7 @@ const CHAT_FLAGS: &[&str] = &[
     "--long-cache",
     "--no-subagents",
     "--drive",
+    "--silent",
     "--parallel",
     "--exa",
     "--duckduckgo",
@@ -118,6 +119,7 @@ fn main() -> ExitCode {
         uz::claude::LONG_CACHE.store(has("--long-cache"), std::sync::atomic::Ordering::Relaxed);
         uz::chat::NO_SUBAGENTS.store(has("--no-subagents"), std::sync::atomic::Ordering::Relaxed);
         uz::chat::DRIVE.store(has("--drive"), std::sync::atomic::Ordering::Relaxed);
+        uz::chat::SILENT.store(has("--silent"), std::sync::atomic::Ordering::Relaxed);
         return uz::chat::main(
             has("--ask"),
             has("--output"),
@@ -159,7 +161,7 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     println!(
-        "Usage: uz --remote [--listen ADDR] [--new-url] [agent flags] | uz --tui [URL]\n       uz [--ask] [--output] [--commands] [--no-shell] [--long-cache] [--no-subagents] [--drive [--drive-repo REPO]] [--subagent-model MODEL] [--subagent-effort LEVEL] [--provider-order P1,P2] [--parallel|--exa|--duckduckgo] | <command> [<args>]\n"
+        "Usage: uz --remote [--listen ADDR] [--new-url] [agent flags] | uz --tui [URL]\n       uz [--ask] [--output] [--commands] [--no-shell] [--long-cache] [--no-subagents] [--drive [--silent] [--drive-repo REPO]] [--subagent-model MODEL] [--subagent-effort LEVEL] [--provider-order P1,P2] [--parallel|--exa|--duckduckgo] | <command> [<args>]\n"
     );
     println!("With no command, uz is a coding agent: talk to it and it runs commands and");
     println!("edits files for you, through the providers in ~/.config/uzcode/agent.yaml:");
@@ -187,8 +189,11 @@ fn print_usage() {
     println!("`uz --drive` turns it around: uz drives. It suggests what to do next, from");
     println!("what waits for you on the board (`uz work`) and what it learned about you,");
     println!("and runs the work packages you approved one by one, a fresh context for each,");
-    println!("built only from the approved body and your answers (uz-drive's key goes in");
-    println!("UZ_DRIVE_API_KEY). Between them it asks the coming packages' questions ahead");
+    println!("built only from the approved body and your answers (uz-drive's key comes from");
+    println!("`uz work drive-key`). `--silent` only loops over the board: no suggestions,");
+    println!(
+        "and nothing printed but drive's own lines. Between them it asks the coming packages' questions ahead"
+    );
     println!("and proposes what it found missing, for you to approve; nothing from Forgejo");
     println!("reaches its prompts. `--drive-repo` is the forge `uz work draft` reads issues");
     println!("from: host, host/owner or host/owner/name; else the origin of your repo.");

@@ -57,6 +57,11 @@
 //!   the command as the question. A yes there lets the next turn on it take
 //!   that kind of step.
 //!
+//! With `--silent` (`UZ_SILENT`, `silent:` under `uz:`) uz only loops over
+//! the board: no "what next" turn, and a turn on the board prints nothing
+//! but drive's own lines (`· drive: ...`); Esc gives the prompt back. It is
+//! there until the board is all anyone needs.
+//!
 //! The board is `--api` (`UZ_API`, `api:`), else the cluster's in the user
 //! config, and uz calls it as `uz-drive` with `UZ_DRIVE_API_KEY`. Forgejo is
 //! only read for `uz work draft`, which hands issues to a model with no
@@ -83,6 +88,17 @@ pub(super) use trace::set_agent;
 
 /// `--drive` is on; set once at start.
 pub static DRIVE: AtomicBool = AtomicBool::new(false);
+
+/// `--silent` (`UZ_SILENT`, `silent:` under `uz:`) is on, with `--drive`:
+/// uz only loops over the board. No "what next" turn, and a turn on the
+/// board prints nothing but drive's own lines. Set once at start; it goes
+/// once the board is all anyone needs.
+pub static SILENT: AtomicBool = AtomicBool::new(false);
+
+/// Whether drive only loops over the board, printing only its own lines.
+pub(super) fn silent() -> bool {
+    on() && SILENT.load(Ordering::Relaxed)
+}
 
 /// A "what next" turn is running, so its questions and answers are kept.
 static SUGGESTING: AtomicBool = AtomicBool::new(false);
@@ -144,7 +160,7 @@ pub(super) fn on() -> bool {
 }
 
 fn note(text: &str) {
-    out::note(&format!("drive: {text}"));
+    out::notice(&format!("drive: {text}"));
 }
 
 /// The next line uz sends on its own, and how.
@@ -252,7 +268,7 @@ impl Drive {
     /// A driver that comes with a suggestion first.
     pub(super) fn new() -> Self {
         Self {
-            suggest: true,
+            suggest: !silent(),
             ..Self::default()
         }
     }
@@ -261,7 +277,7 @@ impl Drive {
     /// from the board again.
     pub(super) fn after_task(&mut self) {
         self.hold = false;
-        self.suggest = true;
+        self.suggest = !silent();
     }
 
     /// A turn uz sent ran to its end, `reply` its last word: the session
@@ -327,7 +343,9 @@ impl Drive {
                 wait: None,
             });
         }
-        if self.hold || packages::runner().is_err() {
+        // Silent, it looks at the board again even without a key yet: one
+        // issued meanwhile (`uz work drive-key`) is taken on the next look.
+        if self.hold || (!silent() && packages::runner().is_err()) {
             return None;
         }
         if !std::mem::replace(&mut self.board_waiting, true) {
