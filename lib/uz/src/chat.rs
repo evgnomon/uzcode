@@ -870,7 +870,9 @@ async fn run(
             let went = send_line(&mut session, &step.line, None, &mut shown).await;
             drive::set_alone(false);
             drive::suggesting(false);
-            if !went {
+            if went {
+                drive.turn_over(&session.last_reply()).await;
+            } else {
                 drive.stopped().await;
             }
             continue;
@@ -2844,6 +2846,25 @@ impl Session {
     /// Forgets the conversation, as a fresh uz would: only the system message
     /// stays, for the directory it is in now. What comes next is another
     /// session, saved in a file of its own.
+    /// The text of the model's last reply that has any: a turn's last word.
+    fn last_reply(&self) -> String {
+        self.messages
+            .iter()
+            .rev()
+            .filter(|m| m["role"] == "assistant")
+            .map(|m| match &m["content"] {
+                Value::String(text) => text.clone(),
+                Value::Array(parts) => parts
+                    .iter()
+                    .filter_map(|p| p["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                _ => String::new(),
+            })
+            .find(|text| !text.trim().is_empty())
+            .unwrap_or_default()
+    }
+
     fn forget(&mut self) {
         self.messages.retain(|m| m["role"] == "system");
         self.asked.clear();

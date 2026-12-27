@@ -18,11 +18,16 @@
 //!   the context and builds the turn only from the package's body (checked
 //!   against the sha256 it was approved with) and the answers given on it.
 //!   Linked issues are named, never quoted. It refuses a package whose body
-//!   isn't the approved one, and parks it. `drive decide` and `drive park`
-//!   then write in the package's log. Only when the board has nothing for
-//!   it does uz follow a Forgejo milestone as below. That is the overlap
-//!   while the board fills, and `--no-drive-forgejo`
-//!   (`UZ_NO_DRIVE_FORGEJO`, `no_drive_forgejo:`) turns it off.
+//!   isn't the approved one, and parks it. `drive decide` writes an
+//!   `update` in the package's log, `drive park` parks it with the question
+//!   and its options, and it comes back only through an answer on the
+//!   board (`/answer`, by someone with `work.answer`). When the turn ends
+//!   with the package still in progress, uz hands it in for review with the
+//!   turn's last reply as the summary (`/review`). Only when the board has
+//!   nothing for it does uz follow a Forgejo milestone as below. That is
+//!   the overlap while the board fills, and `--no-drive-forgejo`
+//!   (`UZ_NO_DRIVE_FORGEJO`, `no_drive_forgejo:`) turns it off. Either way,
+//!   when nothing can move without a person, uz waits on the board.
 //! - It follows a milestone. When the user picks one, the model calls
 //!   `drive follow`, and uz loops over the milestone's issues. For each one
 //!   it takes the oldest open issue nothing open blocks, clears the context,
@@ -40,15 +45,16 @@
 //!   (`drive decide`); the user vetoes by replying. What can't (deleting
 //!   data, an outside party, money, something only the user has) parks the
 //!   issue: `drive park` puts the question on it and the `parked` label, and
-//!   the loop goes on with the others. A reply to the question unparks it.
+//!   the loop goes on with the others. A reply alone doesn't unpark it
+//!   (uzcode/uzcode#227): a person takes the label off, or closes it.
 //!   Following starts with a runway turn: the questions the coming issues
 //!   will need go on their tickets before uz gets to them, so the answers
 //!   are in by then. When nothing is left that uz can do alone (only
 //!   parked, skipped or blocked issues, or none), it doesn't wait there: a
 //!   turn of its own picks the next milestone and follows it, and uz comes
-//!   back to the one it left once an answer is on one of its parked issues.
+//!   back to the one it left once one of its parked issues lost its label.
 //!   Only when no milestone can move without the user does uz wait, looking
-//!   for answers every few minutes. A digest says what was closed, decided
+//!   at the board, and at those labels, every few minutes. A digest says what was closed, decided
 //!   and parked when uz leaves a milestone, and the next turn starts with it.
 //!   Nothing a command runs waits on a terminal either: no editor, no
 //!   password prompt, gpg never asks for a PIN (see [`quiet_env`]). The
@@ -106,7 +112,7 @@ static DIGEST: Mutex<Option<String>> = Mutex::new(None);
 
 /// The label of an issue that waits for the user's answer.
 const PARKED: &str = "parked";
-/// What marks uz's own comments, so a reply after them can be told apart.
+/// What marks uz's own comments.
 const MARK: &str = "<!-- uz:";
 const MARK_PARK: &str = "<!-- uz:park -->";
 const MARK_DECIDED: &str = "<!-- uz:decided -->";
@@ -279,6 +285,15 @@ impl Drive {
         }
     }
 
+    /// A turn uz sent ran to its end, `reply` its last word: a package
+    /// still in progress is handed in for review with it as the summary.
+    pub(super) async fn turn_over(&mut self, reply: &str) {
+        if let Some(key) = self.package.take() {
+            after_package(&key, Some(reply)).await;
+        }
+        set_package(None);
+    }
+
     /// The user stopped what uz sent, or it failed: the prompt is theirs.
     pub(super) async fn stopped(&mut self) {
         take_want();
@@ -312,7 +327,7 @@ impl Drive {
     /// the user.
     pub(super) async fn next(&mut self) -> Option<Step> {
         if let Some(key) = self.package.take() {
-            after_package(&key).await;
+            after_package(&key, None).await;
         }
         set_package(None);
         let want = take_want();
@@ -352,7 +367,7 @@ impl Drive {
         }
         // Each pass leaves a milestone or starts one; a few are enough.
         for _ in 0..8 {
-            if let Some((repo, id)) = self.answered().await {
+            if let Some((repo, id)) = self.unparked().await {
                 if let Some(f) = self.follow.take() {
                     set_following(None);
                     note(&format!("setting \"{}\" aside for now", f.title));
@@ -397,8 +412,9 @@ impl Drive {
                     .map(|w| format!("\"{}\"", w.title))
                     .collect();
                 note(&format!(
-                    "no milestone can move without you: {} wait for your answers on their \
-                     issues; uz looks again every {} minutes (Esc stops)",
+                    "no milestone can move without you: {} wait for you to take the parked \
+                     label off their issues; uz looks at the board and at them again every {} \
+                     minutes (Esc stops)",
                     titles.join(", "),
                     POLL.as_secs() / 60
                 ));
@@ -553,8 +569,8 @@ impl Drive {
         self.suggest = true;
     }
 
-    /// A milestone that waited and now has an answer, taken off the list.
-    async fn answered(&mut self) -> Option<(String, u64)> {
+    /// A milestone that waited and can go on now, taken off the list.
+    async fn unparked(&mut self) -> Option<(String, u64)> {
         if self.waiting.is_empty() {
             return None;
         }
@@ -562,7 +578,7 @@ impl Drive {
         for i in 0..self.waiting.len() {
             if waiting_over(forge, &self.waiting[i]).await {
                 let w = self.waiting.remove(i);
-                note(&format!("\"{}\" has your answer; back to it", w.title));
+                note(&format!("\"{}\" can go on; back to it", w.title));
                 return Some((w.repo, w.id));
             }
         }
@@ -609,7 +625,7 @@ impl Drive {
              user: pick the milestone uz follows next yourself, the one they would most likely \
              pick. Go by what uz has learned about them (below), what they picked before, the \
              order a design gives, and which milestone's issues can be done without them. uz \
-             comes back to a milestone that waits once the user answers on its issues, so \
+             comes back to a milestone that waits once the user unparks its issues, so \
              don't pick those, nor the ones left with nothing to do alone.\n\n{milestones}\n\n\
              What uz has learned about the user, the newest last:\n{known}\n\n\
              Look around briefly if it helps (the issues, git log), but work on no issue in \
@@ -670,7 +686,7 @@ impl Drive {
                 note(&format!("#{n} closed"));
             } else if parked(&issue) {
                 note(&format!(
-                    "#{n} parked: it waits for your answer on the issue"
+                    "#{n} parked: it waits until you take the parked label off"
                 ));
             } else {
                 let tries = f.tries.entry(n).or_default();
@@ -685,21 +701,13 @@ impl Drive {
         }
         let mut open = forge.open_issues(&f.repo, f.id).await?;
         open.sort_by_key(|i| i["number"].as_u64().unwrap_or(u64::MAX));
-        // A parked issue the user answered goes back in the loop.
-        let mut waits = Vec::new();
-        for issue in open.iter_mut().filter(|i| parked(i)) {
-            let n = issue["number"].as_u64().unwrap_or_default();
-            let comments = forge.comments(&f.repo, n).await.unwrap_or_default();
-            if answered(&comments) {
-                forge.unpark(&f.repo, n).await?;
-                issue["labels"] = json!([]);
-                f.skipped.remove(&n);
-                f.tries.remove(&n);
-                note(&format!("#{n} has your answer; back in the loop"));
-            } else {
-                waits.push(n);
-            }
-        }
+        // A parked issue waits until a person takes the label off: a reply
+        // is Forgejo text, and no Forgejo text unparks anything (#227).
+        let waits: Vec<u64> = open
+            .iter()
+            .filter(|i| parked(i))
+            .filter_map(|i| i["number"].as_u64())
+            .collect();
         let workable: Vec<&Value> = open.iter().filter(|i| !parked(i)).collect();
         if matches!(f.last, Last::Issue(_)) {
             f.counts.push(workable.len());
@@ -810,37 +818,19 @@ fn parked(issue: &Value) -> bool {
         .is_some_and(|l| l.iter().any(|l| l["name"] == PARKED))
 }
 
-/// Whether someone replied after uz's last question on the issue. With no
-/// question of uz's on it, the user parked it themselves: it waits until
-/// they take the label off.
-fn answered(comments: &[Value]) -> bool {
-    let body = |c: &Value| c["body"].as_str().unwrap_or_default().to_string();
-    match comments.iter().rposition(|c| body(c).contains(MARK_PARK)) {
-        Some(asked) => comments[asked + 1..]
-            .iter()
-            .any(|c| !body(c).contains(MARK)),
-        None => false,
-    }
-}
-
 /// Whether a milestone uz left waiting can go on: one of the issues it
-/// waited on has an answer, lost its label, or isn't open in it anymore.
+/// waited on lost its label or isn't open in it anymore. Replies don't
+/// count: no Forgejo text unparks anything (#227).
 async fn waiting_over(forge: &Forge, w: &Waiting) -> bool {
     let Ok(open) = forge.open_issues(&w.repo, w.id).await else {
         return false;
     };
-    for &n in &w.parked {
-        match open.iter().find(|i| i["number"].as_u64() == Some(n)) {
-            None => return true,
-            Some(issue) if !parked(issue) => return true,
-            Some(_) => {
-                if answered(&forge.comments(&w.repo, n).await.unwrap_or_default()) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+    w.parked.iter().any(
+        |&n| match open.iter().find(|i| i["number"].as_u64() == Some(n)) {
+            None => true,
+            Some(issue) => !parked(issue),
+        },
+    )
 }
 
 /// The open milestones for the pick turn, each one uz won't follow now
@@ -888,22 +878,32 @@ fn forgejo() -> bool {
     !crate::flag::on(&args, "--no-drive-forgejo")
 }
 
-/// After a turn on a package: where it stands now.
-async fn after_package(key: &str) {
+/// After a turn on a package: where it stands now. With the turn's last
+/// reply, one still in progress is handed in for review, the reply its
+/// summary; without (the turn didn't run to its end), it stays.
+async fn after_package(key: &str, reply: Option<&str>) {
     let Ok(runner) = packages::runner() else {
         return;
     };
-    match runner.show(key).await {
-        Ok(p) => match p["state"].as_str().unwrap_or_default() {
-            "parked" => note(&format!(
-                "{key} parked: it waits for an answer on the board"
-            )),
-            "in_progress" => note(&format!(
-                "{key}'s turn is over; it stays in progress until it's handed in for review"
-            )),
-            state => note(&format!("{key} is {state} now")),
+    let state = match runner.show(key).await {
+        Ok(p) => p["state"].as_str().unwrap_or_default().to_string(),
+        Err(err) => return note(&format!("{key}: {err:#}")),
+    };
+    match (state.as_str(), reply) {
+        ("parked", _) => note(&format!(
+            "{key} parked: it waits for an answer on the board"
+        )),
+        ("in_progress", Some(reply)) => match runner.review(key, &packages::summary(reply)).await {
+            Ok(()) => {
+                note(&format!("{key} handed in for review"));
+                keep(&format!("handed {key} in for review"));
+            }
+            Err(err) => note(&format!("handing {key} in failed: {err:#}")),
         },
-        Err(err) => note(&format!("{key}: {err:#}")),
+        ("in_progress", None) => note(&format!(
+            "{key}'s turn didn't finish; it stays in progress on the board"
+        )),
+        (state, _) => note(&format!("{key} is {state} now")),
     }
 }
 
@@ -1550,7 +1550,7 @@ pub(super) async fn tool(args: &Value) -> Result<String> {
             Ok(if parking {
                 format!(
                     "{repo}#{issue} is parked with the question ({url}); uz skips it until the \
-                     user replies. Finish what can be done without the answer, then end your \
+                     user answers and takes the label off. Finish what can be done without the answer, then end your \
                      turn."
                 )
             } else {
@@ -1628,8 +1628,8 @@ fn decided_comment(choice: &str, why: &str) -> String {
     };
     format!(
         "{MARK_DECIDED}\n**Decided** (uz, driving on its own): {}{why}\n\nThis can be changed \
-         later. To veto it, reply here (reopen the issue if it's closed) and uz takes it up \
-         again.",
+         later. To veto it, reply here (reopen the issue if it's closed) and uz reads it \
+         the next time it takes the issue up.",
         choice.trim()
     )
 }
@@ -1650,8 +1650,9 @@ fn park_comment(question: &str, options: &[String], why: &str) -> String {
         text.push_str(&format!("\n{}\n", why.trim()));
     }
     text.push_str(
-        "\nReply here (a number is enough) and uz picks the issue up again on its next \
-         pass. Until then it goes on with the other issues.",
+        "\nReply here (a number is enough), then take the `parked` label off: uz picks the \
+         issue up again on its next pass, with your reply. A reply alone doesn't bring it \
+         back. Until then it goes on with the other issues.",
     );
     text
 }
@@ -1675,7 +1676,7 @@ pub(super) fn tool_spec() -> Value {
                         issues: decide writes a choice you made yourself on the issue \
                         (choice, note with why and how to change it), for anything that can \
                         be undone; park puts a question on the issue (question, options, \
-                        note) and holds it until the user replies, for a step that can't be \
+                        note) and holds it until the user answers, for a step that can't be \
                         undone or needs something only they have. Both act on the current \
                         issue without issue; on a work package's turn they act on the \
                         package: decide writes in its log, park parks it on the board. \
@@ -2374,7 +2375,7 @@ impl Forge {
                 Some(json!({
                     "name": PARKED,
                     "color": "#d97706",
-                    "description": "uz waits for your answer here: reply on the issue",
+                    "description": "uz waits for you: reply, then take this label off",
                 })),
             )
             .await?;
@@ -2387,17 +2388,6 @@ impl Forge {
             reqwest::Method::POST,
             &format!("/repos/{repo}/issues/{n}/labels"),
             Some(json!({"labels": [id]})),
-        )
-        .await
-        .map(drop)
-    }
-
-    async fn unpark(&self, repo: &str, n: u64) -> Result<()> {
-        let id = self.parked_label(repo).await?;
-        self.call(
-            reqwest::Method::DELETE,
-            &format!("/repos/{repo}/issues/{n}/labels/{id}"),
-            None,
         )
         .await
         .map(drop)
@@ -2567,18 +2557,10 @@ mod tests {
     }
 
     #[test]
-    fn a_parked_issue_waits_for_a_reply_after_the_question() {
-        let c = |body: &str| json!({"body": body});
+    fn a_parked_issue_waits_for_its_label_to_go() {
         let asked = park_comment("Delete the old bucket?", &["yes".into(), "no".into()], "");
         assert!(asked.contains("1. yes\n2. no"));
-        // Nothing after the question, or only uz's own comments: it waits.
-        assert!(!answered(&[c("work so far"), c(&asked)]));
-        assert!(!answered(&[c(&asked), c(&decided_comment("x", ""))]));
-        assert!(answered(&[c(&asked), c("1")]));
-        // A new question needs a new answer.
-        assert!(!answered(&[c(&asked), c("1"), c(&asked)]));
-        // Parked by the user, with no question of uz's: until the label goes.
-        assert!(!answered(&[c("hold this"), c("still")]));
+        assert!(asked.contains("take the `parked` label off"));
         assert!(parked(
             &json!({"labels": [{"name": "bug"}, {"name": PARKED}]})
         ));

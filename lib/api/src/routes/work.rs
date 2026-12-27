@@ -788,8 +788,11 @@ mod tests {
                 ok,
             )
             .await;
-        assert_eq!(answer.body["state"], "in_progress");
+        // Back in the backlog, where drive takes it up again.
+        assert_eq!(answer.body["state"], "backlog");
         b.last_is(&key, "reviewer", K::Answer).await;
+        let again = b.call("drive", &post, "/work/next", None).await;
+        assert_eq!(again.body["key"], key.as_str());
         b.call("drive", &post, &path("/review"), Some(summary))
             .await;
         let answer = b

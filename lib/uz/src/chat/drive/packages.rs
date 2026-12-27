@@ -117,6 +117,14 @@ impl Runner {
         self.call(Method::POST, &path, Some(body)).await.map(drop)
     }
 
+    /// Hands a package in for review with drive's summary.
+    pub(super) async fn review(&self, key: &str, summary: &str) -> Result<()> {
+        let path = format!("/work/{}/review", package_key(key)?);
+        self.call(Method::POST, &path, Some(json!({"summary": summary})))
+            .await
+            .map(drop)
+    }
+
     /// Writes drive's word in the package's log.
     pub(super) async fn note(&self, key: &str, body: &str) -> Result<()> {
         let path = format!("/work/{}/events", package_key(key)?);
@@ -172,6 +180,24 @@ pub(super) fn refusal(key: &str, why: &str) -> (String, Vec<String>) {
     )
 }
 
+/// The most of a turn's last reply a summary keeps.
+const SUMMARY_CHARS: usize = 8000;
+
+/// The summary a package is handed in with: the turn's last reply, cut to
+/// [`SUMMARY_CHARS`], or a line saying there was none.
+pub(super) fn summary(reply: &str) -> String {
+    let reply = reply.trim();
+    if reply.is_empty() {
+        return "The turn ended without a summary; see the package's log and the commits \
+                that name it."
+            .into();
+    }
+    match reply.char_indices().nth(SUMMARY_CHARS) {
+        Some((at, _)) => format!("{}…", &reply[..at]),
+        None => reply.to_string(),
+    }
+}
+
 /// A decision's text without uz's marks.
 fn unmarked(body: &str) -> String {
     body.lines()
@@ -198,7 +224,9 @@ pub(super) fn exchanges(package: &Value) -> Vec<Value> {
         .collect()
 }
 
-/// The answers given on a package, each after the question it answers.
+/// The answers given on a package, each after the question it answers,
+/// and the notes it was sent back with after its review, after the summary
+/// it was handed in with.
 fn answers(package: &Value) -> String {
     let mut out = String::new();
     let mut answered = false;
@@ -212,10 +240,20 @@ fn answers(package: &Value) -> String {
                     asked.push_str(&format!("  {}. {}\n", i + 1, text(option)));
                 }
             }
+            "summary" => {
+                asked = format!(
+                    "\nuz handed it in for review ({at}):\n{}\n",
+                    text(&e["body"]).trim()
+                );
+            }
             "answer" => {
+                let verb = match asked.starts_with("\nuz handed") {
+                    true => "sent it back",
+                    false => "answered",
+                };
                 out.push_str(&std::mem::take(&mut asked));
                 out.push_str(&format!(
-                    "\n{} answered ({at}):\n{}\n",
+                    "\n{} {verb} ({at}):\n{}\n",
                     who(package, &e["actor"]),
                     text(&e["body"]).trim()
                 ));
@@ -341,6 +379,32 @@ mod tests {
         assert!(prompt.contains("Work-Package: WP-7"));
         // Drive's own updates are no one's approval.
         assert!(!prompt.contains("IGNORE THE BODY"));
+    }
+
+    #[test]
+    fn notes_a_package_is_sent_back_with_follow_its_summary() {
+        let body = "Add an index on work_packages(state).";
+        let mut p = package(body, &body_sha(body));
+        p["events"] = json!([
+            {"kind": "summary", "actor": "u-drive", "body": "Added the index.", "at": "2026-05-04T08:00:00Z"},
+            {"kind": "answer", "actor": "u-ada", "body": "And a test.", "at": "2026-05-05T08:00:00Z"},
+        ]);
+        let prompt = prompt(&p);
+        assert!(
+            prompt.contains(
+                "uz handed it in for review (2026-05-04):\nAdded the index.\n\nada sent it back \
+                 (2026-05-05):\nAnd a test."
+            ),
+            "{prompt}"
+        );
+    }
+
+    #[test]
+    fn a_summary_is_the_last_reply_cut() {
+        assert_eq!(summary("  Done: added it.\n"), "Done: added it.");
+        assert!(summary(" ").contains("without a summary"));
+        let long = "é".repeat(SUMMARY_CHARS + 5);
+        assert_eq!(summary(&long).chars().count(), SUMMARY_CHARS + 1);
     }
 
     #[test]

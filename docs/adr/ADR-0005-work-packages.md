@@ -111,8 +111,9 @@ pointer, never content: following it is for people, not for drive.
 
 ```
 proposal ──approve──▶ backlog ──next──▶ in_progress ──▶ review ──accept──▶ done
-   ▲                    ▲                  │   ▲           │
-   │                    │                  ▼   └──reopen───┘
+   ▲                    ▲ ▲                │               │
+   │                    │ └────────────────│───reopen──────┘
+   │                    │                  ▼
    │                    └──────answer──── parked
    └─── editing an approved body (from backlog, parked)
 
@@ -129,8 +130,10 @@ dropped: from any state before done
   part of its input.
 - **`review`**: drive finished, with a summary, its commits and its
   session linked.
-- **`done`**: someone accepted it. `review` can go back to `in_progress`
-  with notes, which become part of its input like an answer.
+- **`done`**: someone accepted it. `review` can go back to `backlog`
+  with notes, which become part of its input like an answer; drive takes
+  it up again by priority, the way it does after an answer (#227: a
+  package back in `in_progress` was one `next` never handed out).
 - **`dropped`**: from any state before `done`.
 - **Editing the body of an approved package sends it back to
   `proposal`** and clears the approval. What runs is always what was
@@ -152,7 +155,7 @@ Permissions in IAM (ADR-0003's `area.action`), first cut:
 | `work.plan` | priority and order in the backlog |
 | `work.run` | drive's own identity: `backlog` → `in_progress` by priority, `parked`, `review`, appending updates |
 | `work.answer` | answer a parked decision (`parked` → `backlog`) |
-| `work.accept` | `review` → `done`, or back to `in_progress` with notes |
+| `work.accept` | `review` → `done`, or back to `backlog` with notes |
 
 The roles that carry them (#220) keep `work.run` apart from the people's
 powers: drive's identity holds `work.read` and `work.run` only, so it can

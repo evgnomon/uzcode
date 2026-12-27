@@ -10,9 +10,9 @@
 //!
 //! ```text
 //! proposal ──approve──▶ backlog ──start──▶ in_progress ──finish──▶ review ──accept──▶ done
-//!    ▲                    ▲                   │   ▲                  │
-//!    │                    │                  park └──────reopen──────┘
-//!    │                    └──────answer──── parked
+//!    ▲                    ▲ ▲                 │                      │
+//!    │                    │ └──────────────── │ ─────reopen──────────┘
+//!    │                    └──────answer──── parked ◀──park
 //!    └─── editing an approved body (from backlog, parked)
 //!
 //! dropped: from any state before done
@@ -278,7 +278,8 @@ pub enum Action {
     Finish { summary: String },
     /// `review` → `done`.
     Accept,
-    /// `review` → `in_progress`, the notes becoming part of drive's input.
+    /// `review` → `backlog`, the notes becoming part of drive's input:
+    /// drive takes it up again by priority, as after an answer.
     Reopen { notes: String },
     /// Any state before `done` → `dropped`.
     Drop { reason: String },
@@ -296,7 +297,7 @@ impl Action {
             (Action::Answer { .. }, Parked) => Some(Backlog),
             (Action::Finish { .. }, InProgress) => Some(Review),
             (Action::Accept, Review) => Some(Done),
-            (Action::Reopen { .. }, Review) => Some(InProgress),
+            (Action::Reopen { .. }, Review) => Some(Backlog),
             (Action::Drop { .. }, from) if !from.is_closed() => Some(Dropped),
             _ => None,
         }
@@ -1251,7 +1252,7 @@ mod tests {
             Action::Answer { .. } => &[(Parked, Backlog)],
             Action::Finish { .. } => &[(InProgress, Review)],
             Action::Accept => &[(Review, Done)],
-            Action::Reopen { .. } => &[(Review, InProgress)],
+            Action::Reopen { .. } => &[(Review, Backlog)],
             Action::Drop { .. } => &[
                 (Proposal, Dropped),
                 (Backlog, Dropped),
