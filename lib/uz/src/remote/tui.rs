@@ -1594,9 +1594,9 @@ pub fn main(args: &[String]) -> ExitCode {
         println!("Ctrl-Shift-T opens the one closed last again and Ctrl-Tab goes through them.");
         println!("Enter sends, Esc stops the model, Ctrl-Q quits (the sessions go on on their");
         println!("remotes). With --drive (UZ_DRIVE, drive: true), the sessions it opens");
-        println!("run as `uz --drive`: they suggest what's next and follow a milestone, and");
-        println!("--drive-repo (a forge, host/owner or host/owner/name) says where milestones");
-        println!("come from.");
+        println!("run as `uz --drive`: they suggest what's next and run the work packages");
+        println!("approved on the board, and --drive-repo (a forge, host/owner or");
+        println!("host/owner/name) says where `uz work draft` reads issues from.");
         return ExitCode::SUCCESS;
     }
     let mut urls = Vec::new();

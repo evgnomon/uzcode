@@ -267,7 +267,9 @@ pub enum Action {
     /// `backlog` → `in_progress`, unless a package that isn't closed
     /// blocks it. Drive takes packages with [`Store::next_work_package`].
     Start,
-    /// `in_progress` → `parked`: drive needs an answer.
+    /// `in_progress` → `parked`: drive needs an answer. Or `backlog` →
+    /// `parked`: drive's runway asks a coming package's question before
+    /// it gets there (#228), so the answer is in by then.
     Park {
         question: String,
         options: Vec<String>,
@@ -293,7 +295,7 @@ impl Action {
         match (self, from) {
             (Action::Approve { .. }, Proposal) => Some(Backlog),
             (Action::Start, Backlog) => Some(InProgress),
-            (Action::Park { .. }, InProgress) => Some(Parked),
+            (Action::Park { .. }, InProgress | Backlog) => Some(Parked),
             (Action::Answer { .. }, Parked) => Some(Backlog),
             (Action::Finish { .. }, InProgress) => Some(Review),
             (Action::Accept, Review) => Some(Done),
@@ -1248,7 +1250,7 @@ mod tests {
         let to: &[(State, State)] = match action {
             Action::Approve { .. } => &[(Proposal, Backlog)],
             Action::Start => &[(Backlog, InProgress)],
-            Action::Park { .. } => &[(InProgress, Parked)],
+            Action::Park { .. } => &[(InProgress, Parked), (Backlog, Parked)],
             Action::Answer { .. } => &[(Parked, Backlog)],
             Action::Finish { .. } => &[(InProgress, Review)],
             Action::Accept => &[(Review, Done)],

@@ -91,6 +91,23 @@ prompt.
 - A package whose body doesn't match the sha256 it was approved with is
   refused and parked.
 
+As built (#228): drive's own turns around the packages run on the board
+too, and nothing in any of its prompts comes from Forgejo. A **runway**
+turn goes first when two or more approved packages are new to drive: it
+parks the coming ones that will need a person, straight from `backlog`,
+so the answers are in by the time drive gets there. When a package comes
+back for a third turn, a **triage** turn proposes smaller packages to
+replace it. Once nothing approved is left, a **review** turn checks what
+the run handed in and proposes what's missing. Drive proposes under its
+own name (`POST /work/proposals`, `work.run`), with no priority, and only
+a person approves. Those turns see a package's body only when it reads as
+approved, and of the other proposals only their keys, since nobody
+approved their words. The run's **digest** goes in the log of every
+package it names, not on Forgejo. The "what next" turn, with the user at
+the terminal, suggests from the board what waits on them, and does it
+with `uz work`, as them. The order of the work is the board's priority:
+there are no milestones to pick from.
+
 ### Accountability per package
 
 People act at the edges only: they approve a package into the backlog,
@@ -117,6 +134,7 @@ proposal ──approve──▶ backlog ──next──▶ in_progress ──�
    │                    └──────answer──── parked
    └─── editing an approved body (from backlog, parked)
 
+backlog ──park (the runway asks ahead)──▶ parked
 dropped: from any state before done
 ```
 
@@ -125,7 +143,8 @@ dropped: from any state before done
   with who approved it and when. Ordered by priority.
 - **`in_progress`**: drive took it (`next`: the top backlog package with
   nothing blocking it).
-- **`parked`**: drive needs an answer. The question and its options are
+- **`parked`**: drive needs an answer, on its turn or asked ahead from
+  `backlog` by the runway (#228). The question and its options are
   on the package. An answer sends it back to `backlog`, the answer becoming
   part of its input.
 - **`review`**: drive finished, with a summary, its commits and its
@@ -153,7 +172,7 @@ Permissions in IAM (ADR-0003's `area.action`), first cut:
 | `work.propose` | create and edit proposals, and link packages; drafts from issues land here under the proposer's name |
 | `work.approve` | `proposal` → `backlog`, pinning the body; `dropped` |
 | `work.plan` | priority and order in the backlog |
-| `work.run` | drive's own identity: `backlog` → `in_progress` by priority, `parked`, `review`, appending updates |
+| `work.run` | drive's own identity: `backlog` → `in_progress` by priority, `parked` (from `in_progress`, or from `backlog` ahead of its turn), `review`, appending updates, proposing under its own name (#228) |
 | `work.answer` | answer a parked decision (`parked` → `backlog`) |
 | `work.accept` | `review` → `done`, or back to `backlog` with notes |
 
@@ -229,7 +248,9 @@ cluster with `forgejo_host` and keeps the token in console/forgejo-work.
   for a login to the console itself.
 - **`lib/uz/src/chat/drive.rs`**: takes its work from `/work/next` and
   writes back to the package (milestone "No prompt reaches drive without
-  a named approver", #226–#231).
+  a named approver", #226–#231); its runway, triage, review and "what
+  next" turns read the board (#228). It no longer follows Forgejo
+  milestones.
 
 ## Order of work
 

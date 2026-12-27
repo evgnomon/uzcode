@@ -26,8 +26,8 @@
 //! a command changes in the shell stays for the next, see [`shell`];
 //! `--no-shell` (or `UZ_NO_SHELL=1`, or `no_shell: true` under `uz:` in the
 //! user config, see [`crate::flag`]) sends every line to the model. `--drive`
-//! turns the chat around: uz suggests what's next and follows a milestone
-//! of the forge issue by issue, see [`drive`]. The model can drive the chat
+//! turns the chat around: uz suggests what's next and runs the work
+//! packages people approved on the board, one by one, see [`drive`]. The model can drive the chat
 //! itself with the `chat` tool: `model` switches the model (no `model` lists
 //! them), `clear` clears the screen
 //! and the conversation context like Ctrl-L,
@@ -217,7 +217,8 @@ static AI: AtomicBool = AtomicBool::new(false);
 /// `--no-subagents`: no `task` tool, and compaction on the session's own
 /// model; set once at start, by `uz` or [`start_with`].
 pub static NO_SUBAGENTS: AtomicBool = AtomicBool::new(false);
-/// `--drive`: uz suggests what's next and follows a milestone; see [`drive`].
+/// `--drive`: uz suggests what's next and runs approved work packages; see
+/// [`drive`].
 pub use drive::{DRIVE, read_issue};
 
 /// Whether subagents are on: the `task` tool, and compaction on a faster model.
@@ -849,7 +850,7 @@ async fn run(
             return Ok(());
         }
         // With `--drive`, uz may have a line of its own to send before the
-        // user's: a suggestion, or the next issue of the milestone it follows.
+        // user's: a suggestion, or the next turn on the board.
         if drive::on()
             && ai
             && let Some(step) = drive.next().await
@@ -3877,7 +3878,7 @@ impl Session {
                     .filter(|o| !o.is_empty())
                     .collect();
                 if drive::alone() {
-                    note!("nobody is at the terminal: the model decides or parks the issue");
+                    note!("nobody is at the terminal: the model decides or parks the package");
                     Ok(drive::unattended(&arg("question"), &options))
                 } else {
                     let answer = ask_user(&arg("question"), &options);
@@ -3968,7 +3969,7 @@ impl Session {
                     "nobody is at the terminal to type a passphrase: uz drives on its own. \
                      Take a way that needs none (an https remote with the forge's token, a \
                      key already in the agent, a secret from the keyring), or drive park the \
-                     issue with what it needs"
+                     package with what it needs"
                 );
             }
             return self.run_on_terminal(command).await;
@@ -4258,7 +4259,7 @@ impl Session {
         if drive::alone() {
             bail!(
                 "the user said yes is theirs to give (--ask), and nobody is at the terminal: \
-                 uz drives on its own. If this step can't be undone, drive park the issue with \
+                 uz drives on its own. If this step can't be undone, drive park the package with \
                  the question; else take a way that deletes nothing"
             );
         }

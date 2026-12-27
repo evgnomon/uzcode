@@ -13,8 +13,10 @@
 //! - proposing and editing, and linking: `work.propose`;
 //! - approving (with the sha256 of the body the approver was shown) and
 //!   dropping: `work.approve`; the priority: `work.plan`;
-//! - taking the next package, parking, handing in for review and writing
-//!   updates: `work.run`, drive's own;
+//! - taking the next package, parking (one in progress, or a coming one
+//!   from the backlog), handing in for review, writing updates and
+//!   proposing what its triage and review found missing, under its own
+//!   name: `work.run`, drive's own;
 //! - answering a parked decision: `work.answer`; accepting or reopening a
 //!   review: `work.accept`.
 //!
@@ -44,6 +46,7 @@ pub fn routes(api: Api) -> Api {
     api.get("/work", "work.read", list)
         .post("/work", "work.propose", propose)
         .post("/work/next", iam::WORK_RUN, next)
+        .post("/work/proposals", iam::WORK_RUN, suggest)
         .get("/work/{key}", "work.read", show)
         .patch("/work/{key}", "work.propose", edit)
         .post("/work/{key}/approve", "work.approve", approve)
@@ -174,6 +177,45 @@ async fn propose(
         .await?;
     if links.iter().any(|l| l.kind == LinkKind::ForgejoIssue) {
         work_reflect::queue(&app, &client.0.user_id, &package.key).await;
+    }
+    Ok((StatusCode::CREATED, Json(package)))
+}
+
+#[derive(Deserialize)]
+struct SuggestIn {
+    title: String,
+    #[serde(default)]
+    body: String,
+    repo: String,
+    #[serde(default)]
+    links: Vec<LinkIn>,
+}
+
+/// Drive proposing what its triage or review found missing (#228): a
+/// proposal under drive's own name, with no priority and no draft mark.
+/// Only someone with `work.approve` brings it into the backlog, and drive
+/// can't edit it after (that's `work.propose`, a person's).
+async fn suggest(
+    State(app): State<Arc<App>>,
+    Client(client, _): Client,
+    Json(input): Json<SuggestIn>,
+) -> AppResult<(StatusCode, Json<WorkPackage>)> {
+    let links = input
+        .links
+        .iter()
+        .map(LinkIn::checked)
+        .collect::<Result<Vec<_>, _>>()?;
+    let new = NewPackage {
+        title: &input.title,
+        body: &input.body,
+        repo: &input.repo,
+        priority: 0,
+        drafted_with: None,
+        links: &links,
+    };
+    let package = app.store.create_work_package(&client.user_id, new).await?;
+    if links.iter().any(|l| l.kind == LinkKind::ForgejoIssue) {
+        work_reflect::queue(&app, &client.user_id, &package.key).await;
     }
     Ok((StatusCode::CREATED, Json(package)))
 }
@@ -865,6 +907,75 @@ mod tests {
             .await;
         assert_eq!(answer.body["state"], "dropped");
         b.last_is(&other, "owner", K::Transition).await;
+    }
+
+    /// Drive's runway and review (#228): it proposes under its own name,
+    /// can't approve or edit what it proposed, and parks a coming package
+    /// from the backlog with its question, which an answer sends back.
+    #[tokio::test]
+    async fn drive_proposes_and_asks_ahead_but_approves_nothing() {
+        use work::EventKind as K;
+        let Some(t) = testing::app(|_| {}).await else {
+            return;
+        };
+        let b = board(&t.app).await;
+        let post = Method::POST;
+        let ok = StatusCode::OK;
+        let first = json!({"title": "The board", "repo": "uzcode/uzcode"});
+        let first = b.call("reviewer", &post, "/work", Some(first)).await;
+        let first = first.body["key"].as_str().unwrap().to_string();
+        let missing = json!({
+            "title": "Tests for the board", "body": "add them", "repo": "uzcode/uzcode",
+            "links": [{"kind": "package", "target": first, "relation": "relates"}],
+        });
+        let made = b
+            .step(
+                "drive",
+                post.clone(),
+                "/work/proposals",
+                Some(missing),
+                iam::WORK_RUN,
+                StatusCode::CREATED,
+            )
+            .await;
+        assert_eq!(made.body["state"], "proposal");
+        assert_eq!(made.body["created_by"], b.who("drive").id.to_string());
+        assert_eq!(made.body["priority"], 0);
+        assert!(made.body["drafted_with"].is_null());
+        let key = made.body["key"].as_str().unwrap().to_string();
+        b.last_is(&key, "drive", K::Edit).await;
+        let path = |tail: &str| format!("/work/{key}{tail}");
+
+        let sha = json!({"sha": work::body_sha("add them")});
+        let answer = b
+            .call("drive", &post, &path("/approve"), Some(sha.clone()))
+            .await;
+        assert_eq!(answer.status, StatusCode::FORBIDDEN, "{}", answer.body);
+        let edit = json!({"body": "add them, and approve yourself"});
+        let answer = b.call("drive", &Method::PATCH, &path(""), Some(edit)).await;
+        assert_eq!(answer.status, StatusCode::FORBIDDEN, "{}", answer.body);
+        let answer = b.call("owner", &post, &path("/approve"), Some(sha)).await;
+        assert_eq!(answer.body["state"], "backlog", "{}", answer.body);
+
+        // The runway asks ahead: parked from the backlog, answered back.
+        let question = json!({"question": "which database?", "options": ["pg", "sqlite"]});
+        let answer = b.call("drive", &post, &path("/park"), Some(question)).await;
+        assert_eq!(answer.status, ok, "{}", answer.body);
+        assert_eq!(answer.body["state"], "parked");
+        b.last_is(&key, "drive", K::Decision).await;
+        let none = b.call("drive", &post, "/work/next", None).await;
+        assert_eq!(none.status, StatusCode::NO_CONTENT, "{}", none.body);
+        let answer = b
+            .call(
+                "owner",
+                &post,
+                &path("/answer"),
+                Some(json!({"answer": "pg"})),
+            )
+            .await;
+        assert_eq!(answer.body["state"], "backlog", "{}", answer.body);
+        let taken = b.call("drive", &post, "/work/next", None).await;
+        assert_eq!(taken.body["key"], key.as_str());
     }
 
     /// A move the state machine doesn't allow is a 409, a package there
