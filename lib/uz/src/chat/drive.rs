@@ -12,6 +12,17 @@
 //! - It learns. The answers to those questions go in
 //!   `~/.local/state/uzcode/drive.md`, and so do the notes the model makes
 //!   with `drive remember`. The next suggestion reads them.
+//! - It takes approved work first (uzcode/uzcode#226). Before every turn
+//!   uz asks the board for the next work package someone approved
+//!   (`POST /work/next`, see [`packages`]). When there is one, it clears
+//!   the context and builds the turn only from the package's body (checked
+//!   against the sha256 it was approved with) and the answers given on it.
+//!   Linked issues are named, never quoted. It refuses a package whose body
+//!   isn't the approved one, and parks it. `drive decide` and `drive park`
+//!   then write in the package's log. Only when the board has nothing for
+//!   it does uz follow a Forgejo milestone as below. That is the overlap
+//!   while the board fills, and `--no-drive-forgejo`
+//!   (`UZ_NO_DRIVE_FORGEJO`, `no_drive_forgejo:`) turns it off.
 //! - It follows a milestone. When the user picks one, the model calls
 //!   `drive follow`, and uz loops over the milestone's issues. For each one
 //!   it takes the oldest open issue nothing open blocks, clears the context,
@@ -69,6 +80,8 @@ use std::time::Duration;
 use super::guard::{self, Kind, Refusal};
 use super::out;
 
+mod packages;
+
 /// `--drive` is on; set once at start.
 pub static DRIVE: AtomicBool = AtomicBool::new(false);
 
@@ -80,6 +93,10 @@ static ALONE: AtomicBool = AtomicBool::new(false);
 
 /// The issue the loop is on, for `decide` and `park` without one.
 static CURRENT: Mutex<Option<u64>> = Mutex::new(None);
+
+/// The work package the turn is on, for `decide` and `park` without an
+/// issue, and for parking what's refused.
+static PACKAGE: Mutex<Option<String>> = Mutex::new(None);
 
 /// What the model decided and parked since following began, for the digest.
 static LOG: Mutex<Vec<Logged>> = Mutex::new(Vec::new());
@@ -234,6 +251,15 @@ pub(super) struct Drive {
     /// The issues skipped in a milestone uz left, kept for when it comes
     /// back, so they don't take their tries again.
     skipped: BTreeMap<(String, u64), BTreeSet<u64>>,
+    /// The work package the last turn was on.
+    package: Option<String>,
+    /// The user stopped uz: it takes no package until their next task is
+    /// done or they pick a milestone.
+    hold: bool,
+    /// Why the board can't be read was said; not again until it can.
+    board_said: bool,
+    /// uz said it waits for approved work on the board.
+    board_waiting: bool,
 }
 
 impl Drive {
@@ -247,6 +273,7 @@ impl Drive {
 
     /// The user's own task is done: a suggestion comes next.
     pub(super) fn after_task(&mut self) {
+        self.hold = false;
         if self.follow.is_none() {
             self.suggest = true;
         }
@@ -255,6 +282,14 @@ impl Drive {
     /// The user stopped what uz sent, or it failed: the prompt is theirs.
     pub(super) async fn stopped(&mut self) {
         take_want();
+        self.hold = true;
+        self.board_waiting = false;
+        if let Some(key) = self.package.take() {
+            note(&format!(
+                "stopped working on {key}; it stays in progress on the board"
+            ));
+            set_package(None);
+        }
         self.suggest = false;
         self.pick = None;
         self.picking = false;
@@ -276,8 +311,29 @@ impl Drive {
     /// parked issues. It only waits when no milestone can move without
     /// the user.
     pub(super) async fn next(&mut self) -> Option<Step> {
+        if let Some(key) = self.package.take() {
+            after_package(&key).await;
+        }
+        set_package(None);
+        let want = take_want();
+        if want.is_some() {
+            self.hold = false;
+        }
+        // Approved work goes first, wherever uz is on a milestone.
+        if !self.hold
+            && let Some(step) = self.package_step().await
+        {
+            if let Some((repo, id)) = want {
+                // Picked by the user or a pick turn: followed after the package.
+                *WANT.lock().unwrap_or_else(|e| e.into_inner()) = Some((repo, id));
+            }
+            return Some(step);
+        }
+        if !forgejo() {
+            return self.board_wait();
+        }
         let picked = std::mem::take(&mut self.picking);
-        if let Some((repo, id)) = take_want() {
+        if let Some((repo, id)) = want {
             self.pick = None;
             let key = (repo.clone(), id);
             // The user may pick any milestone again; the pick turn may not.
@@ -366,6 +422,93 @@ impl Drive {
             suggesting: true,
             alone: false,
             wait: None,
+        })
+    }
+
+    /// The turn on the next approved work package, if the board has one.
+    /// A package whose body isn't the one approved is parked, not run.
+    async fn package_step(&mut self) -> Option<Step> {
+        let runner = match packages::runner() {
+            Ok(runner) => runner,
+            Err(err) => {
+                if !std::mem::replace(&mut self.board_said, true) {
+                    note(&format!("not taking work packages: {err:#}"));
+                }
+                return None;
+            }
+        };
+        // Each refused package is parked; a few in a row are enough.
+        for _ in 0..8 {
+            let taken = match runner.next().await {
+                Ok(Some(taken)) => taken,
+                Ok(None) => return None,
+                Err(err) => {
+                    if !std::mem::replace(&mut self.board_said, true) {
+                        note(&format!("the board can't be read: {err:#}"));
+                    }
+                    return None;
+                }
+            };
+            self.board_said = false;
+            self.board_waiting = false;
+            let key = taken["key"].as_str().unwrap_or_default().to_string();
+            // Its log for the answers, and its links; what's checked is what
+            // the turn gets.
+            let package = match runner.show(&key).await {
+                Ok(package) => package,
+                Err(err) => {
+                    note(&format!(
+                        "{key}: its log can't be read ({err:#}); without it"
+                    ));
+                    taken
+                }
+            };
+            if let Some(why) = packages::unapproved(&package) {
+                note(&format!("{key} refused: {why}"));
+                let (question, options) = packages::refusal(&key, &why);
+                if let Err(err) = runner.park(&key, &question, &options).await {
+                    note(&format!("parking {key} failed: {err:#}"));
+                }
+                keep(&format!("refused {key}: {why}"));
+                continue;
+            }
+            note(&format!(
+                "{key} {} (approved by {}, in {})",
+                package["title"].as_str().unwrap_or_default(),
+                packages::who(&package, &package["approved_by"]),
+                package["repo"].as_str().unwrap_or_default()
+            ));
+            self.package = Some(key.clone());
+            set_package(Some(key));
+            let yes = granted(&packages::exchanges(&package));
+            if !yes.is_empty() {
+                let what: Vec<&str> = yes.iter().map(|k| k.what()).collect();
+                note(&format!("you said yes to {}", what.join(", ")));
+            }
+            *GRANTED.lock().unwrap_or_else(|e| e.into_inner()) = yes;
+            return Some(Step::turn(packages::prompt(&package)));
+        }
+        None
+    }
+
+    /// With Forgejo off: wait for approved work on the board, when there is
+    /// a board to wait on and the user didn't stop uz.
+    fn board_wait(&mut self) -> Option<Step> {
+        if self.hold || packages::runner().is_err() {
+            return None;
+        }
+        if !std::mem::replace(&mut self.board_waiting, true) {
+            note(&format!(
+                "nothing approved on the board; uz looks again every {} minutes (Esc stops)",
+                POLL.as_secs() / 60
+            ));
+        }
+        Some(Step {
+            line: String::new(),
+            fresh: false,
+            suggesting: false,
+            alone: true,
+            wait: Some(POLL),
         })
     }
 
@@ -723,8 +866,45 @@ fn pick_lines(list: Vec<(String, Value)>, skip: &BTreeMap<(String, u64), &str>) 
 
 fn set_current(n: Option<u64>) {
     *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = n;
+    *PACKAGE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     GRANTED.lock().unwrap_or_else(|e| e.into_inner()).clear();
     REFUSED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+/// The turn is on work package `key` now (or on none).
+fn set_package(key: Option<String>) {
+    set_current(None);
+    *PACKAGE.lock().unwrap_or_else(|e| e.into_inner()) = key;
+}
+
+fn current_package() -> Option<String> {
+    PACKAGE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// uz follows Forgejo milestones when the board has nothing for it: the
+/// overlap while work moves onto packages. `--no-drive-forgejo` ends it.
+fn forgejo() -> bool {
+    let args: Vec<String> = std::env::args().collect();
+    !crate::flag::on(&args, "--no-drive-forgejo")
+}
+
+/// After a turn on a package: where it stands now.
+async fn after_package(key: &str) {
+    let Ok(runner) = packages::runner() else {
+        return;
+    };
+    match runner.show(key).await {
+        Ok(p) => match p["state"].as_str().unwrap_or_default() {
+            "parked" => note(&format!(
+                "{key} parked: it waits for an answer on the board"
+            )),
+            "in_progress" => note(&format!(
+                "{key}'s turn is over; it stays in progress until it's handed in for review"
+            )),
+            state => note(&format!("{key} is {state} now")),
+        },
+        Err(err) => note(&format!("{key}: {err:#}")),
+    }
 }
 
 /// Why `command` may not run, for the model; None when it may. While uz
@@ -747,6 +927,32 @@ pub(super) async fn refuses(command: &str) -> Option<String> {
         refusal.why,
         refusal.kind.what()
     );
+    if current().is_none()
+        && let Some(key) = current_package()
+    {
+        let first = REFUSED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(refusal.kind);
+        if !first {
+            return Some(format!(
+                "{head} {key} is parked with that question already. Finish what can be done \
+                 without it, then end your turn."
+            ));
+        }
+        return Some(match park_refused_package(&key, command, &refusal).await {
+            Ok(()) => format!(
+                "{head} uz parked {key} with the question on the board: a yes there lets the \
+                 next turn on it do {}. Don't route around the refusal. Finish what can be done \
+                 without it, then end your turn.",
+                refusal.kind.what()
+            ),
+            Err(err) => format!(
+                "{head} Parking {key} failed ({err:#}): drive park it with the question, then \
+                 end your turn."
+            ),
+        });
+    }
     let Some(issue) = current() else {
         return Some(format!(
             "{head} If the work needs it, drive park the issue it is for with the question; \
@@ -810,6 +1016,36 @@ async fn park_refused(issue: u64, command: &str, r: &Refusal) -> Result<(String,
     let what = format!("may uz run `{}`?", one_line(&redact(command)));
     record(&repo, issue, true, &what, &url);
     Ok((repo, url))
+}
+
+/// Parks the package with a refused command as the question, its kind's
+/// mark last, so a yes on the board lets the next turn on it run it.
+async fn park_refused_package(key: &str, command: &str, r: &Refusal) -> Result<()> {
+    let question = format!(
+        "May uz run this? It is {}: {}.\n\n```bash\n{}\n```\n\nuz refuses this in code while \
+         it drives alone (uzcode/uzcode#231).\n{}",
+        r.kind.what(),
+        r.why,
+        cut(&redact(command.trim()), 1500),
+        refused_mark(r.kind)
+    );
+    let options = [
+        format!(
+            "Yes: uz may do {} on its next turn on this package",
+            r.kind.what()
+        ),
+        "No: take another way".to_string(),
+    ];
+    packages::runner()?.park(key, &question, &options).await?;
+    note(&format!(
+        "{key} parked: may uz run `{}`?",
+        cut(&one_line(&redact(command)), 100)
+    ));
+    keep(&format!(
+        "parked {key}: may uz run `{}`?",
+        one_line(&redact(command))
+    ));
+    Ok(())
 }
 
 fn refused_mark(kind: Kind) -> String {
@@ -1271,11 +1507,15 @@ pub(super) async fn tool(args: &Value) -> Result<String> {
         }
         "decide" | "park" => {
             let parking = arg("action") == "park";
-            let issue = args["issue"]
+            let named = args["issue"]
                 .as_u64()
-                .or_else(|| arg("issue").trim_start_matches('#').parse().ok())
-                .or_else(current)
-                .context("which issue? give issue")?;
+                .or_else(|| arg("issue").trim_start_matches('#').parse().ok());
+            if named.is_none()
+                && let Some(key) = current_package()
+            {
+                return package_tool(&key, parking, args).await;
+            }
+            let issue = named.or_else(current).context("which issue? give issue")?;
             let forge = forge()?;
             let repo = forge.repo_for(repo).await?;
             let options: Vec<String> = args["options"]
@@ -1322,6 +1562,47 @@ pub(super) async fn tool(args: &Value) -> Result<String> {
              move_issue, close_milestone, decide, park"
         )),
     }
+}
+
+/// `drive decide` and `drive park` on the work package the turn is on: a
+/// decision goes in its log, a question parks it on the board.
+async fn package_tool(key: &str, parking: bool, args: &Value) -> Result<String> {
+    let arg = |k: &str| args[k].as_str().unwrap_or_default().trim().to_string();
+    let runner = packages::runner()?;
+    let why = match arg("note") {
+        n if n.is_empty() => String::new(),
+        n => format!("\n\n{n}"),
+    };
+    if parking {
+        let question = arg("question");
+        if question.is_empty() {
+            bail!("park needs the question");
+        }
+        let options: Vec<String> = args["options"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|o| o.as_str().map(|o| o.trim().to_string()))
+            .filter(|o| !o.is_empty())
+            .collect();
+        runner
+            .park(key, &format!("{question}{why}"), &options)
+            .await?;
+        note(&format!("{key} parked: {}", cut(&one_line(&question), 100)));
+        keep(&format!("parked {key}: {question}"));
+        return Ok(format!(
+            "{key} is parked with the question; it waits for an answer on the board. Finish \
+             what can be done without the answer, then end your turn."
+        ));
+    }
+    let choice = arg("choice");
+    if choice.is_empty() {
+        bail!("decide needs the choice");
+    }
+    runner.note(key, &format!("Decided: {choice}{why}")).await?;
+    note(&format!("{key} decided: {}", cut(&one_line(&choice), 100)));
+    keep(&format!("decided on {key}: {choice}"));
+    Ok(format!("written in {key}'s log; carry on"))
 }
 
 /// Keeps a decision or a question uz left on an issue, for the digest and
@@ -1396,8 +1677,9 @@ pub(super) fn tool_spec() -> Value {
                         be undone; park puts a question on the issue (question, options, \
                         note) and holds it until the user replies, for a step that can't be \
                         undone or needs something only they have. Both act on the current \
-                        issue without issue. Without repo, they act on the repo of the \
-                        milestone being followed.",
+                        issue without issue; on a work package's turn they act on the \
+                        package: decide writes in its log, park parks it on the board. \
+                        Without repo, they act on the repo of the milestone being followed.",
         "parameters": {"type": "object", "properties": {
             "action": {
                 "type": "string",
@@ -1530,6 +1812,8 @@ fn milestone_head(host: &str, f: &Follow) -> String {
 fn issue_prompt(host: &str, f: &Follow, issue: &Value, comments: &[Value]) -> String {
     let n = issue["number"].as_u64().unwrap_or_default();
     let mut text = milestone_head(host, f);
+    // The overlap: the board had nothing approved for uz, so this turn
+    // still comes from Forgejo (`--no-drive-forgejo` ends that).
     text.push_str(&format!(
         "Work on issue {}#{n}: {}\n\n{}\n",
         f.repo,

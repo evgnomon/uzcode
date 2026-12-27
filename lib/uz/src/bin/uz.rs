@@ -189,6 +189,9 @@ fn print_usage() {
     println!("follows the milestone you pick issue by issue, a fresh context for each;");
     println!("`--drive-repo` is where milestones come from: a forge (every repo you can see),");
     println!("host/owner or host/owner/name; else the origin of the repo you are in.");
+    println!("Approved work packages go first: with uz-drive's key in UZ_DRIVE_API_KEY,");
+    println!("each turn is the next package someone approved, built only from its approved");
+    println!("body and answers; `--no-drive-forgejo` stops following milestones meanwhile.");
     println!("Every flag can also be set as UZ_<FLAG> (UZ_NO_SHELL=1) or under `uz:` in");
     println!("config.yaml (no_shell: true); the command line wins, then the environment.");
     println!("It searches the web with Parallel, else Exa (their keys under search: in");
