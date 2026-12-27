@@ -19,7 +19,7 @@
 //! is `--api` (`UZ_API`, `api:`), else `https://api.<console_host>` of the
 //! cluster in the user config, as for `uz work`.
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use std::sync::OnceLock;
@@ -35,18 +35,22 @@ pub(super) struct Runner {
     http: reqwest::Client,
 }
 
-/// The API, found once; an error says why drive can't take packages.
+/// The API, kept once found; an error says why drive can't take packages.
+/// A miss isn't kept: drive looks again on its next turn, so a key issued
+/// while it runs (`uz work drive-key`) puts it on the board without a
+/// restart.
 pub(super) fn runner() -> Result<&'static Runner> {
-    static RUNNER: OnceLock<std::result::Result<Runner, String>> = OnceLock::new();
-    RUNNER
-        .get_or_init(|| find_runner().map_err(|e| format!("{e:#}")))
-        .as_ref()
-        .map_err(|e| anyhow!("{e}"))
+    static RUNNER: OnceLock<Runner> = OnceLock::new();
+    if let Some(runner) = RUNNER.get() {
+        return Ok(runner);
+    }
+    let found = find_runner()?;
+    Ok(RUNNER.get_or_init(|| found))
 }
 
 fn find_runner() -> Result<Runner> {
     let key = crate::flag::value(None, "--drive-api-key")
-        .or_else(|| crate::providers::settings().drive_api_key.clone())
+        .or_else(crate::providers::drive_key)
         .map(|k| k.trim().to_string())
         .filter(|k| !k.is_empty())
         .context(

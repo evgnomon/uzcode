@@ -1008,6 +1008,7 @@ pub(super) fn tool_spec() -> Value {
 /// The "what next" turn: the user is at the terminal, so it suggests from
 /// the board what waits on them.
 async fn suggest_prompt(first: bool) -> String {
+    let on_board = matches!(packages::runner(), Ok(runner) if runner.list(None).await.is_ok());
     let board = match packages::runner() {
         Ok(runner) => match runner.list(None).await {
             Ok(board) => {
@@ -1056,6 +1057,9 @@ async fn suggest_prompt(first: bool) -> String {
             cut(&digest, 6000)
         );
     }
+    if on_board {
+        return board_suggest_prompt(&when, &board, &known);
+    }
     format!(
         "[uz --drive] What next? You drive this session: read the user and suggest what they \
          most likely want to do now, so all they have to do is say yes.\n\n{when}\n\n\
@@ -1076,6 +1080,27 @@ async fn suggest_prompt(first: bool) -> String {
          a task instead, do it. When they say \"not now\", end the turn with a word, nothing \
          more. When you learn something that will hold (what they care about, what they \
          never want), call drive remember."
+    )
+}
+
+/// The "what next" turn once there is a board: people steer through it
+/// alone, so the picks go on it as proposals and the questions on the
+/// packages they're about; nothing is asked at the terminal.
+fn board_suggest_prompt(when: &str, board: &str, known: &str) -> String {
+    format!(
+        "[uz --drive] What next? Nothing on the board is ready for uz to run. People steer uz \
+         through the board alone: they approve proposals into the backlog, answer parked \
+         questions and accept or reopen what was handed in, there, when they come by. So \
+         don't ask at the terminal: no ask_user.\n\n{when}\n\n{board}\n\nWhat uz has \
+         learned about the user, the newest last:\n{known}\n\nWork out quietly what they \
+         most likely want done next: what unblocks the most, what follows from what they \
+         picked and turned down before, the open issues of the milestones they follow. Look \
+         around if it helps, briefly. Then put it on the board: each pick (three at most, \
+         none the board has already) as a proposal with drive propose, its body the prompt \
+         a turn gets once approved (what to do, and how it's checked), with the packages and \
+         issues it comes from. A question only a person can answer goes on the package it's \
+         about with drive park. Then end the turn with one short line naming what you put \
+         on the board. When the user gives you a task at the terminal instead, do it."
     )
 }
 

@@ -619,6 +619,13 @@ pub fn save_choice(provider: &str, model: &str) -> Result<PathBuf> {
     })
 }
 
+/// uz-drive's API key as the file has it now, read again each time, so a
+/// key `uz work drive-key` issued reaches a drive that is already running.
+pub fn drive_key() -> Option<String> {
+    let text = std::fs::read_to_string(path()).ok()?;
+    parse_settings(&text).ok()?.drive_api_key
+}
+
 /// Keeps `key` as uz-drive's API key, `drive_api_key:`.
 pub fn save_drive_key(key: &str) -> Result<PathBuf> {
     update(|top| {
