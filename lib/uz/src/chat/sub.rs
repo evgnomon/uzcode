@@ -350,7 +350,7 @@ fn tier(name: &str) -> Option<&'static [&'static str]> {
     match name.to_ascii_lowercase().as_str() {
         "fast" => Some(&["glm-5.3-flash", "claude-haiku-5.5"]),
         "balanced" => Some(&["glm-5.3", "claude-sonnet-5.5"]),
-        "strong" => Some(&["claude-opus-5.5"]),
+        "strong" => Some(&["claude-opus-5.6", "claude-opus-5.5"]),
         _ => None,
     }
 }
@@ -1551,7 +1551,7 @@ mod tests {
         let on = Choice::new("groq", "llama-3.3-70b-versatile");
         assert_eq!(
             picked(&both, on, "strong"),
-            s("openrouter", "anthropic/claude-opus-5.5", false)
+            s("openrouter", "anthropic/claude-opus-5.6", false)
         );
     }
 
@@ -1647,7 +1647,7 @@ mod tests {
         assert_eq!(asked(kind("edit"), &task("edit"), &parent), "opus");
         assert_eq!(asked(kind("explore"), &task("explore"), &parent), "haiku");
         let plan = plan(&parent);
-        assert!(plan.contains("edit on claude-opus-5.5"), "{plan}");
+        assert!(plan.contains("edit on claude-opus-5.6"), "{plan}");
         assert!(plan.contains("explore on claude-haiku-5.5"), "{plan}");
         assert!(is_kind("Edit") && !is_kind("build"));
     }

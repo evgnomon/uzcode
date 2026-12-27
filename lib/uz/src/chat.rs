@@ -141,13 +141,14 @@ const MODELS: &[&str] = &[
     "z-ai/glm-5.3",
     "meta/muse-spark-1.3",
     "openai/gpt-6-luna",
-    "anthropic/claude-opus-5.5",
+    "anthropic/claude-opus-5.6",
 ];
 /// What the Claude subscription serves, in OpenRouter's names (see
 /// `claude::model_id`).
 const CLAUDE_MODELS: &[&str] = &[
     "anthropic/claude-haiku-5.5",
     DEFAULT_CLAUDE_MODEL,
+    "anthropic/claude-opus-5.6",
     "anthropic/claude-opus-5.5",
 ];
 const DUCKDUCKGO: &str = "https://html.duckduckgo.com/html/";
@@ -7137,7 +7138,7 @@ mod tests {
         );
         assert_eq!(named("glm-5.3").as_deref(), Some("z-ai/glm-5.3"));
         assert_eq!(named("glm").as_deref(), Some("z-ai/glm-5.3"));
-        assert_eq!(named("opus").as_deref(), Some("anthropic/claude-opus-5.5"));
+        assert_eq!(named("opus").as_deref(), Some("anthropic/claude-opus-5.6"));
         assert_eq!(named("luna").as_deref(), Some("openai/gpt-6-luna"));
         assert_eq!(named("openai/gpt-5").as_deref(), Some("openai/gpt-5"));
         assert_eq!(named("nope"), None);
@@ -7151,7 +7152,7 @@ mod tests {
         let opus = |provider, model: &str| Some(Choice::new(provider, model));
         assert_eq!(
             named("opus", "openrouter"),
-            opus("openrouter", "anthropic/claude-opus-5.5")
+            opus("openrouter", "anthropic/claude-opus-5.6")
         );
         assert_eq!(
             named("\"anthropic/claude-opus-5.5 (Claude)\"", "openrouter"),
@@ -7159,7 +7160,7 @@ mod tests {
         );
         assert_eq!(
             named("opus", "claude"),
-            opus("claude", "anthropic/claude-opus-5.5")
+            opus("claude", "anthropic/claude-opus-5.6")
         );
         assert_eq!(
             named("opus copilot", "claude"),
@@ -7179,7 +7180,8 @@ mod tests {
 
     #[test]
     fn the_provider_order_beats_the_sessions_and_a_pin_beats_the_order() {
-        let pool = every_pool();
+        let mut pool = every_pool();
+        pool.push(Choice::new("copilot", "claude-opus-5-6"));
         let order = |o: &[&str]| o.iter().map(|p| p.to_string()).collect::<Vec<_>>();
         let pin = |m: &str, p: &str| vec![(m.to_string(), p.to_string())];
         let opus = |prefer: &Prefer, name: &str, session: &str| {
@@ -7201,15 +7203,20 @@ mod tests {
             opus(&elsewhere, "opus", "claude").as_deref(),
             Some("claude")
         );
-        // Copilot's `claude-opus-5-5` is the pinned `anthropic/claude-opus-5.5`.
+        // Copilot's `claude-opus-5-6` is the pinned `anthropic/claude-opus-5.6`.
         let pinned = Prefer::new(
             order(&["claude", "openrouter"]),
-            pin("anthropic/claude-opus-5.5", "copilot"),
+            pin("anthropic/claude-opus-5.6", "copilot"),
         );
         assert_eq!(opus(&pinned, "opus", "claude").as_deref(), Some("copilot"));
         assert_eq!(
-            opus(&pinned, "claude-opus-5.5", "claude").as_deref(),
+            opus(&pinned, "claude-opus-5.6", "claude").as_deref(),
             Some("copilot")
+        );
+        // A pin is for the one version: the older one is not pinned.
+        assert_eq!(
+            opus(&pinned, "claude-opus-5.5", "claude").as_deref(),
+            Some("claude")
         );
         // The provider named still wins over the pin.
         assert_eq!(
@@ -7217,7 +7224,7 @@ mod tests {
             Some("openrouter")
         );
         // A pin to a provider without the model falls back to the order.
-        let nowhere = Prefer::new(order(&["openrouter"]), pin("claude-opus-5.5", "groq"));
+        let nowhere = Prefer::new(order(&["openrouter"]), pin("claude-opus-5.6", "groq"));
         assert_eq!(
             opus(&nowhere, "opus", "claude").as_deref(),
             Some("openrouter")
@@ -7225,7 +7232,7 @@ mod tests {
         let known = order(&["openrouter", "claude", "copilot", "groq"]);
         let problems = nowhere.problems(&known, &pool);
         assert_eq!(problems.len(), 1, "{problems:?}");
-        assert!(problems[0].contains("groq has no claude-opus-5.5"));
+        assert!(problems[0].contains("groq has no claude-opus-5.6"));
         let unknown = Prefer::new(order(&["nope"]), pin("glm-5.3", "gone"));
         assert_eq!(unknown.problems(&known, &pool).len(), 2);
         assert!(pinned.problems(&known, &pool).is_empty());
@@ -7285,14 +7292,15 @@ mod tests {
         let none = Prefer::default();
         let named = |pool: &[Choice], name: &str| choice_named(pool, name, &none, "claude");
         let opus55 = Some(Choice::new("claude", "anthropic/claude-opus-5.5"));
-        assert_eq!(named(&pool, "opus"), opus55);
-        assert_eq!(named(&pool, "claude-opus"), opus55);
-        assert_eq!(named(&pool, "Claude-Opus"), opus55);
-        // A newer one, even only in OpenRouter's whole list, wins.
-        pool.push(Choice::extra("openrouter", "anthropic/claude-opus-5.6"));
-        let opus56 = Some(Choice::new("openrouter", "anthropic/claude-opus-5.6"));
+        let opus56 = Some(Choice::new("claude", "anthropic/claude-opus-5.6"));
         assert_eq!(named(&pool, "opus"), opus56);
-        assert_eq!(named(&pool, "anthropic/claude-opus"), opus56);
+        assert_eq!(named(&pool, "claude-opus"), opus56);
+        assert_eq!(named(&pool, "Claude-Opus"), opus56);
+        // A newer one, even only in OpenRouter's whole list, wins.
+        pool.push(Choice::extra("openrouter", "anthropic/claude-opus-5.7"));
+        let opus57 = Some(Choice::new("openrouter", "anthropic/claude-opus-5.7"));
+        assert_eq!(named(&pool, "opus"), opus57);
+        assert_eq!(named(&pool, "anthropic/claude-opus"), opus57);
         // A version named is that one.
         assert_eq!(named(&pool, "claude-opus-5.5"), opus55);
         assert_eq!(
@@ -7304,7 +7312,7 @@ mod tests {
             aliases: vec![("big".into(), "claude-opus".into())],
             ..Prefer::default()
         };
-        assert_eq!(choice_named(&pool, "big", &aliased, "claude"), opus56);
+        assert_eq!(choice_named(&pool, "big", &aliased, "claude"), opus57);
         // `glm` is GLM, not GLM Flash; `claude` is no one family.
         assert_eq!(
             named(&pool, "glm").map(|c| c.model),
@@ -7318,7 +7326,8 @@ mod tests {
 
     #[test]
     fn an_alias_is_the_model_it_means_through_other_aliases() {
-        let pool = every_pool();
+        let mut pool = every_pool();
+        pool.push(Choice::new("copilot", "claude-opus-5-6"));
         let alias = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
             pairs
                 .iter()
@@ -7328,26 +7337,26 @@ mod tests {
         let prefer = Prefer {
             aliases: alias(&[
                 ("opus", "claude-opus"),
-                ("Claude-Opus", "claude-opus-5.5"),
+                ("Claude-Opus", "claude-opus-5.6"),
                 ("fav", "glm-5.3"),
             ]),
             ..Prefer::new(Vec::new(), alias(&[("opus", "copilot")]))
         };
-        assert_eq!(prefer.resolve("OPUS"), "claude-opus-5.5");
+        assert_eq!(prefer.resolve("OPUS"), "claude-opus-5.6");
         assert_eq!(prefer.resolve("haiku"), "haiku");
         let named = |name: &str| choice_named(&pool, name, &prefer, "openrouter");
         // The pin on the alias is the pin on the model it means.
         assert_eq!(
             named("opus"),
-            Some(Choice::new("copilot", "claude-opus-5-5"))
+            Some(Choice::new("copilot", "claude-opus-5-6"))
         );
         assert_eq!(
             named("claude-opus"),
-            Some(Choice::new("copilot", "claude-opus-5-5"))
+            Some(Choice::new("copilot", "claude-opus-5-6"))
         );
         assert_eq!(
             named("opus openrouter"),
-            Some(Choice::new("openrouter", "anthropic/claude-opus-5.5"))
+            Some(Choice::new("openrouter", "anthropic/claude-opus-5.6"))
         );
         assert_eq!(
             named("fav"),
@@ -7378,14 +7387,15 @@ mod tests {
         assert_eq!(label(&pool, &pool[0]), "z-ai/glm-5.3-flash (OpenRouter)");
         assert_eq!(
             label(&pool, &pool[5]),
-            "anthropic/claude-opus-5.5 (OpenRouter)"
+            "anthropic/claude-opus-5.6 (OpenRouter)"
         );
-        assert_eq!(label(&pool, &pool[8]), "anthropic/claude-opus-5.5 (Claude)");
-        assert_eq!(label(&pool, &pool[9]), "gpt-4.1 (Copilot)");
-        assert_eq!(label(&pool, &pool[10]), "claude-opus-5-5 (Copilot)");
+        assert_eq!(label(&pool, &pool[8]), "anthropic/claude-opus-5.6 (Claude)");
+        assert_eq!(label(&pool, &pool[9]), "anthropic/claude-opus-5.5 (Claude)");
+        assert_eq!(label(&pool, &pool[10]), "gpt-4.1 (Copilot)");
+        assert_eq!(label(&pool, &pool[11]), "claude-opus-5-5 (Copilot)");
         assert_eq!(
             label(&openrouter_pool(), &pool[5]),
-            "anthropic/claude-opus-5.5 (OpenRouter)"
+            "anthropic/claude-opus-5.6 (OpenRouter)"
         );
         assert_eq!(common_name("claude-opus-5-5"), "claude-opus-5.5");
         assert_eq!(common_name("openai/gpt-6-luna"), "gpt-6-luna");
@@ -7773,18 +7783,18 @@ mod tests {
         s.messages = vec![json!({"role": "system", "content": "you are uz"})];
         let listed = s.switch("");
         assert!(
-            listed.contains("anthropic/claude-opus-5.5 (Claude)"),
+            listed.contains("anthropic/claude-opus-5.6 (Claude)"),
             "{listed}"
         );
         assert!(listed.contains(" gpt-4.1 (Copilot)\n"), "{listed}");
         let switched = s.switch("opus claude");
-        assert_eq!(switched, "· model anthropic/claude-opus-5.5 (Claude)\n");
+        assert_eq!(switched, "· model anthropic/claude-opus-5.6 (Claude)\n");
         assert_eq!(s.provider, "claude");
         assert!(
             s.messages[0]["content"]
                 .as_str()
                 .unwrap()
-                .contains("claude-opus-5.5")
+                .contains("claude-opus-5.6")
         );
         // Opus again stays on the provider the session is on.
         s.switch("opus");
