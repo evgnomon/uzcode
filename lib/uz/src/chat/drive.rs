@@ -40,8 +40,8 @@
 //!   what the run handed in and proposes what's missing. uz proposes under
 //!   its own name (`POST /work/proposals`): a proposal waits for a person's
 //!   approval, like anyone's. Then the run's digest goes in the log of
-//!   every package it names, and uz waits, looking at the board every few
-//!   minutes. The order of the work is the board's: its priority.
+//!   every package it names, and uz waits, looking at the board every 15
+//!   seconds. The order of the work is the board's: its priority.
 //! - It doesn't wait on the user while it runs. A turn on the board runs
 //!   alone: `ask_user` doesn't wait. What can be undone, the model decides
 //!   itself and writes in the package's log; what can't parks the package.
@@ -131,7 +131,7 @@ static GRANTED: Mutex<BTreeSet<Kind>> = Mutex::new(BTreeSet::new());
 static REFUSED: Mutex<BTreeSet<Kind>> = Mutex::new(BTreeSet::new());
 /// How long uz waits between looks at the board, when nothing on it is
 /// for uz.
-const POLL: Duration = Duration::from_secs(600);
+const POLL: Duration = Duration::from_secs(15);
 
 /// What the model did on a package, for the digest.
 struct Logged {
@@ -294,6 +294,9 @@ pub(super) struct Drive {
     board_waiting: bool,
     /// What the last look at the board saw, by column ([`counts`]).
     looked: Option<String>,
+    /// What uz last said it saw while waiting, silent: the next line comes
+    /// when that changes, not on every look.
+    seen: Option<String>,
     /// When the turn uz sent last began, for how long it took.
     since: Option<std::time::Instant>,
 }
@@ -334,6 +337,7 @@ impl Drive {
         self.took("stopped");
         self.hold = true;
         self.board_waiting = false;
+        self.seen = None;
         self.suggest = false;
         if let Some((key, title)) = self.package.take() {
             if let (Some(trail), Ok(runner)) = (trail, packages::runner()) {
@@ -360,6 +364,7 @@ impl Drive {
             && let Some(step) = self.board_step().await
         {
             self.board_waiting = false;
+            self.seen = None;
             // A run goes on without anyone at the terminal: a question
             // after it would hold the board until someone came by.
             self.suggest = false;
@@ -386,16 +391,19 @@ impl Drive {
             return None;
         }
         if silent() {
-            // Every look, for following a run later.
+            // Each change, for following a run later.
             let seen = self.looked.take().unwrap_or_else(|| "not read".into());
-            note(&format!(
-                "nothing to run ({seen}); looking again in {} minutes",
-                POLL.as_secs() / 60
-            ));
+            if self.seen.as_ref() != Some(&seen) {
+                note(&format!(
+                    "nothing to run ({seen}); looking again every {} seconds",
+                    POLL.as_secs()
+                ));
+                self.seen = Some(seen);
+            }
         } else if !std::mem::replace(&mut self.board_waiting, true) {
             note(&format!(
-                "nothing on the board for uz; it looks again every {} minutes (Esc stops)",
-                POLL.as_secs() / 60
+                "nothing on the board for uz; it looks again every {} seconds (Esc stops)",
+                POLL.as_secs()
             ));
         }
         Some(Step::wait())
