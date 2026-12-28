@@ -3545,6 +3545,12 @@ spec: {group: gateway.networking.k8s.io}
             .unwrap();
         assert!(setup < heartbeat && heartbeat < crs);
         assert!(console[heartbeat].contains("ctl:requestBodyAccess=Off"));
+        let work = console
+            .iter()
+            .position(|d| d.contains("^/work(/|$)"))
+            .unwrap();
+        assert!(setup < work && work < crs);
+        assert!(console[work].contains("ctl:requestBodyAccess=Off"));
         let mail = directives("mail");
         let jmap = mail.iter().position(|d| d.contains("/jmap")).unwrap();
         assert!(
