@@ -142,6 +142,13 @@ enum Command {
         #[arg(required = true)]
         notes: Vec<String>,
     },
+    /// Say something on a package without moving it: drive reads it the
+    /// next time it takes the package (takes work.answer).
+    Comment {
+        key: String,
+        #[arg(required = true)]
+        text: Vec<String>,
+    },
     /// Give a package up, from any state before done.
     Drop { key: String, reason: Vec<String> },
     /// Link a package to an issue, a PR, a commit, a session or another
@@ -195,6 +202,7 @@ const EXAMPLES: &str = "Examples:
   uz work answer WP-3 --option 2
   uz work accept WP-3
   uz work reopen WP-3 the tests are missing
+  uz work comment WP-3 mind the docs too    drive reads it when it takes WP-3
   uz work link WP-3 issue uzcode/uzcode#222
   uz work link WP-3 blocks WP-4
   uz work session WP-3                      what ran in its latest session
@@ -417,6 +425,12 @@ async fn run(cli: Cli) -> Result<()> {
                 .post(&key, "reopen", json!({"notes": notes.join(" ")}))
                 .await?,
         ),
+        Command::Comment { key, text } => {
+            board
+                .post(&key, "comments", json!({"body": text.join(" ")}))
+                .await?;
+            format!("commented on {key}\n")
+        }
         Command::Drop { key, reason } => work::moved_text(
             &board
                 .post(&key, "drop", json!({"reason": reason.join(" ")}))

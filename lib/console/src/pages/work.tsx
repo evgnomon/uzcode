@@ -765,6 +765,7 @@ function PackageView({ wp, permissions, onChanged }: { wp: WorkDetail; permissio
 
       <Links wp={wp} />
       <Log wp={wp} who={who} />
+      {may.comment ? <Comment wp={wp} onChanged={onChanged} /> : null}
     </article>
   );
 }
@@ -1136,6 +1137,35 @@ function Log({ wp, who }: { wp: WorkDetail; who: (id: string | null) => string }
         ))}
       </ol>
     </section>
+  );
+}
+
+/** A word on the package that moves nothing: in the log under your name, and in drive's input. */
+function Comment({ wp, onChanged }: { wp: WorkDetail; onChanged: () => void }) {
+  const [text, setText] = useState("");
+  const { busy, error, act } = useAct(onChanged);
+  return (
+    <form
+      aria-label="Comment"
+      className="mt-6"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (text.trim()) void act(() => post(path(wp, "comments"), { body: text.trim() })).then((ok) => ok && setText(""));
+      }}
+    >
+      {error ? <ErrorNote>{error}</ErrorNote> : null}
+      <textarea aria-label="Your comment" value={text} onChange={(e) => setText(e.target.value)} rows={3} placeholder="Say something on this package" className={TEXTAREA} />
+      <div className="mt-2 flex items-center gap-3">
+        <Button type="submit" size="sm" disabled={busy || !text.trim()}>
+          Comment
+        </Button>
+        <span className="text-xs text-muted-foreground">
+          {wp.state === "review"
+            ? "It doesn't send the package back: reopen it for that."
+            : "Drive reads it the next time it takes this package."}
+        </span>
+      </div>
+    </form>
   );
 }
 

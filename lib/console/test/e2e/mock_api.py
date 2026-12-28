@@ -157,6 +157,10 @@ async def work_move(request):
     elif act == "answer":
         log.append(f"answer {key} {body['answer']}")
         moved(key, "answer", ME, body["answer"], "backlog")
+    elif act == "comments":
+        log.append(f"comment {key} {body['body']}")
+        events[key].append(event(key, "comment", ME, body["body"], None, None))
+        return web.Response(status=204)
     elif act == "accept":
         log.append(f"accept {key}")
         moved(key, "transition", ME, "", "done")
@@ -283,7 +287,7 @@ app.router.add_get("/workspaces/shell", shell)
 app.router.add_get("/work", work_list)
 app.router.add_post("/work", work_propose)
 app.router.add_get("/work/{key}", work_show)
-app.router.add_post("/work/{key}/{act:approve|plan|answer|accept|reopen|drop}", work_move)
+app.router.add_post("/work/{key}/{act:approve|plan|answer|comments|accept|reopen|drop}", work_move)
 app.router.add_get("/_log", get_log)
 app.router.add_post("/_board", board_again)
 app.router.add_post("/_refuse", refuse)

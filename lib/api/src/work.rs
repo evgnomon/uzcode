@@ -129,6 +129,9 @@ pub enum EventKind {
     /// A person's answer to a decision, or the notes it was reopened
     /// with: part of drive's input from then on.
     Answer,
+    /// What a person who may answer says about it, moving nothing: part of
+    /// drive's input the next time it takes the package.
+    Comment,
     /// Drive's summary as it hands the package in for review.
     Summary,
     /// A change to the title, body, priority or links.
@@ -136,11 +139,12 @@ pub enum EventKind {
 }
 
 impl EventKind {
-    pub const ALL: [EventKind; 6] = [
+    pub const ALL: [EventKind; 7] = [
         EventKind::Transition,
         EventKind::Update,
         EventKind::Decision,
         EventKind::Answer,
+        EventKind::Comment,
         EventKind::Summary,
         EventKind::Edit,
     ];
@@ -151,6 +155,7 @@ impl EventKind {
             EventKind::Update => "update",
             EventKind::Decision => "decision",
             EventKind::Answer => "answer",
+            EventKind::Comment => "comment",
             EventKind::Summary => "summary",
             EventKind::Edit => "edit",
         }
@@ -1028,8 +1033,36 @@ impl Store {
 
     /// An `update` on `key`'s log, by `actor`, while it isn't closed.
     pub async fn note_work_package(&self, key: &str, actor: &Uuid, body: &str) -> WorkResult<()> {
+        self.say(key, actor, EventKind::Update, body, "updated")
+            .await
+    }
+
+    /// A person's `comment` on `key`'s log, by `actor`, while it isn't
+    /// closed; it moves nothing.
+    pub async fn comment_work_package(
+        &self,
+        key: &str,
+        actor: &Uuid,
+        body: &str,
+    ) -> WorkResult<()> {
+        self.say(key, actor, EventKind::Comment, body, "commented on")
+            .await
+    }
+
+    /// A line of `kind` on `key`'s log; `action` is how a refusal reads.
+    async fn say(
+        &self,
+        key: &str,
+        actor: &Uuid,
+        kind: EventKind,
+        body: &str,
+        action: &'static str,
+    ) -> WorkResult<()> {
         if body.trim().is_empty() {
-            return Err(WorkError::Invalid("the update is empty".into()));
+            return Err(WorkError::Invalid(format!(
+                "the {} is empty",
+                kind.as_str()
+            )));
         }
         let mut tx = self.work_tx().await?;
         let package = lock(&mut tx, key).await?;
@@ -1037,10 +1070,10 @@ impl Store {
             return Err(WorkError::Refused {
                 key: package.key,
                 from: package.state,
-                action: "updated",
+                action,
             });
         }
-        let event = NewEvent::note(EventKind::Update, body);
+        let event = NewEvent::note(kind, body);
         log(&mut tx, package.id, actor, event, Utc::now()).await?;
         Ok(tx.commit().await?)
     }
@@ -1992,6 +2025,10 @@ mod tests {
             .unwrap();
         assert!(matches!(
             store.note_work_package(&a, &person, "more").await,
+            Err(WorkError::Refused { .. })
+        ));
+        assert!(matches!(
+            store.comment_work_package(&a, &person, "more").await,
             Err(WorkError::Refused { .. })
         ));
     }

@@ -98,6 +98,14 @@ async def main():
         check("the notes go along", await logged(http, "reopen WP-5 Tests too"), str(await log(http)))
         check("it's in the backlog again", await until(exists("[data-package=WP-5][data-state=backlog]"), True))
 
+        # A comment moves nothing, and the box empties once it's in.
+        check("a package takes a comment", await fill("form[aria-label=Comment] textarea", "Mind WP-2 too"))
+        await button("Comment", "document.querySelector('form[aria-label=Comment]')")
+        check("it goes to the API", await logged(http, "comment WP-5 Mind WP-2 too"))
+        check("it's in the log, with its links", await until(exists("[data-kind=comment] a[href='/work?wp=WP-2']"), True))
+        check("the box is empty again", await until(lambda: cdp.js("document.querySelector('form[aria-label=Comment] textarea')?.value"), "") == "")
+        check("the package stays where it was", await exists("[data-package=WP-5][data-state=backlog]")())
+
         await goto("/work?wp=WP-7")
         check("another review offers Accept", await until(lambda: button("Accept", "document.querySelector('[aria-label=Review]') ?? document"), True))
         check("accepting goes to the API", await logged(http, "accept WP-7"))

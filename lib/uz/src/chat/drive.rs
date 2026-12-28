@@ -276,6 +276,9 @@ pub(super) struct Drive {
     suggested: bool,
     /// The work package the last turn was on, and its title.
     package: Option<(String, String)>,
+    /// What couldn't be handed in, with its summary: tried again before
+    /// uz takes anything else, so it isn't left in progress.
+    unhanded: Vec<(String, String)>,
     /// The run under way, if any.
     run: Option<Run>,
     /// The backlog packages a runway turn has looked at.
@@ -360,6 +363,7 @@ impl Drive {
             self.after_package(&key, &title, None).await;
         }
         set_package(None);
+        self.hand_in_again().await;
         if !self.hold
             && let Some(step) = self.board_step().await
         {
@@ -570,14 +574,16 @@ impl Drive {
                 state
             }
             ("in_progress", Some(reply)) => {
-                match runner.review(key, &packages::summary(reply)).await {
+                let summary = packages::summary(reply);
+                match runner.review(key, &summary).await {
                     Ok(()) => {
                         note(&format!("{key} handed in for review"));
                         keep(&format!("handed {key} in for review"));
                         "review".to_string()
                     }
                     Err(err) => {
-                        note(&format!("handing {key} in failed: {err:#}"));
+                        note(&format!("handing {key} in failed, uz tries again: {err:#}"));
+                        self.unhanded.push((key.to_string(), summary));
                         state
                     }
                 }
@@ -594,6 +600,27 @@ impl Drive {
             }
         };
         self.record(key, title, &state);
+    }
+
+    /// Hands in what couldn't be before, while it's still in progress.
+    async fn hand_in_again(&mut self) {
+        let Ok(runner) = packages::runner() else {
+            return;
+        };
+        for (key, summary) in std::mem::take(&mut self.unhanded) {
+            let waits = match runner.show(&key).await {
+                Ok(p) if p["state"] != "in_progress" => continue,
+                Ok(_) => runner.review(&key, &summary).await,
+                Err(err) => Err(err),
+            };
+            match waits {
+                Ok(()) => {
+                    note(&format!("{key} handed in for review"));
+                    keep(&format!("handed {key} in for review"));
+                }
+                Err(_) => self.unhanded.push((key, summary)),
+            }
+        }
     }
 
     /// Silent, how long the turn uz sent took, as it `ended` or was
@@ -1161,7 +1188,7 @@ async fn suggest_prompt(first: bool) -> String {
          last option is \"not now\". When they pick one, do it with `uz work`, which acts as \
          them, with their own login: show them what they decide on first (uz work show KEY); \
          `uz work answer KEY --option N`, or with their own words; `uz work accept KEY`, or \
-         `uz work reopen KEY <their notes>`; `uz work approve KEY --sha SHA` only with the \
+         `uz work reopen KEY <their notes>`, `uz work comment KEY <their words>`; `uz work approve KEY --sha SHA` only with the \
          sha of the body they read. When nothing waits on them, offer to turn Forgejo issues \
          into proposals (`uz work draft owner/name#N`: written by a model with no tools, \
          under their name, for them to approve), or ask what they want. When they give you \

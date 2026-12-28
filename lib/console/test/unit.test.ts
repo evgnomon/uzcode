@@ -460,11 +460,11 @@ test("the board's columns go by priority, then age, and a package's moves by per
   assert.deepEqual(cols.proposal.map((p) => p.key), ["WP-3"]);
   assert.deepEqual(cols.done, []);
   const owner = ["work.read", "work.propose", "work.approve", "work.plan", "work.answer", "work.accept"];
-  assert.deepEqual(moves("proposal", owner), { approve: true, drop: true, plan: true, answer: false, accept: false });
-  assert.deepEqual(moves("parked", owner), { approve: false, drop: true, plan: true, answer: true, accept: false });
-  assert.deepEqual(moves("review", ["work.read", "work.accept"]), { approve: false, drop: false, plan: false, answer: false, accept: true });
-  assert.deepEqual(moves("done", owner), { approve: false, drop: false, plan: false, answer: false, accept: false });
-  assert.deepEqual(moves("proposal", ["work.read"]), { approve: false, drop: false, plan: false, answer: false, accept: false });
+  assert.deepEqual(moves("proposal", owner), { approve: true, drop: true, plan: true, answer: false, accept: false, comment: true });
+  assert.deepEqual(moves("parked", owner), { approve: false, drop: true, plan: true, answer: true, accept: false, comment: true });
+  assert.deepEqual(moves("review", ["work.read", "work.accept"]), { approve: false, drop: false, plan: false, answer: false, accept: true, comment: false });
+  assert.deepEqual(moves("done", owner), { approve: false, drop: false, plan: false, answer: false, accept: false, comment: false });
+  assert.deepEqual(moves("proposal", ["work.read"]), { approve: false, drop: false, plan: false, answer: false, accept: false, comment: false });
   assert.deepEqual(moves("review", undefined).accept, false);
   assert.equal(packageKey(new URLSearchParams("wp=WP-12")), "WP-12");
   for (const bad of ["wp=12", "wp=WP-0", "wp=WP-1x", "wp=../x", ""]) assert.equal(packageKey(new URLSearchParams(bad)), null, bad);
@@ -617,6 +617,7 @@ test("a package's links go to the forge, its log says who did what", async () =>
   assert.equal(eventText(ev("transition", "review", "done")), "accepted it");
   assert.equal(eventText(ev("answer", "review", "in_progress")), "reopened it");
   assert.equal(eventText(ev("answer", "parked", "backlog")), "answered");
+  assert.equal(eventText(ev("comment", null, null)), "commented");
   assert.equal(eventText(ev("edit", "backlog", "proposal")), "edited it, back to proposal");
   const log = [ev("decision", "in_progress", "parked"), ev("answer", "parked", "backlog"), { ...ev("decision", "in_progress", "parked"), id: 9 }];
   assert.equal(lastOf(log, "decision")?.id, 9);

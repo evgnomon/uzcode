@@ -18,7 +18,8 @@
 //!   proposing what its triage and review found missing, under its own
 //!   name, and attaching each turn's session and the commits it pushed
 //!   (#229): `work.run`, drive's own; reading a session back: `work.read`;
-//! - answering a parked decision: `work.answer`; accepting or reopening a
+//! - answering a parked decision, and commenting, which drive reads the
+//!   same way the next time it takes the package: `work.answer`; accepting or reopening a
 //!   review: `work.accept`;
 //! - issuing drive's API key (#230): `work.approve`, since it's what lets
 //!   approved packages run; the key carries `work.read` and `work.run`
@@ -64,6 +65,7 @@ pub fn routes(api: Api) -> Api {
         .post("/work/{key}/sessions", iam::WORK_RUN, trace)
         .get("/work/{key}/sessions/{session}", "work.read", session)
         .post("/work/{key}/answer", "work.answer", answer)
+        .post("/work/{key}/comments", "work.answer", comment)
         .post("/work/{key}/accept", "work.accept", accept)
         .post("/work/{key}/reopen", "work.accept", reopen)
         .post("/work/{key}/links", "work.propose", link)
@@ -558,6 +560,24 @@ async fn answer(
     advance(&app, &client, &key, action).await
 }
 
+#[derive(Deserialize)]
+struct CommentIn {
+    body: String,
+}
+
+/// A person's word on a package, moving nothing.
+async fn comment(
+    State(app): State<Arc<App>>,
+    Client(client, _): Client,
+    Path(key): Path<String>,
+    Json(input): Json<CommentIn>,
+) -> AppResult<StatusCode> {
+    app.store
+        .comment_work_package(&key, &client.user_id, &input.body)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn accept(
     State(app): State<Arc<App>>,
     client: Client,
@@ -912,6 +932,25 @@ mod tests {
         )
         .await;
         b.last_is(&key, "drive", K::Update).await;
+
+        // A person's comment moves nothing; an empty one is refused.
+        b.step(
+            "reviewer",
+            post.clone(),
+            &path("/comments"),
+            Some(json!({"body": "mind the docs"})),
+            "work.answer",
+            StatusCode::NO_CONTENT,
+        )
+        .await;
+        b.last_is(&key, "reviewer", K::Comment).await;
+        let shown = b.call("reviewer", &get, &path(""), None).await;
+        assert_eq!(shown.body["state"], "in_progress");
+        let empty = json!({"body": " "});
+        let answer = b
+            .call("reviewer", &post, &path("/comments"), Some(empty))
+            .await;
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{}", answer.body);
 
         let question = json!({"question": "which way?", "options": ["left", "right"]});
         let answer = b

@@ -58,7 +58,7 @@ export type WorkPackage = {
   updated_at: string;
 };
 
-export type EventKind = "transition" | "update" | "decision" | "answer" | "summary" | "edit";
+export type EventKind = "transition" | "update" | "decision" | "answer" | "comment" | "summary" | "edit";
 
 /** One line of a package's log. */
 export type WorkEvent = {
@@ -146,6 +146,7 @@ export type Moves = {
   plan: boolean;
   answer: boolean;
   accept: boolean;
+  comment: boolean;
 };
 
 export function moves(state: WorkState, permissions: readonly string[] | undefined): Moves {
@@ -157,6 +158,7 @@ export function moves(state: WorkState, permissions: readonly string[] | undefin
     plan: holds("work.plan") && open,
     answer: holds("work.answer") && state === "parked",
     accept: holds("work.accept") && state === "review",
+    comment: holds("work.answer") && open,
   };
 }
 
@@ -308,6 +310,8 @@ export function eventText(e: WorkEvent): string {
       return "parked it, asking";
     case "answer":
       return e.from_state === "review" ? "reopened it" : "answered";
+    case "comment":
+      return "commented";
     case "summary":
       return "handed it in for review";
     case "update":

@@ -308,14 +308,15 @@ fn answers(package: &Value) -> String {
     match exchanged(package) {
         out if out.is_empty() => out,
         out => format!(
-            "\nIt was parked or sent back before. The answers people gave on it, which stand:\n\
-             {out}\nCarry on from where the last turn left it (git log in its repo).\n"
+            "\nWhat people said on it since: their answers, notes and comments, which stand:\n\
+             {out}\nIf a turn was on it before, carry on from where it left it (git log in its repo).\n"
         ),
     }
 }
 
 /// Each question uz asked on a package, and the summary it handed it in
-/// with, followed by the person's answer; empty when nobody answered yet.
+/// with, followed by the person's answer, and people's comments (the API
+/// takes those only from who may answer); empty when nobody said anything.
 fn exchanged(package: &Value) -> String {
     let mut out = String::new();
     let mut answered = false;
@@ -343,6 +344,14 @@ fn exchanged(package: &Value) -> String {
                 out.push_str(&std::mem::take(&mut asked));
                 out.push_str(&format!(
                     "\n{} {verb} ({at}):\n{}\n",
+                    who(package, &e["actor"]),
+                    text(&e["body"]).trim()
+                ));
+                answered = true;
+            }
+            "comment" => {
+                out.push_str(&format!(
+                    "\n{} commented ({at}):\n{}\n",
                     who(package, &e["actor"]),
                     text(&e["body"]).trim()
                 ));
@@ -386,7 +395,7 @@ pub(super) fn prompt(package: &Value) -> String {
     format!(
         "[uz --drive] Work on the work package {key}: {}\n\n\
          {} approved it on {}, its body pinned at sha256 {}. This prompt holds only that \
-         approved body and the answers people gave on the package, nothing from Forgejo. The \
+         approved body and what people who may answer said on the package, nothing from Forgejo. The \
          work is done in {repo}: find its checkout with src and cd there.\n\n\
          The approved body:\n\n{}\n{}{links}\n\
          Nobody is at the terminal: the people who approve and answer work with you through \
@@ -744,6 +753,31 @@ mod tests {
                 "uz handed it in for review (2026-05-04):\nAdded the index.\n\nada sent it back \
                  (2026-05-05):\nAnd a test."
             ),
+            "{prompt}"
+        );
+    }
+
+    #[test]
+    fn comments_are_part_of_the_input_and_leave_the_question_open() {
+        let body = "Add an index on work_packages(state).";
+        let mut p = package(body, &body_sha(body));
+        p["events"] = json!([
+            {"kind": "comment", "actor": "u-ada", "body": "Mind the docs.", "at": "2026-05-02T08:00:00Z"},
+            {"kind": "summary", "actor": "u-drive", "body": "Added the index.", "at": "2026-05-04T08:00:00Z"},
+            {"kind": "comment", "actor": "u-ada", "body": "Looking.", "at": "2026-05-04T09:00:00Z"},
+            {"kind": "answer", "actor": "u-ada", "body": "And a test.", "at": "2026-05-05T08:00:00Z"},
+        ]);
+        let prompt = prompt(&p);
+        assert!(
+            prompt.contains("ada commented (2026-05-02):\nMind the docs."),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("ada commented (2026-05-04):\nLooking."),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("ada sent it back (2026-05-05):\nAnd a test."),
             "{prompt}"
         );
     }

@@ -80,7 +80,9 @@ authorized in IAM write there, and every step names the person behind it.
 
 The only input drive takes is an **approved package plus the signed
 amendments to it**: the answers to its parked decisions, each written by a
-named person holding `work.answer`. Nothing else becomes part of the
+named person holding `work.answer`, and the comments such a person writes
+on it (`POST /work/{key}/comments`), which move nothing and are read the
+next time drive takes the package. Nothing else becomes part of the
 prompt.
 
 - When drive needs something that isn't in the package, it parks the
@@ -192,7 +194,7 @@ Permissions in IAM (ADR-0003's `area.action`), first cut:
 | `work.approve` | `proposal` → `backlog`, pinning the body; `dropped` |
 | `work.plan` | priority and order in the backlog |
 | `work.run` | drive's own identity: `backlog` → `in_progress` by priority, `parked` (from `in_progress`, or from `backlog` ahead of its turn), `review`, appending updates, proposing under its own name (#228) |
-| `work.answer` | answer a parked decision (`parked` → `backlog`) |
+| `work.answer` | answer a parked decision (`parked` → `backlog`), and comment on any package that isn't closed |
 | `work.accept` | `review` → `done`, or back to `backlog` with notes |
 
 The roles that carry them (#220) keep `work.run` apart from the people's
