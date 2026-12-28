@@ -617,6 +617,7 @@ mod tests {
             approved_at: None,
             approved_sha: None,
             drafted_with: None,
+            worker: None,
             created_at: now,
             updated_at: now,
         };
@@ -629,6 +630,7 @@ mod tests {
             options: Some(vec!["an option".into()]),
             from_state: from,
             to_state: Some(to),
+            worker: None,
             at: now,
         };
         let commits = ["uzcode/uzcode@0123456789abcdef"];

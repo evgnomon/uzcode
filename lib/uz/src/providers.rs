@@ -634,6 +634,30 @@ pub fn save_drive_key(key: &str) -> Result<PathBuf> {
     })
 }
 
+/// The file as a uz that drives elsewhere (`uz ws up NAME --drive`) takes
+/// it: every provider and setting here, with uz-drive's key, which
+/// `UZ_DRIVE_API_KEY` wins over the file's for.
+pub fn for_drive() -> Result<String> {
+    let path = path();
+    let text = std::fs::read_to_string(&path)
+        .with_context(|| format!("reading the model's key from {}", path.display()))?;
+    if usable().is_empty() {
+        bail!(
+            "no provider in {} has a key, so uz would have no model",
+            path.display()
+        );
+    }
+    let key = crate::flag::value(None, "--drive-api-key")
+        .or_else(drive_key)
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty())
+        .context("drive has no API key: `uz work drive-key` issues uz-drive's")?;
+    changed(&text, |top| {
+        top.insert("drive_api_key".into(), key.into());
+        Ok(())
+    })
+}
+
 /// Makes `effort` the reasoning effort new sessions start on.
 pub fn save_effort(effort: &str) -> Result<PathBuf> {
     update(|top| {

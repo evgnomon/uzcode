@@ -45,6 +45,7 @@ import {
   sha256,
   textPieces,
   WORK_STATES,
+  workerOf,
   workHref,
   type WorkEvent,
   type WorkPackage,
@@ -600,6 +601,16 @@ test("a reorder is one priority when one does it, else the column renumbered", (
     after.sort((a, b) => b.priority - a.priority || a.id - b.id);
     assert.deepEqual(after.map((p) => p.key), want, `${from} to ${to}`);
   }
+});
+
+test("a package names the uz on it, or that handed it in", () => {
+  assert.equal(workerOf({ state: "in_progress", worker: "dev-1" }), "dev-1");
+  assert.equal(workerOf({ state: "review", worker: "dev-1" }), "dev-1");
+  // Back in the backlog any uz may take it.
+  assert.equal(workerOf({ state: "backlog", worker: "dev-1" }), null);
+  assert.equal(workerOf({ state: "in_progress", worker: null }), null);
+  // An API from before it says none.
+  assert.equal(workerOf({ state: "in_progress" }), null);
 });
 
 test("a package's links go to the forge, its log says who did what", async () => {

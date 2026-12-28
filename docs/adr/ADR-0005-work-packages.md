@@ -148,6 +148,31 @@ and approved it, the body in their words, its log and links, and `uz
 work session WP-42` reads what ran (`GET /work/{key}/sessions/{id}`,
 `work.read`).
 
+### More than one uz at a time
+
+Any number of `uz --drive` may take work from one board: on several
+machines, side by side on one, or each in a workspace of its own (`uz ws up
+NAME --drive`, a pod on the `workspace` node group). They are all
+`uz-drive`, with the one API key, since what an identity may do is the same
+for each. What tells them apart is a name each sends in `X-Uz-Worker`: the
+machine's (a workspace's is the workspace's), or `--drive-name`.
+
+- `next` gives each a package of its own and writes the name on it
+  (`worker`). The board shows it on the card and the package's page while the
+  package is in progress or in review, and the log says which uz wrote each
+  line.
+- While a package is in progress, only the uz on it parks it, titles it or
+  hands it in; any other gets a 409. So a uz whose turn ran on after its
+  package was parked and answered, or a runway turn that read the package in
+  the backlog, can't move it from under the one at work.
+- The name is for telling uz apart, not for trust: whoever holds the key can
+  send any name.
+- Uz side by side on one machine each hold a lock (a seat); all but the
+  first go by `NAME-2` and so on, and work in checkouts of their own.
+- A uz that was cut off (stopped, restarted, its pod moved) takes the
+  package it was on up again when it's back, told that the turn before was
+  cut off. One that never comes back leaves its package in progress.
+
 ### Many to many
 
 An issue can become several packages, and a package can cover several

@@ -57,6 +57,9 @@ export type WorkPackage = {
   /** The model that drafted it from Forgejo issues (`uz work draft`): its
    * words came from issue text. Null for one a person wrote. */
   drafted_with?: string | null;
+  /** The uz that took it last, by the name it gave itself (`uz --drive`
+   * on a machine or in a workspace); null for one that gave none. */
+  worker?: string | null;
   created_at: string;
   updated_at: string;
 };
@@ -75,6 +78,8 @@ export type WorkEvent = {
   options: string[] | null;
   from_state: WorkState | null;
   to_state: WorkState | null;
+  /** Which uz wrote it, when `actor` is drive. */
+  worker?: string | null;
   at: string;
 };
 
@@ -112,6 +117,14 @@ export function columns(packages: WorkPackage[]): Record<WorkState, WorkPackage[
 /** Priority, higher first, then the older (lower id) first, as the API has it. */
 export const firstFirst = (a: Pick<WorkPackage, "priority" | "id">, b: Pick<WorkPackage, "priority" | "id">) =>
   b.priority - a.priority || a.id - b.id;
+
+/**
+ * The uz whose work a package is: the one on it while it's in progress, the
+ * one that handed it in while it's in review. Elsewhere it's nobody's, as
+ * any uz may take it next.
+ */
+export const workerOf = (p: Pick<WorkPackage, "state" | "worker">): string | null =>
+  p.state === "in_progress" || p.state === "review" ? (p.worker ?? null) : null;
 
 /** The columns a person reorders: what's still waiting for its turn. */
 export const REORDERED: readonly WorkState[] = ["proposal", "backlog", "parked"];

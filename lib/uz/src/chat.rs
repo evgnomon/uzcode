@@ -220,7 +220,7 @@ static AI: AtomicBool = AtomicBool::new(false);
 pub static NO_SUBAGENTS: AtomicBool = AtomicBool::new(false);
 /// `--drive`: uz suggests what's next and runs approved work packages; see
 /// [`drive`].
-pub use drive::{DRIVE, SILENT, read_issue};
+pub use drive::{DRIVE, SILENT, forge_token, read_issue};
 
 /// Whether subagents are on: the `task` tool, and compaction on a faster model.
 fn subagents() -> bool {

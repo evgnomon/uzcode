@@ -19,6 +19,10 @@
 //!   proposing what its triage and review found missing, under its own
 //!   name, and attaching each turn's session and the commits it pushed
 //!   (#229): `work.run`, drive's own; reading a session back: `work.read`;
+//!   Several uz may run as drive at a time, each naming itself in
+//!   `X-Uz-Worker`: the package says which one took it, and while it's in
+//!   progress only that one parks it, titles it or hands it in (a 409 for
+//!   any other);
 //! - answering a parked decision, and commenting, which drive reads the
 //!   same way the next time it takes the package: `work.answer`;
 //!   accepting or reopening a review, which a comment on one does too:
@@ -34,8 +38,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{Path, Query, State};
+use axum::extract::{FromRequestParts, Path, Query, State};
 use axum::http::StatusCode;
+use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -45,8 +50,8 @@ use crate::error::{AppError, AppResult};
 use crate::extract::Client;
 use crate::routes::access::Api;
 use crate::work::{
-    self, Action, Edit, Event, Link, LinkKind, NewPackage, Relation, Trace, WorkError, WorkPackage,
-    WorkSession,
+    self, Action, By, Edit, Event, Link, LinkKind, NewPackage, Relation, Trace, WorkError,
+    WorkPackage, WorkSession,
 };
 use crate::work_reflect;
 
@@ -72,6 +77,50 @@ pub fn routes(api: Api) -> Api {
         .post("/work/{key}/accept", "work.accept", accept)
         .post("/work/{key}/reopen", "work.accept", reopen)
         .post("/work/{key}/links", "work.propose", link)
+}
+
+/// The header a `uz --drive` names itself in: several run at a time, all as
+/// uz-drive, and the board says which is on what.
+const WORKER_HEADER: &str = "x-uz-worker";
+
+/// Drive calling: its identity, and which uz it is when it says so (one
+/// from before they had names doesn't).
+struct Drive {
+    id: Uuid,
+    worker: Option<String>,
+}
+
+impl Drive {
+    fn by(&self) -> By<'_> {
+        By {
+            id: &self.id,
+            worker: self.worker.as_deref(),
+        }
+    }
+}
+
+impl FromRequestParts<Arc<App>> for Drive {
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> Result<Self, AppError> {
+        let Client(client, _) = Client::from_request_parts(parts, app).await?;
+        let worker = match parts.headers.get(WORKER_HEADER) {
+            None => None,
+            Some(name) => match name.to_str() {
+                Ok(name) if work::is_worker(name) => Some(name.to_string()),
+                _ => {
+                    return Err(AppError::bad_request(format!(
+                        "{WORKER_HEADER} is a uz's name: 1 to 64 letters, digits, '.', '_', \
+                         '-' and '@'"
+                    )));
+                }
+            },
+        };
+        Ok(Drive {
+            id: client.user_id,
+            worker,
+        })
+    }
 }
 
 #[derive(Serialize)]
@@ -351,13 +400,13 @@ struct TitleIn {
 /// the work comes to; the approved body stays as it is.
 async fn retitle(
     State(app): State<Arc<App>>,
-    Client(client, _): Client,
+    drive: Drive,
     Path(key): Path<String>,
     Json(input): Json<TitleIn>,
 ) -> AppResult<Json<WorkPackage>> {
     let package = app
         .store
-        .retitle_work_package(&key, &client.user_id, &input.title)
+        .retitle_work_package(&key, drive.by(), &input.title)
         .await?;
     Ok(Json(package))
 }
@@ -369,11 +418,17 @@ async fn advance(
     key: &str,
     action: Action,
 ) -> AppResult<Json<WorkPackage>> {
-    let package = app
-        .store
-        .advance_work_package(key, &client.0.user_id, &action)
-        .await?;
-    work_reflect::queue(app, &client.0.user_id, &package.key).await;
+    advance_by(app, (&client.0.user_id).into(), key, action).await
+}
+
+async fn advance_by(
+    app: &Arc<App>,
+    by: By<'_>,
+    key: &str,
+    action: Action,
+) -> AppResult<Json<WorkPackage>> {
+    let package = app.store.advance_work_package(key, by, &action).await?;
+    work_reflect::queue(app, by.id, &package.key).await;
     Ok(Json(package))
 }
 
@@ -430,10 +485,10 @@ async fn plan(
 
 /// Drive taking the top unblocked backlog package, now `in_progress`; 204
 /// when there's none.
-async fn next(State(app): State<Arc<App>>, Client(client, _): Client) -> AppResult<Response> {
-    Ok(match app.store.next_work_package(&client.user_id).await? {
+async fn next(State(app): State<Arc<App>>, drive: Drive) -> AppResult<Response> {
+    Ok(match app.store.next_work_package(drive.by()).await? {
         Some(package) => {
-            work_reflect::queue(&app, &client.user_id, &package.key).await;
+            work_reflect::queue(&app, &drive.id, &package.key).await;
             Json(package).into_response()
         }
         None => StatusCode::NO_CONTENT.into_response(),
@@ -449,7 +504,7 @@ struct ParkIn {
 
 async fn park(
     State(app): State<Arc<App>>,
-    client: Client,
+    drive: Drive,
     Path(key): Path<String>,
     Json(input): Json<ParkIn>,
 ) -> AppResult<Json<WorkPackage>> {
@@ -457,7 +512,7 @@ async fn park(
         question: input.question,
         options: input.options,
     };
-    advance(&app, &client, &key, action).await
+    advance_by(&app, drive.by(), &key, action).await
 }
 
 /// A link as it's asked for.
@@ -485,7 +540,7 @@ struct ReviewIn {
 /// Drive handing the package in, with its summary and what it made.
 async fn review(
     State(app): State<Arc<App>>,
-    Client(client, _): Client,
+    drive: Drive,
     Path(key): Path<String>,
     Json(input): Json<ReviewIn>,
 ) -> AppResult<Json<WorkPackage>> {
@@ -496,9 +551,9 @@ async fn review(
         .collect::<Result<Vec<_>, _>>()?;
     let package = app
         .store
-        .review_work_package(&key, &client.user_id, &input.summary, &links)
+        .review_work_package(&key, drive.by(), &input.summary, &links)
         .await?;
-    work_reflect::queue(&app, &client.user_id, &package.key).await;
+    work_reflect::queue(&app, &drive.id, &package.key).await;
     Ok(Json(package))
 }
 
@@ -510,12 +565,12 @@ struct UpdateIn {
 /// Drive's word on how it's going.
 async fn update(
     State(app): State<Arc<App>>,
-    Client(client, _): Client,
+    drive: Drive,
     Path(key): Path<String>,
     Json(input): Json<UpdateIn>,
 ) -> AppResult<StatusCode> {
     app.store
-        .note_work_package(&key, &client.user_id, &input.body)
+        .note_work_package(&key, drive.by(), &input.body)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -540,7 +595,7 @@ struct TraceIn {
 /// commits it pushed, linked, and an update saying what ran.
 async fn trace(
     State(app): State<Arc<App>>,
-    Client(client, _): Client,
+    drive: Drive,
     Path(key): Path<String>,
     Json(input): Json<TraceIn>,
 ) -> AppResult<StatusCode> {
@@ -557,7 +612,7 @@ async fn trace(
         commits: &commits,
     };
     app.store
-        .trace_work_package(&key, &client.user_id, &trace)
+        .trace_work_package(&key, drive.by(), &trace)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1225,6 +1280,102 @@ mod tests {
         assert_eq!(answer.body["state"], "backlog", "{}", answer.body);
         let taken = b.call("drive", &post, "/work/next", None).await;
         assert_eq!(taken.body["key"], key.as_str());
+    }
+
+    /// Two uz as drive at a time: each takes a package of its own, which
+    /// says whose it is, and neither moves the other's.
+    #[tokio::test]
+    async fn each_uz_has_the_package_it_took() {
+        let Some(t) = testing::app(|_| {}).await else {
+            return;
+        };
+        let b = board(&t.app).await;
+        let post = Method::POST;
+        for body in ["one", "two", "three"] {
+            let made = b
+                .call("owner", &post, "/work", Some(json!({"body": body})))
+                .await;
+            let key = made.body["key"].as_str().unwrap().to_string();
+            let sha = json!({"sha": work::body_sha(body)});
+            b.call("owner", &post, &format!("/work/{key}/approve"), Some(sha))
+                .await;
+        }
+        let uz = async |worker: &str, path: &str, body: Value| {
+            let request = Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("x-api-key", &b.who("drive").key)
+                .header(WORKER_HEADER, worker)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            testing::request_app(&b.app, request).await
+        };
+        // Both ask at once.
+        let (one, two) = tokio::join!(
+            uz("dev-1", "/work/next", json!({})),
+            uz("dev-2", "/work/next", json!({}))
+        );
+        let (one, two) = (one.body, two.body);
+        assert_eq!(
+            (&one["worker"], &two["worker"]),
+            (&json!("dev-1"), &json!("dev-2"))
+        );
+        assert_ne!(one["key"], two["key"]);
+        let key = one["key"].as_str().unwrap();
+
+        let path = |tail: &str| format!("/work/{key}{tail}");
+        for (tail, body) in [
+            ("/review", json!({"summary": "done"})),
+            ("/park", json!({"question": "which?"})),
+            ("/title", json!({"title": "Better"})),
+        ] {
+            let refused = uz("dev-2", &path(tail), body.clone()).await;
+            assert_eq!(
+                refused.status,
+                StatusCode::CONFLICT,
+                "{tail}: {}",
+                refused.body
+            );
+            let detail = refused.body["detail"].as_str().unwrap();
+            assert!(detail.contains("another uz, dev-1"), "{detail}");
+            // Nor does one that doesn't say who it is.
+            let refused = b.call("drive", &post, &path(tail), Some(body)).await;
+            assert_eq!(
+                refused.status,
+                StatusCode::CONFLICT,
+                "{tail}: {}",
+                refused.body
+            );
+        }
+        // Anyone at drive may write in the log, which names them.
+        let noted = uz("dev-2", &path("/events"), json!({"body": "seen"})).await;
+        assert_eq!(noted.status, StatusCode::NO_CONTENT, "{}", noted.body);
+        let titled = uz("dev-1", &path("/title"), json!({"title": "Better"})).await;
+        assert_eq!(titled.status, StatusCode::OK, "{}", titled.body);
+        let handed = uz("dev-1", &path("/review"), json!({"summary": "done"})).await;
+        assert_eq!(handed.body["state"], "review", "{}", handed.body);
+        assert_eq!(handed.body["worker"], "dev-1", "still says who did it");
+        let wrote: Vec<_> = b
+            .events(key)
+            .await
+            .into_iter()
+            .map(|e| e.worker.unwrap_or_default())
+            .collect();
+        assert_eq!(wrote, ["", "", "dev-1", "dev-2", "dev-1", "dev-1"]);
+
+        // Reopened, whoever takes it next has it; one without a name leaves
+        // it to any.
+        let notes = json!({"notes": "more"});
+        b.call("owner", &post, &path("/reopen"), Some(notes)).await;
+        let again = b.call("drive", &post, "/work/next", None).await;
+        assert_eq!(again.body["key"], key);
+        assert_eq!(again.body["worker"], Value::Null);
+        let handed = uz("dev-2", &path("/review"), json!({"summary": "done"})).await;
+        assert_eq!(handed.status, StatusCode::OK, "{}", handed.body);
+
+        let bad = uz("no spaces", "/work/next", json!({})).await;
+        assert_eq!(bad.status, StatusCode::BAD_REQUEST, "{}", bad.body);
     }
 
     /// Drive's trace of a turn (#229): its session, kept as exported, and

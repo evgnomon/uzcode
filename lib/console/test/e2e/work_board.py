@@ -312,6 +312,19 @@ async def main():
         check("goes to the API", await logged(http, "comment WP-5 The docs too"), str(await log(http)))
         check("and it's in the backlog", await until(exists("[data-package=WP-5][data-state=backlog]"), True))
         check("the log says it was reopened", await until(has("t reopened it"), True))
+
+        # Several uz at work: each card says which one is on it.
+        await at_mock("_board")
+        await at_mock("_take", {"WP-2": "platinum", "WP-3": "dev-1"})
+        await goto("/work")
+        workers = lambda: cdp.js(
+            "Object.fromEntries([...document.querySelectorAll('[data-column] [data-testid=worker]')].map(w => [w.closest('[data-package]').dataset.package, w.innerText]))"
+        )
+        want = {"WP-2": "on it: platinum", "WP-3": "on it: dev-1"}
+        check("the board says which uz is on what", await until(workers, want) == want, str(await workers()))
+        await goto("/work?wp=WP-3")
+        check("so does its page", await until(said("header [data-testid=worker]"), "on it: dev-1") == "on it: dev-1")
+        check("and its log", await until(has("uz-drive on dev-1 started it"), True))
     sys.exit(1 if failures else 0)
 
 

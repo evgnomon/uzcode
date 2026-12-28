@@ -41,7 +41,8 @@
 //! crate, which `uzcoded` makes them with too when the console asks.
 
 use anyhow::{Context, Result, bail};
-use serde_json::Value;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::path::Path;
 
 use crate::kube::cluster::{Node, ZONE_TAINT_KEY};
@@ -115,6 +116,132 @@ pub fn runc_note(nodes: &[Node]) -> Option<String> {
 /// [`workspace_spec::runtime_class`].
 pub fn runtime_class(nodes: &[Node]) -> Option<String> {
     workspace_spec::runtime_class(&policy_nodes(nodes))
+}
+
+/// What a workspace that drives (`uz ws up NAME --drive`) runs next to its
+/// sshd: `uz --drive --silent`, as its user, on the board under the
+/// workspace's name.
+///
+/// It gets what it needs from a Secret of its own, named like the rest of
+/// the workspace: the agent's settings (its providers' keys and uz-drive's),
+/// the forge's token and who the commits are by. The pod mounts it for root;
+/// [`DRIVE_SCRIPT`] hands it to the user outside `/home`, so none of it
+/// stays on the volume.
+pub struct Drive {
+    /// `agent.yaml`, with `drive_api_key:`.
+    pub agent: String,
+    /// The board's API, `https://api.example.com`.
+    pub api: String,
+    /// The forge repositories are cloned from, `https://git.example.com`.
+    pub forge: String,
+    /// A token that pushes there.
+    pub token: String,
+    /// Who the commits are by.
+    pub author: (String, String),
+}
+
+/// Where the pod has the Secret, and the annotation with its fingerprint.
+const DRIVE_MOUNT: &str = "/etc/uzcode-drive";
+const DRIVE_FINGERPRINT: &str = "uzcode.ai/drive-fingerprint";
+
+/// The command of a workspace that drives. The image's entrypoint is the
+/// pod's main process as in any workspace; beside it, once it has made the
+/// user and sshd answers, uz runs over and over: it ends when a turn fails
+/// (the model's API is down), and takes its package up again a minute later.
+const DRIVE_SCRIPT: &str = include_str!("workspace_drive.sh");
+
+impl Drive {
+    /// What uz drives with on this machine, for a workspace on `context`.
+    pub fn find(context: &str) -> Result<Drive> {
+        let api = match crate::flag::value(None, "--api") {
+            Some(api) => crate::login::address(&api)?,
+            None => crate::work::Where::find(None, None, None, Some(context.into()))?.api,
+        };
+        let forge = crate::work::forge()?;
+        let token = crate::chat::forge_token(&forge)?;
+        let ident = std::process::Command::new("git")
+            .args(["var", "GIT_AUTHOR_IDENT"])
+            .stderr(std::process::Stdio::null())
+            .output()
+            .context("running git")?;
+        let author = author(&String::from_utf8_lossy(&ident.stdout)).context(
+            "git doesn't know who the commits are by: set user.name and user.email, or \
+             GIT_AUTHOR_NAME and GIT_AUTHOR_EMAIL",
+        )?;
+        Ok(Drive {
+            agent: crate::providers::for_drive()?,
+            api,
+            forge,
+            token,
+            author,
+        })
+    }
+
+    /// The Secret for workspace `name`.
+    pub fn secret(&self, name: &str) -> Value {
+        let (author, email) = &self.author;
+        json!({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": {
+                "name": object(name),
+                "namespace": NAMESPACE,
+                "labels": {"app.kubernetes.io/name": "workspace", LABEL: name},
+            },
+            "type": "Opaque",
+            "stringData": {
+                "agent.yaml": self.agent,
+                "git-credential": format!("username=uz\npassword={}\n", self.token),
+                "author": author,
+                "email": email,
+                "api": self.api,
+                "forge": self.forge,
+            },
+        })
+    }
+
+    /// Makes the Deployment in `objects` ([`manifests`] for `name`) one
+    /// that drives.
+    pub fn add_to(&self, name: &str, objects: &mut [Value]) {
+        let secret = self.secret(name);
+        let fingerprint: String = Sha256::digest(secret["stringData"].to_string().as_bytes())[..8]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        for deployment in objects.iter_mut().filter(|o| o["kind"] == "Deployment") {
+            let template = &mut deployment["spec"]["template"];
+            template["metadata"]["annotations"][DRIVE_FINGERPRINT] = json!(fingerprint);
+            let pod = &mut template["spec"];
+            let main = &mut pod["containers"][0];
+            main["command"] = json!(["/usr/bin/tini", "--", "/bin/bash", "-c", DRIVE_SCRIPT]);
+            if let Some(env) = main["env"].as_array_mut() {
+                env.push(json!({"name": "UZCODE_WORKSPACE", "value": name}));
+            }
+            if let Some(mounts) = main["volumeMounts"].as_array_mut() {
+                mounts.push(json!({"name": "drive", "mountPath": DRIVE_MOUNT, "readOnly": true}));
+            }
+            if let Some(volumes) = pod["volumes"].as_array_mut() {
+                volumes.push(json!({
+                    "name": "drive",
+                    "secret": {"secretName": object(name), "defaultMode": 0o400},
+                }));
+            }
+        }
+    }
+}
+
+/// The name and email in what `git var GIT_AUTHOR_IDENT` prints:
+/// `Ada L <ada@example.com> 1798000000 +0100`.
+fn author(ident: &str) -> Option<(String, String)> {
+    let (name, rest) = ident.split_once('<')?;
+    let (email, _) = rest.split_once('>')?;
+    let (name, email) = (name.trim(), email.trim());
+    (!name.is_empty() && !email.is_empty()).then(|| (name.into(), email.into()))
+}
+
+/// Whether a workspace's Deployment is one that drives.
+fn drives(deployment: &Value) -> bool {
+    deployment["spec"]["template"]["metadata"]["annotations"][DRIVE_FINGERPRINT].is_string()
 }
 
 /// You on this machine: `name`, else `$USER` (or `$LOGNAME`), with the
@@ -366,6 +493,8 @@ pub struct Row {
     pub name: String,
     pub state: String,
     pub image: String,
+    /// It runs `uz --drive` ([`Drive`]).
+    pub drives: bool,
 }
 
 /// The workspaces in a `kubectl get deploy -o json` list.
@@ -391,6 +520,7 @@ pub fn rows(list: &Value) -> Vec<Row> {
                 name,
                 state: state.into(),
                 image,
+                drives: drives(d),
             })
         })
         .collect();
@@ -403,7 +533,6 @@ mod tests {
     use super::*;
     use crate::kube::cluster::ZONE_LABEL;
     use crate::kube::roles::envoy_gateway::{CLASS, NAMESPACE as EDGE_NAMESPACE, OWNING_CLASS};
-    use serde_json::json;
 
     #[test]
     fn the_spec_names_what_the_cluster_does() {
@@ -513,6 +642,53 @@ mod tests {
         // No zone, no placement.
         assert!(pod.get("nodeSelector").is_none());
         assert!(pod.get("tolerations").is_none());
+    }
+
+    #[test]
+    fn one_that_drives_runs_uz_next_to_its_sshd() {
+        let drive = Drive {
+            agent: "drive_api_key: k1\n".into(),
+            api: "https://api.example.com".into(),
+            forge: "https://git.example.com".into(),
+            token: "t0k3n".into(),
+            author: ("Ada L".into(), "ada@example.com".into()),
+        };
+        let secret = drive.secret("ada");
+        assert_eq!(secret["metadata"]["name"], "ws-ada");
+        assert_eq!(
+            secret["stringData"]["git-credential"],
+            "username=uz\npassword=t0k3n\n"
+        );
+        assert_eq!(
+            author("Ada L <ada@example.com> 1798000000 +0100\n"),
+            Some(drive.author.clone())
+        );
+        assert_eq!(author(""), None);
+        let mut m = manifests(&spec(), "");
+        assert!(!drives(&m[1]));
+        drive.add_to("ada", &mut m);
+        assert!(drives(&m[1]));
+        let pod = &m[1]["spec"]["template"]["spec"];
+        let main = &pod["containers"][0];
+        assert_eq!(main["command"][0], "/usr/bin/tini");
+        assert_eq!(main["env"][2]["value"], "ada");
+        assert_eq!(main["volumeMounts"][2]["mountPath"], "/etc/uzcode-drive");
+        assert_eq!(pod["volumes"][2]["secret"]["secretName"], "ws-ada");
+        // What's secret is in the Secret alone.
+        let deployment = m[1].to_string();
+        assert!(!deployment.contains("t0k3n") && !deployment.contains("k1"));
+
+        // A new key restarts the pod.
+        let mut other = manifests(&spec(), "");
+        let changed = Drive {
+            agent: "drive_api_key: k2\n".into(),
+            ..drive
+        };
+        changed.add_to("ada", &mut other);
+        assert_ne!(
+            m[1]["spec"]["template"]["metadata"],
+            other[1]["spec"]["template"]["metadata"]
+        );
     }
 
     #[test]

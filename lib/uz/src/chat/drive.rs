@@ -65,6 +65,11 @@
 //! but drive's own lines (`· drive: ...`); Esc gives the prompt back. It is
 //! there until the board is all anyone needs.
 //!
+//! Any number of uz may drive from one board at a time, on other machines
+//! or in workspaces (`uz ws up NAME --drive`): each takes a package of its
+//! own, under a name the board shows (see [`seat`]). One that was cut off
+//! takes the package it was on up again when it's back.
+//!
 //! The board is `--api` (`UZ_API`, `api:`), else the cluster's in the user
 //! config, and uz calls it as `uz-drive` with `UZ_DRIVE_API_KEY`. Forgejo is
 //! only read for `uz work draft`, which hands issues to a model with no
@@ -85,8 +90,10 @@ use super::guard::{self, Kind, Refusal};
 use super::out;
 
 mod packages;
+mod seat;
 mod trace;
 
+use seat::seat;
 pub(super) use trace::set_agent;
 
 /// `--drive` is on; set once at start.
@@ -178,7 +185,13 @@ fn note(text: &str) {
             .append(true)
             .open(&file)
         {
-            let _ = writeln!(log, "{} {text}", now.format("%Y-%m-%d %H:%M:%S"));
+            // The log is every uz's on this machine: all but the first say
+            // who they are.
+            let who = match seat() {
+                seat if seat.nth > 1 => format!("[{}] ", seat.name),
+                _ => String::new(),
+            };
+            let _ = writeln!(log, "{} {who}{text}", now.format("%Y-%m-%d %H:%M:%S"));
         }
     }
 }
@@ -296,6 +309,8 @@ pub(super) struct Drive {
     hold: bool,
     /// Why the board can't be read was said; not again until it can.
     board_said: bool,
+    /// uz said which one it is on the board.
+    named: bool,
     /// uz said it waits for the board, and does.
     board_waiting: bool,
     /// What the last look at the board saw, by column ([`counts`]).
@@ -350,7 +365,8 @@ impl Drive {
                 attach(runner, &key, trail).await;
             }
             note(&format!(
-                "stopped working on {key}; it stays in progress on the board"
+                "stopped working on {key}; it stays in progress on the board, and is the first \
+                 uz takes up when it goes on"
             ));
             self.record(&key, &title, "in_progress");
         }
@@ -438,6 +454,9 @@ impl Drive {
             }
         };
         self.board_said = false;
+        if !std::mem::replace(&mut self.named, true) {
+            note(&format!("on the board as {}", seat().name));
+        }
         self.looked = Some(counts(&board));
         let column = |state: &str| -> Vec<Value> {
             board
@@ -477,7 +496,7 @@ impl Drive {
                 secrets.as_deref(),
             )));
         }
-        if let Some(step) = self.package_step(runner).await {
+        if let Some(step) = self.package_step(runner, &board).await {
             return Some(step);
         }
         let run = self.run.as_mut()?;
@@ -495,12 +514,36 @@ impl Drive {
         Some(Step::turn(packages::review_prompt(&shown, &board)))
     }
 
-    /// The turn on the next approved work package, if the board has one.
-    /// A package whose body isn't the one approved is parked, not run.
-    async fn package_step(&mut self, runner: &packages::Runner) -> Option<Step> {
+    /// The package this uz was on when it was cut off (stopped, restarted,
+    /// or its pod moved), if the board still has it in progress with it.
+    /// One whose turn is over and only waits to be handed in isn't.
+    fn cut_off(&self, board: &[Value]) -> Option<Value> {
+        let key = seat().kept()?;
+        if self.unhanded.iter().any(|(k, _)| *k == key) {
+            return None;
+        }
+        let found = board
+            .iter()
+            .find(|p| p["key"] == key.as_str() && p["state"] == "in_progress" && seat().has(p));
+        if found.is_none() {
+            seat().keep(None);
+        }
+        found.cloned()
+    }
+
+    /// The turn on the package uz was cut off on, else on the next approved
+    /// one, if the board has one. A package whose body isn't the one
+    /// approved is parked, not run.
+    async fn package_step(&mut self, runner: &packages::Runner, board: &[Value]) -> Option<Step> {
         // Each refused package is parked; a few in a row are enough.
         for _ in 0..8 {
-            let taken = match runner.next().await {
+            let cut_off = self.cut_off(board);
+            let again = cut_off.is_some();
+            let taken = match cut_off {
+                Some(package) => Ok(Some(package)),
+                None => runner.next().await,
+            };
+            let taken = match taken {
                 Ok(Some(taken)) => taken,
                 Ok(None) => return None,
                 Err(err) => {
@@ -512,6 +555,10 @@ impl Drive {
             };
             self.run.get_or_insert_with(Run::new);
             let key = taken["key"].as_str().unwrap_or_default().to_string();
+            seat().keep(Some(&key));
+            if again {
+                note(&format!("{key} was cut off; taking it up again"));
+            }
             // Its log for the answers, and its links; what's checked is what
             // the turn gets.
             let package = match runner.show(&key).await {
@@ -531,6 +578,7 @@ impl Drive {
                 }
                 keep(&format!("refused {key}: {why}"));
                 log(&key, Did::Parked, &format!("refused: {why}"));
+                seat().keep(None);
                 continue;
             }
             let title = package["title"].as_str().unwrap_or_default().to_string();
@@ -558,7 +606,8 @@ impl Drive {
             *GRANTED.lock().unwrap_or_else(|e| e.into_inner()) = yes;
             return Some(Step::turn(packages::prompt(
                 &package,
-                &packages::Checkouts::find(),
+                &packages::Checkouts::find(seat().nth),
+                again,
             )));
         }
         None
@@ -578,6 +627,15 @@ impl Drive {
         let state = package["state"].as_str().unwrap_or_default().to_string();
         // The turn may have given it a better one.
         let title = package["title"].as_str().unwrap_or(title);
+        // Parked and answered while this turn still ran, another uz may be
+        // on it by now: it's that one's to hand in.
+        if state == "in_progress"
+            && let Some(other) = seat().elsewhere(&package)
+        {
+            note(&format!("{key} is with {other} now"));
+            seat().keep(None);
+            return self.record(key, title, &format!("with {other}"));
+        }
         let state = match (state.as_str(), reply) {
             ("parked", _) => {
                 note(&format!(
@@ -611,6 +669,9 @@ impl Drive {
                 state
             }
         };
+        if state != "in_progress" {
+            seat().keep(None);
+        }
         self.record(key, title, &state);
     }
 
@@ -621,7 +682,7 @@ impl Drive {
         };
         for (key, summary) in std::mem::take(&mut self.unhanded) {
             let waits = match runner.show(&key).await {
-                Ok(p) if p["state"] != "in_progress" => continue,
+                Ok(p) if p["state"] != "in_progress" || seat().elsewhere(&p).is_some() => continue,
                 Ok(_) => runner.review(&key, &summary).await,
                 Err(err) => Err(err),
             };
@@ -924,7 +985,8 @@ async fn digest(run: Run) {
     };
     let (decided, parked, proposed) = (mine(Did::Decided), mine(Did::Parked), mine(Did::Proposed));
     let mut text = format!(
-        "Drive digest, {} to {}\n\n",
+        "Drive digest of {}, {} to {}\n\n",
+        seat().name,
         run.started.format("%Y-%m-%d %H:%M"),
         chrono::Local::now().format("%Y-%m-%d %H:%M")
     );
@@ -951,8 +1013,13 @@ async fn digest(run: Run) {
     );
     eprintln!("\n{text}");
     if let Some(dir) = super::state_dir().map(|d| d.join("drive-digest")) {
+        // Two uz on one machine may end a run in the same minute.
+        let nth = match seat().nth {
+            1 => String::new(),
+            n => format!("-{n}"),
+        };
         let file = dir.join(format!(
-            "{}.md",
+            "{}{nth}.md",
             chrono::Local::now().format("%Y-%m-%d-%H%M")
         ));
         if std::fs::create_dir_all(&dir).is_ok() && std::fs::write(&file, &text).is_ok() {
@@ -1271,17 +1338,21 @@ fn find_forge() -> Result<Forge> {
     };
     let (base, _, _) =
         parse_scope(&scope).with_context(|| format!("'{scope}' is not on a forge"))?;
-    let host = base.split("://").nth(1).unwrap_or(&base).to_string();
+    let token = forge_token(&base)?;
+    Ok(Forge { base, token })
+}
+
+/// Drive's token for the forge at `base`: `UZ_DRIVE_TOKEN`, else
+/// forgejo-cli's.
+pub fn forge_token(base: &str) -> Result<String> {
+    let host = base.split("://").nth(1).unwrap_or(base);
     let token = match std::env::var("UZ_DRIVE_TOKEN") {
         Ok(token) if !token.trim().is_empty() => token,
-        _ => fj_token(&host).with_context(|| {
+        _ => fj_token(host).with_context(|| {
             format!("no token for {host}: set UZ_DRIVE_TOKEN or log in with fj")
         })?,
     };
-    Ok(Forge {
-        base,
-        token: token.trim().to_string(),
-    })
+    Ok(token.trim().to_string())
 }
 
 /// What a command gets while nobody is at the terminal, so nothing waits on

@@ -7,7 +7,8 @@ ones, tickets, a fake shell on each socket that echoes and ends on
 `exit`, and a work package board with one package in each state that
 moves as it's told. GET /_log tells what it saw; POST /_permissions sets
 what the account holds, POST /_refuse has the next move refused with a
-reason, and POST /_board puts the board back as it was.
+reason, POST /_take has drive take packages, and POST /_board puts the
+board back as it was.
 """
 import hashlib
 import itertools
@@ -110,6 +111,14 @@ async def board_again(_):
     board()
     log.clear()
     refusals.clear()
+    return web.Response(status=204)
+
+
+async def take(request):
+    """Drive takes packages, each the uz it's said with: {"WP-2": "dev-1"}."""
+    for key, worker in (await request.json()).items():
+        moved(key, "transition", DRIVE, "", "in_progress")
+        packages[key]["worker"] = events[key][-1]["worker"] = worker
     return web.Response(status=204)
 
 
@@ -294,5 +303,6 @@ app.router.add_post("/work/{key}/{act:approve|plan|answer|comments|accept|reopen
 app.router.add_get("/_log", get_log)
 app.router.add_post("/_board", board_again)
 app.router.add_post("/_refuse", refuse)
+app.router.add_post("/_take", take)
 app.router.add_post("/_permissions", set_permissions)
 web.run_app(app, host="localhost", port=8000, print=None)

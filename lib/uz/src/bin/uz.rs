@@ -49,6 +49,8 @@ fn is_value_flag(flag: &str) -> bool {
     flag == "--subagent-effort"
         || flag == "--subagent-model"
         || flag == "--drive-repo"
+        || flag == "--drive-name"
+        || flag == "--forge"
         || flag == "--provider-order"
         || flag
             .strip_prefix("--subagent-model-")
@@ -177,7 +179,7 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     println!(
-        "Usage: uz --remote [--listen ADDR] [--new-url] [agent flags] | uz --tui [URL]\n       uz [--ask] [--output] [--commands] [--no-shell] [--long-cache] [--no-subagents] [--drive [--silent] [--drive-repo REPO]] [--subagent-model MODEL] [--subagent-effort LEVEL] [--provider-order P1,P2] [--parallel|--exa|--duckduckgo] | <command> [<args>]\n"
+        "Usage: uz --remote [--listen ADDR] [--new-url] [agent flags] | uz --tui [URL]\n       uz [--ask] [--output] [--commands] [--no-shell] [--long-cache] [--no-subagents] [--drive [--silent] [--drive-name NAME] [--drive-repo REPO] [--forge URL]] [--subagent-model MODEL] [--subagent-effort LEVEL] [--provider-order P1,P2] [--parallel|--exa|--duckduckgo] | <command> [<args>]\n"
     );
     println!("With no command, uz is a coding agent: talk to it and it runs commands and");
     println!("edits files for you, through the providers in ~/.config/uzcode/agent.yaml:");
@@ -213,6 +215,9 @@ fn print_usage() {
     println!("and proposes what it found missing, for you to approve; nothing from Forgejo");
     println!("reaches its prompts. `--drive-repo` is the forge `uz work draft` reads issues");
     println!("from: host, host/owner or host/owner/name; else the origin of your repo.");
+    println!("Run as many as you like, here or in workspaces (`uz ws up NAME --drive`): each");
+    println!("takes a package of its own, and the board says which is on what, by the name");
+    println!("of its machine or --drive-name. --forge is where it clones repositories from.");
     println!("Every flag can also be set as UZ_<FLAG> (UZ_NO_SHELL=1) or under `uz:` in");
     println!("config.yaml (no_shell: true); the command line wins, then the environment.");
     println!("Running uzcode yourself? --uzcode-site, --uzcode-api, --uzcode-repo,");

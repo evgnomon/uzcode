@@ -369,6 +369,31 @@ pub fn edited(from: State, body_changed: bool) -> Option<State> {
     }
 }
 
+/// Who makes a change: an identity, and for drive's, which uz it is.
+/// Several run at a time under the one identity.
+#[derive(Debug, Clone, Copy)]
+pub struct By<'a> {
+    pub id: &'a Uuid,
+    /// The name the uz gave itself; `None` for a person, or a uz that gave
+    /// none.
+    pub worker: Option<&'a str>,
+}
+
+impl<'a> From<&'a Uuid> for By<'a> {
+    fn from(id: &'a Uuid) -> Self {
+        Self { id, worker: None }
+    }
+}
+
+/// Whether a uz may go by `name`: 1 to 64 letters, digits, `.`, `_`, `-`
+/// and `@`.
+pub fn is_worker(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'@'))
+}
+
 /// The sha256 of a body, in hex, as an approval pins it.
 pub fn body_sha(body: &str) -> String {
     store::hash(body)
@@ -409,6 +434,12 @@ pub enum WorkError {
     },
     #[error("{key} is blocked by {by}, which isn't done yet")]
     Blocked { key: String, by: String },
+    #[error("{key} is with another uz, {worker}, so it can't be {action} by this one")]
+    Elsewhere {
+        key: String,
+        worker: String,
+        action: &'static str,
+    },
     #[error("{key}'s body isn't the one you were shown: its sha256 is {now} now")]
     Changed { key: String, now: String },
     #[error("{0}")]
@@ -427,9 +458,10 @@ impl From<WorkError> for AppError {
     fn from(err: WorkError) -> Self {
         let status = match err {
             WorkError::NotFound(_) => StatusCode::NOT_FOUND,
-            WorkError::Refused { .. } | WorkError::Blocked { .. } | WorkError::Changed { .. } => {
-                StatusCode::CONFLICT
-            }
+            WorkError::Refused { .. }
+            | WorkError::Blocked { .. }
+            | WorkError::Elsewhere { .. }
+            | WorkError::Changed { .. } => StatusCode::CONFLICT,
             WorkError::Invalid(_) => StatusCode::BAD_REQUEST,
             WorkError::Other(err) => return err.into(),
         };
@@ -463,12 +495,16 @@ pub struct WorkPackage {
     /// so its approver knows its words came from issue text; `None` for
     /// one a person wrote.
     pub drafted_with: Option<String>,
+    /// The uz that took it last, by the name it gave itself: while it's in
+    /// progress, the one on it. `None` for one that gave no name.
+    pub worker: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
 
 const PACKAGE: &str = "id, key, title, auto_title, body, repo, state, priority, created_by, \
-                       approved_by, approved_at, approved_sha, drafted_with, created_at, updated_at";
+                       approved_by, approved_at, approved_sha, drafted_with, worker, created_at, \
+                       updated_at";
 
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow, Serialize)]
 pub struct Event {
@@ -484,10 +520,12 @@ pub struct Event {
     /// on the one that created it.
     pub from_state: Option<State>,
     pub to_state: Option<State>,
+    /// Which uz wrote it, when `actor` is drive.
+    pub worker: Option<String>,
     pub at: DateTime<Utc>,
 }
 
-const EVENT: &str = "id, package_id, kind, actor, body, options, from_state, to_state, at";
+const EVENT: &str = "id, package_id, kind, actor, body, options, from_state, to_state, worker, at";
 
 /// A pointer from a package. Build one with [`Link::new`], which checks the
 /// target's shape.
@@ -668,7 +706,7 @@ fn title_from(body: &str) -> Option<String> {
 async fn set_title(
     tx: &mut Tx,
     package: &WorkPackage,
-    actor: &Uuid,
+    actor: impl Into<By<'_>>,
     title: &str,
     auto: bool,
     now: DateTime<Utc>,
@@ -715,27 +753,29 @@ type Tx = Transaction<'static, Postgres>;
 async fn log(
     tx: &mut Tx,
     package: i64,
-    actor: &Uuid,
+    actor: impl Into<By<'_>>,
     event: NewEvent<'_>,
     at: DateTime<Utc>,
 ) -> WorkResult<()> {
+    let actor = actor.into();
     let (from, to) = match event.moved {
         Some((from, to)) => (from.map(State::as_str), Some(to.as_str())),
         None => (None, None),
     };
     sqlx::query(
         "INSERT INTO work_package_events
-             (package_id, kind, actor, body, options, from_state, to_state, at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+             (package_id, kind, actor, body, options, from_state, to_state, at, worker)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
     )
     .bind(package)
     .bind(event.kind.as_str())
-    .bind(actor)
+    .bind(actor.id)
     .bind(event.body)
     .bind(event.options)
     .bind(from)
     .bind(to)
     .bind(at)
+    .bind(actor.worker)
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -788,7 +828,7 @@ async fn blocker(tx: &mut Tx, package: i64) -> WorkResult<Option<String>> {
 async fn unapprove(
     tx: &mut Tx,
     package: &WorkPackage,
-    actor: &Uuid,
+    actor: impl Into<By<'_>>,
     body: &str,
     at: DateTime<Utc>,
 ) -> WorkResult<()> {
@@ -813,7 +853,7 @@ async fn unapprove(
 async fn say(
     tx: &mut Tx,
     package: &WorkPackage,
-    actor: &Uuid,
+    actor: impl Into<By<'_>>,
     kind: EventKind,
     body: &str,
     action: &'static str,
@@ -841,13 +881,30 @@ async fn say(
     .await
 }
 
+/// Refuses what only the uz on `package` does while another one is on it:
+/// a uz whose own turn on it is over, or a runway turn that read it in the
+/// backlog, can't move it from under the one at work.
+fn with_worker(package: &WorkPackage, by: By<'_>, action: &'static str) -> WorkResult<()> {
+    match package.worker.as_deref() {
+        Some(on) if package.state == State::InProgress && by.worker != Some(on) => {
+            Err(WorkError::Elsewhere {
+                key: package.key.clone(),
+                worker: on.into(),
+                action,
+            })
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Make `action` on `package`, locked in `tx`.
 async fn apply(
     tx: &mut Tx,
     package: &WorkPackage,
-    actor: &Uuid,
+    actor: impl Into<By<'_>>,
     action: &Action,
 ) -> WorkResult<()> {
+    let actor = actor.into();
     let Some(to) = action.to(package.state) else {
         return Err(WorkError::Refused {
             key: package.key.clone(),
@@ -855,6 +912,9 @@ async fn apply(
             action: action.verb(),
         });
     };
+    if matches!(action, Action::Park { .. } | Action::Finish { .. }) {
+        with_worker(package, actor, action.verb())?;
+    }
     if let Some(missing) = action.missing() {
         return Err(WorkError::Invalid(missing.into()));
     }
@@ -877,7 +937,7 @@ async fn apply(
             )
             .bind(package.id)
             .bind(to.as_str())
-            .bind(actor)
+            .bind(actor.id)
             .bind(now)
             .bind(&body)
             .execute(&mut **tx)
@@ -890,6 +950,11 @@ async fn apply(
                     by,
                 });
             }
+            sqlx::query("UPDATE work_packages SET worker = $2 WHERE id = $1")
+                .bind(package.id)
+                .bind(actor.worker)
+                .execute(&mut **tx)
+                .await?;
         }
         _ => {}
     }
@@ -1042,7 +1107,7 @@ impl Store {
     pub async fn advance_work_package(
         &self,
         key: &str,
-        actor: &Uuid,
+        actor: impl Into<By<'_>>,
         action: &Action,
     ) -> WorkResult<WorkPackage> {
         let mut tx = self.work_tx().await?;
@@ -1052,11 +1117,17 @@ impl Store {
     }
 
     /// Drive taking its next package: the backlog's first by priority with
-    /// nothing blocking it, now `in_progress`; `None` when there's none.
+    /// nothing blocking it, now `in_progress` with the uz that asked as its
+    /// `worker`; `None` when there's none. Any number of them may ask at
+    /// once: each gets a package of its own.
     /// One whose body doesn't match its approval (changed behind the
     /// store's back) goes back to `proposal` instead, like an edit would
     /// have sent it, and the next one is taken.
-    pub async fn next_work_package(&self, actor: &Uuid) -> WorkResult<Option<WorkPackage>> {
+    pub async fn next_work_package(
+        &self,
+        actor: impl Into<By<'_>>,
+    ) -> WorkResult<Option<WorkPackage>> {
+        let actor = actor.into();
         loop {
             let mut tx = self.work_tx().await?;
             let package: Option<WorkPackage> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
@@ -1145,9 +1216,10 @@ impl Store {
     pub async fn retitle_work_package(
         &self,
         key: &str,
-        actor: &Uuid,
+        actor: impl Into<By<'_>>,
         title: &str,
     ) -> WorkResult<WorkPackage> {
+        let actor = actor.into();
         let title = check_title(title)?;
         if title.chars().count() > TITLE_CHARS || title.contains(char::is_control) {
             return Err(WorkError::Invalid(format!(
@@ -1163,12 +1235,18 @@ impl Store {
                 action: "given a title by drive",
             });
         }
+        with_worker(&package, actor, "given a title")?;
         set_title(&mut tx, &package, actor, title, false, Utc::now()).await?;
         self.commit_and_read(tx, &package.key).await
     }
 
     /// An `update` on `key`'s log, by `actor`, while it isn't closed.
-    pub async fn note_work_package(&self, key: &str, actor: &Uuid, body: &str) -> WorkResult<()> {
+    pub async fn note_work_package(
+        &self,
+        key: &str,
+        actor: impl Into<By<'_>>,
+        body: &str,
+    ) -> WorkResult<()> {
         let mut tx = self.work_tx().await?;
         let package = lock(&mut tx, key).await?;
         say(&mut tx, &package, actor, EventKind::Update, body, "updated").await?;
@@ -1257,10 +1335,11 @@ impl Store {
     pub async fn review_work_package(
         &self,
         key: &str,
-        actor: &Uuid,
+        actor: impl Into<By<'_>>,
         summary: &str,
         links: &[Link],
     ) -> WorkResult<WorkPackage> {
+        let actor = actor.into();
         let mut tx = self.work_tx().await?;
         let package = lock(&mut tx, key).await?;
         let finish = Action::Finish {
@@ -1330,9 +1409,10 @@ impl Store {
     pub async fn trace_work_package(
         &self,
         key: &str,
-        actor: &Uuid,
+        actor: impl Into<By<'_>>,
         trace: &Trace<'_>,
     ) -> WorkResult<()> {
+        let actor = actor.into();
         let session = Link::new(LinkKind::Session, trace.session, None)?;
         let agent = trace.agent.trim();
         if agent.is_empty() || agent.len() > 200 {
@@ -1365,7 +1445,7 @@ impl Store {
         .bind(&session.target)
         .bind(agent)
         .bind(trace.export)
-        .bind(actor)
+        .bind(actor.id)
         .bind(now)
         .execute(&mut *tx)
         .await?;
@@ -1433,7 +1513,13 @@ pub struct WorkSession {
 
 /// Link `package`, locked in `tx`, to what `link` points at, by `actor`; a
 /// link it already has stays as it is.
-async fn add_link(tx: &mut Tx, package: &WorkPackage, actor: &Uuid, link: &Link) -> WorkResult<()> {
+async fn add_link(
+    tx: &mut Tx,
+    package: &WorkPackage,
+    actor: impl Into<By<'_>>,
+    link: &Link,
+) -> WorkResult<()> {
+    let actor = actor.into();
     let target_package = match link.kind {
         LinkKind::Package => {
             let id = package_id(&link.target);
@@ -1464,7 +1550,7 @@ async fn add_link(tx: &mut Tx, package: &WorkPackage, actor: &Uuid, link: &Link)
     .bind(&link.target)
     .bind(link.relation_name())
     .bind(target_package)
-    .bind(actor)
+    .bind(actor.id)
     .bind(now)
     .execute(&mut **tx)
     .await?
@@ -1699,7 +1785,7 @@ mod tests {
             approve(store, key, person).await;
         }
         for (action, by) in &path {
-            store.advance_work_package(key, by, action).await.unwrap();
+            store.advance_work_package(key, *by, action).await.unwrap();
         }
         if state == State::Done {
             store

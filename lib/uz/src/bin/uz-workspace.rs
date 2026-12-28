@@ -64,6 +64,14 @@ enum Command {
         /// The user in the workspace [default: you, $USER].
         #[arg(long, value_name = "NAME")]
         user: Option<String>,
+        /// Run uz --drive --silent in it: it takes approved work packages
+        /// from the board (`uz work`), which shows it under the
+        /// workspace's name. Make as many as you like. Your agent.yaml
+        /// (the models' keys and uz-drive's), your forge token and your git
+        /// name go in a Secret of the workspace's own. Without it, one
+        /// that drove stops driving.
+        #[arg(long)]
+        drive: bool,
         /// Set a variable, e.g. -e registry_host=registry.example.com.
         #[arg(short = 'e', long = "extra-var", value_name = "KEY=VALUE")]
         extra_vars: Vec<String>,
@@ -145,6 +153,7 @@ const EXAMPLES: &str = "\
 Examples:
   uz ws up                      a workspace called dev, as you, with your ~/.ssh keys
   uz ws up ada --cpu 4 --memory 8Gi --size 50Gi
+  uz ws up dev-1 --drive        one that takes work packages from the board
   ssh dev                       a shell in it (uz ws ssh works, too)
   uz ws ssh -- -L 3000:localhost:3000   with a port brought home
   uz forward ws/dev             every port that listens in it, as it opens
@@ -202,9 +211,12 @@ async fn run(cli: Cli) -> Result<()> {
             memory,
             key,
             user,
+            drive,
             extra_vars,
             config,
         } => {
+            // Before anything is made: what's missing for it is said here.
+            let drive = drive.then(|| ws::Drive::find(&context)).transpose()?;
             let vars = load_vars(&context, extra_vars, config)?;
             let registry = registry_host(&vars)?;
             let image = match (image.or(var(&vars, "workspace_image")?), &registry) {
@@ -234,7 +246,15 @@ async fn run(cli: Cli) -> Result<()> {
                 eprintln!("{note}");
             }
             let keys = ws::authorized_keys(&vars.home, &key)?;
-            up(&context, &spec, &keys, &policy, pull_from.as_deref()).await?;
+            up(
+                &context,
+                &spec,
+                &keys,
+                &policy,
+                pull_from.as_deref(),
+                drive.as_ref(),
+            )
+            .await?;
             write_ssh_config(&vars.home, &context, &spec.name, &spec.user.name)
         }
         Command::Ls => ls(&context).await,
@@ -350,6 +370,7 @@ async fn up(
     keys: &str,
     policy: &Value,
     pull_from: Option<&str>,
+    drive: Option<&ws::Drive>,
 ) -> Result<()> {
     let obj = ws::object(&spec.name);
     // The namespace and its policy before any pod starts in it.
@@ -377,8 +398,25 @@ async fn up(
         let claim = ws::claim(spec).to_string();
         kubectl_stdin(context, &["create", "-f", "-"], &claim).await?;
     }
-    let list = json!({"apiVersion": "v1", "kind": "List", "items": ws::manifests(spec, keys)});
+    let mut objects = ws::manifests(spec, keys);
+    if let Some(drive) = drive {
+        drive.add_to(&spec.name, &mut objects);
+        objects.insert(0, drive.secret(&spec.name));
+    }
+    let list = json!({"apiVersion": "v1", "kind": "List", "items": objects});
     kubectl_stdin(context, &["apply", "-f", "-"], &list.to_string()).await?;
+    if drive.is_none() {
+        // One that drove before: its keys go with it.
+        let gone = [
+            "-n",
+            NAMESPACE,
+            "delete",
+            "secret",
+            &obj,
+            "--ignore-not-found",
+        ];
+        kubectl(context, &gone).await?;
+    }
     // An `up` on a stopped workspace starts it, too.
     scale(context, &spec.name, 1).await?;
     let kernel = match &spec.runtime_class {
@@ -394,6 +432,13 @@ async fn up(
         "{name} is running.\n  ssh {name}              a shell in it\n  uz ws settings {name}   ssh config and VS Code",
         name = spec.name
     );
+    if drive.is_some() {
+        println!(
+            "It takes work packages from the board as {name}; what it's doing:\n  \
+             uz ws ssh {name} -- tail -f .local/state/uzcode/drive.log",
+            name = spec.name
+        );
+    }
     Ok(())
 }
 
@@ -513,7 +558,8 @@ async fn ls(context: &str) -> Result<()> {
     }
     let width = rows.iter().map(|r| r.name.len()).max().unwrap_or(0);
     for r in &rows {
-        println!("{:width$}  {:8}  {}", r.name, r.state, r.image);
+        let drives = if r.drives { "  drives" } else { "" };
+        println!("{:width$}  {:8}  {}{drives}", r.name, r.state, r.image);
     }
     Ok(())
 }
@@ -537,7 +583,7 @@ fn ssh(context: &str, name: &str, user: &str, args: &[String]) -> Result<()> {
 
 async fn down(context: &str, name: &str, purge: bool) -> Result<()> {
     let obj = ws::object(name);
-    let mut kinds = String::from("deployment,service,configmap");
+    let mut kinds = String::from("deployment,service,configmap,secret");
     if purge {
         kinds += ",persistentvolumeclaim";
     }

@@ -137,10 +137,14 @@ impl Where {
     }
 }
 
-/// The forge packages' repositories are on: `forgejo_host` of the current
-/// cluster in the user config, else the one uzcode itself is on
-/// (`uzcode_repo`, [`crate::endpoints`]).
+/// The forge packages' repositories are on: `--forge` (`UZ_FORGE`,
+/// `forge:`), else `forgejo_host` of the current cluster in the user
+/// config, else the one uzcode itself is on (`uzcode_repo`,
+/// [`crate::endpoints`]).
 pub fn forge() -> Result<String> {
+    if let Some(forge) = crate::flag::value(None, "--forge") {
+        return login::address(&forge);
+    }
     let named = || -> Result<Option<String>> {
         let context = crate::kube::cluster::current_context()?;
         let vars = crate::configure::vars::Vars::load(crate::configure::vars::LoadOptions {
@@ -383,7 +387,7 @@ pub fn list_text(answer: &Value) -> String {
         .iter()
         .map(|p| {
             format!(
-                "{:width$}  {:<11}  {:>4}  {}{}{}\n",
+                "{:width$}  {:<11}  {:>4}  {}{}{}{}\n",
                 text(&p["key"]),
                 text(&p["state"]),
                 p["priority"].as_i64().unwrap_or(0),
@@ -397,9 +401,22 @@ pub fn list_text(answer: &Value) -> String {
                 } else {
                     ""
                 },
+                match worker(p) {
+                    Some(worker) => format!("  [{worker}]"),
+                    None => String::new(),
+                },
             )
         })
         .collect()
+}
+
+/// The uz whose work a package is: the one on it while it's in progress,
+/// the one that handed it in while it's in review.
+fn worker(package: &Value) -> Option<&str> {
+    match text(&package["state"]) {
+        "in_progress" | "review" => package["worker"].as_str(),
+        _ => None,
+    }
 }
 
 /// Who `id` is, as the package's `people` say.
@@ -452,6 +469,12 @@ pub fn head_text(answer: &Value, people: &BTreeMap<String, String>) -> String {
         who(people, &answer["created_by"]),
         when(&answer["created_at"]),
     );
+    if let Some(worker) = worker(answer) {
+        out += &match text(&answer["state"]) {
+            "review" => format!("handed in by the uz on {worker}\n"),
+            _ => format!("the uz on {worker} is on it\n"),
+        };
+    }
     if let Some(model) = answer["drafted_with"].as_str() {
         out += &format!(
             "drafted by {model} from its issues: the words are a model's, from issue text\n"
@@ -530,8 +553,12 @@ pub fn show_text(answer: &Value) -> String {
                 (None, Some(to)) => format!(" -> {to}"),
                 _ => String::new(),
             };
+            let on = match event["worker"].as_str() {
+                Some(worker) => format!(" on {worker}"),
+                None => String::new(),
+            };
             out += &format!(
-                "  {}  {}  {}{moved}\n",
+                "  {}  {}{on}  {}{moved}\n",
                 when(&event["at"]),
                 who(&people, &event["actor"]),
                 text(&event["kind"]),
@@ -835,6 +862,26 @@ mod tests {
         let out = list_text(&json!({"packages": [package()]}));
         assert_eq!(out, "WP-3  parked          5  uz work  (uzcode/uzcode)\n");
         assert_eq!(list_text(&json!({"packages": []})), "No work packages.\n");
+    }
+
+    #[test]
+    fn says_which_uz_is_on_a_package() {
+        let mut p = package();
+        // Parked, it's nobody's.
+        p["worker"] = json!("dev-1");
+        assert!(!list_text(&json!({"packages": [p]})).contains("dev-1"));
+        p["state"] = json!("in_progress");
+        assert_eq!(
+            list_text(&json!({"packages": [p]})),
+            "WP-3  in_progress     5  uz work  (uzcode/uzcode)  [dev-1]\n"
+        );
+        p["events"][1]["worker"] = json!("dev-1");
+        let out = show_text(&p);
+        assert!(out.contains("\nthe uz on dev-1 is on it\n"), "{out}");
+        assert!(out.contains("uz-drive on dev-1  "), "{out}");
+        p["state"] = json!("review");
+        let out = show_text(&p);
+        assert!(out.contains("\nhanded in by the uz on dev-1\n"), "{out}");
     }
 
     #[test]

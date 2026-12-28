@@ -41,6 +41,7 @@ import {
   STATE_LOOK,
   STATE_TEXT,
   textPieces,
+  workerOf,
   workHref,
   WORK_STATES,
   type MoveAct,
@@ -249,8 +250,8 @@ function Board({ permissions }: { permissions?: string[] }) {
       <div className="mb-6 flex flex-wrap items-baseline justify-between gap-3">
         <h1 className="text-xl">Work packages</h1>
         <p className="max-w-[70ch] text-xs text-muted-foreground">
-          What drive works on, one package at a time: approved into the backlog, taken by priority, parked when it needs an answer, handed in
-          for review. Drag a card to move it, or use its menu; every move names who made it. This page looks again every ten seconds.
+          What drive works on: approved into the backlog, taken by priority, parked when it needs an answer, handed in for review. Each running
+          uz takes one package at a time, and a card says which one is on it. Drag a card to move it, or use its menu; every move names who made it. This page looks again every ten seconds.
         </p>
       </div>
       {error ? <ErrorNote>{error}</ErrorNote> : null}
@@ -305,6 +306,9 @@ function Board({ permissions }: { permissions?: string[] }) {
     </>
   );
 }
+
+/** Which uz is on a package, or handed it in, in a sentence. */
+const onIt = (p: WorkPackage) => (p.state === "in_progress" ? `The uz called ${workerOf(p)} is on it` : `The uz called ${workerOf(p)} handed it in`);
 
 /** Why a move didn't happen, brought into view. */
 function Refusal({ children }: { children: ReactNode }) {
@@ -580,6 +584,12 @@ function Column({
               <span className="mr-2 font-mono text-xs text-muted-foreground">{p.key}</span>
               {p.title}
             </Link>
+            {workerOf(p) ? (
+              <p className="mt-1 truncate text-xs text-muted-foreground" data-testid="worker" title={onIt(p)}>
+                {p.state === "in_progress" ? "on it: " : "by "}
+                <span className="font-mono text-foreground">{workerOf(p)}</span>
+              </p>
+            ) : null}
             <div className="mt-1 flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground">
               <span className="truncate font-mono" title={p.repo ? `Priority ${p.priority}, in ${p.repo}` : `Priority ${p.priority}`}>
                 {p.repo ? `${p.repo} · ` : ""}
@@ -737,6 +747,12 @@ function PackageView({ wp, permissions, onChanged }: { wp: WorkDetail; permissio
         </h1>
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
           <Pill state={STATE_LOOK[wp.state]}>{STATE_TEXT[wp.state].label}</Pill>
+          {workerOf(wp) ? (
+            <span data-testid="worker" title={onIt(wp)}>
+              {wp.state === "in_progress" ? "on it: " : "by "}
+              <span className="font-mono text-foreground">{workerOf(wp)}</span>
+            </span>
+          ) : null}
           {wp.repo ? (
             <a href={`${FORGE}/${wp.repo}`} className="font-mono hover:underline">
               {wp.repo}
@@ -1143,7 +1159,14 @@ function Log({ wp, who }: { wp: WorkDetail; who: (id: string | null) => string }
           <li key={e.id} data-kind={e.kind} className="relative">
             <span className="absolute top-2 -left-[1.3rem] size-1.5 rounded-full bg-border-strong" aria-hidden="true" />
             <p className="text-xs text-muted-foreground">
-              <span className="text-foreground">{who(e.actor)}</span> {eventText(e)}
+              <span className="text-foreground">{who(e.actor)}</span>
+              {e.worker ? (
+                <>
+                  {" on "}
+                  <span className="font-mono">{e.worker}</span>
+                </>
+              ) : null}{" "}
+              {eventText(e)}
               <span title={new Date(e.at).toLocaleString()}> · {when(e.at)}</span>
             </p>
             <EventBody e={e} repo={wp.repo} />

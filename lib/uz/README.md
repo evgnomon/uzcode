@@ -814,6 +814,25 @@ if the body is still the one you read. The API is `--api` (`UZ_API`,
 `api:`), else `api.<console_host>` of your cluster; IAM is `--iam-host`,
 else its `iam_host`.
 
+One uz takes one package at a time. More on the board than one can get
+through? Run a few, each in a workspace on your cluster:
+
+```sh
+uz ws up dev-1 --drive        # takes approved packages, around the clock
+uz ws up dev-2 --drive        # and another one beside it
+uz ws ssh dev-1 -- tail -f .local/state/uzcode/drive.log   # what it's doing
+uz ws up dev-1                # a plain workspace again
+```
+
+Each takes a package of its own, and the board (and `uz work`) says which one
+is on what. They run `uz --drive --silent` with what you have here: your
+`agent.yaml` with the models' keys and uz-drive's (`uz work drive-key`), your
+forge token (`UZ_DRIVE_TOKEN`, else forgejo-cli's) and your git name, in a
+Secret of the workspace's own. A new key? Run `up` again. `uz --drive` on
+your own machine joins in just the same, two side by side as well; it goes by
+the machine's name, or `--drive-name` (`UZ_DRIVE_NAME`, `drive_name:`). One
+that's restarted in the middle of a package picks it up again.
+
 Already talked it through on an issue? Let a model turn it into a brief:
 
 ```sh

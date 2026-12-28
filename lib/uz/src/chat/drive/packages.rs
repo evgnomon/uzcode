@@ -83,6 +83,8 @@ impl Runner {
             .http
             .request(method, format!("{}{path}", self.api))
             .header("x-api-key", &self.key)
+            // Which uz is calling: they're all uz-drive to the API.
+            .header("x-uz-worker", &super::seat().name)
             .timeout(Duration::from_secs(30));
         if let Some(body) = body {
             request = request.json(&body);
@@ -407,29 +409,64 @@ pub(super) struct Checkouts {
     /// `https://git.example.com`.
     forge: String,
     root: PathBuf,
+    /// Another uz works in the usual ones on this machine, so `root` holds
+    /// this one's alone.
+    apart: bool,
 }
 
 impl Checkouts {
     /// Those of the forge in the user config, in the directory uz runs in
     /// when it's one that holds checkouts, else in `~/src/<forge's host>`.
-    pub(super) fn find() -> Checkouts {
+    /// The `nth` uz on this machine, past the first, has its own under
+    /// uz's state directory: two turns in one work tree would commit each
+    /// other's changes.
+    pub(super) fn find(nth: usize) -> Checkouts {
         let forge = crate::work::forge().unwrap_or_else(|e| {
             eprintln!("uz: {e:#}; taking uzcode's own forge");
             crate::endpoints::Repo::default().forge
         });
         let cwd = std::env::current_dir().unwrap_or_default();
+        if nth > 1
+            && let Some(state) = super::super::state_dir()
+        {
+            let host = forge.split("://").nth(1).unwrap_or(&forge);
+            let root = state.join(format!("drive-{nth}/src")).join(host);
+            return Checkouts {
+                root,
+                forge,
+                apart: true,
+            };
+        }
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let root = match home {
             Some(home) => root(&forge, &cwd, &home),
             None => cwd,
         };
-        Checkouts { forge, root }
+        Checkouts {
+            forge,
+            root,
+            apart: false,
+        }
     }
 
     /// Where the work on `package` is done, for its turn: in its repo's
     /// checkout, or wherever its body says, cloned when it's missing.
     fn place(&self, package: &Value) -> String {
         let (forge, root) = (&self.forge, self.root.display());
+        if self.apart {
+            let which = match package["repo"].as_str() {
+                Some(repo) => format!("The work is done in {repo}."),
+                None => "It names no repository: work out from the body which it's about, one or \
+                         more, and write which you took in the package's log with drive decide; \
+                         park it only when the body fits several and a wrong pick can't be undone."
+                    .into(),
+            };
+            return format!(
+                "{which} Other uz work on this machine, in the checkouts under ~/src: change \
+                 nothing there. Yours are under {root}, as <owner>/<name>: cd there, and clone \
+                 one that's missing from {forge}/<owner>/<name>.git."
+            );
+        }
         if let Some(repo) = package["repo"].as_str() {
             return format!(
                 "The work is done in {repo}: find its checkout with src ({root}/{repo} first) \
@@ -463,8 +500,16 @@ fn root(forge: &str, cwd: &Path, home: &Path) -> PathBuf {
 }
 
 /// The turn on a package: its approved body and its answers, nothing from
-/// Forgejo.
-pub(super) fn prompt(package: &Value, checkouts: &Checkouts) -> String {
+/// Forgejo. `again` when the turn before on it was cut off.
+pub(super) fn prompt(package: &Value, checkouts: &Checkouts, again: bool) -> String {
+    let again = match again {
+        true => {
+            "\nYour last turn on it was cut off before its end, so some of it may be done: look \
+             at what it left (git status and git log in the repo, uncommitted changes, what's on \
+             the package) and carry on from there.\n"
+        }
+        false => "",
+    };
     let key = text(&package["key"]);
     let place = checkouts.place(package);
     let retitle = match package["auto_title"].as_bool() {
@@ -488,7 +533,7 @@ pub(super) fn prompt(package: &Value, checkouts: &Checkouts) -> String {
         "[uz --drive] Work on the work package {key}: {}\n\n\
          {} approved it on {}, its body pinned at sha256 {}. This prompt holds only that \
          approved body and what people who may answer said on the package, nothing from \
-         Forgejo. {place}\n{retitle}\n\
+         Forgejo. {place}\n{again}{retitle}\n\
          The approved body:\n\n{}\n{}{links}\n\
          Nobody is at the terminal: the people who approve and answer work with you through \
          the board, when they come by, and have the last word. ask_user doesn't wait for \
@@ -781,8 +826,40 @@ mod tests {
         let checkouts = Checkouts {
             forge: "https://git.example.com".into(),
             root: "/work".into(),
+            apart: false,
         };
-        super::prompt(package, &checkouts)
+        super::prompt(package, &checkouts, false)
+    }
+
+    #[test]
+    fn a_second_uz_on_a_machine_works_in_checkouts_of_its_own() {
+        let body = "Make the board faster.";
+        let mut p = package(body, &body_sha(body));
+        let apart = Checkouts {
+            forge: "https://git.example.com".into(),
+            root: "/state/drive-2/src/git.example.com".into(),
+            apart: true,
+        };
+        let named = super::prompt(&p, &apart, false);
+        assert!(named.contains("The work is done in uzcode/uzcode. Other uz work on this machine"));
+        assert!(named.contains("Yours are under /state/drive-2/src/git.example.com"));
+        p["repo"] = Value::Null;
+        let unnamed = super::prompt(&p, &apart, false);
+        assert!(unnamed.contains("It names no repository: work out"));
+        assert!(unnamed.contains("change nothing there"));
+    }
+
+    #[test]
+    fn a_turn_after_one_that_was_cut_off_carries_on() {
+        let body = "Make the board faster.";
+        let p = package(body, &body_sha(body));
+        assert!(!prompt(&p).contains("cut off"));
+        let checkouts = Checkouts {
+            forge: "https://git.example.com".into(),
+            root: "/work".into(),
+            apart: false,
+        };
+        assert!(super::prompt(&p, &checkouts, true).contains("was cut off before its end"));
     }
 
     fn package(body: &str, approved: &str) -> Value {
