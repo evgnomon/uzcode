@@ -110,6 +110,15 @@ the terminal, suggests from the board what waits on them, and does it
 with `uz work`, as them. The order of the work is the board's priority:
 there are no milestones to pick from.
 
+A package needs only its body. `repo` is optional: without one, the turn
+works out from the body where the work is done, writes that in the
+package's log, and clones what's missing from the forge (`forgejo_host`)
+next to the other checkouts. So is the title: without one it's the body's
+first line (`auto_title`) until a person or drive gives a better one
+(`POST /work/{key}/title`, `work.run`, only while the package is in
+progress, logged as an edit). Neither is pinned by the approval; the body
+is.
+
 ### Accountability per package
 
 People act at the edges only: they approve a package into the backlog,
@@ -193,7 +202,7 @@ Permissions in IAM (ADR-0003's `area.action`), first cut:
 | `work.propose` | create and edit proposals, and link packages; drafts from issues land here under the proposer's name |
 | `work.approve` | `proposal` → `backlog`, pinning the body; `dropped` |
 | `work.plan` | priority and order in the backlog |
-| `work.run` | drive's own identity: `backlog` → `in_progress` by priority, `parked` (from `in_progress`, or from `backlog` ahead of its turn), `review`, appending updates, proposing under its own name (#228) |
+| `work.run` | drive's own identity: `backlog` → `in_progress` by priority, `parked` (from `in_progress`, or from `backlog` ahead of its turn), `review`, appending updates, giving the package in progress a better title, proposing under its own name (#228) |
 | `work.answer` | answer a parked decision (`parked` → `backlog`), and comment on any package that isn't closed |
 | `work.accept` | `review` → `done`, or back to `backlog` with notes |
 

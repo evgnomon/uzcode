@@ -24,7 +24,10 @@
 //!   clears the context and builds the turn only from the package's body
 //!   (checked against the sha256 it was approved with) and the answers
 //!   given on it. Linked issues are named, never quoted. It refuses a
-//!   package whose body isn't the approved one, and parks it. `drive
+//!   package whose body isn't the approved one, and parks it. A package
+//!   may name no repo: the turn works it out from the body, and clones one
+//!   that's missing from the forge. `drive title` gives the package a better
+//!   title than its body's first line, when nobody gave it one. `drive
 //!   decide` writes an `update` in the package's log, `drive park` parks it
 //!   with the question and its options, and it comes back only through an
 //!   answer on the board (`/answer`, by someone with `work.answer`). When
@@ -532,9 +535,12 @@ impl Drive {
             }
             let title = package["title"].as_str().unwrap_or_default().to_string();
             note(&format!(
-                "{key} {title} (approved by {}, in {})",
+                "{key} {title} (approved by {}{})",
                 packages::who(&package, &package["approved_by"]),
-                package["repo"].as_str().unwrap_or_default()
+                match package["repo"].as_str() {
+                    Some(repo) => format!(", in {repo}"),
+                    None => String::new(),
+                }
             ));
             let turns = packages::turns(&package);
             if turns >= STUCK_AFTER && !self.triaged.contains(&key) {
@@ -550,7 +556,10 @@ impl Drive {
                 note(&format!("you said yes to {}", what.join(", ")));
             }
             *GRANTED.lock().unwrap_or_else(|e| e.into_inner()) = yes;
-            return Some(Step::turn(packages::prompt(&package)));
+            return Some(Step::turn(packages::prompt(
+                &package,
+                &packages::Checkouts::find(),
+            )));
         }
         None
     }
@@ -562,10 +571,13 @@ impl Drive {
         let Ok(runner) = packages::runner() else {
             return;
         };
-        let state = match runner.show(key).await {
-            Ok(p) => p["state"].as_str().unwrap_or_default().to_string(),
+        let package = match runner.show(key).await {
+            Ok(package) => package,
             Err(err) => return note(&format!("{key}: {err:#}")),
         };
+        let state = package["state"].as_str().unwrap_or_default().to_string();
+        // The turn may have given it a better one.
+        let title = package["title"].as_str().unwrap_or(title);
         let state = match (state.as_str(), reply) {
             ("parked", _) => {
                 note(&format!(
@@ -965,7 +977,7 @@ async fn digest(run: Run) {
     *DIGEST.lock().unwrap_or_else(|e| e.into_inner()) = Some(text);
 }
 
-/// The `drive` tool: `remember`, `decide`, `park` and `propose`.
+/// The `drive` tool: `remember`, `decide`, `park`, `title` and `propose`.
 pub(super) async fn tool(args: &Value) -> Result<String> {
     let arg = |k: &str| args[k].as_str().unwrap_or_default().trim().to_string();
     match arg("action").as_str() {
@@ -984,9 +996,19 @@ pub(super) async fn tool(args: &Value) -> Result<String> {
                 .context("which package? give package (its key, like WP-7)")?;
             package_tool(&key, arg("action") == "park", args).await
         }
+        "title" => {
+            let title = arg("title");
+            if title.is_empty() {
+                bail!("title needs the title");
+            }
+            let key = current_package().context("no turn on a package, so none to give a title")?;
+            packages::runner()?.title(&key, &title).await?;
+            note(&format!("{key} is titled {title}"));
+            Ok(format!("{key} is called \"{title}\" now; carry on"))
+        }
         "propose" => propose(args).await,
         other => Err(anyhow!(
-            "there is no drive action '{other}'; one of remember, decide, park, propose"
+            "there is no drive action '{other}'; one of remember, decide, park, title, propose"
         )),
     }
 }
@@ -1052,8 +1074,9 @@ async fn propose(args: &Value) -> Result<String> {
     if title.is_empty() || body.is_empty() {
         bail!("propose needs a title and a body");
     }
-    if repo.split('/').filter(|p| !p.is_empty()).count() != 2 {
-        bail!("propose needs repo, as owner/name: where the work is done");
+    let repo = Some(repo.as_str()).filter(|r| !r.is_empty());
+    if repo.is_some_and(|r| r.split('/').filter(|p| !p.is_empty()).count() != 2) {
+        bail!("propose takes repo as owner/name: where the work is done");
     }
     let mut links = Vec::new();
     for key in args["packages"].as_array().into_iter().flatten() {
@@ -1066,7 +1089,7 @@ async fn propose(args: &Value) -> Result<String> {
         );
     }
     let made = packages::runner()?
-        .propose(&title, &body, &repo, &links)
+        .propose(&title, &body, repo, &links)
         .await?;
     let key = made["key"].as_str().unwrap_or_default().to_string();
     note(&format!("proposed {key} {}", cut(&one_line(&title), 100)));
@@ -1094,13 +1117,14 @@ pub(super) fn tool_spec() -> Value {
                         it until a person answers on the board, for a step that can't be \
                         undone or needs something only a person has. Both act on the package \
                         the turn is on, or on the one package names (the runway parks coming \
-                        packages that way). propose makes a new package under uz's name \
+                        packages that way). title gives the package the turn is on a better \
+                        title. propose makes a new package under uz's name \
                         (title, body, repo, and the packages and issues it comes from), which \
                         waits as a proposal until a person approves it: uz never approves.",
         "parameters": {"type": "object", "properties": {
             "action": {
                 "type": "string",
-                "enum": ["remember", "decide", "park", "propose"],
+                "enum": ["remember", "decide", "park", "title", "propose"],
                 "description": "what to do",
             },
             "package": string("for decide and park, the package's key (WP-7); without it, \
@@ -1110,10 +1134,12 @@ pub(super) fn tool_spec() -> Value {
             "options": strings("for park, the answers to pick from, the best first"),
             "note": string("for remember, what to keep, in one line; for decide, why and how \
                             to change it later; for park, why it can't go on without a person"),
-            "title": string("for propose, the package's title"),
+            "title": string("for title and propose, the package's title: one short line, 80 \
+                             characters at most"),
             "body": string("for propose, what to do and how it's checked: the prompt a turn \
                             gets once a person approved it"),
-            "repo": string("for propose, owner/name of the repo the work is done in"),
+            "repo": string("for propose, owner/name of the repo the work is done in; left out only \
+                            when it can't be told"),
             "packages": strings("for propose, the keys of the packages it comes from"),
             "issues": strings("for propose, the Forgejo issues it is for, as owner/name#N"),
         }, "required": ["action"]},
@@ -1724,10 +1750,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn decide_and_park_need_a_package_and_propose_needs_its_repo() {
+    async fn decide_park_and_title_need_a_package_and_a_repo_is_owner_name() {
         let park = json!({"action": "park", "question": "Delete it?"});
         let err = tool(&park).await.unwrap_err().to_string();
         assert!(err.contains("which package?"), "{err}");
+        let title = json!({"action": "title", "title": "Board speed"});
+        let err = tool(&title).await.unwrap_err().to_string();
+        assert!(err.contains("no turn on a package"), "{err}");
         let propose = json!({"action": "propose", "title": "t", "body": "b", "repo": "uzcode"});
         let err = tool(&propose).await.unwrap_err().to_string();
         assert!(err.contains("owner/name"), "{err}");

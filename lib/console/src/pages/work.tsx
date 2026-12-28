@@ -88,7 +88,7 @@ export function Work() {
 }
 
 /** A package's text, what it names made links (textPieces); all else in it is only text. */
-function Named({ text, repo }: { text: string; repo: string }) {
+function Named({ text, repo }: { text: string; repo: string | null }) {
   const look = "text-primary-text underline decoration-dotted underline-offset-2 [overflow-wrap:anywhere] hover:decoration-solid";
   return textPieces(text, repo).map((p, i) =>
     typeof p === "string" ? (
@@ -149,7 +149,7 @@ function Board({ permissions }: { permissions?: string[] }) {
     () => columns((packages ?? []).map((p) => (moving && !moving.refused && p.key === moving.wp.key ? { ...p, state: moving.to } : p))),
     [packages, moving],
   );
-  const repos = useMemo(() => [...new Set((packages ?? []).map((p) => p.repo))], [packages]);
+  const repos = useMemo(() => [...new Set((packages ?? []).flatMap((p) => p.repo ?? []))], [packages]);
 
   const pickUp = (p: WorkPackage) => {
     // Nothing here may shift the cards (taking down the last refusal would):
@@ -581,8 +581,9 @@ function Column({
               {p.title}
             </Link>
             <div className="mt-1 flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground">
-              <span className="truncate font-mono" title={`Priority ${p.priority}, in ${p.repo}`}>
-                {p.repo} · {p.priority}
+              <span className="truncate font-mono" title={p.repo ? `Priority ${p.priority}, in ${p.repo}` : `Priority ${p.priority}`}>
+                {p.repo ? `${p.repo} · ` : ""}
+                {p.priority}
                 {p.drafted_with ? (
                   <span className="ml-1 font-sans" title={`Drafted by ${p.drafted_with} from its issues`} data-testid="drafted-mark">
                     · drafted
@@ -632,18 +633,18 @@ function Column({
 
 function ProposeForm({ repos, onCancel }: { repos: string[]; onCancel: () => void }) {
   const [title, setTitle] = useState("");
-  const [repo, setRepo] = useState(repos[0] ?? "");
+  const [repo, setRepo] = useState("");
   const [body, setBody] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<ReactNode>("");
   const submit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!title.trim()) return setError("A package needs a title.");
-    if (!isRepo(repo)) return setError("The repository is owner/name on the forge, e.g. uzcode/uzcode.");
+    if (!title.trim() && !body.trim()) return setError("Say what drive is to do: the prompt is all a package needs.");
+    if (repo.trim() && !isRepo(repo)) return setError("The repository is owner/name on the forge, e.g. uzcode/uzcode.");
     setBusy(true);
     setError("");
     try {
-      const made = await post<WorkPackage>("/work", { title: title.trim(), repo: repo.trim(), body });
+      const made = await post<WorkPackage>("/work", { title: title.trim() || null, repo: repo.trim() || null, body });
       navigate(workHref(made.key));
     } catch (err) {
       setError(problem(err));
@@ -655,11 +656,11 @@ function ProposeForm({ repos, onCancel }: { repos: string[]; onCancel: () => voi
       <h2 className="text-base">Propose a package</h2>
       {error ? <ErrorNote>{error}</ErrorNote> : null}
       <label className="block text-xs text-muted-foreground">
-        Title
+        Title (optional: drive finds one)
         <Input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="What it's about, in a line" className="mt-1" />
       </label>
       <label className="block text-xs text-muted-foreground">
-        Repository
+        Repository (optional: drive finds it from the prompt)
         <Input value={repo} onChange={(e) => setRepo(e.target.value)} placeholder="owner/name" list="work-repos" className="mt-1 font-mono" />
         <datalist id="work-repos">
           {repos.map((r) => (
@@ -725,9 +726,11 @@ function PackageView({ wp, permissions, onChanged }: { wp: WorkDetail; permissio
         </h1>
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
           <Pill state={STATE_LOOK[wp.state]}>{STATE_TEXT[wp.state].label}</Pill>
-          <a href={`${FORGE}/${wp.repo}`} className="font-mono hover:underline">
-            {wp.repo}
-          </a>
+          {wp.repo ? (
+            <a href={`${FORGE}/${wp.repo}`} className="font-mono hover:underline">
+              {wp.repo}
+            </a>
+          ) : null}
           <span>priority {wp.priority}</span>
           <span title={new Date(wp.created_at).toLocaleString()}>
             proposed by {who(wp.created_by)} {when(wp.created_at)}
@@ -793,7 +796,7 @@ function Drafted({ wp }: { wp: WorkPackage }) {
 }
 
 /** What drive parked it with. */
-function Question({ decision, repo }: { decision: WorkEvent; repo: string }) {
+function Question({ decision, repo }: { decision: WorkEvent; repo: string | null }) {
   return (
     <Notice>
       <span className="block text-xs text-muted-foreground">Drive asks ({when(decision.at)}):</span>
@@ -1172,7 +1175,7 @@ function Comment({ wp, onChanged }: { wp: WorkDetail; onChanged: () => void }) {
 /** Lines past this are folded until asked for. */
 const FOLD = 6;
 
-function EventBody({ e, repo }: { e: WorkEvent; repo: string }) {
+function EventBody({ e, repo }: { e: WorkEvent; repo: string | null }) {
   const [all, setAll] = useState(false);
   if (e.kind === "transition" && e.from_state === "proposal" && e.to_state === "backlog")
     return e.body ? <p className="text-xs text-muted-foreground">body sha256 <code>{e.body.slice(0, 12)}</code></p> : null;

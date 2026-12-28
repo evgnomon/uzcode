@@ -57,9 +57,9 @@ links = {}
 refusals = []
 
 
-def package(n, title, state, priority, body="", drafted_with=None):
+def package(n, title, state, priority, body="", drafted_with=None, repo="uzcode/uzcode"):
     key = f"WP-{n}"
-    packages[key] = {"id": n, "key": key, "title": title, "body": body or f"Do {title}.", "repo": "uzcode/uzcode",
+    packages[key] = {"id": n, "key": key, "title": title, "body": body or f"Do {title}.", "repo": repo,
                      "state": state, "priority": priority, "created_by": ME, "approved_by": None, "approved_at": None,
                      "approved_sha": None, "drafted_with": drafted_with, "created_at": AT, "updated_at": AT}
     events[key] = [event(key, "transition", ME, packages[key]["body"], None, state)]
@@ -135,7 +135,8 @@ async def work_propose(request):
     body = await request.json()
     n = max(p["id"] for p in packages.values()) + 1
     log.append(f"propose {body['title']} {body['repo']}")
-    return web.json_response(package(n, body["title"], "proposal", 0, body.get("body", "")), status=201)
+    title = body["title"] or body["body"].splitlines()[0]
+    return web.json_response(package(n, title, "proposal", 0, body.get("body", ""), repo=body["repo"]), status=201)
 
 
 async def work_move(request):

@@ -551,6 +551,7 @@ test("what a package's text names becomes a link, and the rest stays text", () =
   ])
     assert.deepEqual(textPieces(none, "uzcode/uzcode"), none ? [none] : [], none);
   assert.deepEqual(links("#12", "not a repo"), [], "a bare #N needs the package's repo");
+  assert.deepEqual(textPieces("#12 and WP-3", null), ["#12 and ", { text: "WP-3", href: "/work?wp=WP-3" }], "a package may name none");
   // HTML and script addresses are text; only http(s), the forge and the board are ever linked to.
   for (const bad of [
     "<script>alert(1)</script>",

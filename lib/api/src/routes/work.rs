@@ -14,7 +14,8 @@
 //! - approving (with the sha256 of the body the approver was shown) and
 //!   dropping: `work.approve`; the priority: `work.plan`;
 //! - taking the next package, parking (one in progress, or a coming one
-//!   from the backlog), handing in for review, writing updates and
+//!   from the backlog), handing in for review, writing updates, giving the
+//!   package in progress a better title and
 //!   proposing what its triage and review found missing, under its own
 //!   name, and attaching each turn's session and the commits it pushed
 //!   (#229): `work.run`, drive's own; reading a session back: `work.read`;
@@ -62,6 +63,7 @@ pub fn routes(api: Api) -> Api {
         .post("/work/{key}/park", iam::WORK_RUN, park)
         .post("/work/{key}/review", iam::WORK_RUN, review)
         .post("/work/{key}/events", iam::WORK_RUN, update)
+        .post("/work/{key}/title", iam::WORK_RUN, retitle)
         .post("/work/{key}/sessions", iam::WORK_RUN, trace)
         .get("/work/{key}/sessions/{session}", "work.read", session)
         .post("/work/{key}/answer", "work.answer", answer)
@@ -222,10 +224,12 @@ async fn show(State(app): State<Arc<App>>, Path(key): Path<String>) -> AppResult
 
 #[derive(Deserialize)]
 struct ProposeIn {
-    title: String,
+    /// Without one, the body's first line.
+    title: Option<String>,
     #[serde(default)]
     body: String,
-    repo: String,
+    /// Without one, drive works out from the body where the work is done.
+    repo: Option<String>,
     /// Setting one takes `work.plan` too.
     #[serde(default)]
     priority: i32,
@@ -253,9 +257,9 @@ async fn propose(
         .map(LinkIn::checked)
         .collect::<Result<Vec<_>, _>>()?;
     let new = NewPackage {
-        title: &input.title,
+        title: input.title.as_deref().unwrap_or_default(),
         body: &input.body,
-        repo: &input.repo,
+        repo: input.repo.as_deref().unwrap_or_default(),
         priority: input.priority,
         drafted_with: input.drafted_with.as_deref(),
         links: &links,
@@ -272,10 +276,12 @@ async fn propose(
 
 #[derive(Deserialize)]
 struct SuggestIn {
-    title: String,
+    /// Without one, the body's first line.
+    title: Option<String>,
     #[serde(default)]
     body: String,
-    repo: String,
+    /// Without one, drive works out from the body where the work is done.
+    repo: Option<String>,
     #[serde(default)]
     links: Vec<LinkIn>,
 }
@@ -295,9 +301,9 @@ async fn suggest(
         .map(LinkIn::checked)
         .collect::<Result<Vec<_>, _>>()?;
     let new = NewPackage {
-        title: &input.title,
+        title: input.title.as_deref().unwrap_or_default(),
         body: &input.body,
-        repo: &input.repo,
+        repo: input.repo.as_deref().unwrap_or_default(),
         priority: 0,
         drafted_with: None,
         links: &links,
@@ -332,6 +338,26 @@ async fn edit(
         .edit_work_package(&key, &client.user_id, edit)
         .await?;
     work_reflect::queue(&app, &client.user_id, &package.key).await;
+    Ok(Json(package))
+}
+
+#[derive(Deserialize)]
+struct TitleIn {
+    title: String,
+}
+
+/// Drive giving the package it's on a better title, once it knows what
+/// the work comes to; the approved body stays as it is.
+async fn retitle(
+    State(app): State<Arc<App>>,
+    Client(client, _): Client,
+    Path(key): Path<String>,
+    Json(input): Json<TitleIn>,
+) -> AppResult<Json<WorkPackage>> {
+    let package = app
+        .store
+        .retitle_work_package(&key, &client.user_id, &input.title)
+        .await?;
     Ok(Json(package))
 }
 
@@ -812,6 +838,22 @@ mod tests {
         assert_eq!(answer.status, StatusCode::FORBIDDEN, "{}", answer.body);
         assert_eq!(answer.body["missing"], "work.plan");
 
+        // A body is enough: its first line is the title, and no repo is named.
+        let answer = b
+            .call(
+                "reviewer",
+                &post,
+                "/work",
+                Some(json!({"body": "Only this."})),
+            )
+            .await;
+        assert_eq!(answer.status, StatusCode::CREATED, "{}", answer.body);
+        assert_eq!(answer.body["title"], "Only this.");
+        assert_eq!(answer.body["auto_title"], true);
+        assert_eq!(answer.body["repo"], Value::Null);
+        let answer = b.call("reviewer", &post, "/work", Some(json!({}))).await;
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{}", answer.body);
+
         // Drafted from issues (#225): under the caller's name, marked with
         // the model, linked to its issues; drafted from none is refused.
         let drafted = json!({
@@ -932,6 +974,22 @@ mod tests {
         )
         .await;
         b.last_is(&key, "drive", K::Update).await;
+
+        // Drive may give it a better title, and nothing else of it.
+        let title = json!({"title": "Every route", "body": "do less"});
+        let answer = b
+            .step(
+                "drive",
+                post.clone(),
+                &path("/title"),
+                Some(title),
+                iam::WORK_RUN,
+                ok,
+            )
+            .await;
+        assert_eq!(answer.body["title"], "Every route");
+        assert_eq!(answer.body["body"], "add them all");
+        b.last_is(&key, "drive", K::Edit).await;
 
         // A person's comment moves nothing; an empty one is refused.
         b.step(

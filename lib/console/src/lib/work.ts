@@ -40,9 +40,12 @@ export type WorkPackage = {
   /** `WP-<id>`. */
   key: string;
   title: string;
+  /** The title is the body's first line, since nobody gave one yet. */
+  auto_title?: boolean;
   body: string;
-  /** `owner/name` on the forge: where the work is done. */
-  repo: string;
+  /** `owner/name` on the forge: where the work is done; null leaves it to
+   * drive to work out from the body. */
+  repo: string | null;
   state: WorkState;
   /** Higher goes first; the older package wins a tie. */
   priority: number;
@@ -254,11 +257,11 @@ function trimUrl(url: string): string {
 /**
  * A package's text in pieces, what it names made links: owner/name#N to the
  * issue or PR, owner/name@sha to the commit, WP-N to the package's page, a
- * bare #N to the issue in `repo` (the package's own), a URL to itself. The
+ * bare #N to the issue in `repo` (the package's own, if any), a URL to itself. The
  * pieces' text put together is `text`, whatever is in it: it's only ever
  * shown as text, never read as HTML or markdown.
  */
-export function textPieces(text: string, repo: string): TextPiece[] {
+export function textPieces(text: string, repo: string | null): TextPiece[] {
   const out: TextPiece[] = [];
   let at = 0;
   for (const m of text.matchAll(NAMED)) {
@@ -272,7 +275,7 @@ export function textPieces(text: string, repo: string): TextPiece[] {
     else if (g.sha) href = linkHref({ kind: "commit", target: named, relation: null });
     // Any case is matched, for a URL's or a sha's sake; a key is WP-N.
     else if (g.key) href = named.startsWith("WP-") ? linkHref({ kind: "package", target: named, relation: null }) : null;
-    else if (g.own && isRepo(repo)) href = linkHref({ kind: "forgejo_issue", target: `${repo}${named}`, relation: null });
+    else if (g.own && repo && isRepo(repo)) href = linkHref({ kind: "forgejo_issue", target: `${repo}${named}`, relation: null });
     if (!href) continue;
     if (m.index > at) out.push(text.slice(at, m.index));
     out.push({ text: named, href });

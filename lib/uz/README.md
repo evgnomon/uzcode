@@ -757,11 +757,17 @@ someone approves exactly the body they read, drive takes it from the
 backlog, and you answer what it parks and accept what it hands in:
 
 ```sh
+uz work propose --body 'Let uz work list the parked packages first'
 uz work propose --repo uzcode/uzcode --title 'uz work' --body-file brief.md
 uz work approve WP-3          # shows the body and its sha256, then asks
 uz work answer WP-3 --option 2
 uz work accept WP-3
 ```
+
+The brief is all it needs. Leave out the title and the package goes by its
+first line until drive gives it a better one; leave out the repository and
+drive works it out from the brief and the checkouts in the directory it was
+started in, cloning from your forge what isn't there yet.
 
 Each step is a call to the API with your own login at IAM (the browser
 opens the first time; the token is kept and refreshed), so the package's

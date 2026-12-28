@@ -56,13 +56,15 @@ enum Command {
     /// A package: its body, its approval (who, when, sha256), the decision
     /// it waits on, its links and its log.
     Show { key: String },
-    /// Propose a package under your name.
+    /// Propose a package under your name: its body is all it needs.
     Propose {
-        /// What it's called.
+        /// What it's called [default: the body's first line, until drive
+        /// gives it a better one].
         #[arg(long)]
-        title: String,
+        title: Option<String>,
         /// owner/name on the forge, where the work is done [default:
-        /// UZ_REPO, else repo: in config.yaml].
+        /// UZ_REPO, else repo: in config.yaml, else drive works it out from
+        /// the body].
         #[arg(long)]
         repo: Option<String>,
         /// The body: what drive is asked to do.
@@ -192,6 +194,7 @@ enum Command {
 const EXAMPLES: &str = "Examples:
   uz work                                   the board
   uz work list --state backlog
+  uz work propose --body 'Let uz work list the parked packages first'
   uz work propose --repo uzcode/uzcode --title 'uz work' --body-file brief.md
   uz work draft uzcode/uzcode#225 uzcode/uzcode#226   proposals from issues, under your name
   uz work draft '#225' --repo uzcode/uzcode --dry-run
@@ -281,9 +284,11 @@ async fn run(cli: Cli) -> Result<()> {
             body_file,
             priority,
         } => {
-            let repo = uz::flag::value(repo, "--repo")
-                .context("which repository is it for? pass --repo owner/name")?;
+            let repo = uz::flag::value(repo, "--repo");
             let body = body_of(body, body_file)?.unwrap_or_default();
+            if title.is_none() && body.trim().is_empty() {
+                bail!("say what it's about: --body, --body-file or --title");
+            }
             let made = board
                 .propose(json!({"title": title, "body": body, "repo": repo, "priority": priority}))
                 .await?;

@@ -128,6 +128,20 @@ async def main():
         check("under your name", await logged(http, "propose A new one uzcode/uzcode"), str(await log(http)))
         check("on to its page", await until(exists("[data-package=WP-8][data-state=proposal]"), True))
 
+        # The prompt alone will do.
+        await goto("/work")
+        await until(lambda: button("Propose a package"), True)
+        await until(exists(form), True)
+        await cdp.js(
+            f"(() => {{ const el = document.querySelector({json.dumps(form)}).querySelector('textarea');"
+            " Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(el, 'Just this.');"
+            " el.dispatchEvent(new Event('input', { bubbles: true })); })()"
+        )
+        check("a prompt alone can be proposed", await button("Propose it", f"document.querySelector({json.dumps(form)})"))
+        check("without a title or a repository", await logged(http, "propose None None"), str(await log(http)))
+        check("its first line is its title", await until(lambda: cdp.js("document.querySelector('[data-package=WP-9] h1')?.innerText.includes('Just this.')"), True))
+        check("and it links to no repository", not await cdp.js("!!document.querySelector('[data-package=WP-9] header a')"))
+
         # Who may only read sees no buttons.
         async with http.post("http://localhost:8000/_permissions", json=["work.read"]) as r:
             check("the account may only read now", r.status == 204)

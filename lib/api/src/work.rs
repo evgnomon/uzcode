@@ -444,9 +444,12 @@ pub struct WorkPackage {
     /// `WP-<id>`.
     pub key: String,
     pub title: String,
+    /// The title is the body's first line, since nobody gave one yet.
+    pub auto_title: bool,
     pub body: String,
-    /// `owner/name` on the forge: where the work is done.
-    pub repo: String,
+    /// `owner/name` on the forge: where the work is done; `None` leaves it
+    /// to drive to work out from the body.
+    pub repo: Option<String>,
     pub state: State,
     /// Higher goes first; the older package wins a tie.
     pub priority: i32,
@@ -463,8 +466,8 @@ pub struct WorkPackage {
     pub updated_at: DateTime<Utc>,
 }
 
-const PACKAGE: &str = "id, key, title, body, repo, state, priority, created_by, approved_by, \
-                       approved_at, approved_sha, drafted_with, created_at, updated_at";
+const PACKAGE: &str = "id, key, title, auto_title, body, repo, state, priority, created_by, \
+                       approved_by, approved_at, approved_sha, drafted_with, created_at, updated_at";
 
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow, Serialize)]
 pub struct Event {
@@ -592,8 +595,10 @@ impl Link {
 /// A new proposal.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NewPackage<'a> {
+    /// Empty takes one from the body's first line ([`title_from`]).
     pub title: &'a str,
     pub body: &'a str,
+    /// `owner/name`, or empty for none.
     pub repo: &'a str,
     pub priority: i32,
     /// The model that drafted it from issues; it then links at least one
@@ -616,6 +621,72 @@ fn check_title(title: &str) -> WorkResult<&str> {
         return Err(WorkError::Invalid("a work package needs a title".into()));
     }
     Ok(title)
+}
+
+/// The most characters a title made from a body, or by drive, has.
+const TITLE_CHARS: usize = 80;
+
+/// A title for a package nobody gave one: its body's first line that says
+/// something, without its markdown marks, cut between words.
+fn title_from(body: &str) -> Option<String> {
+    let line = body
+        .lines()
+        .map(|line| {
+            let mut line = line.trim();
+            while let Some((mark, rest)) = line.split_once(char::is_whitespace)
+                && mark.chars().all(|c| matches!(c, '#' | '-' | '*' | '>'))
+            {
+                line = rest.trim_start();
+            }
+            line
+        })
+        .find(|line| line.chars().any(char::is_alphanumeric))?;
+    let mut title = String::new();
+    let mut chars = 0;
+    for word in line.split_whitespace() {
+        let long = word.chars().count() + usize::from(chars > 0);
+        // Room is kept for the ellipsis.
+        if chars + long >= TITLE_CHARS {
+            if title.is_empty() {
+                title = word.chars().take(TITLE_CHARS - 1).collect();
+            }
+            title.push('…');
+            break;
+        }
+        if chars > 0 {
+            title.push(' ');
+        }
+        title.push_str(word);
+        chars += long;
+    }
+    Some(title)
+}
+
+/// Gives `package` a title, by `actor`, with a line in its log; `auto`
+/// when it's from the body.
+async fn set_title(
+    tx: &mut Tx,
+    package: &WorkPackage,
+    actor: &Uuid,
+    title: &str,
+    auto: bool,
+    now: DateTime<Utc>,
+) -> WorkResult<()> {
+    sqlx::query(
+        "UPDATE work_packages SET title = $2, auto_title = $3, updated_at = $4 WHERE id = $1",
+    )
+    .bind(package.id)
+    .bind(title)
+    .bind(auto)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+    if title == package.title {
+        return Ok(());
+    }
+    let note = format!("title: {title}");
+    let event = NewEvent::note(EventKind::Edit, &note);
+    log(tx, package.id, actor, event, now).await
 }
 
 /// An event about to be written.
@@ -824,9 +895,20 @@ impl Store {
         actor: &Uuid,
         new: NewPackage<'_>,
     ) -> WorkResult<WorkPackage> {
-        let title = check_title(new.title)?;
-        let repo = new.repo.trim();
-        if !is_repo(repo) {
+        let auto = new.title.trim().is_empty();
+        let title = if auto {
+            title_from(new.body).ok_or_else(|| {
+                WorkError::Invalid(
+                    "a work package needs a title, or a body to take one from".into(),
+                )
+            })?
+        } else {
+            new.title.trim().to_string()
+        };
+        let repo = Some(new.repo.trim()).filter(|r| !r.is_empty());
+        if let Some(repo) = repo
+            && !is_repo(repo)
+        {
             return Err(WorkError::Invalid(format!(
                 "the repo is owner/name on the forge, not {repo:?}"
             )));
@@ -856,12 +938,13 @@ impl Store {
         let mut tx = self.work_tx().await?;
         let package: WorkPackage = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "INSERT INTO work_packages
-                 (title, body, repo, state, priority, created_by, drafted_with,
+                 (title, auto_title, body, repo, state, priority, created_by, drafted_with,
                   created_at, updated_at)
-             VALUES ($1, $2, $3, 'proposal', $4, $5, $6, $7, $7)
+             VALUES ($1, $2, $3, $4, 'proposal', $5, $6, $7, $8, $8)
              RETURNING {PACKAGE}"
         )))
         .bind(title)
+        .bind(auto)
         .bind(new.body)
         .bind(repo)
         .bind(new.priority)
@@ -971,7 +1054,8 @@ impl Store {
     /// Change `key`'s title or body, by `actor`. Only a proposal, or an
     /// approved package not yet taken, can be edited; changing an approved
     /// body sends it back to `proposal` and clears the approval. The log
-    /// keeps each new title and body.
+    /// keeps each new title and body. A title made from the body follows it
+    /// until someone gives one.
     pub async fn edit_work_package(
         &self,
         key: &str,
@@ -981,7 +1065,7 @@ impl Store {
         let mut tx = self.work_tx().await?;
         let package = lock(&mut tx, key).await?;
         let title = edit.title.map(check_title).transpose()?;
-        let title = title.filter(|t| *t != package.title);
+        let title = title.filter(|t| package.auto_title || *t != package.title);
         let body = edit.body.filter(|b| *b != package.body);
         let Some(to) = edited(package.state, body.is_some()) else {
             return Err(WorkError::Refused {
@@ -992,21 +1076,11 @@ impl Store {
         };
         let now = Utc::now();
         if let Some(title) = title {
-            sqlx::query("UPDATE work_packages SET title = $2, updated_at = $3 WHERE id = $1")
-                .bind(package.id)
-                .bind(title)
-                .bind(now)
-                .execute(&mut *tx)
-                .await?;
-            let note = format!("title: {title}");
-            log(
-                &mut tx,
-                package.id,
-                actor,
-                NewEvent::note(EventKind::Edit, &note),
-                now,
-            )
-            .await?;
+            set_title(&mut tx, &package, actor, title, false, now).await?;
+        } else if package.auto_title
+            && let Some(title) = body.and_then(title_from)
+        {
+            set_title(&mut tx, &package, actor, &title, true, now).await?;
         }
         if let Some(body) = body {
             sqlx::query("UPDATE work_packages SET body = $2, updated_at = $3 WHERE id = $1")
@@ -1028,6 +1102,34 @@ impl Store {
                 unapprove(&mut tx, &package, actor, body, now).await?;
             }
         }
+        self.commit_and_read(tx, &package.key).await
+    }
+
+    /// Drive giving the package it's on a better title, by `actor`: only
+    /// while it's in progress, and only its title, so what was approved
+    /// stays as it is.
+    pub async fn retitle_work_package(
+        &self,
+        key: &str,
+        actor: &Uuid,
+        title: &str,
+    ) -> WorkResult<WorkPackage> {
+        let title = check_title(title)?;
+        if title.chars().count() > TITLE_CHARS || title.contains(char::is_control) {
+            return Err(WorkError::Invalid(format!(
+                "a title is one line of {TITLE_CHARS} characters at most"
+            )));
+        }
+        let mut tx = self.work_tx().await?;
+        let package = lock(&mut tx, key).await?;
+        if package.state != State::InProgress {
+            return Err(WorkError::Refused {
+                key: package.key,
+                from: package.state,
+                action: "given a title by drive",
+            });
+        }
+        set_title(&mut tx, &package, actor, title, false, Utc::now()).await?;
         self.commit_and_read(tx, &package.key).await
     }
 
@@ -1495,6 +1597,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_title_is_the_bodys_first_line() {
+        let title = |body: &str| title_from(body);
+        assert_eq!(title("Fix it.\n\nWell.").as_deref(), Some("Fix it."));
+        assert_eq!(
+            title("\n---\n## - The  board\nmore").as_deref(),
+            Some("The board")
+        );
+        assert_eq!(title("--drive waits").as_deref(), Some("--drive waits"));
+        assert_eq!(title(" \n```\n"), None);
+        let long = title(&"wörd ".repeat(40)).unwrap();
+        assert!(long.ends_with("wörd…"), "{long}");
+        assert!(long.chars().count() <= TITLE_CHARS, "{long}");
+        let word = title(&"é".repeat(200)).unwrap();
+        assert_eq!(word.chars().count(), TITLE_CHARS);
+    }
+
     // -- On a database ---------------------------------------------------
 
     fn new_package(title: &str) -> NewPackage<'_> {
@@ -1742,6 +1861,7 @@ mod tests {
                     &person,
                     NewPackage {
                         title: " ",
+                        body: "\n",
                         ..new_package("")
                     }
                 )
@@ -1764,6 +1884,57 @@ mod tests {
             store.work_package("WP-999999").await,
             Err(WorkError::NotFound(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn a_title_and_a_repo_are_optional() {
+        let Some(t) = crate::testing::app(|_| {}).await else {
+            return;
+        };
+        let store = &t.app.store;
+        let (person, drive) = (Uuid::new_v4(), Uuid::new_v4());
+        let new = NewPackage {
+            body: "Make the board faster.\n\nAn index would do.",
+            ..NewPackage::default()
+        };
+        let made = store.create_work_package(&person, new).await.unwrap();
+        assert_eq!(made.title, "Make the board faster.");
+        assert!(made.auto_title);
+        assert_eq!(made.repo, None);
+        let key = made.key.as_str();
+
+        // The title follows the body until someone gives one.
+        let edit = Edit {
+            body: Some("Make the board load at once."),
+            ..Edit::default()
+        };
+        let edited = store.edit_work_package(key, &person, edit).await.unwrap();
+        assert_eq!(edited.title, "Make the board load at once.");
+        assert!(edited.auto_title);
+
+        // Drive titles only what it's on, and the approval stays.
+        let early = store.retitle_work_package(key, &drive, "Board speed").await;
+        assert!(matches!(early, Err(WorkError::Refused { .. })));
+        let approved = approve(store, key, &person).await;
+        let taken = store.next_work_package(&drive).await.unwrap().unwrap();
+        assert_eq!(taken.key, key);
+        for bad in [" ", "two\nlines", &"x".repeat(TITLE_CHARS + 1)] {
+            let refused = store.retitle_work_package(key, &drive, bad).await;
+            assert!(matches!(refused, Err(WorkError::Invalid(_))), "{bad:?}");
+        }
+        let titled = store
+            .retitle_work_package(key, &drive, "Board speed")
+            .await
+            .unwrap();
+        assert_eq!(titled.title, "Board speed");
+        assert!(!titled.auto_title);
+        assert_eq!(titled.state, State::InProgress);
+        assert_eq!(titled.approved_sha, approved.approved_sha);
+        let last = store.work_package_events(key).await.unwrap().pop().unwrap();
+        assert_eq!(
+            (last.kind, last.actor, last.body.as_str()),
+            (EventKind::Edit, drive, "title: Board speed")
+        );
     }
 
     #[tokio::test]

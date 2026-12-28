@@ -137,6 +137,31 @@ impl Where {
     }
 }
 
+/// The forge packages' repositories are on: `forgejo_host` of the current
+/// cluster in the user config, else the one uzcode itself is on.
+pub fn forge() -> String {
+    let named = || -> Result<Option<String>> {
+        let context = crate::kube::cluster::current_context()?;
+        let vars = crate::configure::vars::Vars::load(crate::configure::vars::LoadOptions {
+            profile: None,
+            extra: Vec::new(),
+            roles_dir: None,
+            config_file: None,
+            overlay: vec!["kube".into(), context],
+        })?;
+        crate::kube::var::<String>(&vars, "forgejo_host")
+    };
+    named()
+        .ok()
+        .flatten()
+        .map(|host| host.trim().to_string())
+        .filter(|host| !host.is_empty())
+        .map_or_else(|| FORGE.to_string(), |host| format!("https://{host}"))
+}
+
+/// Where the repositories are when the user config names no forge.
+const FORGE: &str = "https://git.clusterlean.com";
+
 /// The board on one API, with the user's login at IAM.
 pub struct Board {
     api: String,
@@ -357,12 +382,15 @@ pub fn list_text(answer: &Value) -> String {
         .iter()
         .map(|p| {
             format!(
-                "{:width$}  {:<11}  {:>4}  {}  ({}){}\n",
+                "{:width$}  {:<11}  {:>4}  {}{}{}\n",
                 text(&p["key"]),
                 text(&p["state"]),
                 p["priority"].as_i64().unwrap_or(0),
                 text(&p["title"]),
-                text(&p["repo"]),
+                match p["repo"].as_str() {
+                    Some(repo) => format!("  ({repo})"),
+                    None => String::new(),
+                },
                 if p["drafted_with"].is_string() {
                     "  drafted"
                 } else {
@@ -411,12 +439,15 @@ pub fn head_text(answer: &Value, people: &BTreeMap<String, String>) -> String {
     let body = text(&answer["body"]);
     let sha = body_sha(body);
     let mut out = format!(
-        "{}: {}\n{}, priority {}, in {}\nproposed by {}, {}\n",
+        "{}: {}\n{}, priority {}, {}\nproposed by {}, {}\n",
         text(&answer["key"]),
         text(&answer["title"]),
         text(&answer["state"]),
         answer["priority"].as_i64().unwrap_or(0),
-        text(&answer["repo"]),
+        match answer["repo"].as_str() {
+            Some(repo) => format!("in {repo}"),
+            None => "no repository named: drive finds it from the body".into(),
+        },
         who(people, &answer["created_by"]),
         when(&answer["created_at"]),
     );
@@ -803,5 +834,18 @@ mod tests {
         let out = list_text(&json!({"packages": [package()]}));
         assert_eq!(out, "WP-3  parked          5  uz work  (uzcode/uzcode)\n");
         assert_eq!(list_text(&json!({"packages": []})), "No work packages.\n");
+    }
+
+    #[test]
+    fn a_package_without_a_repository_says_so() {
+        let mut p = package();
+        p["repo"] = Value::Null;
+        let out = show_text(&p);
+        assert!(
+            out.starts_with("WP-3: uz work\nparked, priority 5, no repository named"),
+            "{out}"
+        );
+        let out = list_text(&json!({"packages": [p]}));
+        assert_eq!(out, "WP-3  parked          5  uz work\n");
     }
 }

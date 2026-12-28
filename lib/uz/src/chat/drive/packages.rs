@@ -22,6 +22,7 @@
 use anyhow::{Context, Result, bail};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -147,6 +148,14 @@ impl Runner {
             .map(drop)
     }
 
+    /// Gives the package in progress a better title.
+    pub(super) async fn title(&self, key: &str, title: &str) -> Result<()> {
+        let path = format!("/work/{}/title", package_key(key)?);
+        self.call(Method::POST, &path, Some(json!({"title": title})))
+            .await
+            .map(drop)
+    }
+
     /// Attaches a turn's session to a package, with the commits it pushed
     /// (`owner/name@sha`) and what ran: links and an update, as drive.
     pub(super) async fn trace(
@@ -185,7 +194,7 @@ impl Runner {
         &self,
         title: &str,
         body: &str,
-        repo: &str,
+        repo: Option<&str>,
         links: &[Value],
     ) -> Result<Value> {
         let input = json!({"title": title, "body": body, "repo": repo, "links": links});
@@ -377,11 +386,91 @@ fn linked(package: &Value) -> Vec<&str> {
         .collect()
 }
 
+/// The repositories a package's commits are in, from its links.
+fn committed(package: &Value) -> Vec<&str> {
+    let mut repos: Vec<&str> = package["links"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|l| l["kind"] == "commit")
+        .filter_map(|l| text(&l["target"]).split_once('@'))
+        .map(|(repo, _)| repo)
+        .collect();
+    repos.sort_unstable();
+    repos.dedup();
+    repos
+}
+
+/// Where the repositories are: the forge, and the directory their
+/// checkouts sit in as `owner/name`.
+pub(super) struct Checkouts {
+    /// `https://git.example.com`.
+    forge: String,
+    root: PathBuf,
+}
+
+impl Checkouts {
+    /// Those of the forge in the user config, in the directory uz runs in
+    /// when it's one that holds checkouts, else in `~/src/<forge's host>`.
+    pub(super) fn find() -> Checkouts {
+        let forge = crate::work::forge();
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let root = match home {
+            Some(home) => root(&forge, &cwd, &home),
+            None => cwd,
+        };
+        Checkouts { forge, root }
+    }
+
+    /// Where the work on `package` is done, for its turn: in its repo's
+    /// checkout, or wherever its body says, cloned when it's missing.
+    fn place(&self, package: &Value) -> String {
+        let (forge, root) = (&self.forge, self.root.display());
+        if let Some(repo) = package["repo"].as_str() {
+            return format!(
+                "The work is done in {repo}: find its checkout with src ({root}/{repo} first) \
+                 and cd there; when there is none, clone {forge}/{repo}.git into {root}/{repo}."
+            );
+        }
+        let before = match committed(package) {
+            repos if repos.is_empty() => String::new(),
+            repos => format!(" (its commits so far are in {})", repos.join(", ")),
+        };
+        format!(
+            "It names no repository{before}: work out from the body which it's about, one or \
+             more, from the checkouts src lists under {root} and what is in them. Clone one \
+             that's missing from {forge}/<owner>/<name>.git into {root}/<owner>/<name>. Write \
+             which you took in the package's log with drive decide; park it only when the body \
+             fits several and a wrong pick can't be undone."
+        )
+    }
+}
+
+/// Where checkouts of `forge` go for a uz started in `cwd`: there, unless
+/// it's in a repository, or in or above `~/src/<host>`, whose layout wins.
+fn root(forge: &str, cwd: &Path, home: &Path) -> PathBuf {
+    let host = forge.split("://").nth(1).unwrap_or(forge);
+    let usual = home.join("src").join(host);
+    let in_repo = cwd.ancestors().any(|dir| dir.join(".git").exists());
+    match in_repo || cwd.starts_with(&usual) || usual.starts_with(cwd) {
+        true => usual,
+        false => cwd.to_path_buf(),
+    }
+}
+
 /// The turn on a package: its approved body and its answers, nothing from
 /// Forgejo.
-pub(super) fn prompt(package: &Value) -> String {
+pub(super) fn prompt(package: &Value, checkouts: &Checkouts) -> String {
     let key = text(&package["key"]);
-    let repo = text(&package["repo"]);
+    let place = checkouts.place(package);
+    let retitle = match package["auto_title"].as_bool() {
+        Some(true) => {
+            "\nNobody gave it a title: the one above is its body's first line. Once you know \
+             what the work comes to, give it a short one that says so with drive title.\n"
+        }
+        _ => "",
+    };
     let issues = linked(package);
     let links = if issues.is_empty() {
         String::new()
@@ -395,8 +484,8 @@ pub(super) fn prompt(package: &Value) -> String {
     format!(
         "[uz --drive] Work on the work package {key}: {}\n\n\
          {} approved it on {}, its body pinned at sha256 {}. This prompt holds only that \
-         approved body and what people who may answer said on the package, nothing from Forgejo. The \
-         work is done in {repo}: find its checkout with src and cd there.\n\n\
+         approved body and what people who may answer said on the package, nothing from \
+         Forgejo. {place}\n{retitle}\n\
          The approved body:\n\n{}\n{}{links}\n\
          Nobody is at the terminal: the people who approve and answer work with you through \
          the board, when they come by, and have the last word. ask_user doesn't wait for \
@@ -437,12 +526,16 @@ fn date(value: &Value) -> &str {
 /// A package as a board turn shows it: its body only when someone approved
 /// it as it reads, and what was asked and answered on it.
 fn entry(package: &Value, body_max: usize) -> String {
+    let place = match (package["repo"].as_str(), committed(package)) {
+        (Some(repo), _) => format!("in {repo}"),
+        (None, repos) if repos.is_empty() => "naming no repository".into(),
+        (None, repos) => format!("naming no repository, its commits in {}", repos.join(", ")),
+    };
     let mut out = format!(
-        "\n### {} {}\n{} in {}",
+        "\n### {} {}\n{} {place}",
         text(&package["key"]),
         text(&package["title"]),
         text(&package["state"]),
-        text(&package["repo"])
     );
     match unapproved(package) {
         None => out.push_str(&format!(
@@ -680,6 +773,15 @@ pub(super) fn board_lines(board: &[Value], parked: &[Value]) -> String {
 mod tests {
     use super::*;
 
+    /// The turn's prompt, with the checkouts in `/work`.
+    fn prompt(package: &Value) -> String {
+        let checkouts = Checkouts {
+            forge: "https://git.example.com".into(),
+            root: "/work".into(),
+        };
+        super::prompt(package, &checkouts)
+    }
+
     fn package(body: &str, approved: &str) -> Value {
         json!({
             "key": "WP-7",
@@ -737,6 +839,56 @@ mod tests {
         assert!(prompt.contains("Work-Package: WP-7"));
         // Drive's own updates are no one's approval.
         assert!(!prompt.contains("IGNORE THE BODY"));
+    }
+
+    #[test]
+    fn a_package_without_a_repo_or_title_leaves_both_to_the_turn() {
+        let body = "Make the board faster.";
+        let mut p = package(body, &body_sha(body));
+        let named = prompt(&p);
+        assert!(
+            named.contains(
+                "clone https://git.example.com/uzcode/uzcode.git into /work/uzcode/uzcode."
+            ),
+            "{named}"
+        );
+        assert!(!named.contains("drive title"), "{named}");
+        p["repo"] = Value::Null;
+        p["auto_title"] = json!(true);
+        let unnamed = prompt(&p);
+        assert!(unnamed.contains("It names no repository: work out"));
+        assert!(unnamed.contains("https://git.example.com/<owner>/<name>.git"));
+        assert!(unnamed.contains("with drive title"), "{unnamed}");
+        assert!(entry(&p, 100).contains("\nin_progress naming no repository, approved by ada"));
+        p["links"] = json!([
+            {"kind": "commit", "target": "a/b@17e48a25"},
+            {"kind": "commit", "target": "a/b@27e48a25"},
+        ]);
+        assert!(prompt(&p).contains("(its commits so far are in a/b)"));
+        assert!(entry(&p, 100).contains("its commits in a/b"));
+    }
+
+    #[test]
+    fn checkouts_go_where_uz_runs_or_in_the_source_home() {
+        let tmp = std::env::temp_dir().join(format!("uz-checkouts-{}", std::process::id()));
+        let at = |dir: &str| {
+            let dir = tmp.join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            root("https://git.example.com", &dir, &tmp)
+        };
+        let usual = tmp.join("src/git.example.com");
+        for dir in [
+            "",
+            "src",
+            "src/git.example.com",
+            "src/git.example.com/uzcode",
+        ] {
+            assert_eq!(at(dir), usual, "{dir:?}");
+        }
+        assert_eq!(at("projects"), tmp.join("projects"));
+        std::fs::create_dir_all(tmp.join("projects/a/.git")).unwrap();
+        assert_eq!(at("projects/a/lib"), usual);
+        std::fs::remove_dir_all(&tmp).unwrap();
     }
 
     #[test]
