@@ -3,8 +3,9 @@
 
 // Work packages (ADR-0005), as the API's /work routes send them, and what
 // the board (src/pages/work.tsx) makes of them: the columns, who may do
-// what to a package, where its links go and how a reorder becomes
-// priorities. No React here, so the tests can read it too.
+// what to a package and which columns that takes it to, where its links go,
+// what its text names, and how a reorder becomes priorities. No React here,
+// so the tests can read it too.
 
 /** Where a package is; the board's columns, in this order. */
 export type WorkState = "proposal" | "backlog" | "in_progress" | "parked" | "review" | "done" | "dropped";
@@ -159,6 +160,37 @@ export function moves(state: WorkState, permissions: readonly string[] | undefin
   };
 }
 
+/**
+ * What moving a package to another column does, by the route it goes
+ * through; `order` is its place within the backlog (`plan`).
+ */
+export type MoveAct = "approve" | "answer" | "reopen" | "accept" | "drop" | "order";
+
+/**
+ * The columns a person may move a package in `state` to, by the permissions
+ * they hold, and what each move does. In progress, parked and review are
+ * drive's alone, so nothing goes there.
+ */
+export function movesTo(state: WorkState, permissions: readonly string[] | undefined): Partial<Record<WorkState, MoveAct>> {
+  const may = moves(state, permissions);
+  const to: Partial<Record<WorkState, MoveAct>> = {};
+  if (may.approve) to.backlog = "approve";
+  if (may.answer) to.backlog = "answer";
+  if (may.plan && state === "backlog") to.backlog = "order";
+  if (may.accept) {
+    to.backlog = "reopen";
+    to.done = "accept";
+  }
+  if (may.drop) to.dropped = "drop";
+  return to;
+}
+
+/**
+ * Where the card at `from` ends up when it's dropped in the gap before the
+ * card at `gap` (the column's length: after the last), for {@link reorder}.
+ */
+export const droppedAt = (from: number, gap: number) => (gap > from ? gap - 1 : gap);
+
 /** The last event of `kind`: a parked package's question, a review's summary. */
 export function lastOf(events: WorkEvent[], kind: EventKind): WorkEvent | null {
   for (let i = events.length - 1; i >= 0; i--) if (events[i]!.kind === kind) return events[i]!;
@@ -183,6 +215,69 @@ export function linkHref(link: WorkLink): string | null {
     default:
       return null;
   }
+}
+
+/** A piece of a package's text: as it is, or a link to what it names. */
+export type TextPiece = string | { text: string; href: string };
+
+// A URL; owner/name#N; owner/name@sha; WP-N; a bare #N. Tried in this order
+// at each place, so what's inside a URL is the URL's. Each starts and ends
+// where a word does: a/b/c#1, xWP-1 and #12ab name nothing.
+const NAMED = new RegExp(
+  [
+    String.raw`(?<!\w)(?<url>https?:\/\/[^\s<>"\u0060]+)`,
+    String.raw`(?<![\w.\/@-])(?<repo>\w[\w.-]*\/\w[\w.-]*)(?:#(?<issue>[1-9]\d{0,17})|@(?<sha>[0-9a-f]{7,64}))(?!\w)`,
+    String.raw`(?<![\w-])(?<key>WP-[1-9]\d{0,17})(?!\w)`,
+    String.raw`(?<![\w&#])#(?<own>[1-9]\d{0,17})(?!\w)`,
+  ].join("|"),
+  "gi",
+);
+
+/** `url` without the punctuation of the sentence it's in: a full stop, or a bracket it didn't open. */
+function trimUrl(url: string): string {
+  const open: Record<string, string> = { ")": "(", "]": "[", "}": "{" };
+  const count = new Map<string, number>();
+  for (const c of url) count.set(c, (count.get(c) ?? 0) + 1);
+  let end = url.length;
+  for (; end > 0; end--) {
+    const c = url[end - 1]!;
+    if (open[c]) {
+      if ((count.get(c) ?? 0) <= (count.get(open[c]) ?? 0)) break;
+      count.set(c, count.get(c)! - 1);
+    } else if (!".,;:!?'*_\u2019\u201d\u2026".includes(c)) break;
+  }
+  return url.slice(0, end);
+}
+
+/**
+ * A package's text in pieces, what it names made links: owner/name#N to the
+ * issue or PR, owner/name@sha to the commit, WP-N to the package's page, a
+ * bare #N to the issue in `repo` (the package's own), a URL to itself. The
+ * pieces' text put together is `text`, whatever is in it: it's only ever
+ * shown as text, never read as HTML or markdown.
+ */
+export function textPieces(text: string, repo: string): TextPiece[] {
+  const out: TextPiece[] = [];
+  let at = 0;
+  for (const m of text.matchAll(NAMED)) {
+    const g = m.groups!;
+    let named = m[0];
+    let href: string | null = null;
+    if (g.url) {
+      named = trimUrl(named);
+      href = URL.canParse(named) ? named : null;
+    } else if (g.issue) href = linkHref({ kind: "forgejo_issue", target: named, relation: null });
+    else if (g.sha) href = linkHref({ kind: "commit", target: named, relation: null });
+    // Any case is matched, for a URL's or a sha's sake; a key is WP-N.
+    else if (g.key) href = named.startsWith("WP-") ? linkHref({ kind: "package", target: named, relation: null }) : null;
+    else if (g.own && isRepo(repo)) href = linkHref({ kind: "forgejo_issue", target: `${repo}${named}`, relation: null });
+    if (!href) continue;
+    if (m.index > at) out.push(text.slice(at, m.index));
+    out.push({ text: named, href });
+    at = m.index + named.length;
+  }
+  if (at < text.length) out.push(text.slice(at));
+  return out;
 }
 
 /** What a link reads as: "Issue", "Commit", "Blocks", ... */

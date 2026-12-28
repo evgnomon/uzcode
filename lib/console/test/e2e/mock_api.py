@@ -6,7 +6,8 @@ cluster with one workspace that can be stopped, started and joined by new
 ones, tickets, a fake shell on each socket that echoes and ends on
 `exit`, and a work package board with one package in each state that
 moves as it's told. GET /_log tells what it saw; POST /_permissions sets
-what the account holds.
+what the account holds, POST /_refuse has the next move refused with a
+reason, and POST /_board puts the board back as it was.
 """
 import hashlib
 import itertools
@@ -53,6 +54,7 @@ AT = "2026-12-26T09:00:00Z"
 packages = {}
 events = {}
 links = {}
+refusals = []
 
 
 def package(n, title, state, priority, body="", drafted_with=None):
@@ -76,19 +78,45 @@ def moved(key, kind, actor, body, to, options=None):
     p["state"] = to
 
 
-package(1, "a proposal", "proposal", 0, "Line one.\nLine two, with ünïcode.", "a-model (openrouter)")
-package(2, "first in line", "backlog", 5)
-package(3, "second in line", "backlog", 1)
-package(4, "a question", "parked", 0)
-moved("WP-4", "decision", DRIVE, "Which way?", "parked", ["Left", "Right"])
-package(5, "handed in", "review", 0)
-moved("WP-5", "summary", DRIVE, "Did it all.", "review")
-links["WP-5"] = [{"kind": "commit", "target": "uzcode/uzcode@17e48a25aabbccdd", "relation": None},
-                 {"kind": "forgejo_issue", "target": "uzcode/uzcode#223", "relation": None},
-                 {"kind": "session", "target": "s-123", "relation": None}]
-package(6, "all done", "done", 0)
-package(7, "also handed in", "review", 0)
-moved("WP-7", "summary", DRIVE, "Done as asked.", "review")
+# Names one of each thing that becomes a link, and some HTML that mustn't.
+NAMING = ("Follows WP-2 and uzcode/uzcode#259 (also #12), as of uzcode/uzcode@17e48a25aabb.\n"
+          "<img src=x onerror=\"window.pwned=1\"> <a href=/x>no</a> See https://uzcode.ai/docs.")
+
+
+def board():
+    """The board as the tests find it: a package in each state."""
+    for kept in (packages, events, links):
+        kept.clear()
+    package(1, "a proposal", "proposal", 0, "Line one.\nLine two, with ünïcode.", "a-model (openrouter)")
+    package(2, "first in line", "backlog", 5)
+    package(3, "second in line", "backlog", 1)
+    package(4, "a question", "parked", 0)
+    moved("WP-4", "decision", DRIVE, "Which way?", "parked", ["Left", "Right"])
+    package(5, "handed in", "review", 0)
+    moved("WP-5", "summary", DRIVE, "Did it all.", "review")
+    links["WP-5"] = [{"kind": "commit", "target": "uzcode/uzcode@17e48a25aabbccdd", "relation": None},
+                     {"kind": "forgejo_issue", "target": "uzcode/uzcode#223", "relation": None},
+                     {"kind": "session", "target": "s-123", "relation": None}]
+    package(6, "all done", "done", 0, NAMING)
+    package(7, "also handed in", "review", 0)
+    moved("WP-7", "summary", DRIVE, "Done as asked.", "review")
+
+
+board()
+
+
+async def board_again(_):
+    """The board and the log from the start again, for the next test."""
+    board()
+    log.clear()
+    refusals.clear()
+    return web.Response(status=204)
+
+
+async def refuse(request):
+    """The next move is refused with the reason it's given."""
+    refusals.append(await request.json())
+    return web.Response(status=204)
 
 
 async def work_list(_):
@@ -114,6 +142,9 @@ async def work_move(request):
     key, act = request.match_info["key"], request.match_info["act"]
     body = await request.json() if request.can_read_body else {}
     p = packages[key]
+    if refusals:
+        log.append(f"refused {act} {key}")
+        return web.json_response({"detail": refusals.pop()}, status=409)
     if act == "approve":
         log.append(f"approve {key} {body['sha']}")
         if body["sha"] != hashlib.sha256(p["body"].encode()).hexdigest():
@@ -131,7 +162,7 @@ async def work_move(request):
         moved(key, "transition", ME, "", "done")
     elif act == "reopen":
         log.append(f"reopen {key} {body['notes']}")
-        moved(key, "answer", ME, body["notes"], "in_progress")
+        moved(key, "answer", ME, body["notes"], "backlog")
     elif act == "drop":
         log.append(f"drop {key} {body.get('reason', '')}")
         moved(key, "transition", ME, body.get("reason", ""), "dropped")
@@ -254,5 +285,7 @@ app.router.add_post("/work", work_propose)
 app.router.add_get("/work/{key}", work_show)
 app.router.add_post("/work/{key}/{act:approve|plan|answer|accept|reopen|drop}", work_move)
 app.router.add_get("/_log", get_log)
+app.router.add_post("/_board", board_again)
+app.router.add_post("/_refuse", refuse)
 app.router.add_post("/_permissions", set_permissions)
 web.run_app(app, host="localhost", port=8000, print=None)

@@ -29,7 +29,26 @@ import {
 import { filter, opensPalette, score } from "../src/lib/palette.js";
 import { presetPermissions } from "../src/lib/api-keys.js";
 import { staffUrl } from "../src/lib/staff.js";
-import { columns, eventText, lastOf, linkHref, linkLabel, linkText, moves, packageKey, reorder, sha256, workHref, type WorkEvent, type WorkPackage } from "../src/lib/work.js";
+import {
+  columns,
+  droppedAt,
+  eventText,
+  FORGE,
+  lastOf,
+  linkHref,
+  linkLabel,
+  linkText,
+  moves,
+  movesTo,
+  packageKey,
+  reorder,
+  sha256,
+  textPieces,
+  WORK_STATES,
+  workHref,
+  type WorkEvent,
+  type WorkPackage,
+} from "../src/lib/work.js";
 import { daysLeft, locked, lockedPage, trialNote, UPGRADE, type Membership } from "../src/lib/membership.js";
 import { clusterCost, decisionsOf, liveNodes, money, monthName, nodeLook, rotatePath, sizeText } from "../src/lib/groups.js";
 import {
@@ -450,6 +469,106 @@ test("the board's columns go by priority, then age, and a package's moves by per
   assert.equal(packageKey(new URLSearchParams("wp=WP-12")), "WP-12");
   for (const bad of ["wp=12", "wp=WP-0", "wp=WP-1x", "wp=../x", ""]) assert.equal(packageKey(new URLSearchParams(bad)), null, bad);
   assert.equal(workHref("WP-3"), "/work?wp=WP-3");
+});
+
+test("a card may be moved where its state and the person's permissions let it", () => {
+  const owner = ["work.read", "work.propose", "work.approve", "work.plan", "work.answer", "work.accept"];
+  const all = (permissions?: string[]) => Object.fromEntries(WORK_STATES.map((s) => [s, movesTo(s, permissions)]));
+  const nowhere = { proposal: {}, backlog: {}, in_progress: {}, parked: {}, review: {}, done: {}, dropped: {} };
+  assert.deepEqual(all(owner), {
+    proposal: { backlog: "approve", dropped: "drop" },
+    backlog: { backlog: "order", dropped: "drop" },
+    in_progress: { dropped: "drop" },
+    parked: { backlog: "answer", dropped: "drop" },
+    review: { backlog: "reopen", done: "accept", dropped: "drop" },
+    done: {},
+    dropped: {},
+  });
+  // Each permission alone brings only its own moves.
+  const drop = { dropped: "drop" };
+  assert.deepEqual(all(["work.approve"]), {
+    ...nowhere,
+    proposal: { backlog: "approve", ...drop },
+    backlog: drop,
+    in_progress: drop,
+    parked: drop,
+    review: drop,
+  });
+  assert.deepEqual(all(["work.plan"]), { ...nowhere, backlog: { backlog: "order" } });
+  assert.deepEqual(all(["work.answer"]), { ...nowhere, parked: { backlog: "answer" } });
+  assert.deepEqual(all(["work.accept"]), { ...nowhere, review: { backlog: "reopen", done: "accept" } });
+  for (const none of [undefined, [], ["work.read", "work.propose"], ["work.run"]]) assert.deepEqual(all(none), nowhere, String(none));
+  // Whatever one holds, nothing goes to the columns that are drive's.
+  for (const to of Object.values(all([...owner, "work.run"]))) for (const s of ["proposal", "in_progress", "parked", "review"]) assert.ok(!(s in to), s);
+});
+
+test("a card dropped in a gap lands between the cards beside it", () => {
+  // Of three, the gaps are 0 (first) to 3 (last); the two beside a card leave it.
+  assert.deepEqual([0, 1, 2, 3].map((gap) => droppedAt(1, gap)), [0, 1, 1, 2]);
+  assert.deepEqual([0, 1, 2, 3].map((gap) => droppedAt(0, gap)), [0, 0, 1, 2]);
+});
+
+test("what a package's text names becomes a link, and the rest stays text", () => {
+  const forge = `${FORGE}/uzcode/uzcode`;
+  const links = (text: string, repo = "uzcode/uzcode") => {
+    const pieces = textPieces(text, repo);
+    assert.equal(pieces.map((p) => (typeof p === "string" ? p : p.text)).join(""), text, "nothing is lost or added");
+    return pieces.flatMap((p) => (typeof p === "string" ? [] : [[p.text, p.href]]));
+  };
+  // Each kind.
+  assert.deepEqual(textPieces("Do uzcode/uzcode#259: drag", "a/b"), ["Do ", { text: "uzcode/uzcode#259", href: `${forge}/issues/259` }, ": drag"]);
+  assert.deepEqual(links("rasanak/some.repo-x#7", "a/b"), [["rasanak/some.repo-x#7", `${FORGE}/rasanak/some.repo-x/issues/7`]]);
+  assert.deepEqual(links("at uzcode/uzcode@17e48a25"), [["uzcode/uzcode@17e48a25", `${forge}/commit/17e48a25`]]);
+  assert.deepEqual(links("after WP-12"), [["WP-12", "/work?wp=WP-12"]]);
+  assert.deepEqual(links("see #12", "idiomatic/idiomatic.rs"), [["#12", `${FORGE}/idiomatic/idiomatic.rs/issues/12`]]);
+  assert.deepEqual(links("https://uzcode.ai/work?wp=WP-3#top"), [["https://uzcode.ai/work?wp=WP-3#top", "https://uzcode.ai/work?wp=WP-3#top"]]);
+  // As the Links section has them.
+  for (const [kind, target] of [["forgejo_issue", "uzcode/uzcode#223"], ["commit", "uzcode/uzcode@17e48a25aabbccdd"], ["package", "WP-4"]] as const)
+    assert.deepEqual(links(target), [[target, linkHref({ kind, target, relation: null })]]);
+  // Inside punctuation, at both ends and one after another.
+  assert.deepEqual(links("(uzcode/uzcode#1), `WP-2`; \"#3\". [uzcode/uzcode@abcdef0]: WP-4's\n#5…").map(([t]) => t), [
+    "uzcode/uzcode#1",
+    "WP-2",
+    "#3",
+    "uzcode/uzcode@abcdef0",
+    "WP-4",
+    "#5",
+  ]);
+  assert.deepEqual(links("#1,#2/WP-3/WP-4").map(([t]) => t), ["#1", "#2", "WP-3", "WP-4"]);
+  const url = (text: string) => links(text).map(([t]) => t);
+  assert.deepEqual(url("(at https://uzcode.ai/docs)."), ["https://uzcode.ai/docs"]);
+  assert.deepEqual(url("[x](https://a.example/b_(c)), and <http://b.example>!"), ["https://a.example/b_(c)", "http://b.example"]);
+  assert.deepEqual(url("`https://a.example/x`, \"https://b.example/?q=1\"?"), ["https://a.example/x", "https://b.example/?q=1"]);
+  // What only looks like one.
+  for (const none of [
+    "",
+    "Nothing named here.",
+    "# A heading, #0, #x, C#7, #12ab, &#39; and ##3",
+    "a/b/c#1, src/lib/work.ts, me@uzcode/uzcode#2",
+    "uzcode/uzcode@v1.2.3 uzcode/uzcode@abc uzcode/uzcode#0",
+    "WP-0 WP- wp-3 xWP-3 WP-3x A-WP-3",
+    "https:// http:/x ftp://x.example",
+  ])
+    assert.deepEqual(textPieces(none, "uzcode/uzcode"), none ? [none] : [], none);
+  assert.deepEqual(links("#12", "not a repo"), [], "a bare #N needs the package's repo");
+  // HTML and script addresses are text; only http(s), the forge and the board are ever linked to.
+  for (const bad of [
+    "<script>alert(1)</script>",
+    "<img src=x onerror=alert(1)>",
+    "javascript:alert(1)",
+    "data:text/html,<b>x</b>",
+    "[x](javascript:alert(1))",
+  ])
+    assert.deepEqual(textPieces(bad, "uzcode/uzcode"), [bad]);
+  assert.deepEqual(links('<a href="https://a.example/"onclick=x>WP-1</a>'), [
+    ["https://a.example/", "https://a.example/"],
+    ["WP-1", "/work?wp=WP-1"],
+  ]);
+  assert.deepEqual(links('https://a.example/"><script>x</script>'), [["https://a.example/", "https://a.example/"]]);
+  // A long run of anything takes no time.
+  const before = Date.now();
+  for (const long of ["a/", "a.", ")", "#", "WP-", "https://a.example/)"]) links(long.repeat(50_000));
+  assert.ok(Date.now() - before < 2_000);
 });
 
 test("a reorder is one priority when one does it, else the column renumbered", () => {

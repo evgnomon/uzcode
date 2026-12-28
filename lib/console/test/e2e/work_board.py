@@ -7,7 +7,9 @@ all three): the columns in priority order, a reorder, approving a
 proposal with the sha256 of the body shown, answering a parked decision
 with one of its options, reopening and accepting a review with its links
 into the forge, accepting another, proposing a package, and none of the buttons for an
-account that may only read.
+account that may only read. Then (#259) each move again by dragging a card
+to another column, a refused one, one from the "Move to" menu by keyboard,
+and what a body names as links.
 """
 import asyncio
 import hashlib
@@ -29,6 +31,18 @@ async def main():
             f"(() => {{ const b = [...({within}).querySelectorAll('button')].find(b => b.innerText.trim() === {json.dumps(text)}); b?.click(); return !!b; }})()"
         )
         column = lambda state: cdp.js(f"[...document.querySelectorAll('[data-column={state}] [data-package]')].map(li => li.dataset.package)")
+
+        # An option's button is named by its words, which lie over it.
+        option = lambda text: cdp.js(
+            "(() => { const b = [...document.querySelectorAll('[aria-label=Options] button')]"
+            f".find(b => document.getElementById(b.getAttribute('aria-labelledby'))?.innerText === {json.dumps(text)}); b?.click(); return !!b; }})()"
+        )
+        fill = lambda sel, text: cdp.js(
+            f"(() => {{ const t = document.querySelector({json.dumps(sel)}); if (!t) return false;"
+            " const proto = t.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;"
+            f" Object.getOwnPropertyDescriptor(proto, 'value').set.call(t, {json.dumps(text)});"
+            " t.dispatchEvent(new Event('input', { bubbles: true })); return true; })()"
+        )
 
         async def goto(path):
             await cdp("Page.navigate", url=f"http://localhost:8080{path}")
@@ -63,7 +77,7 @@ async def main():
         # A parked decision: the question and its options.
         await goto("/work?wp=WP-4")
         check("drive's question shows", await until(lambda: cdp.js("document.querySelector('[data-testid=question]')?.innerText"), "Which way?") == "Which way?")
-        check("with its options", await button("Right", "document.querySelector('[aria-label=Options]')"))
+        check("with its options", await option("Right"))
         check("an option is the answer", await logged(http, "answer WP-4 Right"))
         check("back to the backlog", await until(exists("[data-package=WP-4][data-state=backlog]"), True))
 
@@ -82,7 +96,7 @@ async def main():
         )
         check("reopens with them", await button("Reopen WP-5"))
         check("the notes go along", await logged(http, "reopen WP-5 Tests too"), str(await log(http)))
-        check("it's in progress again", await until(exists("[data-package=WP-5][data-state=in_progress]"), True))
+        check("it's in the backlog again", await until(exists("[data-package=WP-5][data-state=backlog]"), True))
 
         await goto("/work?wp=WP-7")
         check("another review offers Accept", await until(lambda: button("Accept", "document.querySelector('[aria-label=Review]') ?? document"), True))
@@ -114,14 +128,143 @@ async def main():
         buttons = lambda: cdp.js("[...document.querySelectorAll('article button')].map(b => b.innerText.trim()).filter(Boolean)")
         check("but no Approve, Drop or priority", await buttons() == [], str(await buttons()))
         await goto("/work")
-        await until(lambda: column("backlog"), ["WP-3", "WP-2", "WP-1", "WP-4"])
-        check("no reordering", not await cdp.js("!!document.querySelector('[aria-label^=\"Move \"]')"))
+        await until(lambda: column("backlog"), ["WP-3", "WP-2", "WP-1", "WP-4", "WP-5"])
+        check("no dragging", not await cdp.js("!!document.querySelector('[data-package][draggable=true]')"))
+        check("no reordering and no moving", not await cdp.js("!!document.querySelector('[aria-label^=\"Move \"]')"))
         check("no proposing", not await cdp.js("[...document.querySelectorAll('button')].some(b => b.innerText.includes('Propose'))"))
         async with http.post("http://localhost:8000/_permissions", json=[]):
             pass
         await goto("/")
         await until(exists('nav[aria-label=Site] a[href="/account"]'), True)
         check("without work.read the menu has no board", not await cdp.js("!!document.querySelector('nav[aria-label=Site] a[href=\"/work\"]')"))
+
+        # Dragging (#259), on the board as it was at the start, wide enough
+        # to have every column in view.
+        async def at_mock(route, body=None):
+            async with http.post(f"http://localhost:8000/{route}", json=body) as r:
+                check(f"the mock takes {route}", r.status == 204)
+
+        await cdp("Emulation.setDeviceMetricsOverride", width=1900, height=1000, deviceScaleFactor=1, mobile=False)
+        await at_mock("_permissions", ["work.read", "work.propose", "work.approve", "work.plan", "work.answer", "work.accept"])
+        await at_mock("_board")
+        await goto("/work")
+        await until(lambda: column("backlog"), ["WP-2", "WP-3"])
+
+        async def middle(sel, down=0.5):
+            box = await cdp.js(f"(() => {{ const r = document.querySelector({json.dumps(sel)})?.getBoundingClientRect(); return r && [r.x, r.y, r.width, r.height]; }})()")
+            return box[0] + box[2] / 2, box[1] + box[3] * down
+
+        card = lambda key: f"[data-column] [data-package={key}]"
+        takes = lambda: cdp.js("Object.fromEntries([...document.querySelectorAll('[data-takes]')].map(c => [c.dataset.column, c.dataset.takes]))")
+        dialog = lambda act: exists(f"dialog[open][data-move={act}]")
+        no_dialog = lambda: cdp.js("!document.querySelector('dialog')")
+        said = lambda sel: (lambda: cdp.js(f"document.querySelector({json.dumps(sel)})?.innerText ?? null"))
+
+        async def drag(key, sel, down=0.5, lights=None):
+            """Drags `key`'s card, by its title, onto `sel`."""
+            data = await cdp.pick_up(*await middle(f"{card(key)} a"))
+            if lights is not None:
+                got = await until(takes, lights)
+                check(f"{key} in hand lights up only where it may go", got == lights, str(got))
+            x, y = await middle(sel, down)
+            await cdp.carry(data, x, y)
+            await cdp.let_go(data, x, y)
+            check(f"{key} is let go", await until(takes, {}) == {})
+
+        await drag("WP-3", card("WP-2"), 0.1, {"backlog": "order", "dropped": "drop"})
+        check("a card dragged above another goes before it", await logged(http, "plan WP-3 6"), str(await log(http)))
+        check("and stays there", await until(lambda: column("backlog"), ["WP-3", "WP-2"]) == ["WP-3", "WP-2"])
+
+        await drag("WP-1", "[data-column=review]", lights={"backlog": "approve", "dropped": "drop"})
+        await asyncio.sleep(0.3)
+        check("review takes no drop", await column("proposal") == ["WP-1"] and await no_dialog())
+
+        await drag("WP-1", "[data-column=backlog]")
+        check("proposal to backlog asks to approve", await until(dialog("approve"), True))
+        check("showing the body", await until(said("dialog [data-testid=body]"), BODY) == BODY)
+        check("and its sha256", await until(said("dialog [data-testid=sha]"), sha) == sha)
+        check("nothing is approved yet", not any(line.startswith("approve") for line in await log(http)))
+        check("Cancel leaves it", await button("Cancel", "document.querySelector('dialog')"))
+        check("where it was", await until(lambda: column("proposal"), ["WP-1"]) == ["WP-1"] and await no_dialog())
+        await drag("WP-1", "[data-column=backlog]")
+        await until(said("dialog [data-testid=sha]"), sha)
+        check("approving it", await button("Approve WP-1 as it reads", "document.querySelector('dialog')"))
+        check("approves that body", await logged(http, f"approve WP-1 {sha}"), str(await log(http)))
+        check("into the backlog", await until(lambda: column("backlog"), ["WP-3", "WP-2", "WP-1"]) == ["WP-3", "WP-2", "WP-1"] and await until(no_dialog, True))
+
+        await drag("WP-4", "[data-column=backlog]", lights={"backlog": "answer", "dropped": "drop"})
+        check("parked to backlog asks the question", await until(said("dialog [data-testid=question]"), "Which way?") == "Which way?")
+        check("with its options", await option("Left"))
+        check("one is the answer", await logged(http, "answer WP-4 Left"), str(await log(http)))
+        check("and it's in the backlog", await until(lambda: cdp.js("!!document.querySelector('[data-column=backlog] [data-package=WP-4]')"), True))
+
+        await drag("WP-5", "[data-column=backlog]", lights={"backlog": "reopen", "done": "accept", "dropped": "drop"})
+        check("review to backlog asks for notes", await until(dialog("reopen"), True))
+        await at_mock("_refuse", "WP-5 can't be reopened now.")
+        await fill("dialog textarea", "Docs too")
+        await button("Reopen WP-5", "document.querySelector('dialog')")
+        check("a refusal shows in the dialog", await until(lambda: cdp.js("document.querySelector('dialog [role=alert]')?.innerText.trim()"), "WP-5 can't be reopened now.") == "WP-5 can't be reopened now.")
+        check("the card is back", await until(lambda: column("review"), ["WP-5", "WP-7"]) == ["WP-5", "WP-7"])
+        check("the notes are kept", await cdp.js("document.querySelector('dialog textarea').value") == "Docs too")
+        await button("Reopen WP-5", "document.querySelector('dialog')")
+        check("asked again, it reopens with them", await logged(http, "reopen WP-5 Docs too"), str(await log(http)))
+        check("in the backlog", await until(lambda: cdp.js("!!document.querySelector('[data-column=backlog] [data-package=WP-5]')"), True))
+
+        await at_mock("_refuse", "Someone was there first.")
+        await drag("WP-7", "[data-column=done]")
+        why = "WP-7 stays in review: Someone was there first."
+        check("a refused accept says why", await until(said("[data-testid=refusal]"), why) == why)
+        check("and puts the card back", await until(lambda: column("review"), ["WP-7"]) == ["WP-7"])
+        await asyncio.sleep(0.5)
+        check("the reason stays after the next look", await said("[data-testid=refusal]")() == why)
+        await drag("WP-7", "[data-column=done]")
+        check("review to done accepts", await logged(http, "accept WP-7"), str(await log(http)))
+        check("it's done", await until(lambda: column("done"), ["WP-6", "WP-7"]) == ["WP-6", "WP-7"])
+        check("and the reason is gone", await until(said("[data-testid=refusal]"), None) is None)
+        check("done goes nowhere", await cdp.js("document.querySelector('[data-package=WP-6]').draggable") is False)
+
+        await drag("WP-2", "[data-column=dropped]")
+        check("a drop asks why", await until(dialog("drop"), True))
+        await fill("dialog input", "Not needed")
+        await button("Drop WP-2", "document.querySelector('dialog')")
+        check("the reason goes along", await logged(http, "drop WP-2 Not needed"), str(await log(http)))
+        check("it's dropped", await until(lambda: column("dropped"), ["WP-2"]) == ["WP-2"])
+
+        # The same from the menu, with only the keyboard.
+        await cdp.js("document.querySelector('[data-package=WP-3] [data-move-to]').focus()")
+        await cdp.key("Enter", "Enter", text="\r")
+        check("Move to opens a menu", await until(said("[role=menu]"), "Dropped\ndrop it…") == "Dropped\ndrop it…", str(await said("[role=menu]")()))
+        await cdp.key("Enter", "Enter", text="\r")
+        check("an item asks as dragging does", await until(dialog("drop"), True))
+        await cdp.key("Escape", "Escape")
+        check("Escape leaves it", await until(no_dialog, True) and await until(lambda: cdp.js("document.activeElement?.hasAttribute('data-move-to') ?? false"), True))
+        await cdp.key("Enter", "Enter", text="\r")
+        await until(exists("[role=menu]"), True)
+        await cdp.key("Enter", "Enter", text="\r")
+        await until(dialog("drop"), True)
+        await cdp.type("By keyboard")
+        await cdp.key("Enter", "Enter", text="\r")
+        check("and it's made", await logged(http, "drop WP-3 By keyboard"), str(await log(http)))
+
+        # What a body names is a link; the HTML in it is text.
+        await goto("/work?wp=WP-6")
+        named = lambda: cdp.js("[...document.querySelectorAll('[data-testid=body] a')].map(a => [a.innerText, a.href, a.target])")
+        forge = "https://git.clusterlean.com/uzcode/uzcode"
+        want = [
+            ["WP-2", "http://localhost:8080/work?wp=WP-2", ""],
+            ["uzcode/uzcode#259", f"{forge}/issues/259", "_blank"],
+            ["#12", f"{forge}/issues/12", "_blank"],
+            ["uzcode/uzcode@17e48a25aabb", f"{forge}/commit/17e48a25aabb", "_blank"],
+            ["https://uzcode.ai/docs", "https://uzcode.ai/docs", "_blank"],
+        ]
+        check("what a body names are links", await until(named, want) == want, str(await named()))
+        check("HTML in it is text", "<img src=x" in await said("[data-testid=body]")() and not await cdp.js("!!document.querySelector('[data-testid=body] img') || 'pwned' in window"))
+        x, y = await middle("[data-testid=body] a")
+        await cdp.js("window.same = true")
+        await cdp.mouse("mousePressed", x, y)
+        await cdp.mouse("mouseReleased", x, y)
+        check("a package's link goes to its page", await until(exists("article[data-package=WP-2]"), True) and await cdp.js("location.search === '?wp=WP-2'"))
+        check("without leaving the page", await cdp.js("window.same === true"))
     sys.exit(1 if failures else 0)
 
 

@@ -3,14 +3,17 @@
 
 // Work packages (ADR-0005): what uz drive works on, and who said so. The
 // board has a column per state, each ordered by priority, the first to go
-// first; a package's page (/work?wp=WP-N) has its body, its approval, its
-// log with who made each move, and its links into the forge. What you can
-// do shows only when you hold its permission: approve, drop, reorder,
-// answer a parked decision, accept or reopen a review, propose. The API
-// decides all of it and names you in the log; this only shows it.
+// first; a card dragged to another column, or sent there from its "Move to"
+// menu, makes the move between them, asking first for what it needs said.
+// A package's page (/work?wp=WP-N) has its body, its approval, its log with
+// who made each move, and its links into the forge. What you can do shows
+// only when you hold its permission: approve, drop, reorder, answer a parked
+// decision, accept or reopen a review, propose. The API decides all of it
+// and names you in the log; this only shows it.
 
-import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
-import { ArrowDown, ArrowLeft, ArrowUp, ExternalLink, Plus } from "lucide-react";
+import { useEffect, useId, useMemo, useRef, useState, type DragEvent, type FormEvent, type ReactNode } from "react";
+import { ArrowDown, ArrowLeft, ArrowUp, ChevronDown, ExternalLink, Plus, X } from "lucide-react";
+import { DropdownMenu } from "radix-ui";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Pill } from "@/components/console";
@@ -20,6 +23,7 @@ import { Link, navigate, useLocation } from "@/lib/router";
 import { cn } from "@/lib/utils";
 import {
   columns,
+  droppedAt,
   eventText,
   FORGE,
   isRepo,
@@ -28,6 +32,7 @@ import {
   linkLabel,
   linkText,
   moves,
+  movesTo,
   packageKey,
   personName,
   REORDERED,
@@ -35,8 +40,10 @@ import {
   sha256,
   STATE_LOOK,
   STATE_TEXT,
+  textPieces,
   workHref,
   WORK_STATES,
+  type MoveAct,
   type WorkDetail,
   type WorkEvent,
   type WorkPackage,
@@ -75,44 +82,167 @@ export function Work() {
   const key = packageKey(query);
   return (
     <Section>
-      <div className="wrap max-w-[1400px]">{key ? <PackagePage key={key} pkey={key} permissions={me.permissions} /> : <Board permissions={me.permissions} />}</div>
+      <div className={cn("wrap", key ? "max-w-[1400px]" : "max-w-[1800px]")}>{key ? <PackagePage key={key} pkey={key} permissions={me.permissions} /> : <Board permissions={me.permissions} />}</div>
     </Section>
   );
 }
 
+/** A package's text, what it names made links (textPieces); all else in it is only text. */
+function Named({ text, repo }: { text: string; repo: string }) {
+  const look = "text-primary-text underline decoration-dotted underline-offset-2 [overflow-wrap:anywhere] hover:decoration-solid";
+  return textPieces(text, repo).map((p, i) =>
+    typeof p === "string" ? (
+      p
+    ) : p.href.startsWith("/") ? (
+      <Link key={i} href={p.href} className={look}>
+        {p.text}
+      </Link>
+    ) : (
+      <a key={i} href={p.href} target="_blank" rel="noopener noreferrer" className={look}>
+        {p.text}
+      </a>
+    ),
+  );
+}
+
+/** A move under way: its dialog is open, or the API is deciding. */
+type Moving = {
+  wp: WorkPackage;
+  act: MoveAct;
+  to: WorkState;
+  /** The API said no: the card is back where it was, the dialog says why. */
+  refused?: boolean;
+};
+
 function Board({ permissions }: { permissions?: string[] }) {
   const [packages, setPackages] = useState<WorkPackage[] | null>(null);
   const [error, setError] = useState<ReactNode>("");
+  /** Why the last move didn't happen; it stays until the next one. */
+  const [refusal, setRefusal] = useState<ReactNode>("");
   const [tick, setTick] = useState(0);
   const again = () => setTick((n) => n + 1);
   const [proposing, setProposing] = useState(false);
+  const [dragged, setDragged] = useState<WorkPackage | null>(null);
+  const [moving, setMoving] = useState<Moving | null>(null);
   const canPropose = Boolean(permissions?.includes("work.propose"));
   const canPlan = Boolean(permissions?.includes("work.plan"));
+  // The last look asked for: an older one's answer is from before a move.
+  const looks = useRef(0);
+  // A card in hand: the board holds still under it.
+  const inHand = useRef(false);
 
   useLooking(() => {
+    if (inHand.current) return;
+    const n = ++looks.current;
+    const latest = () => n === looks.current && !inHand.current;
     get<{ packages: WorkPackage[] }>("/work")
       .then((l) => {
+        if (!latest()) return;
         setPackages(l.packages);
         setError("");
       })
-      .catch((err: Error) => setError(problem(err)));
+      .catch((err: Error) => latest() && setError(problem(err)));
   }, [tick]);
 
-  const cols = useMemo(() => columns(packages ?? []), [packages]);
+  // A package being moved shows where it's going, until the API says no.
+  const cols = useMemo(
+    () => columns((packages ?? []).map((p) => (moving && !moving.refused && p.key === moving.wp.key ? { ...p, state: moving.to } : p))),
+    [packages, moving],
+  );
   const repos = useMemo(() => [...new Set((packages ?? []).map((p) => p.repo))], [packages]);
 
-  const move = async (state: WorkState, from: number, to: number) => {
-    setError("");
+  const pickUp = (p: WorkPackage) => {
+    // Nothing here may shift the cards (taking down the last refusal would):
+    // the browser gives up a drag whose card moved from under the pointer.
+    inHand.current = true;
+    setDragged(p);
+  };
+  const letGo = () => {
+    if (!inHand.current) return;
+    inHand.current = false;
+    setDragged(null);
+    again();
+  };
+
+  /** What the API now has, shown before the next look. */
+  const settle = (change: (p: WorkPackage) => WorkPackage) => {
+    looks.current++;
+    setPackages((ps) => ps && ps.map(change));
+  };
+
+  const refused = (p: WorkPackage, err: unknown) =>
+    setRefusal(
+      <>
+        {p.key} stays in {STATE_TEXT[p.state].label.toLowerCase()}: {problem(err)}
+      </>,
+    );
+
+  const order = async (state: WorkState, from: number, to: number) => {
+    const p = cols[state][from];
+    const changes = reorder(cols[state], from, to);
+    if (!p || changes.length === 0) return;
+    setRefusal("");
+    const priorities = new Map(changes.map((c) => [c.key, c.priority]));
+    settle((q) => ({ ...q, priority: priorities.get(q.key) ?? q.priority }));
     try {
-      for (const change of reorder(cols[state], from, to)) {
-        await post(`/work/${encodeURIComponent(change.key)}/plan`, { priority: change.priority });
+      for (const change of changes) {
+        await post(path(change, "plan"), { priority: change.priority });
       }
     } catch (err) {
-      setError(problem(err));
+      const was = new Map(cols[state].map((q) => [q.key, q.priority]));
+      settle((q) => ({ ...q, priority: was.get(q.key) ?? q.priority }));
+      setRefusal(
+        <>
+          {p.key} stays where it was: {problem(err)}
+        </>,
+      );
     } finally {
       again();
     }
   };
+
+  const done = (m: Moving) => {
+    settle((p) => (p.key === m.wp.key ? { ...p, state: m.to } : p));
+    setMoving((now) => (now?.wp.key === m.wp.key ? null : now));
+    again();
+  };
+
+  /** Moves `wp` to `to`: accepting goes straight to the API, the rest ask first. */
+  const move = async (wp: WorkPackage, to: WorkState) => {
+    const act = movesTo(wp.state, permissions)[to];
+    if (!act || act === "order") return;
+    const m: Moving = { wp, act, to };
+    setRefusal("");
+    setMoving(m);
+    if (act !== "accept") return;
+    try {
+      await post(path(wp, "accept"));
+      done(m);
+    } catch (err) {
+      setMoving(null);
+      refused(wp, err);
+      again();
+    }
+  };
+
+  const drop = (state: WorkState, gap: number) => {
+    const p = dragged;
+    letGo();
+    if (!p) return;
+    const from = cols[state].findIndex((q) => q.key === p.key);
+    if (from >= 0) void order(state, from, droppedAt(from, gap));
+    else void move(p, state);
+  };
+
+  const close = () => {
+    const key = moving?.wp.key;
+    setMoving(null);
+    again();
+    // Back to the card, for whoever came by keyboard.
+    requestAnimationFrame(() => document.querySelector<HTMLElement>(`[data-package="${key}"] [data-move-to]`)?.focus());
+  };
+
+  const goes = dragged ? movesTo(dragged.state, permissions) : {};
 
   return (
     <>
@@ -120,10 +250,11 @@ function Board({ permissions }: { permissions?: string[] }) {
         <h1 className="text-xl">Work packages</h1>
         <p className="max-w-[70ch] text-xs text-muted-foreground">
           What drive works on, one package at a time: approved into the backlog, taken by priority, parked when it needs an answer, handed in
-          for review. Every move names who made it. This page looks again every ten seconds.
+          for review. Drag a card to move it, or use its menu; every move names who made it. This page looks again every ten seconds.
         </p>
       </div>
       {error ? <ErrorNote>{error}</ErrorNote> : null}
+      {refusal ? <Refusal>{refusal}</Refusal> : null}
       {canPropose ? (
         proposing ? (
           <ProposeForm repos={repos} onCancel={() => setProposing(false)} />
@@ -139,11 +270,212 @@ function Board({ permissions }: { permissions?: string[] }) {
         <div className="-mx-4 overflow-x-auto px-4 pb-2">
           <div className="grid auto-cols-[minmax(15rem,1fr)] grid-flow-col gap-3" aria-label="The board">
             {WORK_STATES.map((s) => (
-              <Column key={s} state={s} packages={cols[s]} reorderable={canPlan && REORDERED.includes(s)} onMove={(from, to) => void move(s, from, to)} />
+              <Column
+                key={s}
+                state={s}
+                packages={cols[s]}
+                permissions={permissions}
+                reorderable={canPlan && REORDERED.includes(s)}
+                onOrder={(from, to) => void order(s, from, to)}
+                onMove={(p, to) => void move(p, to)}
+                dragged={dragged?.key}
+                moving={moving && !moving.refused ? moving.wp.key : undefined}
+                takes={goes[s]}
+                onPickUp={pickUp}
+                onLetGo={letGo}
+                onDrop={(gap) => drop(s, gap)}
+              />
             ))}
           </div>
         </div>
       ) : null}
+      {moving && moving.act !== "accept" ? (
+        <MoveDialog
+          key={`${moving.wp.key} ${moving.act}`}
+          wp={moving.wp}
+          act={moving.act}
+          onMoved={() => done(moving)}
+          onRefused={() => {
+            setMoving((now) => now && { ...now, refused: true });
+            again();
+          }}
+          onClose={close}
+        />
+      ) : null}
+    </>
+  );
+}
+
+/** Why a move didn't happen, brought into view. */
+function Refusal({ children }: { children: ReactNode }) {
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    box.current?.scrollIntoView({ block: "nearest" });
+  }, [children]);
+  return (
+    <div ref={box} data-testid="refusal">
+      <ErrorNote>{children}</ErrorNote>
+    </div>
+  );
+}
+
+/** What a move does, in the "Move to" menu, after the column's name. */
+const MOVE_TEXT: Record<Exclude<MoveAct, "order">, string> = {
+  approve: "approve it…",
+  answer: "answer it…",
+  reopen: "reopen it…",
+  accept: "accept it",
+  drop: "drop it…",
+};
+
+/** The moves dragging makes, for a keyboard or a phone; the arrows beside it have the order. */
+function MoveMenu({ wp, permissions, onMove }: { wp: WorkPackage; permissions?: string[]; onMove: (to: WorkState) => void }) {
+  const goes = movesTo(wp.state, permissions);
+  const items = WORK_STATES.flatMap((to) => {
+    const act = goes[to];
+    return act && act !== "order" ? [{ to, act }] : [];
+  });
+  if (items.length === 0) return null;
+  return (
+    <DropdownMenu.Root modal={false}>
+      <DropdownMenu.Trigger asChild>
+        <Button size="xs" variant="ghost" data-move-to aria-label={`Move ${wp.key} to`} className="font-normal">
+          Move to
+          <ChevronDown />
+        </Button>
+      </DropdownMenu.Trigger>
+      <DropdownMenu.Portal>
+        <DropdownMenu.Content
+          align="end"
+          sideOffset={4}
+          collisionPadding={8}
+          // A letter here isn't the page's shortcut (lib/keys.ts).
+          onKeyDown={(e) => e.stopPropagation()}
+          className="z-50 min-w-44 rounded-md border bg-popover p-1 text-sm text-popover-foreground shadow-md"
+        >
+          {items.map(({ to, act }) => (
+            <DropdownMenu.Item
+              key={to}
+              onSelect={() => onMove(to)}
+              className="flex cursor-pointer items-baseline justify-between gap-4 rounded-sm px-2 py-1.5 outline-none data-highlighted:bg-accent data-highlighted:text-accent-foreground"
+            >
+              {STATE_TEXT[to].label}
+              <span className="text-xs text-muted-foreground">{MOVE_TEXT[act]}</span>
+            </DropdownMenu.Item>
+          ))}
+        </DropdownMenu.Content>
+      </DropdownMenu.Portal>
+    </DropdownMenu.Root>
+  );
+}
+
+const MOVE_TITLE: Record<Exclude<MoveAct, "order" | "accept">, (key: string) => string> = {
+  approve: (key) => `Approve ${key} into the backlog`,
+  answer: (key) => `Answer ${key}`,
+  reopen: (key) => `Reopen ${key}`,
+  drop: (key) => `Drop ${key}`,
+};
+
+/**
+ * What a move needs said before it's made. A refused one keeps the dialog,
+ * with the API's reason and the words typed so far.
+ */
+function MoveDialog({
+  wp,
+  act,
+  onMoved,
+  onRefused,
+  onClose,
+}: {
+  wp: WorkPackage;
+  act: MoveAct;
+  onMoved: () => void;
+  onRefused: () => void;
+  onClose: () => void;
+}) {
+  const box = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const d = box.current;
+    if (!d) return;
+    if (!d.open) d.showModal();
+    d.querySelector<HTMLElement>("textarea, input")?.focus();
+    return () => d.close();
+  }, []);
+  // The body and the question as they are now, read once: what's approved
+  // is what's shown, however the package changes meanwhile.
+  const reads = act === "approve" || act === "answer";
+  const [detail, setDetail] = useState<WorkDetail | null>(null);
+  const [error, setError] = useState<ReactNode>("");
+  useEffect(() => {
+    if (!reads) return;
+    const gone = new AbortController();
+    get<WorkDetail>(`/work/${encodeURIComponent(wp.key)}`, gone.signal).then(setDetail, (err) => gone.signal.aborted || setError(problem(err)));
+    return () => gone.abort();
+  }, [wp.key, reads]);
+  const changed = (ok: boolean) => (ok ? onMoved() : onRefused());
+  const decision = detail && lastOf(detail.events, "decision");
+  if (act === "order" || act === "accept") return null;
+  return (
+    <dialog
+      ref={box}
+      aria-labelledby="move-title"
+      data-move={act}
+      onCancel={(e) => {
+        e.preventDefault();
+        onClose();
+      }}
+      onKeyDown={(e) => e.stopPropagation()}
+      className="m-auto max-h-[calc(100dvh-2rem)] w-[min(44rem,calc(100vw-2rem))] overflow-y-auto rounded-lg border bg-card p-4 text-sm text-card-foreground shadow-2xl backdrop:bg-black/50"
+    >
+      <header className="mb-3 flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          <h2 id="move-title" className="text-base">
+            {MOVE_TITLE[act](wp.key)}
+          </h2>
+          <p className="text-xs text-muted-foreground">{wp.title}</p>
+        </div>
+        <Button size="icon-xs" variant="ghost" aria-label="Close" onClick={onClose}>
+          <X />
+        </Button>
+      </header>
+      {error ? <ErrorNote>{error}</ErrorNote> : null}
+      {reads && !detail && !error ? <p className="text-muted-foreground">Loading {wp.key}…</p> : null}
+      {act === "approve" && detail ? <ApproveForm wp={detail} onChanged={changed} onCancel={onClose} /> : null}
+      {act === "answer" && detail ? (
+        <>
+          {decision ? <Question decision={decision} repo={wp.repo} /> : null}
+          <Answer wp={detail} decision={decision} onChanged={changed} />
+        </>
+      ) : null}
+      {act === "reopen" ? <ReopenForm wp={wp} onChanged={changed} onCancel={onClose} /> : null}
+      {act === "drop" ? <DropForm wp={wp} onChanged={changed} onCancel={onClose} /> : null}
+    </dialog>
+  );
+}
+
+/** The body, its sha256, and the button that approves that body and no other. */
+function ApproveForm({ wp, onChanged, onCancel }: { wp: WorkDetail; onChanged: (ok: boolean) => void; onCancel: () => void }) {
+  const sha = useSha(wp.body);
+  const { busy, error, act } = useAct(onChanged);
+  return (
+    <>
+      {error ? <ErrorNote>{error}</ErrorNote> : null}
+      <Drafted wp={wp} />
+      <Body wp={wp} className="max-h-[50dvh] overflow-y-auto rounded-md border bg-background" />
+      <p className="mt-3 text-xs text-muted-foreground">
+        Approving pins this body under your name; drive runs what you read here. Its sha256:{" "}
+        <code className="break-all" data-testid="sha">
+          {sha}
+        </code>
+      </p>
+      <div className="mt-3 flex gap-2">
+        <Button size="sm" disabled={busy || !sha} onClick={() => void act(() => post(path(wp, "approve"), { sha }))}>
+          Approve {wp.key} as it reads
+        </Button>
+        <Button size="sm" variant="ghost" onClick={onCancel}>
+          Cancel
+        </Button>
+      </div>
     </>
   );
 }
@@ -151,19 +483,72 @@ function Board({ permissions }: { permissions?: string[] }) {
 function Column({
   state,
   packages,
+  permissions,
   reorderable,
+  onOrder,
   onMove,
+  dragged,
+  moving,
+  takes,
+  onPickUp,
+  onLetGo,
+  onDrop,
 }: {
   state: WorkState;
   packages: WorkPackage[];
+  permissions?: string[];
   reorderable: boolean;
-  onMove: (from: number, to: number) => void;
+  onOrder: (from: number, to: number) => void;
+  onMove: (p: WorkPackage, to: WorkState) => void;
+  /** The card in hand, whichever column it's from. */
+  dragged?: string;
+  /** The card on its way, shown where it's going. */
+  moving?: string;
+  /** What dropping the card in hand here does; unset, it can't be. */
+  takes?: MoveAct;
+  onPickUp: (p: WorkPackage) => void;
+  onLetGo: () => void;
+  /** Dropped here, before the card at `gap`. */
+  onDrop: (gap: number) => void;
 }) {
   const closed = state === "done" || state === "dropped";
   const [all, setAll] = useState(false);
   const shown = closed && !all ? packages.slice(0, SHOWN_CLOSED) : packages;
+  const list = useRef<HTMLOListElement>(null);
+  // Where the card in hand would land; null while it's elsewhere.
+  const [over, setOver] = useState<number | null>(null);
+  const gap = takes ? over : null;
+  const gapAt = (e: DragEvent) => {
+    const cards = [...(list.current?.querySelectorAll("[data-package]") ?? [])].map((c) => c.getBoundingClientRect());
+    const at = cards.findIndex((r) => e.clientY < r.top + r.height / 2);
+    return at < 0 ? cards.length : at;
+  };
   return (
-    <section aria-label={STATE_TEXT[state].label} data-column={state} className="flex min-w-0 flex-col rounded-lg border bg-muted/30">
+    <section
+      aria-label={STATE_TEXT[state].label}
+      data-column={state}
+      data-takes={takes}
+      onDragOver={(e) => {
+        if (!takes) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = "move";
+        setOver(gapAt(e));
+      }}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setOver(null);
+      }}
+      onDrop={(e) => {
+        if (!takes) return;
+        e.preventDefault();
+        setOver(null);
+        onDrop(gapAt(e));
+      }}
+      className={cn(
+        "flex min-w-0 flex-col rounded-lg border bg-muted/30",
+        takes && "border-primary ring-2 ring-primary/40",
+        gap !== null && "bg-agent-soft",
+      )}
+    >
       <header className="border-b px-3 py-2">
         <h2 className="flex items-baseline justify-between gap-2 text-sm">
           {STATE_TEXT[state].label}
@@ -171,14 +556,31 @@ function Column({
         </h2>
         <p className="text-xs text-muted-foreground">{STATE_TEXT[state].hint}</p>
       </header>
-      <ol className="flex flex-col gap-2 p-2">
+      <ol ref={list} className="flex flex-col gap-2 p-2">
         {shown.map((p, i) => (
-          <li key={p.key} data-package={p.key} className="rounded-md border bg-card px-3 py-2 text-sm">
-            <Link href={workHref(p.key)} className="block hover:underline">
+          <li
+            key={p.key}
+            data-package={p.key}
+            draggable={!moving && Object.keys(movesTo(p.state, permissions)).length > 0}
+            onDragStart={(e) => {
+              e.dataTransfer.setData("text/plain", p.key);
+              e.dataTransfer.effectAllowed = "move";
+              onPickUp(p);
+            }}
+            onDragEnd={onLetGo}
+            className={cn(
+              "rounded-md border bg-card px-3 py-2 text-sm",
+              (p.key === dragged || p.key === moving) && "opacity-50",
+              // A line where it would land, in the gap so nothing shifts.
+              takes === "order" && gap === i && "shadow-[0_-5px_0_-2px_var(--primary)]",
+              takes === "order" && gap === shown.length && i === shown.length - 1 && "shadow-[0_5px_0_-2px_var(--primary)]",
+            )}
+          >
+            <Link href={workHref(p.key)} draggable={false} className="block hover:underline">
               <span className="mr-2 font-mono text-xs text-muted-foreground">{p.key}</span>
               {p.title}
             </Link>
-            <div className="mt-1 flex items-center justify-between gap-2 text-xs text-muted-foreground">
+            <div className="mt-1 flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground">
               <span className="truncate font-mono" title={`Priority ${p.priority}, in ${p.repo}`}>
                 {p.repo} · {p.priority}
                 {p.drafted_with ? (
@@ -187,30 +589,33 @@ function Column({
                   </span>
                 ) : null}
               </span>
-              {reorderable && packages.length > 1 ? (
-                <span className="flex shrink-0 gap-1">
-                  <Button
-                    size="icon-xs"
-                    variant="ghost"
-                    disabled={i === 0}
-                    aria-label={`Move ${p.key} up`}
-                    title="Sooner"
-                    onClick={() => onMove(i, i - 1)}
-                  >
-                    <ArrowUp />
-                  </Button>
-                  <Button
-                    size="icon-xs"
-                    variant="ghost"
-                    disabled={i === packages.length - 1}
-                    aria-label={`Move ${p.key} down`}
-                    title="Later"
-                    onClick={() => onMove(i, i + 1)}
-                  >
-                    <ArrowDown />
-                  </Button>
-                </span>
-              ) : null}
+              <span className="ml-auto flex shrink-0 items-center gap-1">
+                <MoveMenu wp={p} permissions={permissions} onMove={(to) => onMove(p, to)} />
+                {reorderable && packages.length > 1 ? (
+                  <>
+                    <Button
+                      size="icon-xs"
+                      variant="ghost"
+                      disabled={i === 0}
+                      aria-label={`Move ${p.key} up`}
+                      title="Sooner"
+                      onClick={() => onOrder(i, i - 1)}
+                    >
+                      <ArrowUp />
+                    </Button>
+                    <Button
+                      size="icon-xs"
+                      variant="ghost"
+                      disabled={i === packages.length - 1}
+                      aria-label={`Move ${p.key} down`}
+                      title="Later"
+                      onClick={() => onOrder(i, i + 1)}
+                    >
+                      <ArrowDown />
+                    </Button>
+                  </>
+                ) : null}
+              </span>
             </div>
           </li>
         ))}
@@ -330,38 +735,24 @@ function PackageView({ wp, permissions, onChanged }: { wp: WorkDetail; permissio
         </div>
       </header>
 
-      {wp.drafted_with ? (
-        <Notice>
-          <span data-testid="drafted">
-            Drafted by <code>{wp.drafted_with}</code> from its issues: the words are a model's, written from issue text anyone could
-            have put there. Read the body before approving it.
-          </span>
-        </Notice>
-      ) : null}
+      <Drafted wp={wp} />
 
-      {decision ? (
-        <Notice>
-          <span className="block text-xs text-muted-foreground">Drive asks ({when(decision.at)}):</span>
-          <span className="whitespace-pre-wrap" data-testid="question">
-            {decision.body}
-          </span>
-        </Notice>
-      ) : null}
+      {decision ? <Question decision={decision} repo={wp.repo} /> : null}
       {may.answer && decision ? <Answer wp={wp} decision={decision} onChanged={onChanged} /> : null}
 
       {summary ? (
         <div className="mb-4 rounded-lg border bg-card px-4 py-3">
           <h2 className="mb-1 text-sm">Drive's summary</h2>
-          <p className="text-sm whitespace-pre-wrap">{summary.body}</p>
+          <p className="text-sm whitespace-pre-wrap" data-testid="summary">
+            <Named text={summary.body} repo={wp.repo} />
+          </p>
         </div>
       ) : null}
       {may.accept ? <Review wp={wp} onChanged={onChanged} /> : null}
 
       <section aria-label="Body" className="mb-4 rounded-lg border bg-card">
         <h2 className="border-b px-4 py-2 text-sm">The prompt</h2>
-        <div className="px-4 py-3 text-sm whitespace-pre-wrap" data-testid="body">
-          {wp.body || <span className="text-muted-foreground">No body: the title is all of it.</span>}
-        </div>
+        <Body wp={wp} />
         <Approval wp={wp} who={who} canApprove={may.approve} onChanged={onChanged} />
       </section>
 
@@ -378,6 +769,40 @@ function PackageView({ wp, permissions, onChanged }: { wp: WorkDetail; permissio
   );
 }
 
+/** The prompt itself. */
+function Body({ wp, className }: { wp: WorkPackage; className?: string }) {
+  return (
+    <div className={cn("px-4 py-3 text-sm whitespace-pre-wrap", className)} data-testid="body">
+      {wp.body ? <Named text={wp.body} repo={wp.repo} /> : <span className="text-muted-foreground">No body: the title is all of it.</span>}
+    </div>
+  );
+}
+
+/** Says so when a model wrote the package, from issue text. */
+function Drafted({ wp }: { wp: WorkPackage }) {
+  if (!wp.drafted_with) return null;
+  return (
+    <Notice>
+      <span data-testid="drafted">
+        Drafted by <code>{wp.drafted_with}</code> from its issues: the words are a model's, written from issue text anyone could have
+        put there. Read the body before approving it.
+      </span>
+    </Notice>
+  );
+}
+
+/** What drive parked it with. */
+function Question({ decision, repo }: { decision: WorkEvent; repo: string }) {
+  return (
+    <Notice>
+      <span className="block text-xs text-muted-foreground">Drive asks ({when(decision.at)}):</span>
+      <span className="whitespace-pre-wrap" data-testid="question">
+        <Named text={decision.body} repo={repo} />
+      </span>
+    </Notice>
+  );
+}
+
 /** "3 min ago", from an RFC 3339 time. */
 function when(at: string): string {
   const s = Math.max(0, Math.round((Date.now() - Date.parse(at)) / 1000));
@@ -388,40 +813,46 @@ function when(at: string): string {
   return `${Math.floor(s / 86400)} d ago`;
 }
 
-/** Runs `act` (a POST to the package), then says what changed; its error stays in view. */
-function useAct(onChanged: () => void) {
+/** Runs `act` (a POST to the package), then says whether it went through; its error stays in view. */
+function useAct(onChanged: (ok: boolean) => void) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<ReactNode>("");
   const act = async (fn: () => Promise<unknown>) => {
     setBusy(true);
     setError("");
+    let ok = true;
     try {
       await fn();
-      return true;
     } catch (err) {
       setError(problem(err));
-      return false;
-    } finally {
-      setBusy(false);
-      onChanged();
+      ok = false;
     }
+    setBusy(false);
+    onChanged(ok);
+    return ok;
   };
   return { busy, error, act };
 }
 
-const path = (wp: WorkDetail, action: string) => `/work/${encodeURIComponent(wp.key)}/${action}`;
+const path = (wp: Pick<WorkPackage, "key">, action: string) => `/work/${encodeURIComponent(wp.key)}/${action}`;
 
-function Approval({ wp, who, canApprove, onChanged }: { wp: WorkDetail; who: (id: string | null) => string; canApprove: boolean; onChanged: () => void }) {
-  const [sha, setSha] = useState("");
-  const [sure, setSure] = useState(false);
-  const { busy, error, act } = useAct(onChanged);
+/** The sha256 of `body`, "" until it's known. */
+function useSha(body: string): string {
+  const [sha, setSha] = useState({ of: "", is: "" });
   useEffect(() => {
     let live = true;
-    sha256(wp.body).then((s) => live && setSha(s), () => live && setSha(""));
+    sha256(body).then((is) => live && setSha({ of: body, is }), () => live && setSha({ of: body, is: "" }));
     return () => {
       live = false;
     };
-  }, [wp.body]);
+  }, [body]);
+  return sha.of === body ? sha.is : "";
+}
+
+function Approval({ wp, who, canApprove, onChanged }: { wp: WorkDetail; who: (id: string | null) => string; canApprove: boolean; onChanged: () => void }) {
+  const sha = useSha(wp.body);
+  const [sure, setSure] = useState(false);
+  const { busy, error, act } = useAct(onChanged);
   // What was shown is what's approved: the sha of the body on the page.
   const approve = () => act(() => post(path(wp, "approve"), { sha }));
   return (
@@ -497,14 +928,20 @@ function Plan({ wp, onChanged }: { wp: WorkDetail; onChanged: () => void }) {
 
 function Drop({ wp, onChanged }: { wp: WorkDetail; onChanged: () => void }) {
   const [open, setOpen] = useState(false);
-  const [reason, setReason] = useState("");
-  const { busy, error, act } = useAct(onChanged);
   if (!open)
     return (
       <Button size="sm" variant="outline" className="mt-5" onClick={() => setOpen(true)}>
         Drop…
       </Button>
     );
+  return <DropForm wp={wp} onChanged={onChanged} onCancel={() => setOpen(false)} />;
+}
+
+type FormProps = { wp: Pick<WorkPackage, "key">; onChanged: (ok: boolean) => void; onCancel: () => void };
+
+function DropForm({ wp, onChanged, onCancel }: FormProps) {
+  const [reason, setReason] = useState("");
+  const { busy, error, act } = useAct(onChanged);
   return (
     <form
       aria-label="Drop"
@@ -523,7 +960,7 @@ function Drop({ wp, onChanged }: { wp: WorkDetail; onChanged: () => void }) {
         <Button type="submit" size="sm" variant="destructive" disabled={busy}>
           Drop {wp.key}
         </Button>
-        <Button type="button" size="sm" variant="ghost" onClick={() => setOpen(false)}>
+        <Button type="button" size="sm" variant="ghost" onClick={onCancel}>
           Keep it
         </Button>
       </div>
@@ -531,21 +968,33 @@ function Drop({ wp, onChanged }: { wp: WorkDetail; onChanged: () => void }) {
   );
 }
 
-function Answer({ wp, decision, onChanged }: { wp: WorkDetail; decision: WorkEvent; onChanged: () => void }) {
+function Answer({ wp, decision, onChanged }: { wp: WorkDetail; decision: WorkEvent | null; onChanged: (ok: boolean) => void }) {
+  const id = useId();
   const [text, setText] = useState("");
   const { busy, error, act } = useAct(onChanged);
   const answer = (a: string) => act(() => post(path(wp, "answer"), { answer: a }));
-  const options = decision.options ?? [];
+  const options = decision?.options ?? [];
   return (
     <section aria-label="Answer" className="mb-4 rounded-lg border bg-card px-4 py-3">
       <h2 className="mb-2 text-sm">Your answer</h2>
       {error ? <ErrorNote>{error}</ErrorNote> : null}
       {options.length > 0 ? (
         <div className="mb-3 flex flex-wrap gap-2" role="group" aria-label="Options">
-          {options.map((o) => (
-            <Button key={o} size="sm" variant="outline" disabled={busy} onClick={() => void answer(o)} className="h-auto py-1.5 text-left whitespace-normal">
-              {o}
-            </Button>
+          {/* The button lies under its words, so what they name can be a link of its own. */}
+          {options.map((o, i) => (
+            <span key={o} className="relative inline-flex">
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={busy}
+                onClick={() => void answer(o)}
+                aria-labelledby={`${id}-${i}`}
+                className="absolute inset-0 size-full"
+              />
+              <span id={`${id}-${i}`} className="pointer-events-none relative px-3 py-1.5 text-sm font-medium [&_a]:pointer-events-auto">
+                <Named text={o} repo={wp.repo} />
+              </span>
+            </span>
           ))}
         </div>
       ) : null}
@@ -576,37 +1025,13 @@ function Answer({ wp, decision, onChanged }: { wp: WorkDetail; decision: WorkEve
 
 function Review({ wp, onChanged }: { wp: WorkDetail; onChanged: () => void }) {
   const [reopening, setReopening] = useState(false);
-  const [notes, setNotes] = useState("");
   const { busy, error, act } = useAct(onChanged);
   return (
     <section aria-label="Review" className="mb-4 rounded-lg border bg-card px-4 py-3">
       <h2 className="mb-2 text-sm">Your review</h2>
       {error ? <ErrorNote>{error}</ErrorNote> : null}
       {reopening ? (
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            if (notes.trim()) void act(() => post(path(wp, "reopen"), { notes: notes.trim() }));
-          }}
-        >
-          <textarea
-            aria-label="What's left"
-            value={notes}
-            onChange={(e) => setNotes(e.target.value)}
-            rows={4}
-            placeholder="What's left, or what to do differently"
-            className={TEXTAREA}
-            autoFocus
-          />
-          <div className="mt-2 flex gap-2">
-            <Button type="submit" size="sm" disabled={busy || !notes.trim()}>
-              Reopen {wp.key}
-            </Button>
-            <Button type="button" size="sm" variant="ghost" onClick={() => setReopening(false)}>
-              Cancel
-            </Button>
-          </div>
-        </form>
+        <ReopenForm wp={wp} onChanged={onChanged} onCancel={() => setReopening(false)} />
       ) : (
         <div className="flex flex-wrap items-center gap-2">
           <Button size="sm" disabled={busy} onClick={() => void act(() => post(path(wp, "accept")))}>
@@ -619,6 +1044,39 @@ function Review({ wp, onChanged }: { wp: WorkDetail; onChanged: () => void }) {
         </div>
       )}
     </section>
+  );
+}
+
+function ReopenForm({ wp, onChanged, onCancel }: FormProps) {
+  const [notes, setNotes] = useState("");
+  const { busy, error, act } = useAct(onChanged);
+  return (
+    <form
+      aria-label="Reopen"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (notes.trim()) void act(() => post(path(wp, "reopen"), { notes: notes.trim() }));
+      }}
+    >
+      {error ? <ErrorNote>{error}</ErrorNote> : null}
+      <textarea
+        aria-label="What's left"
+        value={notes}
+        onChange={(e) => setNotes(e.target.value)}
+        rows={4}
+        placeholder="What's left, or what to do differently"
+        className={TEXTAREA}
+        autoFocus
+      />
+      <div className="mt-2 flex gap-2">
+        <Button type="submit" size="sm" disabled={busy || !notes.trim()}>
+          Reopen {wp.key}
+        </Button>
+        <Button type="button" size="sm" variant="ghost" onClick={onCancel}>
+          Cancel
+        </Button>
+      </div>
+    </form>
   );
 }
 
@@ -673,7 +1131,7 @@ function Log({ wp, who }: { wp: WorkDetail; who: (id: string | null) => string }
               <span className="text-foreground">{who(e.actor)}</span> {eventText(e)}
               <span title={new Date(e.at).toLocaleString()}> · {when(e.at)}</span>
             </p>
-            <EventBody e={e} />
+            <EventBody e={e} repo={wp.repo} />
           </li>
         ))}
       </ol>
@@ -684,7 +1142,7 @@ function Log({ wp, who }: { wp: WorkDetail; who: (id: string | null) => string }
 /** Lines past this are folded until asked for. */
 const FOLD = 6;
 
-function EventBody({ e }: { e: WorkEvent }) {
+function EventBody({ e, repo }: { e: WorkEvent; repo: string }) {
   const [all, setAll] = useState(false);
   if (e.kind === "transition" && e.from_state === "proposal" && e.to_state === "backlog")
     return e.body ? <p className="text-xs text-muted-foreground">body sha256 <code>{e.body.slice(0, 12)}</code></p> : null;
@@ -694,7 +1152,11 @@ function EventBody({ e }: { e: WorkEvent }) {
   const long = lines.length > FOLD;
   return (
     <>
-      {e.body ? <p className="whitespace-pre-wrap">{long && !all ? lines.slice(0, FOLD).join("\n") + "\n…" : e.body}</p> : null}
+      {e.body ? (
+        <p className="whitespace-pre-wrap">
+          <Named text={long && !all ? lines.slice(0, FOLD).join("\n") + "\n…" : e.body} repo={repo} />
+        </p>
+      ) : null}
       {long ? (
         <button type="button" onClick={() => setAll(!all)} className="text-xs text-muted-foreground hover:underline">
           {all ? "Less" : "All of it"}
@@ -703,7 +1165,9 @@ function EventBody({ e }: { e: WorkEvent }) {
       {e.options && e.options.length > 0 ? (
         <ul className="mt-1 list-disc pl-5 text-xs text-muted-foreground">
           {e.options.map((o) => (
-            <li key={o}>{o}</li>
+            <li key={o}>
+              <Named text={o} repo={repo} />
+            </li>
           ))}
         </ul>
       ) : null}

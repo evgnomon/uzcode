@@ -36,6 +36,7 @@ class Cdp:
     def __init__(self, ws):
         self.ws, self.n, self.waiting, self.console = ws, 0, {}, []
         self.dialogs = []
+        self.drags = asyncio.Queue()
 
     async def pump(self):
         async for msg in self.ws:
@@ -54,6 +55,8 @@ class Cdp:
                 # "Leave the page?": yes, as someone moving on would.
                 self.dialogs.append("beforeunload")
                 asyncio.ensure_future(self("Page.handleJavaScriptDialog", accept=True))
+            elif m.get("method") == "Input.dragIntercepted":
+                self.drags.put_nowait(m["params"]["data"])
             elif m.get("method") == "Runtime.exceptionThrown":
                 d = m["params"]["exceptionDetails"]
                 said = (d.get("exception") or {}).get("description") or d.get("text", "")
@@ -74,10 +77,31 @@ class Cdp:
         return r["result"].get("value")
 
     async def key(self, code, key, mods=0, text=None):
-        vk = {"KeyO": 79, "KeyE": 69, "BracketLeft": 219, "BracketRight": 221, "Enter": 13}.get(code, 0)
+        vk = {"KeyO": 79, "KeyE": 69, "BracketLeft": 219, "BracketRight": 221, "Enter": 13, "ArrowDown": 40, "Escape": 27}.get(code, 0)
         base = dict(code=code, key=key, modifiers=mods, windowsVirtualKeyCode=vk)
         await self("Input.dispatchKeyEvent", type="keyDown" if text is None else "keyDown", **base, **({"text": text} if text else {}))
         await self("Input.dispatchKeyEvent", type="keyUp", **base)
+
+    async def mouse(self, kind, x, y):
+        await self("Input.dispatchMouseEvent", type=kind, x=x, y=y, button="left", buttons=0 if kind == "mouseReleased" else 1, clickCount=1)
+
+    async def pick_up(self, x, y):
+        """Starts dragging what's at x, y with the mouse; what it carries,
+        for `carry` and `let_go`."""
+        await self("Input.setInterceptDrags", enabled=True)
+        await self.mouse("mousePressed", x, y)
+        await self.mouse("mouseMoved", x + 5, y + 5)
+        await self.mouse("mouseMoved", x + 10, y + 10)
+        return await asyncio.wait_for(self.drags.get(), 5)
+
+    async def carry(self, data, x, y):
+        await self("Input.dispatchDragEvent", type="dragEnter", x=x, y=y, data=data)
+        await self("Input.dispatchDragEvent", type="dragOver", x=x, y=y, data=data)
+
+    async def let_go(self, data, x, y):
+        await self("Input.dispatchDragEvent", type="drop", x=x, y=y, data=data)
+        await self.mouse("mouseReleased", x, y)
+        await self("Input.setInterceptDrags", enabled=False)
 
     async def type(self, s):
         await self("Input.insertText", text=s)
