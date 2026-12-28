@@ -32,6 +32,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+use endpoints::{Endpoints, Repo};
+
 use crate::error::{Context, Result};
 use crate::inventory::{self, Host, Inventory, NewHost};
 use crate::publish::{Published, kubectl, sha256, sum_of};
@@ -260,11 +262,12 @@ fn download(dir: &Path, arch: &str) -> Result<PathBuf> {
         .timeout(Duration::from_secs(600))
         .build()
         .ctx("make an HTTP client")?;
+    let repo = Endpoints::from_env()?.repo;
     let tag = match RELEASE.filter(|v| !v.is_empty()) {
         Some(v) => format!("v{v}"),
-        None => latest(&client)?,
+        None => latest(&client, &repo)?,
     };
-    let base = format!("{RELEASES}/download/{tag}");
+    let base = format!("{}/download/{tag}", repo.releases());
     let sums = get(&client, &format!("{base}/SHA256SUMS"))?;
     fetch(
         dir,
@@ -570,8 +573,8 @@ impl Node {
 }
 
 /// The latest release's tag: Forgejo has no `latest/download/FILE`.
-fn latest(client: &reqwest::blocking::Client) -> Result<String> {
-    let url = format!("{API}/releases/latest");
+fn latest(client: &reqwest::blocking::Client, repo: &Repo) -> Result<String> {
+    let url = repo.latest();
     let release: serde_json::Value = client
         .get(&url)
         .send()
@@ -583,9 +586,6 @@ fn latest(client: &reqwest::blocking::Client) -> Result<String> {
         .map(str::to_string)
         .ok_or_else(|| err!("{url} names no tag"))
 }
-
-const RELEASES: &str = "https://git.clusterlean.com/uzcode/uzcode/releases";
-const API: &str = "https://git.clusterlean.com/api/v1/repos/uzcode/uzcode";
 
 #[cfg(test)]
 mod tests {

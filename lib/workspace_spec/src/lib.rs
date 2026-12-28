@@ -102,10 +102,6 @@ pub const POLICY: &str = "workspaces";
 pub const SANDBOX_LABEL: &str = "uzcode.ai/sandbox";
 pub const SANDBOX_REQUIRED: &str = "required";
 
-/// The image when nothing says another: lib/base, as released
-/// (`make -C lib/base release`), where anyone can pull it without a login,
-/// so a host with no registry of its own starts its first workspace.
-pub const DEFAULT_IMAGE: &str = "git.clusterlean.com/uzcode/uzcode-base:latest";
 /// The home volume's size when nothing says another.
 pub const DEFAULT_SIZE: &str = "20Gi";
 /// The uid of a workspace's user when there's no laptop's to copy.
@@ -667,7 +663,7 @@ mod tests {
     fn with_no_keys_the_workspace_is_still_made() {
         let spec = Spec {
             name: "dev".into(),
-            image: DEFAULT_IMAGE.into(),
+            image: "git.example.com/ada/uzcode-base:latest".into(),
             user: User {
                 name: "ada".into(),
                 uid: DEFAULT_UID,

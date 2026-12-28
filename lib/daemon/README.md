@@ -383,7 +383,10 @@ The daemon registers with it, keeps the secret it gets back in
 sends what's listed above, plus a hash of its machine id so a reinstall
 keeps its place. Nothing from the mesh, the firewall or the cluster is
 sent. Running your own uzcode API? Point at it with `--uzcode-api URL`
-(or `UZ_UZCODE_API`).
+(or `UZ_UZCODE_API`, or `uzcode_api` under `uz:` in `config.yaml`).
+A fork with releases of its own? `uzcode_repo` has `uz daemon install`
+download uzcoded from there; [uz's README](../uz/README.md#running-uzcode-yourself)
+has them all.
 
 It's off until you run `register`. To stop a host calling, remove it in
 the console. The daemon notices on its next check-in and stops for good,

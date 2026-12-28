@@ -26,6 +26,12 @@ impl From<std::io::Error> for Error {
     }
 }
 
+impl From<endpoints::Error> for Error {
+    fn from(e: endpoints::Error) -> Self {
+        Error(e.to_string())
+    }
+}
+
 /// Build an [`Error`] the way `fmt::format` builds a string.
 #[macro_export]
 macro_rules! err {

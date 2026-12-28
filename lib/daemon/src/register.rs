@@ -12,6 +12,8 @@
 //! stays on the control node. Registering a host again is fine: it keeps
 //! its place in the console and gets a new secret.
 
+use endpoints::Endpoints;
+
 use crate::bundle::Bundle;
 use crate::callhome::{self, Settings};
 use crate::error::{Context, Result};
@@ -35,7 +37,8 @@ your hosts in one place. Remove a host in the console to stop it calling.
                           a one-time token instead
   --uzcode-api URL       the uzcode API to call home to, for your own
                           (default https://api.uzcode.ai); also
-                          UZ_UZCODE_API, or uzcode_api in config.yaml";
+                          UZ_UZCODE_API, or uzcode_api in config.yaml.
+                          Without it, api. on your uzcode_site";
 
 pub const SUMMARY: &str = "have hosts call home to uzcode.ai";
 
@@ -73,20 +76,20 @@ pub fn run(args: &[String]) -> Result<()> {
         }
     }
 
+    let ends = Endpoints::from_env()?;
+    let site = &ends.site;
     let api_key = api_key
         .or_else(|| env("UZ_UZCODE_API_KEY"))
         .or_else(|| env("UZCODE_MCP_API_KEY"))
         .ok_or_else(|| {
             err!(
-                "this needs a uzcode.ai API key with hosts.enroll: sign in at \
-                 https://uzcode.ai/account, make one (\"register hosts\"), \
+                "this needs a uzcode API key with hosts.enroll: sign in at \
+                 {site}/account, make one (\"register hosts\"), \
                  and give it with --uzcode-api-key, UZ_UZCODE_API_KEY or uzcode_api_key \
                  under uz: in config.yaml"
             )
         })?;
-    let endpoint = endpoint
-        .or_else(|| env("UZ_UZCODE_API"))
-        .unwrap_or_else(|| callhome::DEFAULT_ENDPOINT.to_string());
+    let endpoint = endpoint.unwrap_or(ends.api);
     if !endpoint.starts_with("https://") && !endpoint.starts_with("http://") {
         bail!("--uzcode-api {endpoint:?} must be an http(s):// URL");
     }
@@ -116,7 +119,7 @@ pub fn run(args: &[String]) -> Result<()> {
     if !failed.is_empty() {
         bail!("not registered: {}", failed.join(", "));
     }
-    println!("\nThe hosts register within a minute; see them at https://uzcode.ai");
+    println!("\nThe hosts register within a minute; see them at {site}");
     Ok(())
 }
 

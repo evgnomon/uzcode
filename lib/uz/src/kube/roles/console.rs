@@ -115,6 +115,7 @@
 use crate::configure::ctx::Ctx;
 use crate::configure::engine::{Outcome, Plan, Task};
 use crate::configure::vars::Vars;
+use crate::endpoints::Repo;
 use crate::kube::cluster::{CONTROL_PLANE, Cluster};
 use crate::kube::groups;
 use crate::kube::roles::cnpg;
@@ -251,6 +252,9 @@ pub struct Settings {
     /// `forgejo_host`: Forgejo on this cluster, whose issues work packages
     /// tell how they move (#224).
     pub forgejo_host: Option<String>,
+    /// `uzcode_repo` ([`crate::endpoints`]): whose releases the API's
+    /// install script takes uzcoded from.
+    pub repo: Repo,
 }
 
 /// What only staff call on the API: writing the catalog every user shares
@@ -344,6 +348,7 @@ impl Settings {
             staff_from: Vec::new(),
             runtime_class: None,
             forgejo_host: name(var(vars, "forgejo_host")?),
+            repo: vars.endpoints.repo.clone(),
         })
     }
 
@@ -624,6 +629,9 @@ impl Settings {
             );
             env.push(json!({"name": "UZCODE_AGENT_FORGEJO_TOKEN",
                             "valueFrom": secret(FORGEJO_SECRET, "token", true)}));
+        }
+        if self.repo != Repo::default() {
+            env.push(json!({"name": "UZCODE_AGENT_REPO_URL", "value": self.repo.url()}));
         }
         let probe = json!({"httpGet": {"path": "/health", "port": API_PORT}});
         json!({
@@ -2250,6 +2258,7 @@ mod tests {
             staff_from: vec!["198.51.100.7".parse().unwrap()],
             runtime_class: None,
             forgejo_host: None,
+            repo: Repo::default(),
         }
     }
 
@@ -2594,6 +2603,28 @@ mod tests {
         assert_eq!(token["key"], "token");
         // Until it's made, the API runs without it.
         assert_eq!(token["optional"], true);
+    }
+
+    #[test]
+    fn hosts_get_uzcoded_from_your_own_repository() {
+        let repo_url = |s: &Settings| {
+            let m = s.manifest("10Gi", None, &Bootstrap::Fresh);
+            item(&m, "StatefulSet", API)["spec"]["template"]["spec"]["containers"][0]["env"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["name"] == "UZCODE_AGENT_REPO_URL")
+                .map(|e| e["value"].clone())
+        };
+        assert_eq!(repo_url(&settings()), None);
+        let own = Settings {
+            repo: Repo::parse("https://git.example.com/ada/uzcode.git").unwrap(),
+            ..settings()
+        };
+        assert_eq!(
+            repo_url(&own),
+            Some(json!("https://git.example.com/ada/uzcode"))
+        );
     }
 
     #[test]

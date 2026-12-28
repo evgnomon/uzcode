@@ -14,6 +14,7 @@ members = [
     "lib/confmap",
     "lib/daemon",
     "lib/diga",
+    "lib/endpoints",
     "lib/hgl",
     "lib/iam",
     "lib/ipmesh",

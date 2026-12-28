@@ -434,7 +434,7 @@ floating_ips = ["203.0.113.9"]
         let bundle = Bundle {
             host: "edge".into(),
             callhome: Some(callhome::Settings {
-                endpoint: callhome::DEFAULT_ENDPOINT.into(),
+                endpoint: "https://api.uzcode.ai".into(),
                 token: "1a2b.t".into(),
                 name: "edge".into(),
             }),

@@ -408,10 +408,10 @@ fn exists(kind: &str, name: &str) -> Result<bool> {
 }
 
 /// The image the cluster's workspaces run, and whether they pull it with
-/// the registry's login: the first one's, else the released one. So a
+/// the registry's login: the first one's, else `fallback`. So a
 /// cluster `uz ws up` gave its own registry (`registry_host`) makes the
 /// next one from there too.
-fn image_of(deployments: &Value) -> (String, bool) {
+fn image_of(deployments: &Value, fallback: &str) -> (String, bool) {
     let pod = deployments["items"]
         .as_array()
         .into_iter()
@@ -430,7 +430,7 @@ fn image_of(deployments: &Value) -> (String, bool) {
                 .flatten()
                 .any(|s| s["name"] == workspace_spec::PULL_SECRET),
         ),
-        None => (workspace_spec::DEFAULT_IMAGE.to_string(), false),
+        None => (fallback.to_string(), false),
     }
 }
 
@@ -472,7 +472,10 @@ fn make(name: &str, user: &str) -> Result<()> {
         "-o",
         "json",
     ])?;
-    let (image, pull_secret) = image_of(&serde_json::from_str(&others).unwrap_or(Value::Null));
+    let (image, pull_secret) = image_of(
+        &serde_json::from_str(&others).unwrap_or(Value::Null),
+        &endpoints::Endpoints::from_env()?.image,
+    );
     let spec = workspace_spec::Spec {
         name: name.to_string(),
         image,
@@ -1780,12 +1783,12 @@ mod tests {
             "imagePullSecrets": [{"name": "registry"}],
         }}}}]});
         assert_eq!(
-            image_of(&others),
+            image_of(&others, endpoints::IMAGE),
             ("registry.example.com/uzcode-base:latest".into(), true)
         );
         assert_eq!(
-            image_of(&json!({"items": []})),
-            (workspace_spec::DEFAULT_IMAGE.into(), false)
+            image_of(&json!({"items": []}), endpoints::IMAGE),
+            (endpoints::IMAGE.into(), false)
         );
     }
 

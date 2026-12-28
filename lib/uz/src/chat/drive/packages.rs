@@ -413,7 +413,10 @@ impl Checkouts {
     /// Those of the forge in the user config, in the directory uz runs in
     /// when it's one that holds checkouts, else in `~/src/<forge's host>`.
     pub(super) fn find() -> Checkouts {
-        let forge = crate::work::forge();
+        let forge = crate::work::forge().unwrap_or_else(|e| {
+            eprintln!("uz: {e:#}; taking uzcode's own forge");
+            crate::endpoints::Repo::default().forge
+        });
         let cwd = std::env::current_dir().unwrap_or_default();
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let root = match home {

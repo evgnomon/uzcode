@@ -40,9 +40,6 @@ pub const SETTINGS_PATH: &str = "/etc/uz/callhome.toml";
 pub const STATE_DIR: &str = "/var/lib/uzcode";
 pub const STATE_PATH: &str = "/var/lib/uzcode/callhome.toml";
 
-/// The uzcode API hosts call home to unless told otherwise.
-pub const DEFAULT_ENDPOINT: &str = "https://api.uzcode.ai";
-
 /// What `uz daemon install` delivers: where to call and the token to
 /// register with.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -238,7 +235,7 @@ fn post(
     {
         bail!(
             "{url}: the API key hasn't got the permission {missing} (403): make a key with \
-             {missing} on your account page at uzcode.ai and give it here. {detail}"
+             {missing} on your account page and give it here. {detail}"
         );
     }
     if !status.is_success() {
@@ -397,7 +394,7 @@ mod tests {
     #[test]
     fn settings_and_state_round_trip() {
         let settings = Settings {
-            endpoint: DEFAULT_ENDPOINT.into(),
+            endpoint: "https://api.uzcode.ai".into(),
             token: "1a2b.t".into(),
             name: "edge".into(),
         };
@@ -405,7 +402,7 @@ mod tests {
         assert_eq!(back, settings);
 
         let state = State {
-            endpoint: DEFAULT_ENDPOINT.into(),
+            endpoint: "https://api.uzcode.ai".into(),
             id: "id".into(),
             secret: "1a2b.s".into(),
             heartbeat_seconds: 5,

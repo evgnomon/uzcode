@@ -5,7 +5,7 @@
 # Publishes the workspace image where anyone can pull it: the uzcode org's
 # container registry on git.clusterlean.com, as uzcode-base:<version> and
 # uzcode-base:latest. It's the image a workspace runs when its cluster has
-# no registry of its own (workspace_spec::DEFAULT_IMAGE), so a new user's
+# no registry of its own (endpoints::IMAGE), so a new user's
 # host from the console pulls it anonymously (#147).
 #
 #   release.sh wait <version>                  # until v<version> has uz on it

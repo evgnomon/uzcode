@@ -26,6 +26,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
 use chrono::{Duration, Utc};
+use endpoints::Repo;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -86,16 +87,22 @@ async fn install_script(State(app): State<Arc<App>>) -> impl IntoResponse {
             (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
             (header::CACHE_CONTROL, "public, max-age=300"),
         ],
-        render_install_script(&app.settings.public_url, &app.settings.console_url),
+        render_install_script(
+            &app.settings.public_url,
+            &app.settings.console_url,
+            &app.settings.repo,
+        ),
     )
 }
 
 /// The install script calling home to `endpoint`, sending people to
-/// `console` for a token.
-fn render_install_script(endpoint: &str, console: &str) -> String {
+/// `console` for a token, with uzcoded from the releases of `repo`.
+fn render_install_script(endpoint: &str, console: &str, repo: &Repo) -> String {
     INSTALL_SCRIPT
         .replace("@ENDPOINT@", endpoint)
         .replace("@CONSOLE@", console)
+        .replace("@RELEASES@", &repo.releases())
+        .replace("@LATEST@", &repo.latest())
 }
 
 /// A one-time token for one more host: asked for with your API key (the
@@ -881,11 +888,17 @@ mod tests {
 
     #[test]
     fn the_install_script_calls_home_to_this_api() {
-        let script = render_install_script("https://api.example.test", "https://example.test");
+        let repo = Repo::parse("https://git.example.test/ada/uzcode").unwrap();
+        let script =
+            render_install_script("https://api.example.test", "https://example.test", &repo);
         assert!(script.starts_with("#!/bin/sh\n"));
         assert!(!script.contains('@'), "a placeholder is left: {script}");
         assert!(script.contains(r#"ENDPOINT="${UZ_UZCODE_API:-https://api.example.test}""#));
         assert!(script.contains(r#"CONSOLE="https://example.test""#));
+        assert!(script.contains(r#"RELEASES="https://git.example.test/ada/uzcode/releases""#));
+        assert!(script.contains(
+            r#"LATEST="https://git.example.test/api/v1/repos/ada/uzcode/releases/latest""#
+        ));
         assert!(script.contains("curl -fsSL https://api.example.test/hosts/install | sh -s TOKEN"));
     }
 

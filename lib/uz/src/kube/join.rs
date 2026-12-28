@@ -81,10 +81,6 @@ const CONTROLLER_TAINT_KEY: &str = "CriticalAddonsOnly";
 /// The API port of the controllers.
 const API_PORT: u16 = 6443;
 
-/// Where uzcoded's releases are, and what a host downloads.
-pub const RELEASES: &str = "https://git.clusterlean.com/uzcode/uzcode/releases";
-const API: &str = "https://git.clusterlean.com/api/v1/repos/uzcode/uzcode";
-
 /// The ConfigMap, in [`crate::kube::groups::NAMESPACE`], naming the
 /// uzcoded build of the cluster's own that new nodes install instead of a
 /// release (#132): `uz daemon publish` writes it
@@ -834,8 +830,9 @@ pub struct Release {
 }
 
 impl Release {
-    /// The `uzcoded-ARCH` sums in a release's SHA256SUMS.
-    pub fn parse(tag: &str, sums: &str) -> Result<Release> {
+    /// The `uzcoded-ARCH` sums in the SHA256SUMS of the release `tag`,
+    /// whose files are under `base`.
+    pub fn parse(tag: &str, base: &str, sums: &str) -> Result<Release> {
         let sums: BTreeMap<String, String> = sums
             .lines()
             .filter_map(|l| {
@@ -851,7 +848,7 @@ impl Release {
         }
         Ok(Release {
             tag: tag.to_string(),
-            base: format!("{RELEASES}/download/{tag}"),
+            base: base.trim_end_matches('/').to_string(),
             mirrors: Vec::new(),
             sums,
         })
@@ -871,9 +868,8 @@ impl Release {
         if !base.starts_with("https://") {
             bail!("the cluster's uzcoded build {version} isn't on https: {base}");
         }
-        let mut release = Release::parse(version, sums)
+        let mut release = Release::parse(version, base, sums)
             .with_context(|| format!("the cluster's uzcoded build {version}"))?;
-        release.base = base.trim_end_matches('/').to_string();
         for mirror in data["mirrors"]
             .as_str()
             .unwrap_or_default()
@@ -889,8 +885,10 @@ impl Release {
         Ok(Some(release))
     }
 
-    /// The release `tag` (`v0.4.5`), or this uz's own, or the latest.
+    /// The release `tag` (`v0.4.5`), or this uz's own, or the latest, of
+    /// `uzcode_repo` ([`crate::endpoints`]).
     pub async fn fetch(tag: Option<&str>) -> Result<Release> {
+        let repo = crate::endpoints::get()?.repo;
         let _ = rustls_graviola::default_provider().install_default();
         let client = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(15))
@@ -900,7 +898,7 @@ impl Release {
             Some(t) if t.starts_with('v') => t.to_string(),
             Some(t) => format!("v{t}"),
             None => {
-                let url = format!("{API}/releases/latest");
+                let url = repo.latest();
                 let latest: Value = client
                     .get(&url)
                     .send()
@@ -915,7 +913,8 @@ impl Release {
                     .to_string()
             }
         };
-        let url = format!("{RELEASES}/download/{tag}/SHA256SUMS");
+        let base = format!("{}/download/{tag}", repo.releases());
+        let url = format!("{base}/SHA256SUMS");
         let sums = client
             .get(&url)
             .send()
@@ -924,7 +923,7 @@ impl Release {
             .with_context(|| format!("downloading {url}"))?
             .text()
             .await?;
-        Release::parse(&tag, &sums)
+        Release::parse(&tag, &base, &sums)
     }
 }
 
@@ -1473,6 +1472,7 @@ ssh_host_ed25519_key = "PRIVATE"
     fn the_user_data_pins_uzcoded_and_hands_it_the_bundle() {
         let release = Release::parse(
             "v0.4.5",
+            "https://git.example.com/ada/uzcode/releases/download/v0.4.5",
             "aa  uzcoded-x86_64\nbb  uzcoded-aarch64\ncc  uzcoded_0.4.5_amd64.deb\ndd  uz-x86_64-linux.tar.gz\n",
         )
         .unwrap();
@@ -1483,11 +1483,11 @@ ssh_host_ed25519_key = "PRIVATE"
         assert!(script.contains("  x86_64) sum=aa ;;"));
         assert!(script.contains("  aarch64) sum=bb ;;"));
         assert!(script.contains(
-            "  for base in https://git.clusterlean.com/uzcode/uzcode/releases/download/v0.4.5; do\n"
+            "  for base in https://git.example.com/ada/uzcode/releases/download/v0.4.5; do\n"
         ));
         assert!(script.contains("\"$base/uzcoded-$arch\""));
         assert!(script.contains("uzcoded join /etc/uz/join.toml"));
-        assert!(Release::parse("v1", "aa  uz.deb\n").is_err());
+        assert!(Release::parse("v1", "https://a", "aa  uz.deb\n").is_err());
     }
 
     #[test]

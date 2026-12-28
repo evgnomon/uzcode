@@ -25,6 +25,8 @@ use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
+use endpoints::Endpoints;
+
 use crate::callhome::{self, Answer, Facts, Registered, Settings, State};
 use crate::daemon::{Module, host};
 use crate::error::{Context, Result};
@@ -32,7 +34,15 @@ use crate::kube;
 
 /// Where a user gets the command that installs the daemon with a new
 /// enrollment token, which is what turns calling home on (#82, #86).
-const HOSTS: &str = "https://uzcode.ai/hosts";
+/// The console next to the API at `endpoint` when the host has one, else
+/// the one `UZ_UZCODE_SITE` names, else uzcode.ai.
+fn hosts_page(endpoint: Option<&str>) -> String {
+    let site = endpoint
+        .and_then(endpoints::site_of)
+        .or_else(|| Endpoints::from_env().ok().map(|e| e.site))
+        .unwrap_or_else(|| endpoints::SITE.into());
+    format!("{site}/hosts")
+}
 
 #[derive(Default)]
 pub struct CallHome {
@@ -53,7 +63,10 @@ impl Module for CallHome {
 
         let Some(state) = State::load(callhome::STATE_PATH)? else {
             if force {
-                eprintln!("callhome: off; the install command on {HOSTS} turns it on");
+                eprintln!(
+                    "callhome: off; the install command on {} turns it on",
+                    hosts_page(None)
+                );
             }
             return Ok(());
         };
@@ -88,8 +101,9 @@ impl Module for CallHome {
                 forget(callhome::STATE_PATH)?;
                 eprintln!(
                     "callhome: {} doesn't know this host any more ({detail}); stopped calling. \
-                     The install command on {HOSTS} registers it again",
-                    state.endpoint
+                     The install command on {} registers it again",
+                    state.endpoint,
+                    hosts_page(Some(&state.endpoint))
                 );
             }
         }
@@ -116,8 +130,9 @@ fn register(settings: &Settings) -> Result<()> {
         }
         Answer::Refused(detail) => eprintln!(
             "callhome: {} turned the enrollment token down ({detail}); \
-             {HOSTS} hands out a new install command",
-            settings.endpoint
+             {} hands out a new install command",
+            settings.endpoint,
+            hosts_page(Some(&settings.endpoint))
         ),
     }
     forget(callhome::SETTINGS_PATH)

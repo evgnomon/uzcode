@@ -275,17 +275,13 @@ pub static DAEMON: Group = Group {
 };
 
 /// `uz daemon register`: `uz-daemon-ctl register`, with the uzcode.ai API
-/// key and endpoint also taken from the user config. The command line is
-/// read there and wins; the environment and config.yaml are read here.
+/// key also taken from the user config (its endpoint is in the environment
+/// already, [`crate::endpoints::export`]). The command line is read there
+/// and wins; the environment and config.yaml are read here.
 fn daemon_register(args: &[OsString]) -> ExitCode {
-    for (flag, var) in [
-        ("--uzcode-api-key", "UZ_UZCODE_API_KEY"),
-        ("--uzcode-api", "UZ_UZCODE_API"),
-    ] {
-        if let Some(value) = crate::flag::value(None, flag) {
-            // SAFETY: single-threaded, right before exec.
-            unsafe { std::env::set_var(var, value) };
-        }
+    if let Some(key) = crate::flag::value(None, "--uzcode-api-key") {
+        // SAFETY: single-threaded, right before exec.
+        unsafe { std::env::set_var("UZ_UZCODE_API_KEY", key) };
     }
     crate::dispatch::exec(
         "uz-daemon-ctl",

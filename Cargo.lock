@@ -1457,6 +1457,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "869b0adbda23651a9c5c0c3d270aac9fcb52e8622a8f2b17e57802d7791962f2"
 
 [[package]]
+name = "endpoints"
+version = "0.1.0"
+
+[[package]]
 name = "enum-primitive-derive"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5940,6 +5944,7 @@ dependencies = [
  "clap",
  "cloud",
  "crossterm",
+ "endpoints",
  "flate2",
  "futures-util",
  "getrandom 0.3.4",
@@ -5990,6 +5995,7 @@ dependencies = [
  "ansible_vault",
  "base64 0.23.1",
  "cel",
+ "endpoints",
  "libc",
  "p256",
  "rcgen",
@@ -6021,6 +6027,7 @@ dependencies = [
  "cloud",
  "dotenvy",
  "ed25519-dalek",
+ "endpoints",
  "fernet",
  "futures",
  "hmac 0.12.1",

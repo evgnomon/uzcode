@@ -15,19 +15,21 @@ use crate::configure::modules::system::make;
 use crate::configure::roles::{apt, mise, rust};
 use crate::configure::vars::Vars;
 
-/// Where the checkout is cloned from.
-const REPO: &str = "https://git.clusterlean.com/uzcode/uzcode.git";
-
-pub fn tasks(plan: &mut Plan, _v: &Vars) {
+pub fn tasks(plan: &mut Plan, v: &Vars) {
+    // `uzcode_repo`, see `crate::endpoints`.
+    let repo = v.endpoints.repo.clone_url();
     plan.add(
-        Task::new("uzcode/clone", format!("Clone {REPO}"))
+        Task::new("uzcode/clone", format!("Clone {repo}"))
             .tags(&["uzcode"])
             // git comes with the build packages, and the same checkout may be
             // in the user's `git_repos` as well.
-            .after([apt::BUILD_DEPS, "git/clone:uzcode/uzcode*"])
-            .run(|ctx| async move {
+            .after([
+                apt::BUILD_DEPS.to_string(),
+                format!("git/clone:{}*", v.endpoints.repo.path),
+            ])
+            .run(move |ctx| async move {
                 let spec = git::Checkout {
-                    repo: REPO,
+                    repo: &repo,
                     dest: &ctx.vars().uzcode_dir,
                     ..git::Checkout::default()
                 };

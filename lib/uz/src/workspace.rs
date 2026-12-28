@@ -47,8 +47,8 @@ use std::path::Path;
 use crate::kube::cluster::{Node, ZONE_TAINT_KEY};
 
 pub use workspace_spec::{
-    CONTAINER, DEFAULT_IMAGE, LABEL, NAMESPACE, POLICY, PULL_SECRET, RUNTIME_CLASS, SSH_PORT,
-    SSHD_INETD, Spec, User, ZONE, claim, edge_ports, manifests, namespace, object, start_patch,
+    CONTAINER, LABEL, NAMESPACE, POLICY, PULL_SECRET, RUNTIME_CLASS, SSH_PORT, SSHD_INETD, Spec,
+    User, ZONE, claim, edge_ports, manifests, namespace, object, start_patch,
 };
 
 /// The kubectl arguments that run `command` in workspace `name` on

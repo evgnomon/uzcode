@@ -43,7 +43,8 @@ const SEARCH_FLAGS: &[(&str, Search)] = &[
 /// The agent's flags that take a value, `--subagent-model haiku` or
 /// `--subagent-model=haiku`: the subagents' model, for all kinds or one
 /// (`--subagent-model-explore`), and their effort; and the providers to take
-/// a model from first (`--provider-order claude,openrouter`).
+/// a model from first (`--provider-order claude,openrouter`). uzcode's own
+/// addresses (`--uzcode-repo`) are every command's, see `uz::endpoints`.
 fn is_value_flag(flag: &str) -> bool {
     flag == "--subagent-effort"
         || flag == "--subagent-model"
@@ -82,6 +83,21 @@ fn split_values(args: &[String]) -> Option<(Vec<String>, Vars)> {
 
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // Where uzcode itself is, given before any command: in the environment,
+    // where the command it hands over to reads it.
+    match uz::endpoints::take(args) {
+        Ok((rest, values)) => {
+            for (name, value) in values {
+                // SAFETY: at the start of main, before any other thread runs.
+                unsafe { std::env::set_var(name, value) };
+            }
+            args = rest;
+        }
+        Err(e) => {
+            eprintln!("uz: {e}");
+            return ExitCode::from(2);
+        }
+    }
     // The agent's flags with a value go in the environment, where
     // `uz::flag::value` reads them, the command line winning over what was
     // there; only for the agent, not for a command they came before.
@@ -199,6 +215,10 @@ fn print_usage() {
     println!("from: host, host/owner or host/owner/name; else the origin of your repo.");
     println!("Every flag can also be set as UZ_<FLAG> (UZ_NO_SHELL=1) or under `uz:` in");
     println!("config.yaml (no_shell: true); the command line wins, then the environment.");
+    println!("Running uzcode yourself? --uzcode-site, --uzcode-api, --uzcode-repo,");
+    println!("--uzcode-mirror, --uzcode-image and --uzcode-archive, before any command,");
+    println!("point it at your own console, API, repository (releases and source), GitHub");
+    println!("mirror, workspace image and apt archive instead of uzcode.ai's.");
     println!("It searches the web with Parallel, else Exa (their keys under search: in");
     println!("agent.yaml), else DuckDuckGo; `uz --exa` or `uz --duckduckgo` picks one.");
     println!("`uz --remote` runs it headless on another machine (or this one) and prints a");

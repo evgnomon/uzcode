@@ -41,7 +41,7 @@ enum Command {
         #[arg(default_value = "dev")]
         name: String,
         /// The image [default: workspace_image, else uzcode-base:latest
-        /// on registry_host, else the released one on git.clusterlean.com].
+        /// on registry_host, else uzcode_image, the released one].
         #[arg(long)]
         image: Option<String>,
         /// The home volume's size, when it is made [default:
@@ -207,13 +207,11 @@ async fn run(cli: Cli) -> Result<()> {
         } => {
             let vars = load_vars(&context, extra_vars, config)?;
             let registry = registry_host(&vars)?;
-            let image =
-                image
-                    .or(var(&vars, "workspace_image")?)
-                    .unwrap_or_else(|| match &registry {
-                        Some(r) => format!("{r}/uzcode-base:latest"),
-                        None => ws::DEFAULT_IMAGE.into(),
-                    });
+            let image = match (image.or(var(&vars, "workspace_image")?), &registry) {
+                (Some(image), _) => image,
+                (None, Some(r)) => format!("{r}/uzcode-base:latest"),
+                (None, None) => uz::endpoints::get()?.image,
+            };
             let pull_from = registry.filter(|r| image.starts_with(&format!("{r}/")));
             let nodes = nodes(&context).await?;
             let policy =

@@ -138,8 +138,9 @@ impl Where {
 }
 
 /// The forge packages' repositories are on: `forgejo_host` of the current
-/// cluster in the user config, else the one uzcode itself is on.
-pub fn forge() -> String {
+/// cluster in the user config, else the one uzcode itself is on
+/// (`uzcode_repo`, [`crate::endpoints`]).
+pub fn forge() -> Result<String> {
     let named = || -> Result<Option<String>> {
         let context = crate::kube::cluster::current_context()?;
         let vars = crate::configure::vars::Vars::load(crate::configure::vars::LoadOptions {
@@ -151,16 +152,16 @@ pub fn forge() -> String {
         })?;
         crate::kube::var::<String>(&vars, "forgejo_host")
     };
-    named()
+    match named()
         .ok()
         .flatten()
         .map(|host| host.trim().to_string())
         .filter(|host| !host.is_empty())
-        .map_or_else(|| FORGE.to_string(), |host| format!("https://{host}"))
+    {
+        Some(host) => Ok(format!("https://{host}")),
+        None => Ok(crate::endpoints::get()?.repo.forge),
+    }
 }
-
-/// Where the repositories are when the user config names no forge.
-const FORGE: &str = "https://git.clusterlean.com";
 
 /// The board on one API, with the user's login at IAM.
 pub struct Board {

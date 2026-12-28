@@ -214,6 +214,43 @@ uz:
   no_shell: true                              # every time
 ```
 
+### Running uzcode yourself
+
+uz comes set up for uzcode.ai and git.clusterlean.com, so there's nothing
+to do if that suits you. Got a fork, a forge or a console of your own?
+Point uz at it, the same three ways:
+
+```yaml
+# ~/.config/uzcode/config.yaml, all optional; these are the defaults
+uz:
+  uzcode_site: https://uzcode.ai              # the console, where you sign in
+  uzcode_api: https://api.uzcode.ai           # its API; without it, api. on your uzcode_site
+  uzcode_repo: https://git.clusterlean.com/uzcode/uzcode   # a Forgejo repository
+  uzcode_mirror: evgnomon/uzcode              # a GitHub repository
+  uzcode_image: git.clusterlean.com/uzcode/uzcode-base:latest
+  uzcode_archive: https://archive.uzcode.ai/debian
+```
+
+`uzcode_repo` is where hosts and new nodes download uzcoded from (its
+releases, or the builds `uz daemon publish` puts in its package registry),
+and what the `uzcode` role of `uz sync` clones. `uzcode_mirror` is where
+`uz daemon publish` keeps its copies for when your forge is down,
+`uzcode_image` what `uz ws up` runs when your cluster has no
+`registry_host`, and `uzcode_archive` the apt repository `uz sync` adds
+(signed with the key uz ships).
+
+On the command line they go before the command, and `UZ_UZCODE_REPO` and
+friends work too:
+
+```sh
+uz --uzcode-repo https://git.example.com/ada/uzcode daemon install cave
+```
+
+What runs in your cluster has its own names in `kube.yaml`:
+`console_host`, `iam_host`, `forgejo_host`, `registry_host`, `mail_host`
+and the rest (`uz kube sync -h`). `uz kube sync` tells the autoscaler and
+the console's API about your `uzcode_repo` as well.
+
 It runs on GLM 5.3 Flash, which is quick, cheap and good at everyday
 work, and stays on one model for the whole session: each line is a single
 request, so replies start fast. Want another? Type `uz agent model` and pick one in

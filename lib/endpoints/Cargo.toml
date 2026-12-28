@@ -1,0 +1,14 @@
+# License-Identifier: HGL
+# Copyright (C) The uzcode Authors (see AUTHORS)
+
+[package]
+name = "endpoints"
+version = "0.1.0"
+edition.workspace = true
+description = "Where uzcode itself is on the net (its site, API, repository, images and packages), and the settings that point uz at your own"
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"

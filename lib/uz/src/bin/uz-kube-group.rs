@@ -69,9 +69,9 @@ enum Command {
         /// `pull`: take the new ones into groups.yaml.
         #[arg(value_parser = ["pull"])]
         action: Option<String>,
-        /// Where uzcode.ai's API is.
-        #[arg(long, env = "UZ_API_URL", default_value = "https://api.uzcode.ai")]
-        api: String,
+        /// Where uzcode's API is [default: uzcode_api, see `uz help`].
+        #[arg(long, env = "UZ_API_URL")]
+        api: Option<String>,
     },
     /// Make a new node of GROUP: a server that joins the cluster by itself
     /// on first boot. Its user-data installs uzcoded and hands it a join
@@ -258,7 +258,13 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Apply { no_tokens } => apply(&context, no_tokens).await,
         Command::Save => save(&context).await,
         Command::Check => check(&context),
-        Command::Passkeys { action, api } => passkeys(&context, &api, action.is_some()).await,
+        Command::Passkeys { action, api } => {
+            let api = match api {
+                Some(api) => api,
+                None => uz::endpoints::get()?.api,
+            };
+            passkeys(&context, &api, action.is_some()).await
+        }
         Command::Add {
             group,
             provider,
@@ -1011,7 +1017,7 @@ async fn add(
     let callhome = match join::enroll(&enrollers(context).await, &[]).await {
         Ok(callhome) => Some(callhome),
         Err(e) => {
-            println!("{name} won't call home to uzcode.ai: {e:#}");
+            println!("{name} won't call home: {e:#}");
             None
         }
     };

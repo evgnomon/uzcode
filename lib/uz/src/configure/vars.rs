@@ -9,15 +9,12 @@ use crate::configure::assets::Assets;
 use crate::configure::ctx::template_env;
 use crate::configure::facts::Facts;
 use crate::configure::roles::pkg;
+use crate::endpoints::{Endpoints, Repo};
 use anyhow::{Context, Result, bail};
 use minijinja::Value;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-
-/// The uzcode checkout the opt-in `uzcode` role builds, relative to the
-/// home directory.
-const CHECKOUT: &str = "src/git.clusterlean.com/uzcode/uzcode";
 
 /// The installation profile, which switches whole roles on and off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -252,6 +249,8 @@ pub struct Vars {
     pub config: UserConfig,
     /// The roles' files and templates.
     pub assets: Assets,
+    /// Where uzcode itself is: its repository, its apt archive, ...
+    pub endpoints: Endpoints,
     /// The uzcode checkout, for the `uzcode` role.
     pub uzcode_dir: PathBuf,
     /// `PATH` for every command: the tool directories first.
@@ -287,6 +286,12 @@ pub fn user_config_file(home: &Path, config_dir: &Path) -> PathBuf {
     }
 }
 
+/// The checkout of `repo` the opt-in `uzcode` role builds, where every
+/// checkout goes: `~/src/git.clusterlean.com/uzcode/uzcode`.
+fn checkout(home: &Path, repo: &Repo) -> PathBuf {
+    home.join("src").join(repo.host()).join(&repo.path)
+}
+
 impl Vars {
     pub fn load(opts: LoadOptions) -> Result<Vars> {
         let facts = Facts::gather();
@@ -315,7 +320,8 @@ impl Vars {
             Some(dir) => bail!("roles directory {} does not exist", dir.display()),
             None => Assets::Embedded,
         };
-        let uzcode_dir = home.join(CHECKOUT);
+        let endpoints = crate::endpoints::get()?;
+        let uzcode_dir = checkout(&home, &endpoints.repo);
 
         let local_bin = home.join(".local/bin");
         let cache_dir = home.join(".cache/blueprint");
@@ -359,6 +365,7 @@ impl Vars {
             has_config,
             config: UserConfig::default(),
             assets,
+            endpoints,
             uzcode_dir,
             path,
             proxy,
@@ -460,6 +467,10 @@ impl Vars {
                 Value::from(self.extrepo_release()),
             ),
             ("proxy_env", Value::from_serialize(&proxy)),
+            (
+                "uzcode_archive",
+                Value::from(self.endpoints.archive.clone()),
+            ),
             // The user config's own `theme` replaces it.
             ("theme", Value::from(Theme::default().name())),
         ];
@@ -517,6 +528,7 @@ impl Vars {
             config: UserConfig::default(),
             // Tests read the files they write by their absolute paths.
             assets: Assets::Dir(PathBuf::from("/")),
+            endpoints: Endpoints::default(),
             uzcode_dir: PathBuf::from("/nonexistent"),
             path: std::env::var("PATH").unwrap_or_default(),
             proxy: Vec::new(),

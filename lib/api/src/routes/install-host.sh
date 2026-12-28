@@ -9,7 +9,7 @@
 #   curl -fsSL @ENDPOINT@/hosts/install | sh -s TOKEN
 #
 # What it does: downloads uzcoded for this machine from the latest release
-# (https://git.clusterlean.com/uzcode/uzcode/releases), checks it against
+# (@RELEASES@), checks it against
 # the release's SHA256SUMS, installs it with its systemd unit
 # (`uzcoded setup`), and leaves the token where the daemon registers with
 # it. The daemon then calls home with a secret of its own; the token is
@@ -27,8 +27,8 @@ ENDPOINT="${UZ_UZCODE_API:-@ENDPOINT@}"
 CONSOLE="@CONSOLE@"
 NAME="${UZ_HOST_NAME:-}"
 OWN="${UZ_UZCODED:-}"
-RELEASES="https://git.clusterlean.com/uzcode/uzcode/releases"
-LATEST="https://git.clusterlean.com/api/v1/repos/uzcode/uzcode/releases/latest"
+RELEASES="@RELEASES@"
+LATEST="@LATEST@"
 
 say() { printf 'uzcode: %s\n' "$*" >&2; }
 die() {

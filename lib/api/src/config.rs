@@ -69,6 +69,10 @@ pub struct Settings {
     pub forgejo_url: Option<String>,
     pub forgejo_token: Option<String>,
 
+    // The repository whose releases the install script (`GET
+    // /hosts/install`) takes uzcoded from: REPO_URL, else uzcode's own.
+    pub repo: endpoints::Repo,
+
     // -- Databases ---------------------------------------------------------
     // Connection string for the **main/first** PostgreSQL instance — the one
     // a null partition key resolves to, and the one holding the
@@ -195,6 +199,11 @@ impl Settings {
             forgejo_url: non_empty("FORGEJO_URL")
                 .map(|u| u.trim().trim_end_matches('/').to_string()),
             forgejo_token: non_empty("FORGEJO_TOKEN").map(|t| t.trim().to_string()),
+            repo: match non_empty("REPO_URL") {
+                Some(url) => endpoints::Repo::parse(&url)
+                    .with_context(|| format!("reading {PREFIX}REPO_URL"))?,
+                None => endpoints::Repo::default(),
+            },
             node_name,
             bind: non_empty("BIND").unwrap_or_else(|| "0.0.0.0:8000".to_string()),
             internal_url: non_empty("INTERNAL_URL").map(|u| u.trim_end_matches('/').to_string()),

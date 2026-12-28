@@ -1435,7 +1435,7 @@ impl Target {
             .and_then(|cm| super::join::Release::published(&cm).ok().flatten())
         {
             Some(build) => std::iter::once(build.base).chain(build.mirrors).collect(),
-            None => vec![super::join::RELEASES.to_string()],
+            None => vec![crate::endpoints::get()?.repo.releases()],
         };
         if let Ok(v) = self.json(&["-n", NAMESPACE, "get", "lease", LEASE]).await {
             snap.lease_renewed = str_of(&v, &["spec", "renewTime"]).and_then(epoch);

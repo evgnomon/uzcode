@@ -33,6 +33,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use endpoints::Endpoints;
+
 use crate::error::{Context, Result};
 use crate::install;
 use crate::inventory;
@@ -42,15 +44,6 @@ use crate::kube_groups::NAMESPACE;
 /// `uz::kube::join::PUBLISHED`, the same.
 pub const CONFIG: &str = "uzcoded";
 
-/// The forge the builds go to, and where on it.
-const FORGE: &str = "git.clusterlean.com";
-const PACKAGES: &str = "https://git.clusterlean.com/api/packages/uzcode/generic/uzcoded";
-
-/// The mirror off the cluster: a pre-release of its own on GitHub, per
-/// build. git.clusterlean.com is a pod of the cluster it serves builds to,
-/// so a node dying with it would otherwise wait for itself (#98).
-const GITHUB_REPO: &str = "evgnomon/uzcode";
-
 const USAGE: &str = "usage: uz daemon publish [--context CONTEXT] [--arch ARCH]...
        uz daemon publish apply [--context CONTEXT]
        uz daemon publish release [--context CONTEXT]
@@ -59,8 +52,8 @@ Give a cluster a uzcoded build of its own, without tagging a release.
 
   (no word)  build this checkout's uzcoded for each arch the cluster's
              nodes run (or each --arch: x86_64, aarch64), put the builds
-             and their SHA256SUMS on git.clusterlean.com's package
-             registry and a GitHub pre-release (a mirror off the
+             and their SHA256SUMS on the forge's package registry
+             and a GitHub pre-release (a mirror off the
              cluster, so a node can be replaced while the forge is
              down), and have the cluster's new nodes install it,
              checked against its sum
@@ -70,9 +63,13 @@ Give a cluster a uzcoded build of its own, without tagging a release.
 
   --context  the kubeconfig context [default: the current one]
 
-Uploading takes a Forgejo token for git.clusterlean.com with the
+The forge is the one of --uzcode-repo (UZ_UZCODE_REPO, or uzcode_repo under
+uz: in config.yaml) and the mirror --uzcode-mirror (UZ_UZCODE_MIRROR,
+uzcode_mirror), given before the command: uz --uzcode-repo URL daemon publish.
+
+Uploading takes a Forgejo token for that forge with the
 write:package scope: UZ_FORGEJO_TOKEN, else forgejo-cli's (fj auth login).
-The mirror takes a GitHub token for evgnomon/uzcode: UZ_GITHUB_TOKEN, else
+The mirror takes a GitHub token for its repository: UZ_GITHUB_TOKEN, else
 the GitHub CLI's (gh auth login).
 Nodes that are running keep their uzcoded; `uz daemon install --group G`
 rolls the cluster's build out to a group's, one at a time.";
@@ -289,10 +286,12 @@ fn publish(context: &str, archs: &[String]) -> Result<Published> {
         .collect();
     let first = sha256(&files[0].1);
     let version = format!("{}-{}", describe(&root), &first[..12]);
-    let base = format!("{PACKAGES}/{version}");
+    let ends = Endpoints::from_env()?;
+    let forge = ends.repo.host();
+    let base = format!("{}/{version}", ends.repo.packages("uzcoded"));
     files.push(("SHA256SUMS".into(), sums.clone().into_bytes()));
 
-    let token = token()?;
+    let token = token(forge)?;
     crate::tls::install();
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(15))
@@ -323,11 +322,11 @@ fn publish(context: &str, archs: &[String]) -> Result<Published> {
             ),
         }
     }
-    let mirrors = match mirror(&client, &version, &files) {
+    let mirrors = match mirror(&client, &ends, &version, &files) {
         Ok(url) => url,
         Err(e) => {
             println!(
-                "no mirror off the cluster ({e}): new nodes download uzcoded from {FORGE} only, \
+                "no mirror off the cluster ({e}): new nodes download uzcoded from {forge} only, \
                  so one can't replace the node running it"
             );
             String::new()
@@ -342,15 +341,19 @@ fn publish(context: &str, archs: &[String]) -> Result<Published> {
 }
 
 /// Put `files` on a GitHub pre-release of their own, `uzcoded-<version>`,
-/// and give back the URL they are under.
+/// and give back the URL they are under. It's the mirror off the cluster:
+/// the forge may be a pod of the cluster it serves builds to, so a node
+/// dying with it would otherwise wait for itself (#98).
 fn mirror(
     client: &reqwest::blocking::Client,
+    ends: &Endpoints,
     version: &str,
     files: &[(String, Vec<u8>)],
 ) -> Result<String> {
     let token = github_token()?;
+    let (repo, forge) = (&ends.mirror, ends.repo.host());
     let tag = format!("uzcoded-{version}");
-    let api = format!("https://api.github.com/repos/{GITHUB_REPO}/releases");
+    let api = format!("https://api.github.com/repos/{repo}/releases");
     let call = |r: reqwest::blocking::RequestBuilder| {
         r.header("Authorization", format!("Bearer {token}"))
             .header("Accept", "application/vnd.github+json")
@@ -362,7 +365,7 @@ fn mirror(
             "name": format!("uzcoded {version}"),
             "body": format!(
                 "A mirror of the uzcoded build `{version}` from `uz daemon publish`, \
-                 for new nodes when {FORGE} is down."
+                 for new nodes when {forge} is down."
             ),
             "prerelease": true,
         }))
@@ -389,7 +392,7 @@ fn mirror(
     for (name, bytes) in files {
         println!("mirroring {name} on GitHub");
         let response = call(client.post(format!(
-            "https://uploads.github.com/repos/{GITHUB_REPO}/releases/{id}/assets?name={name}"
+            "https://uploads.github.com/repos/{repo}/releases/{id}/assets?name={name}"
         )))
         .header("Content-Type", "application/octet-stream")
         .body(bytes.clone())
@@ -405,9 +408,7 @@ fn mirror(
             ),
         }
     }
-    Ok(format!(
-        "https://github.com/{GITHUB_REPO}/releases/download/{tag}"
-    ))
+    Ok(format!("https://github.com/{repo}/releases/download/{tag}"))
 }
 
 /// A GitHub token: `UZ_GITHUB_TOKEN`, else the GitHub CLI's.
@@ -471,8 +472,8 @@ fn describe(root: &Path) -> String {
         .unwrap_or_else(|| "build".into())
 }
 
-/// A Forgejo token for [`FORGE`]: `UZ_FORGEJO_TOKEN`, else forgejo-cli's.
-fn token() -> Result<String> {
+/// A Forgejo token for `forge`: `UZ_FORGEJO_TOKEN`, else forgejo-cli's.
+fn token(forge: &str) -> Result<String> {
     if let Some(t) = std::env::var("UZ_FORGEJO_TOKEN")
         .ok()
         .filter(|t| !t.is_empty())
@@ -486,11 +487,11 @@ fn token() -> Result<String> {
         .ok_or_else(|| err!("HOME is not set"))?;
     let keys = fs::read_to_string(data.join("forgejo-cli/keys.json")).unwrap_or_default();
     let keys: Value = serde_json::from_str(&keys).unwrap_or_default();
-    keys["hosts"][FORGE]["token"]
+    keys["hosts"][forge]["token"]
         .as_str()
         .map(str::to_string)
         .ok_or_else(|| {
-            err!("no Forgejo token for {FORGE}: set UZ_FORGEJO_TOKEN, or log forgejo-cli in")
+            err!("no Forgejo token for {forge}: set UZ_FORGEJO_TOKEN, or log forgejo-cli in")
         })
 }
 
@@ -533,7 +534,7 @@ mod tests {
     fn the_config_is_what_uz_reads() {
         let build = Published {
             version: "0.4.8-3-gabc-1dcb14f25916".into(),
-            base: format!("{PACKAGES}/0.4.8-3-gabc-1dcb14f25916"),
+            base: "https://git.example.com/api/packages/uzcode/generic/uzcoded/0.4.8-3-gabc-1dcb14f25916".into(),
             sums: "1dcb  uzcoded-x86_64\nee  uzcoded-aarch64\n".into(),
             mirrors: "https://github.com/evgnomon/uzcode/releases/download/uzcoded-0.4.8-3-gabc-1dcb14f25916".into(),
         };

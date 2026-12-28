@@ -38,6 +38,7 @@
 use crate::configure::ctx::Ctx;
 use crate::configure::engine::{Outcome, Plan, Task};
 use crate::configure::vars::Vars;
+use crate::endpoints::Repo;
 use crate::kube::cluster::Cluster;
 use crate::kube::groups::{
     BASTION_CHECKIN_GROUP, BASTION_KEYS, BASTION_READY, CALLHOME, CONFIG, CONTROL_PLANE_LABEL,
@@ -67,6 +68,8 @@ const CONTROLLER_TAINT_KEY: &str = "CriticalAddonsOnly";
 pub struct Settings {
     pub image: Option<String>,
     pub registry: Option<String>,
+    /// `uzcode_repo` ([`crate::endpoints`]), whose releases new nodes run.
+    pub repo: Repo,
 }
 
 impl Settings {
@@ -81,7 +84,11 @@ impl Settings {
                     .as_ref()
                     .map(|r| format!("{r}/uzcode-autoscaler:latest"))
             });
-        Ok(Settings { image, registry })
+        Ok(Settings {
+            image,
+            registry,
+            repo: vars.endpoints.repo.clone(),
+        })
     }
 
     /// The cluster's registry, when the image comes from it.
@@ -280,6 +287,12 @@ pub fn manifest(s: &Settings, image: &str) -> Value {
             "securityContext": security,
         }],
     });
+    // The releases new nodes get uzcoded from, when they aren't uzcode's own.
+    if s.repo != Repo::default()
+        && let Some(env) = pod["containers"][0]["env"].as_array_mut()
+    {
+        env.push(json!({"name": "UZ_UZCODE_REPO", "value": s.repo.url()}));
+    }
     if s.pull_registry().is_some() {
         pod["imagePullSecrets"] = json!([{"name": PULL_SECRET}]);
     }
@@ -480,7 +493,30 @@ mod tests {
         Settings {
             image: Some("registry.example/uzcode-autoscaler:latest".into()),
             registry: Some("registry.example".into()),
+            repo: Repo::default(),
         }
+    }
+
+    #[test]
+    fn new_nodes_get_uzcoded_from_your_own_repository() {
+        let repo_url = |s: &Settings| {
+            let m = manifest(s, "autoscaler:1");
+            m["items"][0]["spec"]["template"]["spec"]["containers"][0]["env"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["name"] == "UZ_UZCODE_REPO")
+                .map(|e| e["value"].clone())
+        };
+        assert_eq!(repo_url(&settings()), None);
+        let own = Settings {
+            repo: Repo::parse("https://git.example.com/ada/uzcode").unwrap(),
+            ..settings()
+        };
+        assert_eq!(
+            repo_url(&own),
+            Some(json!("https://git.example.com/ada/uzcode"))
+        );
     }
 
     #[test]
