@@ -160,8 +160,10 @@ async def work_move(request):
         moved(key, "answer", ME, body["answer"], "backlog")
     elif act == "comments":
         log.append(f"comment {key} {body['body']}")
-        events[key].append(event(key, "comment", ME, body["body"], None, None))
-        return web.Response(status=204)
+        if p["state"] == "review":
+            moved(key, "answer", ME, body["body"], "backlog")
+        else:
+            events[key].append(event(key, "comment", ME, body["body"], None, None))
     elif act == "accept":
         log.append(f"accept {key}")
         moved(key, "transition", ME, "", "done")

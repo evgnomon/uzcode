@@ -635,6 +635,8 @@ function ProposeForm({ repos, onCancel }: { repos: string[]; onCancel: () => voi
   const [title, setTitle] = useState("");
   const [repo, setRepo] = useState("");
   const [body, setBody] = useState("");
+  // The prompt is all it needs; the rest shows when asked for.
+  const [more, setMore] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<ReactNode>("");
   const submit = async (e: FormEvent) => {
@@ -656,22 +658,31 @@ function ProposeForm({ repos, onCancel }: { repos: string[]; onCancel: () => voi
       <h2 className="text-base">Propose a package</h2>
       {error ? <ErrorNote>{error}</ErrorNote> : null}
       <label className="block text-xs text-muted-foreground">
-        Title (optional: drive finds one)
-        <Input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="What it's about, in a line" className="mt-1" />
-      </label>
-      <label className="block text-xs text-muted-foreground">
-        Repository (optional: drive finds it from the prompt)
-        <Input value={repo} onChange={(e) => setRepo(e.target.value)} placeholder="owner/name" list="work-repos" className="mt-1 font-mono" />
-        <datalist id="work-repos">
-          {repos.map((r) => (
-            <option key={r} value={r} />
-          ))}
-        </datalist>
-      </label>
-      <label className="block text-xs text-muted-foreground">
         The prompt: what drive is to do, and what done means
         <textarea value={body} onChange={(e) => setBody(e.target.value)} rows={8} className={cn(TEXTAREA, "mt-1")} />
       </label>
+      {more ? (
+        <>
+          <label className="block text-xs text-muted-foreground">
+            Title (optional: drive finds one)
+            <Input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="What it's about, in a line" className="mt-1" autoFocus />
+          </label>
+          <label className="block text-xs text-muted-foreground">
+            Repository (optional: drive finds it from the prompt)
+            <Input value={repo} onChange={(e) => setRepo(e.target.value)} placeholder="owner/name" list="work-repos" className="mt-1 font-mono" />
+            <datalist id="work-repos">
+              {repos.map((r) => (
+                <option key={r} value={r} />
+              ))}
+            </datalist>
+          </label>
+        </>
+      ) : (
+        <Button type="button" size="xs" variant="ghost" className="gap-1 font-normal text-muted-foreground" onClick={() => setMore(true)}>
+          <ChevronDown />
+          Title and repository (optional)
+        </Button>
+      )}
       <div className="flex gap-2">
         <Button type="submit" size="sm" disabled={busy}>
           Propose it
@@ -768,7 +779,7 @@ function PackageView({ wp, permissions, onChanged }: { wp: WorkDetail; permissio
 
       <Links wp={wp} />
       <Log wp={wp} who={who} />
-      {may.comment ? <Comment wp={wp} onChanged={onChanged} /> : null}
+      {may.comment ? <Comment wp={wp} reopens={may.accept} onChanged={onChanged} /> : null}
     </article>
   );
 }
@@ -1143,8 +1154,8 @@ function Log({ wp, who }: { wp: WorkDetail; who: (id: string | null) => string }
   );
 }
 
-/** A word on the package that moves nothing: in the log under your name, and in drive's input. */
-function Comment({ wp, onChanged }: { wp: WorkDetail; onChanged: () => void }) {
+/** A word on the package, in the log under your name and in drive's input; on a review it's what's left, so it reopens it. */
+function Comment({ wp, reopens, onChanged }: { wp: WorkDetail; reopens: boolean; onChanged: () => void }) {
   const [text, setText] = useState("");
   const { busy, error, act } = useAct(onChanged);
   return (
@@ -1153,18 +1164,30 @@ function Comment({ wp, onChanged }: { wp: WorkDetail; onChanged: () => void }) {
       className="mt-6"
       onSubmit={(e) => {
         e.preventDefault();
-        if (text.trim()) void act(() => post(path(wp, "comments"), { body: text.trim() })).then((ok) => ok && setText(""));
+        if (!busy && text.trim()) void act(() => post(path(wp, "comments"), { body: text.trim() })).then((ok) => ok && setText(""));
       }}
     >
       {error ? <ErrorNote>{error}</ErrorNote> : null}
-      <textarea aria-label="Your comment" value={text} onChange={(e) => setText(e.target.value)} rows={3} placeholder="Say something on this package" className={TEXTAREA} />
+      <textarea
+        aria-label="Your comment"
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key !== "Enter" || !(e.ctrlKey || e.metaKey) || e.repeat) return;
+          e.preventDefault();
+          e.currentTarget.form?.requestSubmit();
+        }}
+        rows={3}
+        placeholder="Say something on this package"
+        className={TEXTAREA}
+      />
       <div className="mt-2 flex items-center gap-3">
-        <Button type="submit" size="sm" disabled={busy || !text.trim()}>
+        <Button type="submit" size="sm" disabled={busy || !text.trim()} title="Ctrl+Enter">
           Comment
         </Button>
         <span className="text-xs text-muted-foreground">
-          {wp.state === "review"
-            ? "It doesn't send the package back: reopen it for that."
+          {reopens
+            ? "It reopens the package: drive takes it up again with what you say."
             : "Drive reads it the next time it takes this package."}
         </span>
       </div>

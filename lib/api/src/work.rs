@@ -28,7 +28,8 @@
 //!
 //! What drive takes as input is the approved body plus the `answer` events
 //! after the approval: answers to its parked decisions, and the notes a
-//! package is reopened with.
+//! package is reopened with (a comment on one in review is such notes),
+//! and people's comments.
 //!
 //! People and drive are both IAM identities, so every actor is a user id.
 //! Who may make which move (`work.*`, #220) is the routes' to check
@@ -807,6 +808,39 @@ async fn unapprove(
     log(tx, package.id, actor, event, at).await
 }
 
+/// A line of `kind` on the log of `package`, locked in `tx`, while it
+/// isn't closed; `action` is how a refusal reads.
+async fn say(
+    tx: &mut Tx,
+    package: &WorkPackage,
+    actor: &Uuid,
+    kind: EventKind,
+    body: &str,
+    action: &'static str,
+) -> WorkResult<()> {
+    if body.trim().is_empty() {
+        return Err(WorkError::Invalid(format!(
+            "the {} is empty",
+            kind.as_str()
+        )));
+    }
+    if package.state.is_closed() {
+        return Err(WorkError::Refused {
+            key: package.key.clone(),
+            from: package.state,
+            action,
+        });
+    }
+    log(
+        tx,
+        package.id,
+        actor,
+        NewEvent::note(kind, body),
+        Utc::now(),
+    )
+    .await
+}
+
 /// Make `action` on `package`, locked in `tx`.
 async fn apply(
     tx: &mut Tx,
@@ -1135,49 +1169,40 @@ impl Store {
 
     /// An `update` on `key`'s log, by `actor`, while it isn't closed.
     pub async fn note_work_package(&self, key: &str, actor: &Uuid, body: &str) -> WorkResult<()> {
-        self.say(key, actor, EventKind::Update, body, "updated")
-            .await
+        let mut tx = self.work_tx().await?;
+        let package = lock(&mut tx, key).await?;
+        say(&mut tx, &package, actor, EventKind::Update, body, "updated").await?;
+        Ok(tx.commit().await?)
     }
 
     /// A person's `comment` on `key`'s log, by `actor`, while it isn't
-    /// closed; it moves nothing.
+    /// closed. On a package in review it's what's left to do, so it
+    /// reopens the package ([`Action::Reopen`]) when `actor` may
+    /// (`may_reopen`); anywhere else it moves nothing.
     pub async fn comment_work_package(
         &self,
         key: &str,
         actor: &Uuid,
         body: &str,
-    ) -> WorkResult<()> {
-        self.say(key, actor, EventKind::Comment, body, "commented on")
-            .await
-    }
-
-    /// A line of `kind` on `key`'s log; `action` is how a refusal reads.
-    async fn say(
-        &self,
-        key: &str,
-        actor: &Uuid,
-        kind: EventKind,
-        body: &str,
-        action: &'static str,
-    ) -> WorkResult<()> {
-        if body.trim().is_empty() {
-            return Err(WorkError::Invalid(format!(
-                "the {} is empty",
-                kind.as_str()
-            )));
-        }
+        may_reopen: bool,
+    ) -> WorkResult<WorkPackage> {
         let mut tx = self.work_tx().await?;
         let package = lock(&mut tx, key).await?;
-        if package.state.is_closed() {
-            return Err(WorkError::Refused {
-                key: package.key,
-                from: package.state,
-                action,
-            });
+        if may_reopen && package.state == State::Review && !body.trim().is_empty() {
+            let reopen = Action::Reopen { notes: body.into() };
+            apply(&mut tx, &package, actor, &reopen).await?;
+        } else {
+            say(
+                &mut tx,
+                &package,
+                actor,
+                EventKind::Comment,
+                body,
+                "commented on",
+            )
+            .await?;
         }
-        let event = NewEvent::note(kind, body);
-        log(&mut tx, package.id, actor, event, Utc::now()).await?;
-        Ok(tx.commit().await?)
+        self.commit_and_read(tx, &package.key).await
     }
 
     /// Set `key`'s priority, by `actor`, while it isn't closed.
@@ -2199,9 +2224,52 @@ mod tests {
             Err(WorkError::Refused { .. })
         ));
         assert!(matches!(
-            store.comment_work_package(&a, &person, "more").await,
+            store.comment_work_package(&a, &person, "more", true).await,
             Err(WorkError::Refused { .. })
         ));
+    }
+
+    /// A comment on a review sends the package back, its words the notes;
+    /// anywhere else, or from someone who may not reopen, it only says so.
+    #[tokio::test]
+    async fn a_comment_reopens_a_review() {
+        let Some(t) = crate::testing::app(|_| {}).await else {
+            return;
+        };
+        let store = &t.app.store;
+        let (person, drive) = (Uuid::new_v4(), Uuid::new_v4());
+        for (state, may_reopen, to, kind) in [
+            (State::Proposal, true, State::Proposal, EventKind::Comment),
+            (State::Backlog, true, State::Backlog, EventKind::Comment),
+            (
+                State::InProgress,
+                true,
+                State::InProgress,
+                EventKind::Comment,
+            ),
+            (State::Parked, true, State::Parked, EventKind::Comment),
+            (State::Review, false, State::Review, EventKind::Comment),
+            (State::Review, true, State::Backlog, EventKind::Answer),
+        ] {
+            let was = package_in(store, state, &person, &drive).await;
+            let empty = store
+                .comment_work_package(&was.key, &person, " ", may_reopen)
+                .await;
+            assert!(matches!(empty, Err(WorkError::Invalid(_))), "{state}");
+            let now = store
+                .comment_work_package(&was.key, &person, "the tests too", may_reopen)
+                .await
+                .unwrap();
+            assert_eq!(now.state, to, "{state}");
+            assert_eq!(now.approved_sha, was.approved_sha, "{state}");
+            let log = store.work_package_events(&was.key).await.unwrap();
+            let last = log.last().unwrap();
+            assert_eq!(
+                (last.kind, last.actor, last.body.as_str()),
+                (kind, person, "the tests too"),
+                "{state}"
+            );
+        }
     }
 
     /// The database itself refuses to change or remove an event.

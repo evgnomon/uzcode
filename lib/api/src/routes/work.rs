@@ -20,8 +20,9 @@
 //!   name, and attaching each turn's session and the commits it pushed
 //!   (#229): `work.run`, drive's own; reading a session back: `work.read`;
 //! - answering a parked decision, and commenting, which drive reads the
-//!   same way the next time it takes the package: `work.answer`; accepting or reopening a
-//!   review: `work.accept`;
+//!   same way the next time it takes the package: `work.answer`;
+//!   accepting or reopening a review, which a comment on one does too:
+//!   `work.accept`;
 //! - issuing drive's API key (#230): `work.approve`, since it's what lets
 //!   approved packages run; the key carries `work.read` and `work.run`
 //!   only, and the ones drive had before are revoked.
@@ -591,17 +592,21 @@ struct CommentIn {
     body: String,
 }
 
-/// A person's word on a package, moving nothing.
+/// A person's word on a package. One in review goes back to the backlog
+/// with it, when they may reopen it too; else it moves nothing.
 async fn comment(
     State(app): State<Arc<App>>,
-    Client(client, _): Client,
+    client: Client,
     Path(key): Path<String>,
     Json(input): Json<CommentIn>,
-) -> AppResult<StatusCode> {
-    app.store
-        .comment_work_package(&key, &client.user_id, &input.body)
+) -> AppResult<Json<WorkPackage>> {
+    let by = &client.0.user_id;
+    let package = app
+        .store
+        .comment_work_package(&key, by, &input.body, client.may("work.accept"))
         .await?;
-    Ok(StatusCode::NO_CONTENT)
+    work_reflect::queue(&app, by, &package.key).await;
+    Ok(Json(package))
 }
 
 async fn accept(
@@ -991,14 +996,14 @@ mod tests {
         assert_eq!(answer.body["body"], "add them all");
         b.last_is(&key, "drive", K::Edit).await;
 
-        // A person's comment moves nothing; an empty one is refused.
+        // A person's comment moves nothing here; an empty one is refused.
         b.step(
             "reviewer",
             post.clone(),
             &path("/comments"),
             Some(json!({"body": "mind the docs"})),
             "work.answer",
-            StatusCode::NO_CONTENT,
+            ok,
         )
         .await;
         b.last_is(&key, "reviewer", K::Comment).await;
@@ -1069,6 +1074,16 @@ mod tests {
         b.last_is(&key, "reviewer", K::Answer).await;
         let again = b.call("drive", &post, "/work/next", None).await;
         assert_eq!(again.body["key"], key.as_str());
+        b.call("drive", &post, &path("/review"), Some(summary.clone()))
+            .await;
+        // A comment on a review reopens it.
+        let said = json!({"body": "look again"});
+        let answer = b
+            .call("reviewer", &post, &path("/comments"), Some(said))
+            .await;
+        assert_eq!(answer.body["state"], "backlog", "{}", answer.body);
+        b.last_is(&key, "reviewer", K::Answer).await;
+        b.call("drive", &post, "/work/next", None).await;
         b.call("drive", &post, &path("/review"), Some(summary))
             .await;
         let answer = b

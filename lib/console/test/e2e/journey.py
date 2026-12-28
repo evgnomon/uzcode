@@ -540,6 +540,8 @@ async def main():
                   await cdp.js("document.body.innerText.slice(0, 400)"))
             check("and may propose", await soon(lambda: button("Propose a package")))
             proposal = 'form[aria-label="Propose a package"]'
+            check("its title and repository show when asked for", await soon(lambda: button("Title and repository (optional)")))
+            await soon(lambda: cdp.js(f"!!document.querySelector('{proposal} input[list]')"))
             await fill(f"{proposal} input", f"e2e package {TAG}")
             await fill(f"{proposal} input[list]", "uzcode/e2e")
             await fill(f"{proposal} textarea", "Walk the board.")

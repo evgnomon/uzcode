@@ -1214,7 +1214,7 @@ async fn suggest_prompt(first: bool) -> String {
          last option is \"not now\". When they pick one, do it with `uz work`, which acts as \
          them, with their own login: show them what they decide on first (uz work show KEY); \
          `uz work answer KEY --option N`, or with their own words; `uz work accept KEY`, or \
-         `uz work reopen KEY <their notes>`, `uz work comment KEY <their words>`; `uz work approve KEY --sha SHA` only with the \
+         `uz work reopen KEY <their notes>`, `uz work comment KEY <their words>` (on one in review it sends it back too); `uz work approve KEY --sha SHA` only with the \
          sha of the body they read. When nothing waits on them, offer to turn Forgejo issues \
          into proposals (`uz work draft owner/name#N`: written by a model with no tools, \
          under their name, for them to approve), or ask what they want. When they give you \

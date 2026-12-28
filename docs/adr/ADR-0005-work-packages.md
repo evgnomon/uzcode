@@ -81,9 +81,10 @@ authorized in IAM write there, and every step names the person behind it.
 The only input drive takes is an **approved package plus the signed
 amendments to it**: the answers to its parked decisions, each written by a
 named person holding `work.answer`, and the comments such a person writes
-on it (`POST /work/{key}/comments`), which move nothing and are read the
-next time drive takes the package. Nothing else becomes part of the
-prompt.
+on it (`POST /work/{key}/comments`), read the next time drive takes the
+package. A comment on a package in `review` reopens it, when its writer
+also holds `work.accept`; anywhere else it moves nothing. Nothing else
+becomes part of the prompt.
 
 - When drive needs something that isn't in the package, it parks the
   package with the question and its options, and goes on with the next
@@ -180,7 +181,8 @@ dropped: from any state before done
 - **`review`**: drive finished, with a summary, its commits and its
   session linked.
 - **`done`**: someone accepted it. `review` can go back to `backlog`
-  with notes, which become part of its input like an answer; drive takes
+  with notes (a comment on it is enough), which become part of its input
+  like an answer; drive takes
   it up again by priority, the way it does after an answer (#227: a
   package back in `in_progress` was one `next` never handed out).
 - **`dropped`**: from any state before `done`.
@@ -204,7 +206,7 @@ Permissions in IAM (ADR-0003's `area.action`), first cut:
 | `work.plan` | priority and order in the backlog |
 | `work.run` | drive's own identity: `backlog` → `in_progress` by priority, `parked` (from `in_progress`, or from `backlog` ahead of its turn), `review`, appending updates, giving the package in progress a better title, proposing under its own name (#228) |
 | `work.answer` | answer a parked decision (`parked` → `backlog`), and comment on any package that isn't closed |
-| `work.accept` | `review` → `done`, or back to `backlog` with notes |
+| `work.accept` | `review` → `done`, or back to `backlog` with notes, which a comment by someone who also holds `work.answer` does too |
 
 The roles that carry them (#220) keep `work.run` apart from the people's
 powers: drive's identity holds `work.read` and `work.run` only, so it can

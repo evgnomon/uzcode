@@ -144,8 +144,9 @@ enum Command {
         #[arg(required = true)]
         notes: Vec<String>,
     },
-    /// Say something on a package without moving it: drive reads it the
-    /// next time it takes the package (takes work.answer).
+    /// Say something on a package: drive reads it the next time it takes
+    /// the package (takes work.answer). One in review goes back to the
+    /// backlog with it, if you may reopen it (work.accept).
     Comment {
         key: String,
         #[arg(required = true)]
@@ -431,10 +432,10 @@ async fn run(cli: Cli) -> Result<()> {
                 .await?,
         ),
         Command::Comment { key, text } => {
-            board
+            let package = board
                 .post(&key, "comments", json!({"body": text.join(" ")}))
                 .await?;
-            format!("commented on {key}\n")
+            format!("commented; {}", work::moved_text(&package))
         }
         Command::Drop { key, reason } => work::moved_text(
             &board

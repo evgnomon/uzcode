@@ -9,7 +9,8 @@ with one of its options, reopening and accepting a review with its links
 into the forge, accepting another, proposing a package, and none of the buttons for an
 account that may only read. Then (#259) each move again by dragging a card
 to another column, a refused one, one from the "Move to" menu by keyboard,
-and what a body names as links.
+what a body names as links,
+and a comment that reopens a review.
 """
 import asyncio
 import hashlib
@@ -106,6 +107,17 @@ async def main():
         check("the box is empty again", await until(lambda: cdp.js("document.querySelector('form[aria-label=Comment] textarea')?.value"), "") == "")
         check("the package stays where it was", await exists("[data-package=WP-5][data-state=backlog]")())
 
+        # Ctrl+Enter posts it too; Enter alone is a new line.
+        comment = "form[aria-label=Comment] textarea"
+        await cdp.js(f"document.querySelector({json.dumps(comment)}).focus()")
+        await cdp.type("By keyboard")
+        await cdp.key("Enter", "Enter", text="\r")
+        await cdp.type("on two lines")
+        check("Enter is a new line", await until(lambda: cdp.js(f"document.querySelector({json.dumps(comment)}).value"), "By keyboard\non two lines") == "By keyboard\non two lines")
+        await cdp.key("Enter", "Enter", mods=2)
+        check("Ctrl+Enter posts the comment", await logged(http, "comment WP-5 By keyboard\non two lines"), str(await log(http)))
+        check("and empties the box", await until(lambda: cdp.js(f"document.querySelector({json.dumps(comment)})?.value"), "") == "")
+
         await goto("/work?wp=WP-7")
         check("another review offers Accept", await until(lambda: button("Accept", "document.querySelector('[aria-label=Review]') ?? document"), True))
         check("accepting goes to the API", await logged(http, "accept WP-7"))
@@ -117,6 +129,9 @@ async def main():
         check("Propose opens a form", await until(lambda: button("Propose a package"), True))
         form = 'form[aria-label="Propose a package"]'
         await until(exists(form), True)
+        check("with only the prompt to fill in", await exists(f"{form} textarea")() and not await exists(f"{form} input")())
+        check("the title and repository show when asked for", await button("Title and repository (optional)"))
+        await until(exists(f"{form} input[list]"), True)
         await cdp.js(
             f"(() => {{ const f = document.querySelector({json.dumps(form)}); const set = (el, v) => {{"
             " const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;"
@@ -287,6 +302,16 @@ async def main():
         await cdp.mouse("mouseReleased", x, y)
         check("a package's link goes to its page", await until(exists("article[data-package=WP-2]"), True) and await cdp.js("location.search === '?wp=WP-2'"))
         check("without leaving the page", await cdp.js("window.same === true"))
+
+        # On a review a comment is what's left: it reopens the package.
+        await at_mock("_board")
+        await goto("/work?wp=WP-5")
+        check("a review says a comment reopens it", await until(has("It reopens the package"), True))
+        await fill(comment, "The docs too")
+        check("commenting on it", await button("Comment", "document.querySelector('form[aria-label=Comment]')"))
+        check("goes to the API", await logged(http, "comment WP-5 The docs too"), str(await log(http)))
+        check("and it's in the backlog", await until(exists("[data-package=WP-5][data-state=backlog]"), True))
+        check("the log says it was reopened", await until(has("t reopened it"), True))
     sys.exit(1 if failures else 0)
 
 
