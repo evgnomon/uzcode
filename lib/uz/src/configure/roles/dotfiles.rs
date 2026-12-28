@@ -51,6 +51,8 @@ const DOTFILES: &[(&str, &[&str])] = &[
     ("yt-dlp", &[".config/yt-dlp/config"]),
     ("opencode", &[".config/opencode/opencode.jsonc"]),
     ("claude", &["claude/settings.json:.claude/settings.json"]),
+    // Only links, see `dotdirs`.
+    ("agents", &[]),
     (
         "copilot",
         &[
@@ -86,15 +88,25 @@ const ROOT_DOTFILES: &[&str] = &[
     ".bash_aliases",
 ];
 
-/// Directories of the `claude` group linked into the home, (dest, src),
-/// relative to it.
-fn dotdirs(v: &Vars) -> Vec<(String, String)> {
-    let agents = crate::secret::src_home(&v.user).join("agents/claude");
-    let agents = agents.display();
-    vec![
-        (".claude/skills".into(), format!("{agents}/skills")),
-        (".claude/agents".into(), format!("{agents}/agents")),
-    ]
+/// Directories of the user's `agents` repository a group links into the home,
+/// `(group, dest, src)`: `dest` relative to the home, `src` to the
+/// repository. opencode's and goose's are in a group of their own, so
+/// `dot/opencode` leaves the agents of a user without that repository alone.
+const DOTDIRS: &[(&str, &str, &str)] = &[
+    ("claude", ".claude/skills", "claude/skills"),
+    ("claude", ".claude/agents", "claude/agents"),
+    ("agents", ".config/opencode/agents", "opencode"),
+    ("agents", ".config/goose/recipes", "goose/recipes"),
+];
+
+/// The [`DOTDIRS`] of `group`, (dest, src).
+fn dotdirs(v: &Vars, group: &str) -> Vec<(&'static str, PathBuf)> {
+    let agents = crate::secret::src_home(&v.user).join("agents");
+    DOTDIRS
+        .iter()
+        .filter(|(g, ..)| *g == group)
+        .map(|(_, dest, src)| (*dest, agents.join(src)))
+        .collect()
 }
 
 /// VS Code's settings, which name the themes it picks in dark and light mode.
@@ -105,14 +117,6 @@ const VSCODE_SETTINGS: &str = ".config/Code/User/settings.json";
 fn with_vscode_themes(text: &str, dark: &str, light: &str) -> String {
     let text = jsonc::set_string(text, "workbench.preferredDarkColorTheme", dark);
     jsonc::set_string(&text, "workbench.preferredLightColorTheme", light)
-}
-
-fn under(home: &Path, path: &str) -> PathBuf {
-    if path.starts_with('/') {
-        PathBuf::from(path)
-    } else {
-        home.join(path)
-    }
 }
 
 pub fn tasks(plan: &mut Plan, v: &Vars) {
@@ -154,11 +158,7 @@ pub fn tasks(plan: &mut Plan, v: &Vars) {
     for &(group, entries) in DOTFILES {
         let files = files.clone();
         let vscode = vscode.clone();
-        let dirs = if group == "claude" {
-            dotdirs(v)
-        } else {
-            Vec::new()
-        };
+        let dirs = dotdirs(v, group);
         // VS Code's settings name its themes, so `-t theme` puts them in too.
         let tags: &[&str] = if group == "vscode" { &["theme"] } else { &[] };
         plan.add(
@@ -185,7 +185,7 @@ pub fn tasks(plan: &mut Plan, v: &Vars) {
                     }
                     for (dest, src) in &dirs {
                         let step =
-                            file::link(&ctx, &under(home, src), &under(home, dest), false).await?;
+                            file::link(&ctx, &home.join(src), &home.join(dest), false).await?;
                         outcome = outcome.and(step);
                     }
                     Ok(outcome)
@@ -419,5 +419,12 @@ mod tests {
             assert!(Assets::Embedded.is_file(&files.join(src)), "{src}");
         }
         assert!(Assets::Embedded.is_dir(Path::new("dotfiles/templates/home")));
+    }
+
+    #[test]
+    fn every_linked_directory_has_a_group() {
+        for (group, dest, _) in DOTDIRS {
+            assert!(DOTFILES.iter().any(|(g, _)| g == group), "{dest}");
+        }
     }
 }
