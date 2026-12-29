@@ -48,12 +48,16 @@ pub async fn join(context: &str, sync: bool) -> Result<()> {
     let mut link = String::new();
     std::io::stdin().read_line(&mut link)?;
     let invite = Invite::parse(&link)?;
-    let login = if invite.known {
-        let login = if sync {
-            sync_login(context).await?
-        } else {
-            login(context)?
-        };
+    let kept = if sync {
+        sync_login(context).await
+    } else {
+        login(context)
+    };
+    // Invited to two organizations at once, the second link doesn't know
+    // yet that the first made the account.
+    let there = invite.known || kept.as_ref().is_ok_and(|l| l.email == invite.email);
+    let login = if there {
+        let login = kept?;
         if login.email != invite.email {
             bail!(
                 "the invitation is for {}, not {}",
