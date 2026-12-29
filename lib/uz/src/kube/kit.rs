@@ -100,6 +100,9 @@ pub fn read_settings(dir: &Path) -> Result<Option<Settings>> {
     }
 }
 
+/// What a value that isn't text starts with, its base64 after it.
+pub const BINARY: &str = "base64:";
+
 /// One part of the kit: `<namespace>/<Secret>` or another name, each with
 /// its keys and values.
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -117,8 +120,9 @@ impl Part {
         for (key, value) in secret["data"].as_object().into_iter().flatten() {
             let raw = base64::engine::general_purpose::STANDARD
                 .decode(value.as_str().unwrap_or_default())?;
-            // Not text (the signer's key could be): as it was, in base64.
-            let text = String::from_utf8(raw).unwrap_or_else(|_| text(value));
+            // Not text (the signer's key isn't): in base64, and saying so.
+            let text =
+                String::from_utf8(raw).unwrap_or_else(|_| format!("{BINARY}{}", text(value)));
             keys.insert(key.clone(), text);
         }
         if keys.is_empty() {
@@ -237,7 +241,7 @@ mod tests {
         for key in [&a, &b] {
             let back = open(&sealed, key).unwrap();
             assert_eq!(back.values["kube-system/hcloud"]["token"], "tok");
-            assert_eq!(back.values["kube-system/hcloud"]["raw"], "/w==");
+            assert_eq!(back.values["kube-system/hcloud"]["raw"], "base64:/w==");
         }
         assert!(open(&sealed, &c).is_err());
         assert!(seal(&part(), &[]).is_err());
