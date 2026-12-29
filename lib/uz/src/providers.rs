@@ -714,7 +714,10 @@ fn with_key(text: &str, name: &str, kind: Kind, key: &str) -> Result<String> {
 }
 
 /// Writes `text` to `path`, readable by the user only, through a file next
-/// to it so a reader never sees half of it.
+/// to it so a reader never sees half of it. When `path` is a link, as the
+/// user config often is, that's next to the file it points at: a rename
+/// can't cross filesystems, and the link's own may be one the keys must stay
+/// off (a drive workspace's `/home`).
 fn write_private(path: &Path, text: &str) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -722,7 +725,8 @@ fn write_private(path: &Path, text: &str) -> Result<()> {
         .parent()
         .ok_or_else(|| anyhow!("{} has no directory", path.display()))?;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    let tmp = path.with_extension("yaml.tmp");
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let tmp = target.with_extension("yaml.tmp");
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -733,8 +737,6 @@ fn write_private(path: &Path, text: &str) -> Result<()> {
     file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     file.write_all(text.as_bytes())?;
     file.sync_all()?;
-    // Through a link, as the user config often is, the file it points at.
-    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     std::fs::rename(&tmp, &target).with_context(|| format!("writing {}", target.display()))?;
     Ok(())
 }
@@ -953,5 +955,24 @@ mod tests {
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "providers: {}\n");
+    }
+
+    #[test]
+    fn a_linked_file_is_written_where_it_is() {
+        use std::os::unix::fs::PermissionsExt;
+        let (home, run) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (link, file) = (home.path().join("agent.yaml"), run.path().join("real.yaml"));
+        std::fs::write(&file, "model: old\n").unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        // Nothing can be made next to the link, so nothing is tried there.
+        let mode = |m| std::fs::Permissions::from_mode(m);
+        std::fs::set_permissions(home.path(), mode(0o500)).unwrap();
+        let written = write_private(&link, "model: new\n");
+        std::fs::set_permissions(home.path(), mode(0o700)).unwrap();
+        written.unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "model: new\n");
+        assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(run.path()).unwrap().count(), 1);
     }
 }
