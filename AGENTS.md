@@ -35,7 +35,8 @@ General rules for working in the uzcode project.
 
 # Nothing may depend on one machine
 * `evgnomon/config` (`~/.config/uzcode`) is being decommissioned (#274). Assume nothing from the machine you're on: not its `~/.config/uzcode`, its keyring, its `~/.ssh` or its logins. Access to `core` and to the vault has to be enough for everything uz does.
-* So a new setting doesn't get its home in `~/.config/uzcode`. A secret goes in the vault, and `vault-sync` delivers it. What isn't secret goes in the cluster's config repo (#249), never in the vault. While that repo doesn't exist, say so and ask where the setting goes; don't fall back to this machine.
+* So a new setting doesn't get its home in `~/.config/uzcode`. A secret goes in the vault, and `vault-sync` delivers it. What isn't secret goes in the cluster's config repo (#249), never in the vault.
+* When something does depend on this machine, or would after your change, stop and ask me before you build on it: what depends on it, the options, and the one you recommend.
 * The section below is how it works until then, for the settings that are already there.
 
 # The user's config
