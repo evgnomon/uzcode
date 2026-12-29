@@ -63,8 +63,14 @@ enum Command {
     /// write the part the cluster doesn't have.
     Apply,
     /// Bring the newest kit of the bucket beside the user's config, and say
-    /// how old it is.
-    Pull,
+    /// how old it is. With the vault gone too, the key that reads the bucket
+    /// comes from the kit itself, opened as `open` does.
+    Pull {
+        /// The offline key's file, instead of the passphrase, should the kit
+        /// have to be opened for it.
+        #[arg(long, value_name = "FILE")]
+        key: Option<PathBuf>,
+    },
     /// Open the kit beside the user's config: what's in it, by name. It
     /// needs no cluster, no vault and no network.
     Open {
@@ -76,6 +82,9 @@ enum Command {
         field: Option<String>,
     },
 }
+
+/// What the outside part calls the key that reads the kits' bucket.
+const IN_KIT: &str = "recovery-kit-read";
 
 fn main() -> ExitCode {
     if std::env::args().nth(1).as_deref() == Some("--summary") {
@@ -103,7 +112,7 @@ async fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Keys { offline } => keys(&context, &dir, &offline),
         Command::Apply => apply(&context, &dir).await,
-        Command::Pull => pull(&context, &dir).await,
+        Command::Pull { key } => pull(&context, &dir, key.as_deref()).await,
         Command::Open { key, field } => open(&dir, key.as_deref(), field.as_deref()),
     }
 }
@@ -276,6 +285,7 @@ async fn outside(context: &str, dir: &Path, settings: &Settings, all: &Value) ->
             format!("etcd_snapshots_read.{context}"),
             "etcd-snapshots-read",
         ),
+        (format!("{READ_FIELD}.{context}"), IN_KIT),
         (format!("vault_backup_read.{context}"), "vault-backup-read"),
         (format!("vault_backup_key.{context}"), "vault-backup-key"),
         ("cloudflare2".to_string(), "cloudflare"),
@@ -318,10 +328,22 @@ async fn outside(context: &str, dir: &Path, settings: &Settings, all: &Value) ->
     Ok(())
 }
 
-async fn pull(context: &str, dir: &Path) -> Result<()> {
+async fn pull(context: &str, dir: &Path, key: Option<&Path>) -> Result<()> {
     let settings = need_settings(dir)?;
-    let read = kept(&store()?.get()?, READ_FIELD, context)
-        .context("no read key for the kits' bucket: `uz kube kit apply` makes one")?;
+    let in_store = store().and_then(|s| s.get());
+    let read = match in_store.map(|all| kept(&all, READ_FIELD, context)) {
+        Ok(Some(read)) => read,
+        other => {
+            if let Err(e) = other {
+                eprintln!("uz kube kit: the bucket's key is taken from the kit: {e:#}");
+            }
+            let part = open_part(dir, OUTSIDE, &private_key(dir, key)?)?;
+            part.values
+                .get(IN_KIT)
+                .and_then(|v| Keys::from_vault(&serde_json::json!(v)))
+                .context("no read key for the kits' bucket: `uz kube kit apply` makes one")?
+        }
+    };
     let started = Instant::now();
     let (key, made) = loop {
         let found = kit::newest(&bucket::objects(&settings.bucket, &read).await?);
@@ -362,9 +384,11 @@ fn key_in(file: &Path) -> Result<SecretString> {
         .with_context(|| format!("{} has no key in it", file.display()))
 }
 
-fn open(dir: &Path, key: Option<&Path>, field: Option<&str>) -> Result<()> {
-    let key = match key {
-        Some(file) => key_in(file)?,
+/// The key that opens the kit: the offline one in `key`, else the one the
+/// passphrase unlocks.
+fn private_key(dir: &Path, key: Option<&Path>) -> Result<SecretString> {
+    match key {
+        Some(file) => key_in(file),
         None => {
             let locked = std::fs::read(dir.join(LOCKED))
                 .with_context(|| format!("reading {}", dir.join(LOCKED).display()))?;
@@ -373,14 +397,22 @@ fn open(dir: &Path, key: Option<&Path>, field: Option<&str>) -> Result<()> {
                 &format!("The passphrase of the recovery kit in\n{}", dir.display()),
                 false,
             )?;
-            kit::unlock(&locked, given)?
+            kit::unlock(&locked, given)
         }
-    };
+    }
+}
+
+fn open_part(dir: &Path, file: &str, key: &SecretString) -> Result<Part> {
+    let path = dir.join(file);
+    let sealed = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+    kit::open(&sealed, key).with_context(|| path.display().to_string())
+}
+
+fn open(dir: &Path, key: Option<&Path>, field: Option<&str>) -> Result<()> {
+    let key = private_key(dir, key)?;
     let mut values = BTreeMap::new();
     for file in [CLUSTER, OUTSIDE] {
-        let path = dir.join(file);
-        let sealed = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-        let part = kit::open(&sealed, &key).with_context(|| path.display().to_string())?;
+        let part = open_part(dir, file, &key)?;
         if field.is_none() {
             println!(
                 "{file}: {}, made {} ago",

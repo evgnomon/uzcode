@@ -57,7 +57,8 @@ pub const AGAIN_SECS: u64 = 24 * 3600;
 pub const NEWEST_METRIC: &str = "uz_recovery_kit_newest_timestamp_seconds";
 
 /// Where the bucket's read key is in the default store, with `.<context>`.
-/// The cluster has no copy, and the kit doesn't need it to open.
+/// The cluster has no copy. The outside part does, so the newest kit is
+/// within reach with the vault gone.
 pub const READ_FIELD: &str = "recovery_kit_read";
 pub const WRITE_FIELD: &str = "recovery_kit";
 

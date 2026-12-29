@@ -538,6 +538,10 @@ uz kube vault take my-app/smtp --reason 'the mail account orders go out from'
 uz kube vault items                                 # what's there, by name, never a value
 ```
 
+Done handing over? `uz kube vault leave core` takes uz's account out again, and
+only you and `vault-sync` are left in there. When you make a collection for another
+namespace yourself, give `vault-sync` view access to it.
+
 Its login is in the cluster, in a namespace on the controllers, and whoever takes
 it reads all of `core`. So keep `core` for what pods use, and what people use in
 another organization.

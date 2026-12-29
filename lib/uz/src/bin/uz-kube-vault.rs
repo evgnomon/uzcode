@@ -98,6 +98,9 @@ enum Command {
     Invite { organization: String, email: String },
     /// Confirm a member who accepted: only then can they read anything.
     Confirm { organization: String, email: String },
+    /// Take uz's own account out of an organization: out of `core`, once its
+    /// Secrets are handed over. Its owner can invite it again.
+    Leave { organization: String },
     /// The items of the organizations uz's account is in, with the names of
     /// their fields. Never a value.
     Items,
@@ -164,6 +167,7 @@ async fn run(cli: Cli) -> Result<()> {
             organization,
             email,
         } => items::confirm(&context, &organization, &email).await,
+        Command::Leave { organization } => items::leave(&context, &organization).await,
         Command::Items => items::list(&context).await,
         Command::Set {
             organization,

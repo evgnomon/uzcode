@@ -149,6 +149,24 @@ pub async fn invite(context: &str, organization: &str, email: &str) -> Result<()
     Ok(())
 }
 
+pub async fn leave(context: &str, organization: &str) -> Result<()> {
+    let session = session(context).await?;
+    let vault = session.vault().await?;
+    let id = &vault.organization(organization)?.id;
+    session
+        .call(
+            reqwest::Method::POST,
+            &format!("organizations/{id}/leave"),
+            None,
+        )
+        .await?;
+    if session.vault().await?.organization(organization).is_ok() {
+        bail!("it still reads {organization}");
+    }
+    println!("uz's account left {organization}");
+    Ok(())
+}
+
 pub async fn confirm(context: &str, organization: &str, email: &str) -> Result<()> {
     let session = session(context).await?;
     let vault = session.vault().await?;
