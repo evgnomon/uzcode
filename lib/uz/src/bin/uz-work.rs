@@ -45,7 +45,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// The board, first to go first [default].
+    /// The board, first to go first, and how many uz are at work
+    /// [default].
     #[command(visible_alias = "ls")]
     List {
         /// Only packages in this state: proposal, backlog, in_progress,
@@ -193,7 +194,7 @@ enum Command {
 }
 
 const EXAMPLES: &str = "Examples:
-  uz work                                   the board
+  uz work                                   the board, and how many uz are at work
   uz work list --state backlog
   uz work propose --body 'Let uz work list the parked packages first'
   uz work propose --repo uzcode/uzcode --title 'uz work' --body-file brief.md
@@ -275,7 +276,15 @@ async fn run(cli: Cli) -> Result<()> {
     let out = match cli.command.unwrap_or(Command::List { state: None }) {
         Command::List { state } => {
             let state = state.as_deref().map(work::state_name).transpose()?;
-            work::list_text(&board.list(state.as_deref()).await?)
+            let answer = board.list(state.as_deref()).await?;
+            let list = work::list_text(&answer);
+            match state.as_deref() {
+                // Any other state leaves out the packages uz are on.
+                None | Some("in_progress") => {
+                    format!("{list}\n{}", work::at_work_text(&answer))
+                }
+                Some(_) => list,
+            }
         }
         Command::Show { key } => work::show_text(&board.show(&key).await?),
         Command::Propose {

@@ -410,6 +410,37 @@ pub fn list_text(answer: &Value) -> String {
         .collect()
 }
 
+/// How many uz are at work, and which packages each is on: those in
+/// progress. One without a name (an API or a uz from before they had
+/// them) counts by its package, as a uz is on one at a time.
+pub fn at_work_text(answer: &Value) -> String {
+    let mut named: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut unnamed = Vec::new();
+    for p in answer["packages"].as_array().into_iter().flatten() {
+        if p["state"] != "in_progress" {
+            continue;
+        }
+        match worker(p) {
+            Some(worker) => named.entry(worker).or_default().push(text(&p["key"])),
+            None => unnamed.push(text(&p["key"])),
+        }
+    }
+    let count = named.len() + unnamed.len();
+    if count == 0 {
+        return "No uz at work.\n".into();
+    }
+    let on: Vec<String> = named
+        .iter()
+        .map(|(worker, keys)| format!("{worker} on {}", keys.join(" and ")))
+        .chain(
+            unnamed
+                .iter()
+                .map(|key| format!("one with no name on {key}")),
+        )
+        .collect();
+    format!("{count} uz at work: {}\n", on.join(", "))
+}
+
 /// The uz whose work a package is: the one on it while it's in progress,
 /// the one that handed it in while it's in review.
 fn worker(package: &Value) -> Option<&str> {
@@ -882,6 +913,31 @@ mod tests {
         p["state"] = json!("review");
         let out = show_text(&p);
         assert!(out.contains("\nhanded in by the uz on dev-1\n"), "{out}");
+    }
+
+    #[test]
+    fn counts_the_uz_at_work() {
+        let on = |key: &str, state: &str, worker: Value| json!({"key": key, "state": state, "worker": worker});
+        let board = |packages: Vec<Value>| at_work_text(&json!({"packages": packages}));
+        assert_eq!(board(vec![]), "No uz at work.\n");
+        // Parked or handed in, nobody is at work on it.
+        assert_eq!(
+            board(vec![
+                on("WP-1", "parked", json!("dev-1")),
+                on("WP-2", "review", json!("dev-1")),
+            ]),
+            "No uz at work.\n"
+        );
+        assert_eq!(
+            board(vec![
+                on("WP-3", "in_progress", json!("dev-2")),
+                on("WP-4", "in_progress", Value::Null),
+                on("WP-5", "in_progress", json!("dev-1")),
+                on("WP-6", "in_progress", json!("dev-2")),
+                on("WP-7", "backlog", Value::Null),
+            ]),
+            "3 uz at work: dev-1 on WP-5, dev-2 on WP-3 and WP-6, one with no name on WP-4\n"
+        );
     }
 
     #[test]

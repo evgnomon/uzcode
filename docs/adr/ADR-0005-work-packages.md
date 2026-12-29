@@ -161,6 +161,8 @@ machine's (a workspace's is the workspace's), or `--drive-name`.
   (`worker`). The board shows it on the card and the package's page while the
   package is in progress or in review, and the log says which uz wrote each
   line.
+- `uz work` ends the board with how many uz are at work, by name and by the
+  packages each is on (those in progress), or says none is.
 - While a package is in progress, only the uz on it parks it, titles it or
   hands it in; any other gets a 409. So a uz whose turn ran on after its
   package was parked and answered, or a runway turn that read the package in

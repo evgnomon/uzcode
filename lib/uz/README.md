@@ -850,7 +850,8 @@ uz ws up dev-1                # a plain workspace again
 ```
 
 Each takes a package of its own, and the board (and `uz work`) says which one
-is on what. They run `uz --drive --silent`, and nothing of your machine goes
+is on what. How many are at it right now? `uz work` ends with that: `2 uz at
+work: dev-1 on WP-3, dev-2 on WP-5`. They run `uz --drive --silent`, and nothing of your machine goes
 along: their keys are one Secret, `workspace/drive`, that
 [`vault-sync`](../infra/README.md) makes from the item `drive` in the
 collection `workspace` of your vault's `core` organization. Its fields:
