@@ -208,6 +208,7 @@ fn edge_policies() -> Vec<Value> {
     vec![
         netpol::deny(NAMESPACE),
         envoy_gateway::edge_only_through(NAMESPACE, &[], &gate(true).edge_ports()),
+        envoy_gateway::solver_policy(NAMESPACE),
     ]
 }
 

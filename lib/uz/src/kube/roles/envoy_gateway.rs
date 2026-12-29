@@ -692,12 +692,20 @@ impl Settings {
         let solver = if self.traefik {
             json!({"ingress": {"ingressClassName": TRAEFIK_CLASS}})
         } else {
-            json!({"gatewayHTTPRoute": {"parentRefs": [{
-                "kind": "Gateway",
-                "name": EDGE,
-                "namespace": NAMESPACE,
-                "sectionName": EDGE_HTTP,
-            }]}})
+            json!({"gatewayHTTPRoute": {
+                "parentRefs": [{
+                    "kind": "Gateway",
+                    "name": EDGE,
+                    "namespace": NAMESPACE,
+                    "sectionName": EDGE_HTTP,
+                }],
+                // The solver runs in the site's namespace, which takes pods
+                // on gVisor only (#238), and cert-manager has no field for
+                // a pod's RuntimeClass: without the exemption no
+                // certificate there is made or renewed. It answers one
+                // path with one string, for the minute that takes.
+                "podTemplate": {"metadata": {"labels": super::sandbox::exempt()}},
+            }})
         };
         json!({
             "apiVersion": "cert-manager.io/v1",
@@ -2443,8 +2451,31 @@ pub fn edge_only_through(namespace: &str, also: &[&str], ports: &[u16]) -> Value
     policy
 }
 
+/// The port cert-manager's HTTP-01 solver answers Let's Encrypt on, and
+/// the label its pods have.
+const SOLVER_PORT: u16 = 8089;
+const SOLVER_LABEL: (&str, &str) = ("acme.cert-manager.io/http01-solver", "true");
+
+/// Lets the Envoys reach cert-manager's solver in a gated site's
+/// namespace, where they otherwise reach the gates' doors only: it comes
+/// for a minute when the site's certificate is made or renewed, and has no
+/// gate.
+pub fn solver_policy(namespace: &str) -> Value {
+    netpol::allow(
+        namespace,
+        "from-the-edge-to-the-solver",
+        json!({SOLVER_LABEL.0: SOLVER_LABEL.1}),
+        netpol::Peers::Only(vec![netpol::pods_in(
+            NAMESPACE,
+            json!({OWNING_CLASS: CLASS}),
+        )]),
+        &[SOLVER_PORT],
+    )
+}
+
 /// [`guarded`] for a namespace whose backends are gated: the Envoys reach
-/// the gates' port only ([`edge_only_gated`]).
+/// the gates' port only ([`edge_only_gated`]), and cert-manager's solver
+/// while it's there ([`solver_policy`]).
 pub fn guarded_gated(
     mut manifest: Value,
     cluster: &Cluster,
@@ -2457,6 +2488,7 @@ pub fn guarded_gated(
     if let Some(items) = manifest["items"].as_array_mut() {
         items.push(netpol::deny(namespace));
         items.push(edge_only_gated(namespace, also));
+        items.push(solver_policy(namespace));
     }
     manifest
 }
@@ -2824,6 +2856,28 @@ mod tests {
             solver["gatewayHTTPRoute"]["parentRefs"][0],
             json!({"kind": "Gateway", "name": EDGE, "namespace": NAMESPACE, "sectionName": EDGE_HTTP})
         );
+        // Else the namespaces that require gVisor refuse the solver, and
+        // no certificate there is ever renewed.
+        assert_eq!(
+            solver["gatewayHTTPRoute"]["podTemplate"]["metadata"]["labels"],
+            super::super::sandbox::exempt()
+        );
+    }
+
+    #[test]
+    fn the_envoys_reach_the_solver_and_nothing_else_beside_the_gates() {
+        let p = solver_policy("iam");
+        assert_eq!(
+            p["spec"]["podSelector"]["matchLabels"],
+            json!({"acme.cert-manager.io/http01-solver": "true"})
+        );
+        let rules = p["spec"]["ingress"].as_array().unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(
+            rules[0]["ports"],
+            json!([{"port": 8089, "protocol": "TCP"}])
+        );
+        assert_eq!(rules[0]["from"].as_array().unwrap().len(), 1);
     }
 
     #[test]

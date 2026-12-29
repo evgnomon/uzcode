@@ -678,7 +678,8 @@ impl Settings {
     /// gate's doors, and the namespace's own pods.
     fn policies(&self) -> Vec<Value> {
         let edge = envoy_gateway::edge_only_through(NAMESPACE, &[], &self.gate().edge_ports());
-        vec![netpol::deny(NAMESPACE), edge]
+        let solver = envoy_gateway::solver_policy(NAMESPACE);
+        vec![netpol::deny(NAMESPACE), edge, solver]
     }
 
     /// Where the web UI answers on the edge.
