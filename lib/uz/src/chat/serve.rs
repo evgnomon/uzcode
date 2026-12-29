@@ -88,6 +88,7 @@ const PASSED: &[&str] = &[
     "--long-cache",
     "--drive",
     "--silent",
+    "--ephemeral",
     "--parallel",
     "--exa",
     "--duckduckgo",

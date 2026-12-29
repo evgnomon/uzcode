@@ -58,7 +58,10 @@
 //!   `rm` outside the work tree, `kubectl delete`/`helm uninstall` and
 //!   dropping data (see [`guard`](super::guard)), and parks the package with
 //!   the command as the question. A yes there lets the next turn on it take
-//!   that kind of step.
+//!   that kind of step. In a throwaway machine (`--ephemeral`, which the pod
+//!   of `uz ws up NAME --drive` sets) a push to `main` and removing files
+//!   there are no question: a push is reverted and the pod made again. Force
+//!   pushes, other hosts and clusters, and dropping data still are.
 //!
 //! With `--silent` (`UZ_SILENT`, `silent:` under `uz:`) uz only loops over
 //! the board: no "what next" turn, and a turn on the board prints nothing
@@ -104,6 +107,18 @@ pub static DRIVE: AtomicBool = AtomicBool::new(false);
 /// board prints nothing but drive's own lines. Set once at start; it goes
 /// once the board is all anyone needs.
 pub static SILENT: AtomicBool = AtomicBool::new(false);
+
+/// `--ephemeral` (`UZ_EPHEMERAL`, `ephemeral:` under `uz:`): uz runs in a
+/// throwaway machine, like the pod of `uz ws up NAME --drive`, which is made
+/// new on each start and whose work goes back to the forge. The guard lets
+/// it push to `main` and remove files there; a push can be reverted and
+/// the pod made again. Set once at start.
+pub static EPHEMERAL: AtomicBool = AtomicBool::new(false);
+
+/// Whether uz runs in a throwaway machine ([`EPHEMERAL`]).
+pub(super) fn ephemeral() -> bool {
+    EPHEMERAL.load(Ordering::Relaxed)
+}
 
 /// Whether drive only loops over the board, printing only its own lines.
 pub(super) fn silent() -> bool {

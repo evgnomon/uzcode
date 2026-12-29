@@ -220,7 +220,7 @@ static AI: AtomicBool = AtomicBool::new(false);
 pub static NO_SUBAGENTS: AtomicBool = AtomicBool::new(false);
 /// `--drive`: uz suggests what's next and runs approved work packages; see
 /// [`drive`].
-pub use drive::{DRIVE, SILENT, forge_token, read_issue};
+pub use drive::{DRIVE, EPHEMERAL, SILENT, forge_token, read_issue};
 
 /// Whether subagents are on: the `task` tool, and compaction on a faster model.
 fn subagents() -> bool {
@@ -5592,6 +5592,7 @@ fn start_with(start: Start) -> ExitCode {
     NO_SUBAGENTS.store(has("--no-subagents"), Ordering::Relaxed);
     DRIVE.store(has("--drive"), Ordering::Relaxed);
     SILENT.store(has("--silent"), Ordering::Relaxed);
+    EPHEMERAL.store(has("--ephemeral"), Ordering::Relaxed);
     let search = [
         ("--parallel", Search::Parallel),
         ("--exa", Search::Exa),

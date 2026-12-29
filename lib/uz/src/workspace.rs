@@ -180,6 +180,9 @@ impl Drive {
                     json!({"name": "UZ_DRIVE_NAME", "value": name}),
                     json!({"name": "UZ_API", "value": self.api}),
                     json!({"name": "UZ_FORGE", "value": self.forge}),
+                    // Made new on each start: uz may push and remove there
+                    // without asking.
+                    json!({"name": "UZ_EPHEMERAL", "value": "1"}),
                 ]);
             }
             if let Some(mounts) = main["volumeMounts"].as_array_mut() {
@@ -646,6 +649,10 @@ mod tests {
             json!({"name": "UZ_DRIVE_NAME", "value": "ada"})
         );
         assert_eq!(main["env"][3]["value"], "https://api.example.com");
+        assert_eq!(
+            main["env"][5],
+            json!({"name": "UZ_EPHEMERAL", "value": "1"})
+        );
         assert_eq!(main["volumeMounts"][2]["mountPath"], "/etc/uzcode-drive");
         // A volume of the pod: that's how vault-sync knows to restart it.
         assert_eq!(pod["volumes"][2]["secret"]["secretName"], "drive");

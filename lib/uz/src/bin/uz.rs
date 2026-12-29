@@ -28,6 +28,7 @@ const CHAT_FLAGS: &[&str] = &[
     "--no-subagents",
     "--drive",
     "--silent",
+    "--ephemeral",
     "--parallel",
     "--exa",
     "--duckduckgo",
@@ -138,6 +139,7 @@ fn main() -> ExitCode {
         uz::chat::NO_SUBAGENTS.store(has("--no-subagents"), std::sync::atomic::Ordering::Relaxed);
         uz::chat::DRIVE.store(has("--drive"), std::sync::atomic::Ordering::Relaxed);
         uz::chat::SILENT.store(has("--silent"), std::sync::atomic::Ordering::Relaxed);
+        uz::chat::EPHEMERAL.store(has("--ephemeral"), std::sync::atomic::Ordering::Relaxed);
         return uz::chat::main(
             has("--ask"),
             has("--output"),
@@ -218,6 +220,8 @@ fn print_usage() {
     println!("Run as many as you like, here or in workspaces (`uz ws up NAME --drive`): each");
     println!("takes a package of its own, and the board says which is on what, by the name");
     println!("of its machine or --drive-name. --forge is where it clones repositories from.");
+    println!("`--ephemeral` (set in those workspaces) says it runs on a machine that's made");
+    println!("new each time: pushing to main and removing files there need no yes.");
     println!("Every flag can also be set as UZ_<FLAG> (UZ_NO_SHELL=1) or under `uz:` in");
     println!("config.yaml (no_shell: true); the command line wins, then the environment.");
     println!("Running uzcode yourself? --uzcode-site, --uzcode-api, --uzcode-repo,");

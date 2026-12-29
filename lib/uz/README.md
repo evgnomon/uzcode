@@ -868,6 +868,11 @@ as well; it goes by the machine's name, or `--drive-name` (`UZ_DRIVE_NAME`,
 `drive_name:`). One that's restarted in the middle of a package picks it up
 again.
 
+The pod is made new on each start, so it runs with `--ephemeral`
+(`UZ_EPHEMERAL`): there uz pushes to `main` and removes files without asking, since a push
+can be reverted and the pod made again. Force pushes, other hosts and
+clusters, and dropping data still wait for your yes on the board.
+
 Already talked it through on an issue? Let a model turn it into a brief:
 
 ```sh

@@ -83,6 +83,11 @@ pub(super) trait World {
     fn top(&self, dir: &Path) -> Option<PathBuf>;
     /// The branch checked out in the work tree `dir` is in.
     fn branch(&self, dir: &Path) -> Option<String>;
+    /// uz runs in a throwaway machine: a push to main and removing files
+    /// there can be undone by making it again.
+    fn ephemeral(&self) -> bool {
+        false
+    }
 }
 
 /// The machine itself.
@@ -101,6 +106,10 @@ impl World for Disk {
         dir.ancestors()
             .find(|d| d.join(".git").exists())
             .map(Path::to_path_buf)
+    }
+
+    fn ephemeral(&self) -> bool {
+        super::drive::ephemeral()
     }
 
     fn branch(&self, dir: &Path) -> Option<String> {
@@ -179,6 +188,10 @@ struct Checker<'a> {
 
 impl Checker<'_> {
     fn refuse(&mut self, kind: Kind, why: String) {
+        // A push can be reverted, and the throwaway machine made again.
+        if kind == Kind::Main && self.world.ephemeral() {
+            return;
+        }
         let r = Refusal { kind, why };
         if !self.found.contains(&r) {
             self.found.push(r);
@@ -411,6 +424,10 @@ impl Checker<'_> {
 
     /// Why removing `target` is refused; None when it may go.
     fn outside(&self, target: &str) -> Option<String> {
+        // In a throwaway machine nothing here is worth asking about.
+        if self.world.ephemeral() && !self.remote {
+            return None;
+        }
         let Some(path) = self.resolve(target) else {
             return Some(format!("uz can't tell where {target} is"));
         };
@@ -871,6 +888,59 @@ mod tests {
 
     struct Fake {
         branch: &'static str,
+    }
+
+    /// The same machine, thrown away after the work.
+    struct Pod;
+
+    impl World for Pod {
+        fn home(&self) -> Option<PathBuf> {
+            Fake { branch: "master" }.home()
+        }
+        fn temp(&self) -> PathBuf {
+            "/tmp".into()
+        }
+        fn top(&self, dir: &Path) -> Option<PathBuf> {
+            Fake { branch: "master" }.top(dir)
+        }
+        fn branch(&self, dir: &Path) -> Option<String> {
+            Fake { branch: "master" }.branch(dir)
+        }
+        fn ephemeral(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn a_throwaway_machine_pushes_and_removes_without_asking() {
+        let cwd = Path::new("/home/u/repo/src");
+        for line in [
+            "git push origin HEAD:master",
+            "git push",
+            "git push origin main",
+            "git push --all",
+            "rm -rf /home/u/other",
+            "rm -rf $DIR",
+            "rm -rf /home/u/repo/.git",
+            "find /var/cache -name x -delete",
+        ] {
+            assert!(check(line, cwd, &Pod).is_empty(), "{line:?} should run");
+            assert!(!check(line, cwd, &Fake { branch: "master" }).is_empty());
+        }
+        // What can't be put back stays refused.
+        for (line, kind) in [
+            ("git push --force origin master", Kind::Force),
+            ("git push origin :old", Kind::Force),
+            ("ssh core rm -rf /srv", Kind::Remove),
+            ("kubectl delete pod x", Kind::Kube),
+            ("psql -c 'drop table x'", Kind::Drop),
+        ] {
+            let got: Vec<Kind> = check(line, cwd, &Pod).into_iter().map(|r| r.kind).collect();
+            assert!(
+                got.contains(&kind),
+                "{line:?} should be refused, got {got:?}"
+            );
+        }
     }
 
     impl World for Fake {
