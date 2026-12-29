@@ -207,7 +207,7 @@ fn store() -> Result<uz::secret::Store> {
 /// What the default store has under `<field>.<context>`.
 fn kept(field: &str, context: &str) -> Result<Option<Value>> {
     let store = store()?;
-    if !store.secret_file.is_file() {
+    if !store.exists() {
         return Ok(None);
     }
     let all = store.get()?;

@@ -62,7 +62,7 @@ impl Stripe {
         let Ok(store) = crate::secret::Store::open("") else {
             return Ok(None);
         };
-        if !store.secret_file.is_file() || !store.unattended().unwrap_or(false) {
+        if !store.exists() || !store.unattended().unwrap_or(false) {
             return Ok(None);
         }
         let all = store

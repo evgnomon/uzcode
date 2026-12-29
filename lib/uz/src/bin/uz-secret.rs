@@ -100,6 +100,38 @@ enum Cmd {
         #[command(flatten)]
         name: Name,
     },
+    /// Put one value in a store: the value is stdin, a JSON mapping or text.
+    /// With `secrets_vault` set it goes to the password vault.
+    Set {
+        #[command(flatten)]
+        name: Name,
+        /// Where, e.g. `mail.clusterlean`.
+        #[arg(short, long, value_name = "PATH")]
+        field: String,
+        /// Why it's kept, for the notes of its item in the vault.
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Move top-level keys of a store's file to the password vault, where
+    /// uz reads them from then on (`secrets_vault` under `uz:` names the
+    /// kubeconfig context whose vault it is). Each is read back and compared
+    /// before it leaves the file.
+    ToVault {
+        #[command(flatten)]
+        name: Name,
+        #[arg(short, long = "field", value_name = "KEY", required = true)]
+        fields: Vec<String>,
+        /// Why it's kept, for the items' notes.
+        #[arg(long)]
+        reason: String,
+    },
+    /// Take top-level keys out of a store's file.
+    Remove {
+        #[command(flatten)]
+        name: Name,
+        #[arg(short, long = "field", value_name = "KEY", required = true)]
+        fields: Vec<String>,
+    },
     /// Create a store's password and secret file if missing, then print the
     /// secret file's path (was `ensure_secret`, `ensure_vault`).
     Ensure {
@@ -370,6 +402,43 @@ fn run(cmd: Cmd) -> anyhow::Result<ExitCode> {
             let store = name.store()?;
             let added = store.add(&yaml)?;
             println!("added {} to {}", added.join(", "), store.label());
+        }
+        Cmd::Set {
+            name,
+            field,
+            reason,
+        } => {
+            let mut text = zeroize::Zeroizing::new(String::new());
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)?;
+            let value = match serde_json::from_str(&text) {
+                Ok(value @ serde_json::Value::Object(_)) => value,
+                _ => serde_json::json!(text.trim_end_matches(['\r', '\n'])),
+            };
+            if value == "" {
+                anyhow::bail!("the value is read from stdin, and there is none");
+            }
+            let store = name.store()?;
+            let changed = store.set_because(&field, value, reason.as_deref())?;
+            println!(
+                "{field} in {}: {}",
+                store.label(),
+                if changed { "changed" } else { "as it was" }
+            );
+        }
+        Cmd::ToVault {
+            name,
+            fields,
+            reason,
+        } => {
+            let store = name.store()?;
+            // Someone is there to touch the key, for one only gpg opens.
+            store.to_vault(&fields, &reason)?;
+            println!("{} of {}: in the vault", fields.join(", "), store.label());
+        }
+        Cmd::Remove { name, fields } => {
+            let store = name.store()?;
+            store.remove(&fields)?;
+            println!("removed {} from {}", fields.join(", "), store.label());
         }
         Cmd::Ensure { name, print } => {
             let store = name.store()?;

@@ -67,6 +67,7 @@ pub fn dir() -> PathBuf {
 
 pub mod needs;
 pub mod password_store;
+pub mod shared;
 pub use password_store::PasswordStore;
 
 /// The desktop keyring, read first wherever it has a password.
@@ -123,6 +124,8 @@ pub struct Store {
     gpg: PasswordStore,
     /// Whether this is a profile's own store.
     profiled: bool,
+    /// The name [`shared`] has it by, for a store it may have.
+    shared: Option<String>,
 }
 
 impl Store {
@@ -140,7 +143,22 @@ impl Store {
     pub fn open(name: &str) -> Result<Self> {
         let (profile, dir) = (Profile::load()?, dir());
         let passwords = PasswordStore::configured(&dir, profile.gpg_key.clone())?;
-        Ok(Store::on(&profile, &dir, name, passwords))
+        let mut store = Store::on(&profile, &dir, name, passwords);
+        // A profile's stores are for a machine of its own.
+        if !store.profiled && shared::context().is_some() {
+            store.shared = Some(name.to_string());
+        }
+        Ok(store)
+    }
+
+    /// What the vault has of it, `None` when it's only a file.
+    fn in_vault(&self) -> Result<Option<serde_json::Value>> {
+        self.shared.as_deref().map_or(Ok(None), shared::get)
+    }
+
+    /// Whether there is one: its file, or in the vault.
+    pub fn exists(&self) -> bool {
+        self.secret_file.is_file() || matches!(self.in_vault(), Ok(Some(_)))
     }
 
     fn on(profile: &Profile, dir: &Path, name: &str, passwords: PasswordStore) -> Self {
@@ -158,6 +176,7 @@ impl Store {
             passwords,
             gpg: gpg_store(profile, dir),
             profiled: profile.name.is_some(),
+            shared: None,
         }
     }
 
@@ -204,6 +223,9 @@ impl Store {
     /// from the keyring or a password command, not from gpg, which may need
     /// the GPG key's PIN.
     pub fn unattended(&self) -> Result<bool> {
+        if matches!(self.in_vault(), Ok(Some(_))) {
+            return Ok(true);
+        }
         Ok(self.holder()?.is_some_and(|h| h.kind() != "gpg"))
     }
 
@@ -356,8 +378,33 @@ impl Store {
         Ok(added)
     }
 
-    /// The decrypted secrets as JSON, in file order.
+    /// The decrypted secrets as JSON, in file order. What the vault has of
+    /// the store comes first, and what's only in the file is still found.
     pub fn get(&self) -> Result<serde_json::Value> {
+        let there = match self.in_vault() {
+            // Not read, so what the file has may do.
+            Err(e) if self.secret_file.is_file() => {
+                eprintln!("uz: {}: only its file is read: {e:#}", self.label());
+                None
+            }
+            other => other?,
+        };
+        let Some(serde_json::Value::Object(there)) = there else {
+            return self.get_file();
+        };
+        let mut all = match self.secret_file.is_file() {
+            // One that needs the GPG key isn't worth asking for it.
+            true if self.holder()?.is_some_and(|h| h.kind() != "gpg") => self.get_file()?,
+            _ => serde_json::json!({}),
+        };
+        for (key, value) in there {
+            all[key] = value;
+        }
+        Ok(all)
+    }
+
+    /// What the store's file has.
+    pub fn get_file(&self) -> Result<serde_json::Value> {
         self.require()?;
         let plain = self.decrypt(&self.secret_file)?;
         yaml_to_json(&String::from_utf8_lossy(&plain))
@@ -368,10 +415,28 @@ impl Store {
     /// key is added at the end, keeping the file as it was; changing one
     /// that is there writes the file anew, without its comments.
     pub fn set(&self, path: &str, value: serde_json::Value) -> Result<bool> {
+        self.set_because(path, value, None)
+    }
+
+    /// [`set`](Self::set), with why it's kept for the item's notes when the
+    /// store is in the vault.
+    pub fn set_because(
+        &self,
+        path: &str,
+        value: serde_json::Value,
+        reason: Option<&str>,
+    ) -> Result<bool> {
         let keys: Vec<&str> = path.split('.').filter(|k| !k.is_empty()).collect();
         let Some((top, _)) = keys.split_first() else {
             bail!("no key to set");
         };
+        if let Some(name) = &self.shared {
+            if self.in_vault()?.as_ref().and_then(|v| field(v, path)) == Some(&value) {
+                return Ok(false);
+            }
+            shared::set(name, path, value, reason)?;
+            return Ok(true);
+        }
         self.ensure_password()?;
         let plain = if self.secret_file.is_file() {
             self.decrypt(&self.secret_file)?
@@ -416,6 +481,43 @@ impl Store {
         let password = self.password()?;
         ansible_vault::encrypt_file(&self.secret_file, updated.as_bytes(), key(&password))?;
         Ok(true)
+    }
+
+    /// Moves the top-level keys `tops` of the store's file to the vault,
+    /// `reason` in their notes: each is read back before any leaves the
+    /// file, and the file is left to delete when nothing is.
+    pub fn to_vault(&self, tops: &[String], reason: &str) -> Result<()> {
+        let name = self
+            .shared
+            .as_deref()
+            .context("no vault has the stores: `secrets_vault:` under `uz:` names its context")?;
+        let all = self.get_file()?;
+        for top in tops {
+            let value = all
+                .get(top)
+                .with_context(|| format!("{} has no '{top}'", self.label()))?;
+            shared::put(name, top, value, Some(reason))?;
+        }
+        self.remove(tops)
+    }
+
+    /// Takes the dotted `paths` out of the store's file, which is written
+    /// anew without its comments.
+    pub fn remove(&self, paths: &[String]) -> Result<()> {
+        let mut all = self.get_file()?;
+        for path in paths {
+            let (parent, key) = path.rsplit_once('.').unwrap_or(("", path));
+            parent
+                .split('.')
+                .filter(|k| !k.is_empty())
+                .try_fold(&mut all, |at, k| at.get_mut(k))
+                .and_then(|at| at.as_object_mut()?.shift_remove(key))
+                .with_context(|| format!("{} has no '{path}'", self.label()))?;
+        }
+        let password = self.password()?;
+        let text = Zeroizing::new(serde_yaml::to_string(&all)?);
+        ansible_vault::encrypt_file(&self.secret_file, text.as_bytes(), key(&password))?;
+        Ok(())
     }
 
     /// Opens the secrets in `$EDITOR`, creating the store first if needed.
@@ -765,6 +867,14 @@ mod tests {
             raw(field(&all, "etcd_snapshots.t4.access_key").unwrap()),
             "b"
         );
+        // What's removed goes, at any depth, and nothing else does.
+        let gone = ["hetzner".to_string(), "etcd_snapshots.t4".to_string()];
+        store.remove(&gone).unwrap();
+        assert_eq!(
+            store.get().unwrap(),
+            json!({"etcd_snapshots": {"core": keys}})
+        );
+        assert!(store.remove(&gone[..1]).is_err());
     }
 
     #[test]

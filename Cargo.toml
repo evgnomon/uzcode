@@ -105,3 +105,13 @@ opt-level = 3
 
 [profile.dev.package.salsa20]
 opt-level = 3
+
+# uz logs in to the password vault with 600,000 rounds of these.
+[profile.fast.package.sha2]
+opt-level = 3
+
+[profile.fast.package.hmac]
+opt-level = 3
+
+[profile.fast.package.pbkdf2]
+opt-level = 3

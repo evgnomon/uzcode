@@ -173,7 +173,7 @@ fn vault() -> Result<uz::secret::Store> {
 /// error when it can't be read.
 fn vault_keys_at(field: &str) -> Result<Option<Keys>> {
     let store = vault()?;
-    if !store.secret_file.is_file() {
+    if !store.exists() {
         return Ok(None);
     }
     let all = store.get()?;

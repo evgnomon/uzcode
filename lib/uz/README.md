@@ -612,6 +612,31 @@ directory, and a name given with it is appended (`-r github` is
 always edited with `vi`, the hardened `lib/vi`, on a private temporary copy
 kept in `/dev/shm` when there is one.
 
+### Stores in your password vault
+
+Got [a vault on your cluster](../infra/README.md#your-password-vault)? Then the
+secrets you and your colleagues share needn't be files at all. Make an
+organization `Clusterlean` there, let uz's account join it, and say whose vault it
+is:
+
+```yaml
+uz:
+  secrets_vault: core      # the kubeconfig context; or UZ_SECRETS_VAULT
+```
+
+A store is a collection in it (the default one is `uz`), and each top-level key an
+item. uz looks there first and in the file after, so you can move one key at a
+time. Each is read back and compared before it leaves the file:
+
+```bash
+uz secret to-vault -f mail --reason 'uz mail reads and sends with these'
+uz secret get -f mail.clusterlean              # the same as before
+uz secret set -f hetzner.prod < token          # one value, from stdin
+uz secret remove -f old_thing                  # out of the file for good
+```
+
+uz's own login is in your desktop's keyring, so it needs nobody there.
+
 ### Profiles
 
 A profile is a set of config you switch on and off, like a machine's own

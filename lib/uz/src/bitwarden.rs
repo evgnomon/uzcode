@@ -446,11 +446,74 @@ pub struct Session {
     http: reqwest::Client,
     server: String,
     token: String,
+    /// When the token stops working, in seconds since the epoch.
+    until: u64,
     private: RsaPrivateKey,
 }
 
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default()
+}
+
 impl Session {
+    /// The session, to be kept where the account's login is: it opens as
+    /// much, for as long as its token works.
+    pub fn save(&self) -> Result<Zeroizing<String>> {
+        let private = self.private.to_pkcs8_der()?;
+        Ok(Zeroizing::new(
+            json!({
+                "server": self.server,
+                "token": self.token,
+                "until": self.until,
+                "private": B64.encode(private.as_bytes()),
+            })
+            .to_string(),
+        ))
+    }
+
+    /// A session [`save`](Self::save) kept, `None` when `login`'s server
+    /// doesn't take it any more. It saves a login, of which the server takes
+    /// some ten a minute.
+    pub async fn resume(login: &Login, saved: &[u8]) -> Option<Session> {
+        let saved: Value = serde_json::from_slice(saved).ok()?;
+        let until = saved["until"].as_u64()?;
+        let server = login.server.trim_end_matches('/');
+        if saved["server"] != server || until < now() + 300 {
+            return None;
+        }
+        let private = Zeroizing::new(B64.decode(saved["private"].as_str()?).ok()?);
+        let session = Session {
+            http: client().ok()?,
+            server: server.to_string(),
+            token: text(&saved["token"]),
+            until,
+            private: RsaPrivateKey::from_pkcs8_der(&private).ok()?,
+        };
+        session
+            .call(Method::GET, "accounts/revision-date", None)
+            .await
+            .ok()?;
+        Some(session)
+    }
+
+    /// Logs in. The server takes some ten logins a minute from one address,
+    /// so it may have to wait for its turn.
     pub async fn login(login: &Login) -> Result<Session> {
+        for _ in 0..4 {
+            match Self::login_once(login).await {
+                Err(e) if e.to_string().contains(" 429 ") => {
+                    tokio::time::sleep(Duration::from_secs(20)).await;
+                }
+                other => return other,
+            }
+        }
+        Self::login_once(login).await
+    }
+
+    async fn login_once(login: &Login) -> Result<Session> {
         let http = client()?;
         let server = login.server.trim_end_matches('/').to_string();
         let asked = http
@@ -493,6 +556,7 @@ impl Session {
             http,
             server,
             token: text(&got["access_token"]),
+            until: now() + got["expires_in"].as_u64().unwrap_or_default(),
             private: RsaPrivateKey::from_pkcs8_der(&private)
                 .map_err(|_| anyhow!("the account's private key is damaged"))?,
         })

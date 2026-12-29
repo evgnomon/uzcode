@@ -165,7 +165,7 @@ pub fn check(needs: &[Need]) -> Vec<Found> {
 /// The secrets of `name`, if it opens with nobody there.
 fn unattended_secrets(name: &str) -> Result<Value, String> {
     let store = Store::open(name).map_err(|e| format!("{e:#}"))?;
-    if !store.secret_file.is_file() {
+    if !store.exists() {
         return Err(format!(
             "{} has no {}",
             store_label(name),

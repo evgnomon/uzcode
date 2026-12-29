@@ -24,6 +24,8 @@ use zeroize::Zeroizing;
 
 /// Where the keyring has uz's login, with `.<context>`.
 pub const LOGIN: &str = "vaultwarden";
+/// And its last session.
+const SESSION: &str = "vaultwarden-session";
 /// What `kubectl apply` keeps a copy of a Secret in, values and all.
 const LAST_APPLIED: &str = "kubectl.kubernetes.io/last-applied-configuration";
 
@@ -39,9 +41,21 @@ fn login(context: &str) -> Result<Login> {
     serde_json::from_slice(&kept).context("the vault's login in the keyring")
 }
 
-/// uz's account, logged in.
+/// uz's account, logged in. The keyring keeps the session beside the login,
+/// so a run of commands logs in once.
 pub async fn session(context: &str) -> Result<Session> {
-    Session::login(&login(context)?).await
+    let login = login(context)?;
+    let kept = format!("{SESSION}.{context}");
+    if let Ok(Some(saved)) = PasswordStore::Keyring.get(&kept)
+        && let Some(session) = Session::resume(&login, &saved).await
+    {
+        return Ok(session);
+    }
+    let session = Session::login(&login).await?;
+    if let Err(e) = PasswordStore::Keyring.put(&kept, session.save()?.as_bytes()) {
+        eprintln!("uz: the vault's session isn't kept, so the next command logs in again: {e:#}");
+    }
+    Ok(session)
 }
 
 pub async fn join(context: &str, sync: bool) -> Result<()> {

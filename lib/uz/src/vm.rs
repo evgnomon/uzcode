@@ -710,7 +710,7 @@ impl Credentials {
         for name in [repofqn::fqn(), String::new()] {
             if !self.secrets.contains_key(&name) {
                 let store = crate::secret::Store::open(&name)?;
-                let secrets = match store.secret_file.is_file() {
+                let secrets = match store.exists() {
                     false => None,
                     true => Some(store.get().with_context(|| {
                         format!("reading {} for {key} (or set {env})", store.label())

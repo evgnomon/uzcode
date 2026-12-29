@@ -451,7 +451,9 @@ each one holds:
 ```text
 ~/.config/uzcode/inventory/hosts.yml                       who is in the mesh
 ~/.config/uzcode/inventory/group_vars/uzcode/main.yml     the inputs you set: network, port, MTU
-~/.config/uzcode/inventory/group_vars/uzcode/secrets.yml  every host's private key (ansible-vault)
+~/.config/uzcode/inventory/group_vars/uzcode/secrets.yml  every host's private key (ansible-vault);
+                                                           not there when they are in your password vault,
+                                                           in the store `mesh` (`uz secret get mesh`)
 ~/.config/uzcode/inventory/host_vars/<host>.yml            one host's address, public key, endpoint, services
 ```
 

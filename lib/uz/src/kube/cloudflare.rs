@@ -77,7 +77,7 @@ impl Cloudflare {
         // Only a store that opens without a prompt: the token is no reason
         // to ask for the GPG key.
         let store = crate::secret::Store::open("")?;
-        if !store.secret_file.is_file() || !store.unattended()? {
+        if !store.exists() || !store.unattended()? {
             bail!("CLOUDFLARE_API_TOKEN is not set\n{HINT}");
         }
         let all = store.get().map_err(|e| {

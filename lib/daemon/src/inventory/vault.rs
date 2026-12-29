@@ -47,27 +47,85 @@ struct Secrets {
 const PASSWORD_STORE: &str = "uzcode";
 const PASSWORD_KEY: &str = "vault";
 
-/// The vault password from [`PASSWORD_STORE`], through `uz secret get`
-/// (next to this executable or on PATH), which reads the keyring first,
-/// so it opens with nobody at the terminal. `None` when it can't be had
-/// that way.
-fn from_store() -> Option<String> {
-    use std::process::{Command, Stdio};
+/// The uz secret store the file's content is in instead, when it's in the
+/// password vault (`secrets_vault`, uzcode/uzcode#267).
+const MESH_STORE: &str = "mesh";
+
+/// `uz secret` next to this executable, or on PATH.
+fn uz_secret() -> std::process::Command {
     let program = "uz-secret";
     let beside = std::env::current_exe()
         .ok()
         .and_then(|exe| Some(exe.parent()?.join(program)))
         .filter(|p| p.is_file());
-    let out = match beside {
-        Some(path) => Command::new(path),
-        None => Command::new(program),
+    match beside {
+        Some(path) => std::process::Command::new(path),
+        None => std::process::Command::new(program),
     }
-    .args(["get", PASSWORD_STORE])
-    .stdin(Stdio::null())
-    .stderr(Stdio::null())
-    .output()
-    .ok()
-    .filter(|o| o.status.success())?;
+}
+
+/// What [`MESH_STORE`] has, `None` when there is no such store. One that is
+/// there and can't be read is an error: taken for empty, the keys in it
+/// would be made anew.
+fn from_vault() -> Result<Option<Secrets>> {
+    use std::process::Stdio;
+    // The tests leave the desktop's keyring, and the vault, alone.
+    if cfg!(test) {
+        return Ok(None);
+    }
+    let out = match uz_secret()
+        .args(["get", MESH_STORE])
+        .stdin(Stdio::null())
+        .output()
+    {
+        Ok(out) => out,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => bail!("run uz-secret: {e}"),
+    };
+    let said = String::from_utf8_lossy(&out.stderr);
+    if out.status.success() {
+        let secrets = serde_json::from_slice(&out.stdout).ctx("read the mesh's keys")?;
+        return Ok(Some(secrets));
+    }
+    if said.contains("secret file not found") || said.contains("no vault password for") {
+        return Ok(None);
+    }
+    bail!("the mesh's keys can't be read: {}", said.trim());
+}
+
+/// Puts one key of [`MESH_STORE`], a mapping, in place of what it has.
+fn to_vault(key: &str, value: &impl serde::Serialize) -> Result<()> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = uz_secret()
+        .args(["set", MESH_STORE, "--field", key])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .ctx("run uz-secret")?;
+    let text = serde_json::to_vec(value).ctx("encode secrets")?;
+    // Closed when it's dropped, which is how uz-secret knows it's all.
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(&text).ctx("write to uz-secret")?;
+    }
+    if !child.wait().ctx("run uz-secret")?.success() {
+        bail!("{key} couldn't be put in the vault");
+    }
+    Ok(())
+}
+
+/// The vault password from [`PASSWORD_STORE`], through `uz secret get`,
+/// which reads the keyring first, so it opens with nobody at the terminal.
+/// `None` when it can't be had that way.
+fn from_store() -> Option<String> {
+    use std::process::Stdio;
+    let out = uz_secret()
+        .args(["get", PASSWORD_STORE])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
     let secrets: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
     secrets[PASSWORD_KEY]
         .as_str()
@@ -175,11 +233,13 @@ impl Vault {
         Ok(true)
     }
 
-    /// Decrypt the secrets file, or nothing if it doesn't exist yet.
+    /// Decrypt the secrets file; without one, what the vault has, or nothing.
     fn load(&self) -> Result<Secrets> {
         let raw = match fs::read(&self.path) {
             Ok(raw) => raw,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Secrets::default()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(from_vault()?.unwrap_or_default());
+            }
             Err(e) => bail!("read {}: {e}", self.path.display()),
         };
 
@@ -204,6 +264,18 @@ impl Vault {
     /// Write `secrets` back, encrypted. The plaintext never touches the
     /// disk, and the file is replaced in one rename.
     fn save(&self, secrets: &Secrets) -> Result<()> {
+        // No file, and the vault has them: they go back there.
+        if !self.path.exists()
+            && let Some(there) = from_vault()?
+        {
+            if there.private_keys != secrets.private_keys {
+                to_vault(PRIVATE_KEYS_VAR, &secrets.private_keys)?;
+            }
+            if there.ssh_host_keys != secrets.ssh_host_keys {
+                to_vault(SSH_HOST_KEYS_VAR, &secrets.ssh_host_keys)?;
+            }
+            return Ok(());
+        }
         let body = serde_yaml::to_string(secrets).ctx("encode secrets")?;
 
         let names: Vec<&str> = secrets.private_keys.keys().map(String::as_str).collect();
