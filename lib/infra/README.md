@@ -416,6 +416,58 @@ the snapshot runs twice), shows your namespaces, nodes and Secrets, and is
 deleted. With obs on, the `EtcdSnapshotStale` alert fires when the newest
 snapshot is over two hours old.
 
+## Your password vault
+
+Keep your passwords on your own cluster, and use them from the Bitwarden apps
+you may know already: browser, macOS, Windows, Linux, Android and iOS. It's
+[Vaultwarden](https://github.com/dani-garcia/vaultwarden), and nothing goes
+through Bitwarden: in each app, pick "self-hosted" when you log in and give it
+your address. Your items are encrypted on your device with your master
+password, so your cluster only ever holds what it can't read.
+
+Backups come first, so there's no vault without one:
+
+```bash
+uz kube vault apply          # a bucket next to your etcd snapshots, and its keys
+make -C lib/uz vault-push    # the image that makes the backups, to your registry
+```
+
+Then say where it lives and whose it is, and run `uz kube sync -t vaultwarden`
+(and `-t waf`, so your firewall knows it):
+
+```yaml
+kube:
+  core:
+    vaultwarden_host: vault.example.com
+    vaultwarden_owner: ada@example.com
+    vaultwarden_signups: example.com   # only until you've made your account
+```
+
+Signing up is closed but for that domain, and each address gets a link by mail
+first. Take the line out once you're in; after that people come by invitation.
+
+**Sharing one key, and nothing else.** Your own items stay under your own key.
+To share, make an organization, put the item in one of its collections and
+invite someone to that collection. Everything in one organization is under one
+key that every member has, and the server decides who gets which collection. So
+use an organization for each group you'd trust with the whole of it, and
+collections to keep things tidy inside.
+
+**Every hour a backup** of the database, the attachments and the key your logins
+are signed with goes to the bucket, encrypted to a key your cluster doesn't
+have, and stays a week. The cluster can add one, and can't read or delete any:
+
+```bash
+uz kube vault                # what's in the bucket, the newest last
+uz kube vault now            # one more, right now
+uz kube vault verify         # start a throwaway vault on the newest, with podman
+uz kube vault key FILE       # the key that opens them, locked with a passphrase
+```
+
+Put that last file on a USB stick: without the key, nobody opens a backup, you
+included. With obs on, `VaultBackupStale` fires when the newest is over two
+hours old.
+
 ## Moving data to another location
 
 A Hetzner Volume only attaches in its own location (an UpCloud storage in

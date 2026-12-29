@@ -118,6 +118,9 @@ both:
       iam_host: iam.example.com            the cluster's own IAM, where the
                                            console's people log in
       iam_owner: ada@example.com           made IAM's owner once they sign up
+      vaultwarden_host: vault.example.com  a password vault for the Bitwarden
+                                           apps, after `uz kube vault apply`
+      vaultwarden_owner: ada@example.com   who makes its organizations
 
 `-t smoke` makes a 10Gi test volume (-t failover moves it, -t smoke-clean
 deletes it).

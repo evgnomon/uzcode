@@ -6,16 +6,16 @@
 use anyhow::{Context, Result, bail};
 use base64::Engine;
 use clap::{Parser, Subcommand};
-use cloud::object_storage as os;
 use serde_json::Value;
 use std::path::PathBuf;
 use std::process::{ExitCode, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use uz::kube::bucket::{self, Setup};
 use uz::kube::cluster::current_context;
 use uz::kube::groups::{self, CONTROLLER_JOIN, NAMESPACE};
 use uz::kube::remote::{kubectl, kubectl_json, kubectl_stdin};
 use uz::kube::snapshot::{
-    self, Bucket, Keys, PROBE, READ_VAULT_KEY, SECRET, STALE_AFTER_SECS, Snapshot, VAULT_KEY, age,
+    self, Bucket, Keys, READ_VAULT_KEY, SECRET, STALE_AFTER_SECS, Snapshot, VAULT_KEY, age,
 };
 
 /// etcd's snapshots in object storage outside the cluster (ADR-0002, #103).
@@ -258,52 +258,9 @@ fn read_keys(context: &str) -> Result<Keys> {
     })
 }
 
-/// Tries `f` until it works, for up to two minutes: a new key or policy
-/// takes a while to reach the whole service.
-async fn until_ok<T, F, Fut>(what: &str, f: F) -> Result<T>
-where
-    F: Fn() -> Fut,
-    Fut: std::future::Future<Output = Result<T>>,
-{
-    let started = Instant::now();
-    loop {
-        match f().await {
-            Ok(v) => return Ok(v),
-            Err(e) if started.elapsed() < Duration::from_secs(120) => {
-                eprintln!("waiting for {what} ({e:#})");
-                tokio::time::sleep(Duration::from_secs(10)).await;
-            }
-            Err(e) => return Err(e).with_context(|| format!("{what} doesn't work")),
-        }
-    }
-}
-
-fn store(bucket: &Bucket, keys: &Keys) -> Result<uz::fs::Store> {
-    if bucket.endpoint.is_empty() {
-        bail!("the bucket has no endpoint yet: `uz kube snapshot apply` writes it in");
-    }
-    Ok(
-        uz::fs::Store::new(&bucket.endpoint, &keys.access_key, &keys.secret_key)
-            .in_region(&bucket.region),
-    )
-}
-
 /// The snapshots in the bucket, oldest first.
 async fn snapshots(bucket: &Bucket, keys: &Keys) -> Result<Vec<Snapshot>> {
-    let prefix = if bucket.folder.is_empty() {
-        String::new()
-    } else {
-        format!("{}/", bucket.folder.trim_matches('/'))
-    };
-    let listing = store(bucket, keys)?
-        .list(&bucket.bucket, &prefix, true)
-        .await
-        .with_context(|| format!("listing the {} bucket", bucket.bucket))?;
-    let objects: Vec<(String, u64)> = listing
-        .objects
-        .into_iter()
-        .map(|o| (o.key, o.size))
-        .collect();
+    let objects = bucket::objects(bucket, keys).await?;
     Ok(snapshot::snapshots(&objects, &bucket.folder))
 }
 
@@ -367,36 +324,7 @@ async fn apply(context: &str, take_one: bool) -> Result<()> {
     let creds = uz::vm::cloud_credentials(&bucket.provider)?;
 
     // The service, once for the account.
-    let mut service = match os::find_service(&creds, &bucket.service).await? {
-        Some(s) => s,
-        None => {
-            println!(
-                "making the {} object storage in {}...",
-                bucket.service, bucket.region
-            );
-            os::create_service(&creds, &bucket.service, &bucket.region).await?
-        }
-    };
-    let started = Instant::now();
-    while service.state != "running" || service.endpoint.is_none() {
-        if started.elapsed() > Duration::from_secs(900) {
-            bail!(
-                "the {} object storage is still {:?} after 15 minutes",
-                service.name,
-                service.state
-            );
-        }
-        tokio::time::sleep(Duration::from_secs(10)).await;
-        service = os::service(&creds, &service.uuid).await?;
-    }
-    if service.region != bucket.region {
-        bail!(
-            "the {} object storage is in {}, and snapshots.yaml says {}",
-            service.name,
-            service.region,
-            bucket.region
-        );
-    }
+    let service = bucket::service(&creds, &bucket).await?;
     let endpoint = service.endpoint.clone().unwrap_or_default();
     if bucket.endpoint != endpoint {
         bucket.endpoint = endpoint;
@@ -405,23 +333,7 @@ async fn apply(context: &str, take_one: bool) -> Result<()> {
     }
 
     // The cluster's bucket, and its users.
-    if !os::buckets(&creds, &service.uuid)
-        .await?
-        .contains(&bucket.bucket)
-    {
-        os::create_bucket(&creds, &service.uuid, &bucket.bucket).await?;
-        println!("made the bucket {}", bucket.bucket);
-    }
-    let users = os::users(&creds, &service.uuid).await?;
-    let username = bucket.user();
-    let user = user_with(
-        &creds,
-        &service.uuid,
-        &users,
-        &username,
-        &os::writer_policy(&bucket.bucket),
-    )
-    .await?;
+    let setup = Setup::open(&creds, &service.uuid, &bucket, "etcd-snapshots").await?;
 
     // The controllers' keys: one the user has, from wherever they're
     // kept, else new.
@@ -433,21 +345,9 @@ async fn apply(context: &str, take_one: bool) -> Result<()> {
         }
     };
     let in_cluster = cluster_keys(context).await?.map(|(k, _)| k);
-    let known = [Keys::from_env(), in_vault.clone().flatten(), in_cluster]
-        .into_iter()
-        .flatten()
-        .find(|k| user.access_keys.contains(&k.access_key));
-    let keys = match known {
-        Some(k) => k,
-        None => {
-            let made = os::create_access_key(&creds, &service.uuid, &username).await?;
-            println!("made a new access key for {username}");
-            Keys {
-                access_key: made.id,
-                secret_key: made.secret,
-            }
-        }
-    };
+    let (user, keys) = setup
+        .writer([Keys::from_env(), in_vault.clone().flatten(), in_cluster])
+        .await?;
     match &in_vault {
         Some(have) if have.as_ref() == Some(&keys) => {}
         Some(_) => match keep_in_vault(context, &keys) {
@@ -470,16 +370,19 @@ async fn apply(context: &str, take_one: bool) -> Result<()> {
 
     // The read key, kept outside the cluster only, and what the bucket
     // keeps, which it reads.
-    let read = read_key(context, &creds, &service.uuid, &users, &bucket).await?;
-    set_up_bucket(&creds, &service.uuid, &users, &bucket, &read).await?;
+    let field = format!("{READ_VAULT_KEY}.{context}");
+    let in_vault = vault_read_keys(context).context("the read key lives in the vault")?;
+    let read = setup
+        .reader([Keys::read_from_env(), in_vault], &field, |k| {
+            vault()?.set(&field, k.to_vault()).map(|_| ())
+        })
+        .await?;
+    setup.keep_versions(&read).await?;
 
     // The controllers' keys work, and only these are left.
-    until_ok("the controllers' keys", || snapshots(&bucket, &keys)).await?;
-    for old in user.access_keys.iter().filter(|id| **id != keys.access_key) {
-        os::delete_access_key(&creds, &service.uuid, &username, old).await?;
-        println!("deleted {username}'s old access key {old}");
-    }
-    write_only(&bucket, &keys).await?;
+    bucket::until_ok("the controllers' keys", || snapshots(&bucket, &keys)).await?;
+    setup.only(&user, &keys).await?;
+    bucket::write_only(&bucket, &keys, "the controllers'").await?;
 
     if take_one {
         let made = now(context).await?;
@@ -495,173 +398,6 @@ async fn apply(context: &str, take_one: bool) -> Result<()> {
         println!("{} snapshots in the bucket now", found.len());
     }
     Ok(())
-}
-
-/// The service's user `name`, made when it isn't among `users`, with the
-/// inline policy `policy` in place of the one it had.
-async fn user_with(
-    creds: &Value,
-    uuid: &str,
-    users: &[os::User],
-    name: &str,
-    policy: &Value,
-) -> Result<os::User> {
-    let user = match users.iter().find(|u| u.username == name) {
-        Some(u) => u.clone(),
-        None => {
-            os::create_user(creds, uuid, name).await?;
-            println!("made the user {name}");
-            os::User {
-                username: name.to_string(),
-                access_keys: Vec::new(),
-            }
-        }
-    };
-    os::put_user_policy(creds, uuid, name, "etcd-snapshots", policy).await?;
-    Ok(user)
-}
-
-/// The read key: one the reader has, from the environment or the vault,
-/// else a new one, which goes in the vault (never the cluster) or is
-/// deleted again. The reader's other keys go.
-async fn read_key(
-    context: &str,
-    creds: &Value,
-    uuid: &str,
-    users: &[os::User],
-    bucket: &Bucket,
-) -> Result<Keys> {
-    let name = bucket.reader();
-    let reader = user_with(
-        creds,
-        uuid,
-        users,
-        &name,
-        &os::reader_policy(&bucket.bucket),
-    )
-    .await?;
-    let in_vault = vault_read_keys(context).context("the read key lives in the vault")?;
-    let known = [Keys::read_from_env(), in_vault]
-        .into_iter()
-        .flatten()
-        .find(|k| reader.access_keys.contains(&k.access_key));
-    let read = match known {
-        Some(k) => k,
-        None => {
-            let made = os::create_access_key(creds, uuid, &name).await?;
-            let k = Keys {
-                access_key: made.id,
-                secret_key: made.secret,
-            };
-            let field = format!("{READ_VAULT_KEY}.{context}");
-            if let Err(e) = vault().and_then(|v| v.set(&field, k.to_vault())) {
-                os::delete_access_key(creds, uuid, &name, &k.access_key).await?;
-                return Err(e).context(
-                    "the new read key couldn't go in the vault, its one place outside the \
-                     cluster, so it's deleted again",
-                );
-            }
-            println!("made a read key for restores: it's in the vault ({field}), not the cluster");
-            k
-        }
-    };
-    until_ok("the read key", || snapshots(bucket, &read)).await?;
-    for old in reader
-        .access_keys
-        .iter()
-        .filter(|id| **id != read.access_key)
-    {
-        os::delete_access_key(creds, uuid, &name, old).await?;
-        println!("deleted {name}'s old access key {old}");
-    }
-    Ok(read)
-}
-
-/// Has the bucket keep every version of what's written to it, and expire
-/// each snapshot after keep_days and what was written over or deleted the
-/// same many days later, as the `read` key sees it. Changing that takes
-/// the setup user, with a key made for this and deleted after.
-async fn set_up_bucket(
-    creds: &Value,
-    uuid: &str,
-    users: &[os::User],
-    bucket: &Bucket,
-    read: &Keys,
-) -> Result<()> {
-    let seen = store(bucket, read)?;
-    let versioned = seen.versioning(&bucket.bucket).await? == "Enabled";
-    let want = Some(bucket.keep_days);
-    let lifecycle = seen.expiry(&bucket.bucket).await? == want
-        && seen.noncurrent_expiry(&bucket.bucket).await? == want;
-    let says = format!(
-        "{}: keeps every version; a snapshot expires after {} days, and what was written \
-         over or deleted {} days later",
-        bucket.bucket, bucket.keep_days, bucket.keep_days
-    );
-    if versioned && lifecycle {
-        println!("{says}");
-        return Ok(());
-    }
-    let name = bucket.setup_user();
-    let setup = user_with(creds, uuid, users, &name, &os::setup_policy(&bucket.bucket)).await?;
-    // Keys an interrupted run left.
-    for old in &setup.access_keys {
-        os::delete_access_key(creds, uuid, &name, old).await?;
-    }
-    let made = os::create_access_key(creds, uuid, &name).await?;
-    let admin = store(
-        bucket,
-        &Keys {
-            access_key: made.id.clone(),
-            secret_key: made.secret,
-        },
-    )?;
-    let outcome = async {
-        if !versioned {
-            until_ok("the setup key", || admin.enable_versioning(&bucket.bucket)).await?;
-        }
-        until_ok("the setup key", || {
-            admin.expire_versions_after(&bucket.bucket, bucket.keep_days)
-        })
-        .await
-    }
-    .await;
-    os::delete_access_key(creds, uuid, &name, &made.id).await?;
-    outcome?;
-    println!("{says}");
-    Ok(())
-}
-
-/// Shows the controllers' key puts and can't get or delete: it puts the
-/// empty [`PROBE`] and tries both, until the policy has reached the whole
-/// service.
-async fn write_only(bucket: &Bucket, keys: &Keys) -> Result<()> {
-    let s = store(bucket, keys)?;
-    let started = Instant::now();
-    loop {
-        s.put(&bucket.bucket, PROBE, Vec::new())
-            .await
-            .context("the controllers' key can't put in the bucket")?;
-        let get = s
-            .status_of(reqwest::Method::GET, &bucket.bucket, PROBE)
-            .await?;
-        let delete = s
-            .status_of(reqwest::Method::DELETE, &bucket.bucket, PROBE)
-            .await?;
-        let denied = reqwest::StatusCode::FORBIDDEN;
-        if get == denied && delete == denied {
-            println!("the controllers' key puts, and can't get or delete (both HTTP 403)");
-            return Ok(());
-        }
-        if started.elapsed() > Duration::from_secs(120) {
-            bail!(
-                "the controllers' key still reads (HTTP {get}) or deletes (HTTP {delete}) \
-                 what's in the bucket"
-            );
-        }
-        eprintln!("waiting for the controllers' policy (get: HTTP {get}, delete: HTTP {delete})");
-        tokio::time::sleep(Duration::from_secs(10)).await;
-    }
 }
 
 async fn save(context: &str) -> Result<()> {

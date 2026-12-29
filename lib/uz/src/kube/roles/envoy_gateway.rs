@@ -154,7 +154,8 @@ use super::tokens::API_AUDIENCES;
 pub const READY: &str = "envoy_gateway/edge";
 /// The roles whose Gateways the WAF waits for, so a Gateway made in this
 /// run gets its policy in this run too.
-pub const SITE_ROLES: [&str; 7] = [
+pub const SITE_ROLES: [&str; 8] = [
+    "vaultwarden/*",
     "forgejo/*",
     "rustfs/*",
     "console/*",
@@ -363,6 +364,7 @@ impl Settings {
             super::mail::NAMESPACE => super::mail::WAF_DIRECTIVES,
             super::forgejo::NAMESPACE => super::forgejo::WAF_DIRECTIVES,
             super::registry::NAMESPACE => super::registry::WAF_DIRECTIVES,
+            super::vaultwarden::NAMESPACE => super::vaultwarden::WAF_DIRECTIVES,
             _ => &[],
         };
         builtin

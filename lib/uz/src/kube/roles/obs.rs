@@ -958,6 +958,13 @@ impl Settings {
                     "time() - max(uz_etcd_snapshot_newest_timestamp_seconds) > 7200", "10m",
                     "the newest etcd snapshot in the bucket is over 2 hours old: \
                      `uz kube snapshot` lists them"),
+                // The password vault's, the same way (#262): its `backup`
+                // container says when the newest was made. A cluster
+                // without the vault never fires it.
+                rule("VaultBackupStale",
+                    &format!("time() - max({}) > 7200", crate::kube::vault::NEWEST_METRIC), "10m",
+                    "the newest backup of the password vault is over 2 hours old: \
+                     `uz kube vault` lists them"),
             ],
         });
         std::iter::once(cluster)

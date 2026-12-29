@@ -189,6 +189,11 @@ starts it, and keeps it running.
                               kept. apply makes the bucket and delivers
                               its keys, now takes one, verify restores one
                               into a throwaway server. `uz kube snapshot -h`
+  vault [list|apply|now|verify|key]
+                              the password vault's backups (Vaultwarden,
+                              vaultwarden_host), every hour to a bucket of
+                              its own there, encrypted to a key the
+                              cluster doesn't have. `uz kube vault -h`
   egress                      the egress Floating IPs (#113): who holds
                               each, and what leaves the cluster from it.
                               `uz kube egress -h`
@@ -260,6 +265,7 @@ fn run(args: &[String]) -> Result<()> {
         "usage" => hand_over("uz-kube-usage", rest),
         "group" => hand_over("uz-kube-group", rest),
         "snapshot" => hand_over("uz-kube-snapshot", rest),
+        "vault" => hand_over("uz-kube-vault", rest),
         "egress" => hand_over("uz-kube-egress", rest),
         "volume" => hand_over("uz-kube-volume", rest),
         other => bail!("{USAGE}\n\nunknown command {other:?}"),

@@ -13,7 +13,7 @@ DIST_TARGET := $(or $(TARGET),$(shell uname -m)-unknown-linux-musl)
 ARCH := $(firstword $(subst -, ,$(DIST_TARGET)))
 BINS := uz uz-secret-encrypt uz-secret-decrypt uz-sync uz-kube-sync uz-image-push uz-image-pull uz-secret \
 	uz-image uz-secret-cert uz-deb uz-db uz-net uz-daemon uz-vm uz-new \
-	uz-agent uz-profile uz-terminal uz-mail uz-mail-configure uz-mail-settings uz-mail-domain uz-mail-account uz-mail-pull uz-mail-view uz-mail-send uz-dns uz-fs uz-kube-logs uz-kube-usage uz-kube-group uz-kube-snapshot uz-kube-egress uz-kube-volume uz-forward uz-workspace uz-ci uz-try uz-work
+	uz-agent uz-profile uz-terminal uz-mail uz-mail-configure uz-mail-settings uz-mail-domain uz-mail-account uz-mail-pull uz-mail-view uz-mail-send uz-dns uz-fs uz-kube-logs uz-kube-usage uz-kube-group uz-kube-snapshot uz-kube-vault uz-kube-egress uz-kube-volume uz-forward uz-workspace uz-ci uz-try uz-work
 OUT_DIR := $(ROOT_DIR)/target/$(TARGET:%=%/)$(PROFILE)
 OUTPUTS := $(addprefix $(OUT_DIR)/,$(BINS))
 DIST_OUTPUTS := $(addprefix $(ROOT_DIR)/target/$(DIST_TARGET)/$(PROFILE)/,$(BINS))
@@ -27,7 +27,7 @@ INSTALLED_ALIASES := $(addprefix $(BIN_DIR)/,$(SECRET_ALIASES))
 VERSION ?= $(shell git describe --tags --match 'v*' --abbrev=0 2>/dev/null | sed 's/^v//')
 DEB_ROOT := $(CURDIR)/pkg/debian
 
-.PHONY: all build check install uninstall test lint fmt deb dist publish clean ci-image ci-push
+.PHONY: all build check install uninstall test lint fmt deb dist publish clean ci-image ci-push vault-image vault-push
 
 all: build
 
@@ -91,6 +91,17 @@ ci-image:
 
 ci-push: ci-image
 	@./scripts/ci-image.sh push $(CI_IMAGE) $(TAG) $(REGISTRY)
+
+# The image of the password vault's `backup` container, with the static
+# uz-kube-vault in it, and its push to the cluster's registry.
+VAULT_IMAGE ?= localhost/uzcode-vault
+
+vault-image:
+	@$(CARGO) build -p uz --bin uz-kube-vault --profile $(PROFILE) --target $(DIST_TARGET)
+	@./scripts/vault-image.sh build $(ROOT_DIR)/target/$(DIST_TARGET)/$(PROFILE)/uz-kube-vault $(VAULT_IMAGE) $(TAG)
+
+vault-push: vault-image
+	@./scripts/vault-image.sh push $(VAULT_IMAGE) $(TAG) $(REGISTRY)
 
 uninstall:
 	@rm -f $(INSTALLED) $(INSTALLED_ALIASES)

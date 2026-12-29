@@ -10,6 +10,7 @@
 //! any task starts, and the [`roles`] change that cluster with kubectl and
 //! helm, both pinned to that context.
 
+pub mod bucket;
 pub mod cloudflare;
 pub mod cluster;
 pub mod groups;
@@ -21,6 +22,7 @@ pub mod remote;
 pub mod roles;
 pub mod snapshot;
 pub mod stripe;
+pub mod vault;
 pub mod volume;
 
 use crate::configure::ctx::Ctx;
@@ -55,6 +57,8 @@ pub fn plan(cluster: &Arc<Cluster>, vars: &Vars) -> Result<Plan> {
     roles::console::tasks(&mut plan, cluster, vars, sandbox.console_class())?;
     roles::iam::tasks(&mut plan, cluster, vars, sandbox.iam_class())?;
     roles::clusterlean::tasks(&mut plan, cluster, vars, sandbox.clusterlean_class())?;
+    // The vault, right behind the edge too (#262).
+    roles::vaultwarden::tasks(&mut plan, cluster, vars, sandbox.vaultwarden_class())?;
     roles::mail::tasks(&mut plan, cluster, vars, sandbox.hostnet_class())?;
     roles::dns::tasks(&mut plan, cluster, vars, &layout, sandbox.hostnet_class())?;
     roles::obs::tasks(&mut plan, cluster, vars, &layout)?;

@@ -154,6 +154,10 @@ name = "uz-kube-snapshot"
 path = "src/bin/uz-kube-snapshot.rs"
 
 [[bin]]
+name = "uz-kube-vault"
+path = "src/bin/uz-kube-vault.rs"
+
+[[bin]]
 name = "uz-kube-egress"
 path = "src/bin/uz-kube-egress.rs"
 
@@ -231,3 +235,4 @@ p256 = { version = "0.13", features = ["ecdsa", "pkcs8", "std"] }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29", "layout-cache"] }
 crossterm = { version = "0.29", features = ["event-stream"] }
 unicode-width = "0.2"
+age = { version = "0.13", default-features = false }

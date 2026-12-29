@@ -106,9 +106,9 @@
 //! * `gvisor`: `false` keeps the edge pods on runc (at the top level for
 //!   all clusters, or under `kube.<context>` for one); default `true`.
 //! * `forgejo_gvisor`, `registry_gvisor`, `console_gvisor`, `iam_gvisor`,
-//!   `rustfs_gvisor`, `clusterlean_gvisor`: `false` keeps Forgejo, the
-//!   registry, the console (with its API), IAM, RustFS or clusterlean.com
-//!   on runc (default: `gvisor`'s value).
+//!   `rustfs_gvisor`, `clusterlean_gvisor`, `vaultwarden_gvisor`: `false`
+//!   keeps Forgejo, the registry, the console (with its API), IAM, RustFS,
+//!   clusterlean.com or the vault on runc (default: `gvisor`'s value).
 
 use crate::configure::ctx::Ctx;
 use crate::configure::engine::{Outcome, Plan, Task};
@@ -168,6 +168,8 @@ pub struct Settings {
     pub rustfs: bool,
     /// `clusterlean_gvisor`: clusterlean.com runs on gVisor.
     pub clusterlean: bool,
+    /// `vaultwarden_gvisor`: the password vault runs on gVisor.
+    pub vaultwarden: bool,
     /// The nodes without [`LABEL`]: their containerd has no gVisor yet.
     pub missing: Vec<String>,
     /// The nodes without [`HOSTNET_LABEL`].
@@ -195,6 +197,7 @@ impl Settings {
             iam: var(vars, "iam_gvisor")?.unwrap_or(wanted),
             rustfs: var(vars, "rustfs_gvisor")?.unwrap_or(wanted),
             clusterlean: var(vars, "clusterlean_gvisor")?.unwrap_or(wanted),
+            vaultwarden: var(vars, "vaultwarden_gvisor")?.unwrap_or(wanted),
             missing: without(LABEL),
             missing_hostnet: without(HOSTNET_LABEL),
             nodes: cluster.nodes.len(),
@@ -259,6 +262,13 @@ impl Settings {
             .then(|| CLASS.to_string())
     }
 
+    /// The RuntimeClass the password vault runs with: [`CLASS`] when
+    /// `vaultwarden_gvisor` and every node has it, else none (runc).
+    pub fn vaultwarden_class(&self) -> Option<String> {
+        self.ready(self.vaultwarden, &self.missing)
+            .then(|| CLASS.to_string())
+    }
+
     fn ready(&self, wanted: bool, missing: &[String]) -> bool {
         wanted && self.nodes > 0 && missing.is_empty()
     }
@@ -303,6 +313,7 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<Arc
                 (s.iam, "iam_gvisor", "IAM"),
                 (s.rustfs, "rustfs_gvisor", "RustFS"),
                 (s.clusterlean, "clusterlean_gvisor", "clusterlean.com"),
+                (s.vaultwarden, "vaultwarden_gvisor", "the vault"),
             ] {
                 if !wanted {
                     ctx.note(&format!("{var} is false: {pods} run on runc"));
@@ -341,6 +352,7 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<Arc
                     "RustFS",
                 ),
                 (s.clusterlean, CLASS, LABEL, &s.missing, "clusterlean.com"),
+                (s.vaultwarden, CLASS, LABEL, &s.missing, "the vault"),
             ] {
                 if !wanted {
                     continue;
@@ -373,7 +385,7 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<Arc
 
 /// The roles that label their namespace [`REQUIRED`] and put pods there:
 /// `sandbox/report` runs after them.
-const SANDBOXED_ROLES: [&str; 11] = [
+const SANDBOXED_ROLES: [&str; 12] = [
     "envoy_gateway",
     "forgejo",
     "registry",
@@ -381,6 +393,7 @@ const SANDBOXED_ROLES: [&str; 11] = [
     "console",
     "iam",
     "clusterlean",
+    "vaultwarden",
     "mail",
     "dns",
     "workspace",
@@ -587,6 +600,7 @@ mod tests {
             iam: wanted,
             rustfs: wanted,
             clusterlean: wanted,
+            vaultwarden: wanted,
             missing: missing.clone(),
             missing_hostnet: missing,
             nodes: 3,

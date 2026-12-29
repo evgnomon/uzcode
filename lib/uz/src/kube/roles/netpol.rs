@@ -105,13 +105,14 @@ pub const DENY: &str = "deny-by-default";
 const NAMESPACE_KEY: &str = "kubernetes.io/metadata.name";
 
 /// The namespaces the roles keep closed by default, and who does.
-pub const CHECKED: [(&str, &str); 17] = [
+pub const CHECKED: [(&str, &str); 18] = [
     ("cert-manager", "netpol/cert-manager"),
     ("envoy-gateway-system", "envoy_gateway"),
     ("cnpg-system", "cnpg"),
     ("console", "console"),
     ("iam", "iam"),
     ("clusterlean", "clusterlean"),
+    ("vaultwarden", "vaultwarden"),
     ("forgejo", "forgejo"),
     ("registry", "registry"),
     ("rustfs", "rustfs"),
@@ -126,10 +127,11 @@ pub const CHECKED: [(&str, &str); 17] = [
 ];
 
 /// The backends behind the edge: open while Traefik runs.
-pub const BEHIND_THE_EDGE: [&str; 8] = [
+pub const BEHIND_THE_EDGE: [&str; 9] = [
     "console",
     "iam",
     "clusterlean",
+    "vaultwarden",
     "forgejo",
     "registry",
     "rustfs",
@@ -313,8 +315,9 @@ fn pod_network_addresses<'a>(nodes: impl Iterator<Item = &'a Node>) -> Vec<Value
 /// The roles' namespaces whose pods go out only where they need to
 /// ([`egress`], #188): every one in [`CHECKED`] that has no pod on
 /// [`tokens::MAY_MOUNT`] and isn't an untrusted zone's.
-pub const EGRESS_HELD: [&str; 6] = [
+pub const EGRESS_HELD: [&str; 7] = [
     "clusterlean",
+    "vaultwarden",
     "forgejo",
     "registry",
     "rustfs",

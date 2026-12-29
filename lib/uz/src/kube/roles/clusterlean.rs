@@ -570,18 +570,28 @@ fn wanted_records(
     wanted
 }
 
-/// The site's names, A records to the edge on every name server; a CNAME
-/// in the way goes, as a name can't have both.
 async fn keep_dns(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
-    let zone = names::zone(s.host())?;
+    keep_names(ctx, cluster, s.host(), &s.names()).await
+}
+
+/// The names of `hosts` that are in the zone `zone`: A records to the edge
+/// on every name server of the cluster's; a CNAME in the way goes, as a
+/// name can't have both.
+pub(super) async fn keep_names(
+    ctx: &Ctx,
+    cluster: &Cluster,
+    zone: &str,
+    hosts: &[&str],
+) -> Result<Outcome> {
+    let zone = names::zone(zone)?;
     let answering = dns::answering(&cluster.context).await?;
     let targets = mail::edge_targets(&cluster.context, answering)?;
     if targets.is_empty() {
         bail!("the edge answers on no address yet: uz kube sync -t envoy_gateway");
     }
-    let hosts: Vec<&str> = s
-        .names()
-        .into_iter()
+    let hosts: Vec<&str> = hosts
+        .iter()
+        .copied()
         .filter(|n| names::name(n, &zone).ends_with(&zone))
         .collect();
     let wanted = wanted_records(&zone, &hosts, &targets);
@@ -626,7 +636,7 @@ async fn keep_dns(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome>
     }
     if !failed.is_empty() {
         bail!(
-            "not every name server has clusterlean.com's records: {}\nOnce they're all up, \
+            "not every name server has {zone}'s records: {}\nOnce they're all up, \
              `uz dns sync --from <one that has them>` brings the others in line",
             failed.join("; ")
         );

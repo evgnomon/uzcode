@@ -111,7 +111,7 @@ pub const MAY_MOUNT: [(&str, Option<&str>, &str); 15] = [
 ];
 
 /// The namespaces the roles look after, which [`check`] fails on.
-pub const CHECKED: [&str; 18] = [
+pub const CHECKED: [&str; 19] = [
     "kube-system",
     "cert-manager",
     "envoy-gateway-system",
@@ -119,6 +119,7 @@ pub const CHECKED: [&str; 18] = [
     "console",
     "iam",
     "clusterlean",
+    "vaultwarden",
     "forgejo",
     "registry",
     "rustfs",
@@ -306,7 +307,7 @@ pub fn findings(pods: &Value) -> Findings {
 }
 
 /// The tasks that start the roles' pods.
-pub const AFTER: [&str; 20] = [
+pub const AFTER: [&str; 21] = [
     "envoy_gateway/install*",
     "hcloud_csi/install*",
     "forgejo/install*",
@@ -316,6 +317,7 @@ pub const AFTER: [&str; 20] = [
     "console/install*",
     "iam/install*",
     "clusterlean/install*",
+    "vaultwarden/install*",
     "mail/install*",
     "dns/install*",
     "obs/node-exporter*",
