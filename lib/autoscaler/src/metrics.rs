@@ -146,6 +146,11 @@ const METRICS: &[(&str, &str, &str)] = &[
         "Copies evicted from a node with more of their workload's copies than its host spread allows, so the scheduler spreads them again",
     ),
     (
+        "uz_recovery_kit_newest_timestamp_seconds",
+        "gauge",
+        "When the newest recovery kit was put in its bucket outside the cluster",
+    ),
+    (
         "uz_etcd_snapshot_newest_timestamp_seconds",
         "gauge",
         "When the newest etcd snapshot in the bucket outside the cluster was taken",

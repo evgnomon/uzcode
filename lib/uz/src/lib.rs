@@ -59,6 +59,7 @@ pub mod logs;
 pub mod mail;
 pub mod openrouter;
 pub mod password;
+pub mod pinentry;
 pub mod profile;
 pub mod providers;
 pub mod registry;

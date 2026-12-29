@@ -194,6 +194,9 @@ starts it, and keeps it running.
                               vaultwarden_host), every hour to a bucket of
                               its own there, encrypted to a key the
                               cluster doesn't have. `uz kube vault -h`
+  kit [keys|apply|pull|open]  the recovery kit: what brings the cluster
+                              back when it's gone, outside it and opened
+                              by you only. `uz kube kit -h`
   egress                      the egress Floating IPs (#113): who holds
                               each, and what leaves the cluster from it.
                               `uz kube egress -h`
@@ -266,6 +269,7 @@ fn run(args: &[String]) -> Result<()> {
         "group" => hand_over("uz-kube-group", rest),
         "snapshot" => hand_over("uz-kube-snapshot", rest),
         "vault" => hand_over("uz-kube-vault", rest),
+        "kit" => hand_over("uz-kube-kit", rest),
         "egress" => hand_over("uz-kube-egress", rest),
         "volume" => hand_over("uz-kube-volume", rest),
         other => bail!("{USAGE}\n\nunknown command {other:?}"),

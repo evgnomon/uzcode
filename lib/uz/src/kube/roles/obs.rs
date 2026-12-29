@@ -965,6 +965,12 @@ impl Settings {
                     &format!("time() - max({}) > 7200", crate::kube::vault::NEWEST_METRIC), "10m",
                     "the newest backup of the password vault is over 2 hours old: \
                      `uz kube vault` lists them"),
+                // The recovery kit is written every day, changed or not
+                // (#156). A cluster without one never fires it.
+                rule("RecoveryKitStale",
+                    &format!("time() - max({}) > 129600", crate::kube::kit::NEWEST_METRIC), "10m",
+                    "no recovery kit was written for a day and a half: kubectl -n uz-autoscaler \
+                     logs ds/uz-autoscaler"),
                 // What copies the vault's items into Secrets (#265).
                 rule("VaultSyncStale",
                     &format!("time() - max({}) > 1800", crate::kube::roles::vault_sync::LAST_METRIC), "10m",

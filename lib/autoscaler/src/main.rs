@@ -17,6 +17,7 @@ mod api;
 mod bastion;
 mod decide;
 mod egress;
+mod kit;
 mod lease;
 mod metrics;
 mod moves;
@@ -139,6 +140,8 @@ async fn run() -> Result<()> {
 
     // How fresh etcd's snapshots outside the cluster are (#103).
     tokio::spawn(snapshots::watch(client.clone(), metrics.clone()));
+    // What brings the cluster back, outside it (#156).
+    tokio::spawn(kit::watch(client.clone(), leader.clone(), metrics.clone()));
     // Volumes attached to no server that no PV names, deleted (#18).
     tokio::spawn(volumes::sweep(
         client.clone(),

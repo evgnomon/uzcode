@@ -468,6 +468,29 @@ Put that last file on a USB stick: without the key, nobody opens a backup, you
 included. With obs on, `VaultBackupStale` fires when the newest is over two
 hours old.
 
+## A recovery kit, for the day the cluster is gone
+
+Your snapshots and backups are safe outside the cluster. The keys to them, and
+what a new cluster starts from, live in the cluster and in the vault that runs on
+it. So `uz kube kit` keeps them in one more place, which opens with nothing but you:
+
+```bash
+uz kube kit keys --offline /media/me/usb/core-kit.key   # once: a window asks for a passphrase
+uz kube kit apply                                       # its bucket, and what the cluster never has
+uz kube kit pull                                        # the newest kit, beside your config
+uz kube kit open                                        # what's in it, by name
+```
+
+The autoscaler writes a new kit within a minute of a key changing, and once a day
+anyway, with obs's `RecoveryKitStale` telling you if it stops. It's encrypted to two
+keys, and either opens it: one is locked with your passphrase, the other is the file
+you put on that USB disk. The cluster has neither, so it can write a kit and never
+read one.
+
+Keep the passphrase somewhere that isn't your vault, or not only there. Commit
+`~/.config/uzcode/kube/<context>/kit` with your config, and the kit is wherever your
+config is.
+
 ## Your pods' passwords, from the same vault
 
 Change a password in the Bitwarden app, and your pods have it two minutes

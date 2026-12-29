@@ -16,7 +16,8 @@
 //! What it may do is what its job needs: read and change Nodes (taints,
 //! its finalizer, delete), read and delete Pods (a fenced node's), read
 //! PVs, PVCs and VolumeAttachments (where volumes are bound), create join
-//! tokens in kube-system (create only: it can't read any Secret there),
+//! tokens in kube-system, read the three Secrets there that go in the
+//! recovery kit (#156, [`kit::SECRETS`]) and no others,
 //! read its own ConfigMap and Secrets by name, hold its Lease and write
 //! Events. Whoever holds its Secret can make and delete servers, so it
 //! runs next to etcd and nowhere else.
@@ -45,6 +46,7 @@ use crate::kube::groups::{
     CONTROLLER_JOIN, LEASE, NAMESPACE, STATUS, TOKENS,
 };
 use crate::kube::join::PUBLISHED;
+use crate::kube::kit;
 use crate::kube::roles::console::registry_login;
 use crate::kube::roles::{controllers, netpol};
 use crate::kube::{apply, kubectl, restricted_container, restricted_pod, var};
@@ -136,6 +138,11 @@ pub fn rbac() -> Value {
         }
         b
     };
+    let in_kit: Vec<&str> = kit::SECRETS
+        .iter()
+        .filter(|(ns, _)| *ns == "kube-system")
+        .map(|(_, name)| *name)
+        .collect();
     let items = vec![
         // It watches pods and nodes, and replaces nodes: its own account
         // mounts a token (tokens::MAY_MOUNT), the namespace's default none.
@@ -186,7 +193,7 @@ pub fn rbac() -> Value {
                 named(
                     &[""],
                     &["secrets"],
-                    &[TOKENS, CONTROLLER_JOIN, BASTION_KEYS, CALLHOME],
+                    &[TOKENS, CONTROLLER_JOIN, BASTION_KEYS, CALLHOME, kit::SECRET],
                     &["get"],
                 ),
                 rule(&["coordination.k8s.io"], &["leases"], &["create"]),
@@ -195,13 +202,16 @@ pub fn rbac() -> Value {
             ],
         }),
         binding("Role", NAME, Some(NAMESPACE)),
-        // A new node's join token; create only, so nothing in kube-system
-        // can be read.
+        // A new node's join token, and what goes in the recovery kit, by
+        // name: nothing else in kube-system can be read.
         json!({
             "apiVersion": "rbac.authorization.k8s.io/v1",
             "kind": "Role",
             "metadata": {"name": NAME, "namespace": "kube-system", "labels": labels()},
-            "rules": [rule(&[""], &["secrets"], &["create"])],
+            "rules": [
+                rule(&[""], &["secrets"], &["create"]),
+                named(&[""], &["secrets"], &in_kit, &["get"]),
+            ],
         }),
         binding("Role", NAME, Some("kube-system")),
         // Where the autoscaler says how the groups are doing (#97).
@@ -557,14 +567,19 @@ mod tests {
     }
 
     #[test]
-    fn may_only_create_secrets_in_kube_system() {
+    fn creates_secrets_in_kube_system_and_reads_the_kits_only() {
         let r = rbac();
         let items = r["items"].as_array().unwrap();
         let kube_system = items
             .iter()
             .find(|i| i["kind"] == "Role" && i["metadata"]["namespace"] == "kube-system")
             .unwrap();
-        assert_eq!(kube_system["rules"].as_array().unwrap().len(), 1);
+        assert_eq!(kube_system["rules"].as_array().unwrap().len(), 2);
+        assert_eq!(kube_system["rules"][1]["verbs"], json!(["get"]));
+        assert_eq!(
+            kube_system["rules"][1]["resourceNames"],
+            json!(["uzcode-signer", "hcloud", "uz-etcd-snapshots"])
+        );
         assert_eq!(kube_system["rules"][0]["verbs"], json!(["create"]));
         let own = items
             .iter()
@@ -578,7 +593,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             secrets["resourceNames"],
-            json!([TOKENS, CONTROLLER_JOIN, BASTION_KEYS, CALLHOME])
+            json!([TOKENS, CONTROLLER_JOIN, BASTION_KEYS, CALLHOME, kit::SECRET])
         );
         // A new bastion's token may patch where it checks in, nothing more.
         let checkin = items
