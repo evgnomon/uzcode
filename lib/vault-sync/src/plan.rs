@@ -159,6 +159,7 @@ mod tests {
                 .map(|(k, v)| (k.to_string(), Zeroizing::new(v.to_string())))
                 .collect(),
             trashed: false,
+            note: true,
         }
     }
 

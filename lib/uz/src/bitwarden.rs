@@ -334,6 +334,8 @@ pub struct Item {
     /// order the apps show them. A name can be there twice.
     pub values: Vec<(String, Zeroizing<String>)>,
     pub trashed: bool,
+    /// A secure note, as [`Session::make_item`] makes them.
+    pub note: bool,
 }
 
 /// What an account sees of its organizations.
@@ -427,6 +429,7 @@ fn item(organizations: &[Organization], cipher: &Value) -> Result<Item> {
         },
         values: values(&key, cipher)?,
         trashed: !cipher["deletedDate"].is_null(),
+        note: cipher["type"] == 2,
         organization,
     })
 }

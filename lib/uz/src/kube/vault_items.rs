@@ -178,6 +178,62 @@ pub async fn list(context: &str) -> Result<()> {
     Ok(())
 }
 
+/// The first line of stdin, a value nobody has to see typed.
+fn from_stdin() -> Result<Zeroizing<String>> {
+    let mut line = Zeroizing::new(String::new());
+    std::io::stdin().read_line(&mut line)?;
+    let value = Zeroizing::new(line.trim_end_matches(['\r', '\n']).to_string());
+    if value.is_empty() {
+        bail!("the new value is the first line of stdin, and there is none");
+    }
+    Ok(value)
+}
+
+pub async fn set(context: &str, organization: &str, place: &str, field: &str) -> Result<()> {
+    let value = from_stdin()?;
+    let session = session(context).await?;
+    let vault = session.vault().await?;
+    let organization = vault.organization(organization)?;
+    let item = find(&vault, organization, place)?;
+    if !item.note {
+        bail!("{place} wasn't made by uz: change it in a Bitwarden app");
+    }
+    let mut values = item.values.clone();
+    let (_, there) = values
+        .iter_mut()
+        .find(|(name, _)| name == field)
+        .with_context(|| format!("{place} has no field {field}"))?;
+    *there = value;
+    let new = NewItem {
+        name: &item.name,
+        notes: &item.notes,
+        values: &values,
+    };
+    session.change_item(organization, &item.id, &new).await?;
+    println!("changed {field} of {place} in {}", organization.name);
+    Ok(())
+}
+
+/// The one item at `COLLECTION/ITEM`.
+fn find<'a>(vault: &'a Vault, organization: &Organization, place: &str) -> Result<&'a Item> {
+    let (collection, name) = place
+        .split_once('/')
+        .context("an item is given as COLLECTION/ITEM")?;
+    let collection = vault
+        .collection(organization, collection)
+        .with_context(|| format!("{} has no collection {collection}", organization.name))?;
+    let found: Vec<&Item> = vault
+        .items
+        .iter()
+        .filter(|i| !i.trashed && i.name == name && i.collections.contains(&collection.id))
+        .collect();
+    match found[..] {
+        [one] => Ok(one),
+        [] => bail!("{} has no item {place}", organization.name),
+        _ => bail!("{} has two items {place}", organization.name),
+    }
+}
+
 async fn secret(context: &str, namespace: &str, name: &str) -> Result<Option<Value>> {
     let out = kubectl(
         context,

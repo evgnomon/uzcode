@@ -101,6 +101,14 @@ enum Command {
     /// The items of the organizations uz's account is in, with the names of
     /// their fields. Never a value.
     Items,
+    /// Change one field of an item uz made: the new value is the first line
+    /// of stdin. For `core`, vault-sync takes it from there.
+    Set {
+        organization: String,
+        #[arg(value_name = "COLLECTION/ITEM")]
+        item: String,
+        field: String,
+    },
     /// Hand Secrets over to vault-sync: each becomes an item in the vault's
     /// `core`, is read back and compared, and is changed there from then on.
     /// The Secret itself stays as it is, so nothing restarts.
@@ -157,6 +165,11 @@ async fn run(cli: Cli) -> Result<()> {
             email,
         } => items::confirm(&context, &organization, &email).await,
         Command::Items => items::list(&context).await,
+        Command::Set {
+            organization,
+            item,
+            field,
+        } => items::set(&context, &organization, &item, &field).await,
         Command::Take { secrets, reason } => items::take(&context, &secrets, &reason).await,
         Command::Agent { .. } => unreachable!("handled above"),
     }
