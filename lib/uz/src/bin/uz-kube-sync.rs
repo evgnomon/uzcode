@@ -121,6 +121,8 @@ both:
       vaultwarden_host: vault.example.com  a password vault for the Bitwarden
                                            apps, after `uz kube vault apply`
       vaultwarden_owner: ada@example.com   who makes its organizations
+      vault_sync_namespaces: [my-app]      where the vault's `core` items
+                                           become Secrets by themselves
 
 `-t smoke` makes a 10Gi test volume (-t failover moves it, -t smoke-clean
 deletes it).

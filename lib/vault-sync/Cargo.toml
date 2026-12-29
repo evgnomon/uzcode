@@ -1,0 +1,37 @@
+# License-Identifier: HGL
+# Copyright (C) The uzcode Authors (see AUTHORS)
+
+[package]
+name = "uzcode-vault-sync"
+version = "0.1.0"
+edition.workspace = true
+description = "Copies the items of the password vault's `core` organization into Kubernetes Secrets (#265)"
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[lib]
+name = "vault_sync"
+
+[[bin]]
+name = "uzcode-vault-sync"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+axum = { workspace = true, features = ["http1", "tokio"] }
+# As the autoscaler has them: rustls-graviola is the TLS provider, so the
+# whole binary stays pure Rust.
+k8s-openapi = { version = "0.29", features = ["v1_36"] }
+kube = { version = "5.3", default-features = false, features = ["client", "rustls-tls"] }
+rustls-graviola = "0.4"
+serde_json = { workspace = true, features = ["preserve_order"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "signal", "net"] }
+# The vault's client, and what the role calls things.
+uz = { path = "../uz" }
+zeroize = "1"
+
+[dev-dependencies]
+base64 = "0.22"
+reqwest = { workspace = true, features = ["json", "query", "rustls-no-provider"] }
+tempfile.workspace = true

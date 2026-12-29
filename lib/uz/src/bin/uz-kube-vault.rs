@@ -23,6 +23,7 @@ use uz::kube::vault::{
     self, Backup, FIELDS, KEY_FIELD, METRICS_PORT, NEWEST_METRIC, READ_FIELD, SECRET, SIZE_METRIC,
     WRITE_FIELD,
 };
+use uz::kube::vault_items as items;
 
 /// Vaultwarden's backups in object storage outside the cluster (#262).
 ///
@@ -50,7 +51,10 @@ const EXAMPLES: &str = "Examples:
   uz kube vault                the backups in the bucket, the newest last
   uz kube vault now            make one now
   uz kube vault verify         start a throwaway vault here on the newest
-  uz kube vault key FILE       the private key, locked with a passphrase, to keep elsewhere";
+  uz kube vault key FILE       the private key, locked with a passphrase, to keep elsewhere
+  uz kube vault items          what the organizations have, by name, never a value
+  uz kube vault take my-app/smtp --reason 'the mail account orders go out from'
+                               hand a Secret over: an item in `core`, kept by vault-sync";
 
 #[derive(Subcommand)]
 enum Command {
@@ -80,6 +84,33 @@ enum Command {
     /// passphrase it asks for: `age -d FILE` opens it. For a USB stick: with
     /// this machine gone and no copy of the key, the backups open for no one.
     Key { file: PathBuf },
+    /// Accept an invitation to an organization, for uz's own account or
+    /// vault-sync's: the link it was mailed as is read from stdin. The
+    /// account is made with a password nobody sees; uz's is kept in this
+    /// desktop's keyring, vault-sync's in the cluster. Then whoever invited
+    /// it confirms it.
+    Join {
+        /// The account is vault-sync's.
+        #[arg(long)]
+        sync: bool,
+    },
+    /// Invite an address to an organization, as a plain user.
+    Invite { organization: String, email: String },
+    /// Confirm a member who accepted: only then can they read anything.
+    Confirm { organization: String, email: String },
+    /// The items of the organizations uz's account is in, with the names of
+    /// their fields. Never a value.
+    Items,
+    /// Hand Secrets over to vault-sync: each becomes an item in the vault's
+    /// `core`, is read back and compared, and is changed there from then on.
+    /// The Secret itself stays as it is, so nothing restarts.
+    Take {
+        #[arg(required = true, value_name = "NAMESPACE/SECRET")]
+        secrets: Vec<String>,
+        /// Why the cluster has them, for the items' notes.
+        #[arg(long)]
+        reason: String,
+    },
     /// The `backup` container of the vault's pod.
     #[command(hide = true)]
     Agent { data: PathBuf },
@@ -116,6 +147,17 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Now => now(&context).await,
         Command::Verify { backup } => verify(&context, backup.as_deref()).await,
         Command::Key { file } => key(&context, &file),
+        Command::Join { sync } => items::join(&context, sync).await,
+        Command::Invite {
+            organization,
+            email,
+        } => items::invite(&context, &organization, &email).await,
+        Command::Confirm {
+            organization,
+            email,
+        } => items::confirm(&context, &organization, &email).await,
+        Command::Items => items::list(&context).await,
+        Command::Take { secrets, reason } => items::take(&context, &secrets, &reason).await,
         Command::Agent { .. } => unreachable!("handled above"),
     }
 }

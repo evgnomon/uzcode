@@ -32,7 +32,7 @@ pub const API_AUDIENCES: [&str; 2] = ["https://kubernetes.default.svc.cluster.lo
 /// Who may hold an API token: a namespace, and its workload (`Kind/name`
 /// of the pod's owner, a Deployment for a ReplicaSet's pods) or `None`
 /// for every pod in it, and what it does with the API.
-pub const MAY_MOUNT: [(&str, Option<&str>, &str); 15] = [
+pub const MAY_MOUNT: [(&str, Option<&str>, &str); 16] = [
     (
         "kube-system",
         Some("Deployment/coredns"),
@@ -108,10 +108,15 @@ pub const MAY_MOUNT: [(&str, Option<&str>, &str); 15] = [
         Some("Deployment/uz-ci"),
         "starts and cleans up the CI jobs' pods",
     ),
+    (
+        "vault-sync",
+        Some("Deployment/vault-sync"),
+        "writes the vault's items into Secrets, and restarts what uses them",
+    ),
 ];
 
 /// The namespaces the roles look after, which [`check`] fails on.
-pub const CHECKED: [&str; 19] = [
+pub const CHECKED: [&str; 20] = [
     "kube-system",
     "cert-manager",
     "envoy-gateway-system",
@@ -120,6 +125,7 @@ pub const CHECKED: [&str; 19] = [
     "iam",
     "clusterlean",
     "vaultwarden",
+    "vault-sync",
     "forgejo",
     "registry",
     "rustfs",
@@ -307,7 +313,7 @@ pub fn findings(pods: &Value) -> Findings {
 }
 
 /// The tasks that start the roles' pods.
-pub const AFTER: [&str; 21] = [
+pub const AFTER: [&str; 22] = [
     "envoy_gateway/install*",
     "hcloud_csi/install*",
     "forgejo/install*",
@@ -318,6 +324,7 @@ pub const AFTER: [&str; 21] = [
     "iam/install*",
     "clusterlean/install*",
     "vaultwarden/install*",
+    "vault_sync/install*",
     "mail/install*",
     "dns/install*",
     "obs/node-exporter*",

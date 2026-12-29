@@ -36,6 +36,7 @@
 //! shell function.
 
 pub mod backup;
+pub mod bitwarden;
 pub mod chat;
 pub mod ci;
 pub mod claude;

@@ -105,7 +105,7 @@ pub const DENY: &str = "deny-by-default";
 const NAMESPACE_KEY: &str = "kubernetes.io/metadata.name";
 
 /// The namespaces the roles keep closed by default, and who does.
-pub const CHECKED: [(&str, &str); 18] = [
+pub const CHECKED: [(&str, &str); 19] = [
     ("cert-manager", "netpol/cert-manager"),
     ("envoy-gateway-system", "envoy_gateway"),
     ("cnpg-system", "cnpg"),
@@ -113,6 +113,7 @@ pub const CHECKED: [(&str, &str); 18] = [
     ("iam", "iam"),
     ("clusterlean", "clusterlean"),
     ("vaultwarden", "vaultwarden"),
+    ("vault-sync", "vault_sync"),
     ("forgejo", "forgejo"),
     ("registry", "registry"),
     ("rustfs", "rustfs"),

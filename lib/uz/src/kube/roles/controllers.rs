@@ -51,7 +51,7 @@ pub fn toleration() -> Value {
 /// What may run on a controller: a namespace, and its workload (a
 /// Deployment's or DaemonSet's name) or `None` for every pod in it, and
 /// why it's there.
-pub const ON_CONTROLLERS: [(&str, Option<&str>, &str); 9] = [
+pub const ON_CONTROLLERS: [(&str, Option<&str>, &str); 10] = [
     (
         "kube-system",
         None,
@@ -77,6 +77,11 @@ pub const ON_CONTROLLERS: [(&str, Option<&str>, &str); 9] = [
         "uz-autoscaler",
         Some("uz-autoscaler"),
         "replaces the nodes, controllers too, with what a new controller joins with",
+    ),
+    (
+        "vault-sync",
+        Some("vault-sync"),
+        "logs in to the vault and writes the Secrets pods use",
     ),
     (
         "obs",

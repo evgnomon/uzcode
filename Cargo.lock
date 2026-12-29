@@ -6651,6 +6651,7 @@ dependencies = [
  "reqwest",
  "roxmltree",
  "rpassword",
+ "rsa",
  "rustls",
  "rustls-graviola",
  "rustls-platform-verifier",
@@ -6659,6 +6660,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "sha1 0.10.7",
  "sha2 0.11.0",
  "tar",
  "tempfile",
@@ -6768,6 +6770,24 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+]
+
+[[package]]
+name = "uzcode-vault-sync"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "k8s-openapi",
+ "kube",
+ "reqwest",
+ "rustls-graviola",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uz",
+ "zeroize",
 ]
 
 [[package]]

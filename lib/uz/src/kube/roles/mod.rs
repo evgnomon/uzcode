@@ -28,5 +28,6 @@ pub mod registry;
 pub mod rustfs;
 pub mod sandbox;
 pub mod tokens;
+pub mod vault_sync;
 pub mod vaultwarden;
 pub mod workspace;

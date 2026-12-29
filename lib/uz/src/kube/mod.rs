@@ -23,6 +23,7 @@ pub mod roles;
 pub mod snapshot;
 pub mod stripe;
 pub mod vault;
+pub mod vault_items;
 pub mod volume;
 
 use crate::configure::ctx::Ctx;
@@ -59,6 +60,8 @@ pub fn plan(cluster: &Arc<Cluster>, vars: &Vars) -> Result<Plan> {
     roles::clusterlean::tasks(&mut plan, cluster, vars, sandbox.clusterlean_class())?;
     // The vault, right behind the edge too (#262).
     roles::vaultwarden::tasks(&mut plan, cluster, vars, sandbox.vaultwarden_class())?;
+    // What copies its organization's items into Secrets (#265).
+    roles::vault_sync::tasks(&mut plan, cluster, vars)?;
     roles::mail::tasks(&mut plan, cluster, vars, sandbox.hostnet_class())?;
     roles::dns::tasks(&mut plan, cluster, vars, &layout, sandbox.hostnet_class())?;
     roles::obs::tasks(&mut plan, cluster, vars, &layout)?;

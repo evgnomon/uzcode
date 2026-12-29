@@ -34,6 +34,7 @@ members = [
     "lib/terminal",
     "lib/trust_ca",
     "lib/uz",
+    "lib/vault-sync",
     "lib/vi",
     "lib/vm",
     "lib/workspace_spec",

@@ -468,6 +468,57 @@ Put that last file on a USB stick: without the key, nobody opens a backup, you
 included. With obs on, `VaultBackupStale` fires when the newest is over two
 hours old.
 
+## Your pods' passwords, from the same vault
+
+Change a password in the Bitwarden app, and your pods have it two minutes
+later. No command, no file in a repo. `vault-sync` is a small service that looks
+at one organization in your vault, `core`, and keeps a Kubernetes Secret for
+each item. There's no mapping to write, the names say it:
+
+* a collection is a namespace,
+* an item is a Secret, and its fields are the Secret's keys,
+* why the Secret is there goes in the item's notes.
+
+When a Secret changes, the Deployments, StatefulSets and DaemonSets that read it
+restart. A Secret it didn't make it leaves alone, a deleted item leaves its
+Secret where it is, and both show up in the `VaultSyncProblem` alert, with obs
+on. While the vault is down your pods keep the Secrets they have.
+
+Say which namespaces take their Secrets from the vault. In any other it isn't
+allowed to read one:
+
+```yaml
+kube:
+  core:
+    vault_sync_namespaces: [my-app]
+```
+
+It has an account of its own, and so has uz on your machine. In the web vault,
+make the organization `core` and invite uz's address to it as an admin. The
+rest goes from here, each `join` reading the link the invitation was mailed as:
+
+```bash
+make -C lib/vault-sync push                         # its image, to your registry
+uz kube sync -t vault_sync                          # its namespace and what it may do
+uz kube vault join                                  # uz's account; confirm it in the web vault
+uz kube vault invite core vault-sync@example.com
+uz kube vault join --sync                           # vault-sync's account
+uz kube vault confirm core vault-sync@example.com
+uz kube sync -t vault_sync                          # and it runs
+```
+
+Hand over the Secrets you have, one by one. Each is put in the vault, read back
+and compared before anything counts on it, and nothing restarts:
+
+```bash
+uz kube vault take my-app/smtp --reason 'the mail account orders go out from'
+uz kube vault items                                 # what's there, by name, never a value
+```
+
+Its login is in the cluster, in a namespace on the controllers, and whoever takes
+it reads all of `core`. So keep `core` for what pods use, and what people use in
+another organization.
+
 ## Moving data to another location
 
 A Hetzner Volume only attaches in its own location (an UpCloud storage in

@@ -965,6 +965,16 @@ impl Settings {
                     &format!("time() - max({}) > 7200", crate::kube::vault::NEWEST_METRIC), "10m",
                     "the newest backup of the password vault is over 2 hours old: \
                      `uz kube vault` lists them"),
+                // What copies the vault's items into Secrets (#265).
+                rule("VaultSyncStale",
+                    &format!("time() - max({}) > 1800", crate::kube::roles::vault_sync::LAST_METRIC), "10m",
+                    "vault-sync hasn't compared the vault and the Secrets for half an hour: \
+                     a password changed in the vault doesn't reach its pods; kubectl -n \
+                     vault-sync logs deployment/vault-sync"),
+                rule("VaultSyncProblem",
+                    &format!("max({}) > 0", crate::kube::roles::vault_sync::PROBLEMS_METRIC), "15m",
+                    "vault-sync left {{ $value }} of the vault's items or their Secrets alone: \
+                     kubectl -n vault-sync logs deployment/vault-sync says which and why"),
             ],
         });
         std::iter::once(cluster)
