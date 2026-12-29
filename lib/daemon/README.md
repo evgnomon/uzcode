@@ -285,6 +285,10 @@ webhook as the others. To see them:
 uz kube logs --since 1h 'journal.identifier:=falco' 'falco.rule:*'
 ```
 
+One thing is logged but doesn't alert: gVisor attaching to its own
+processes with ptrace, which it does thousands of times a day. Any other
+ptrace does, also from a pod that dresses up as gVisor.
+
 ### A kernel of their own for the edge
 
 The pods that take connections straight from the internet, Envoy,

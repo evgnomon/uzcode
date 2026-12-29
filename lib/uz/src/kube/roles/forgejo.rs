@@ -838,7 +838,7 @@ impl Settings {
             extra.extend(self.policies());
         }
         let (gate_key, gate_hash) = gate.annotation();
-        let [gate_config, gate_tls] = gate.volumes();
+        let [gate_config, gate_tls, gate_run] = gate.volumes();
         let mut values = json!({
             "persistence": {
                 "enabled": true,
@@ -887,6 +887,7 @@ impl Settings {
                 {"name": "theme", "configMap": {"name": THEME}},
                 gate_config,
                 gate_tls,
+                gate_run,
             ],
             // The gate, beside Forgejo: the chart takes no init containers
             // of ours for a native sidecar.
@@ -3333,7 +3334,9 @@ mod tests {
             .iter()
             .filter_map(|v| v["name"].as_str())
             .collect();
-        assert!(volumes.contains(&"mesh-config") && volumes.contains(&"mesh-tls"));
+        for volume in gate["volumeMounts"].as_array().unwrap() {
+            assert!(volumes.contains(&volume["name"].as_str().unwrap()));
+        }
         assert!(v["gitea"]["podAnnotations"]["uzcode.ai/mesh-config"].is_string());
     }
 

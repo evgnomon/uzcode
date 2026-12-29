@@ -92,6 +92,10 @@
 //! `vmalert-logs` fires `K3sExited` when one exits on its own
 //! ([`k3s_rules`]).
 //!
+//! `vmalert-logs` fires `MeshCertificateEnding` when a gate or a caller of
+//! the mesh serves a certificate with less than a day left (#276), which
+//! each says in its log ([`mesh_rules`]).
+//!
 //! Neither namespace takes a connection but what its pods need (#24,
 //! [`netpol`]): VictoriaLogs takes vl-collector's writes and every node's
 //! host's ([`netpol::hosts`]), the stores and both vmalerts take the API
@@ -326,7 +330,7 @@ pub const RELEASES: &[Release] = &[
         chart: "vm/victoria-metrics-alert",
         version: "0.50.0",
         step: "log-alerts",
-        title: "Run vmalert against VictoriaLogs: alerts on Falco's events, kube-bench's regressions, IAM's break-glass changes and k3s's exits",
+        title: "Run vmalert against VictoriaLogs: alerts on Falco's events, kube-bench's regressions, IAM's break-glass changes, k3s's exits and the mesh's certificates",
         daemon: false,
     },
     Release {
@@ -776,7 +780,7 @@ impl Settings {
                     "remoteRead": {"url": metrics_url},
                     "extraArgs": {"rule.defaultRuleType": "vlogs"},
                     "service": {"annotations": scrape(ALERTS_PORT)},
-                    "config": {"alerts": {"groups": [runtime_rules(), bench_rules(), break_glass_rules(), k3s_rules()]}},
+                    "config": {"alerts": {"groups": [runtime_rules(), bench_rules(), break_glass_rules(), k3s_rules(), mesh_rules()]}},
                     // On the workers, with VictoriaLogs: not the controllers.
                     "podSecurityContext": pod_sc,
                     "securityContext": container_sc,
@@ -1012,14 +1016,28 @@ const NODE_MEMORY_KEEP: &str = "30m";
 /// session's shells and binaries are one alert, not one a minute.
 const RUNTIME_KEEP: &str = "1h";
 
+/// gVisor's Sentry attaching to its own stub processes as each sandbox
+/// starts, which is how its systrap platform runs the pod's programs:
+/// thousands of events a day that aren't an alert. They stay in
+/// VictoriaLogs, as Falco still reports them. The Sentry runs as `exe` (it
+/// starts itself again through `/proc/self/exe`), under containerd's shim.
+/// A pod on runc can fake all of that but not the last condition: Falco
+/// knows its namespace, and knows none for a sandbox's own processes.
+const GVISOR_PTRACE: &str = "falco.rule:=\"PTRACE attached to process\" \
+    falco.proc.name:=exe \
+    falco.proc.exepath:~\"^/usr/local/lib/uzcode/gvisor/[^/]+/gvisor-bin/gvisor_sentry$\" \
+    falco.proc.pname:=\"containerd-shim\" \
+    falco.k8s.ns.name:=\"\"";
+
 /// `vmalert-logs`' group: `RuntimeDetection` for every Falco rule that
-/// matched on a node in the last minute (its heartbeat aside), one alert
-/// per node, rule, priority, namespace and pod, which are its labels. It
+/// matched on a node in the last minute (its heartbeat and
+/// [`GVISOR_PTRACE`] aside), one alert per node, rule, priority, namespace and pod, which are its labels. It
 /// fires on the next evaluation after the event and goes once
 /// [`RUNTIME_KEEP`] passes without another.
 pub fn runtime_rules() -> Value {
     let expr = format!(
         "journal.identifier:=falco falco.rule:* -falco.rule:=\"{FALCO_HEARTBEAT}\" \
+         -({GVISOR_PTRACE}) \
          | stats by (host, falco.rule, falco.priority, falco.k8s.ns.name, falco.k8s.pod.name) \
          count() as events \
          | rename falco.rule as rule, falco.priority as priority, \
@@ -1152,6 +1170,47 @@ pub fn k3s_rules() -> Value {
                     {{ $value }} times in the last 10 minutes",
                 "description": "uz kube logs --since 1h 'host:={{ $labels.host }}' \
                     'journal.identifier:=k3s' shows what k3s said before it went",
+            },
+        }],
+    })
+}
+
+/// `vmalert-logs`' group for the mesh (#276): `MeshCertificateEnding` for
+/// every gate and caller whose last line on the certificate it serves
+/// ([`mesh::SERVES`]) gives it less than a day. cert-manager renews one
+/// more than two days before it ends, so by then the renewal, or the Envoy
+/// taking it, has failed for a day. It goes with the first line on a new
+/// one, or [`mesh::SERVES_WINDOW`] after the pod's last.
+pub fn mesh_rules() -> Value {
+    let expr = format!(
+        "_time:{} kubernetes.container_name:in({}, {}) \"{} ends\" \
+         | extract \"ends=<ends> days=<days> serial=\" from _msg \
+         | stats by (kubernetes.pod_namespace, kubernetes.pod_name, kubernetes.container_name) \
+         row_max(_time, ends, days) as latest \
+         | unpack_json from latest | filter days:=0 \
+         | stats by (kubernetes.pod_namespace, kubernetes.pod_name, kubernetes.container_name, ends) \
+         count() as ending \
+         | rename kubernetes.pod_namespace as namespace, kubernetes.pod_name as pod, \
+         kubernetes.container_name as container",
+        mesh::SERVES_WINDOW,
+        mesh::GATE_CONTAINER,
+        mesh::CALLER_CONTAINER,
+        mesh::SERVES,
+    );
+    json!({
+        "name": "mesh",
+        "type": "vlogs",
+        "interval": "5m",
+        "rules": [{
+            "alert": "MeshCertificateEnding",
+            "expr": expr,
+            "labels": {"severity": "warning"},
+            "annotations": {
+                "summary": "{{ $labels.namespace }}/{{ $labels.pod }}'s {{ $labels.container }} \
+                    serves a certificate that ends {{ $labels.ends }}: nobody gets through it after that",
+                "description": "uz kube sync -t mesh says whether its Secret has a newer one. If it \
+                    does, the Envoy isn't taking it, and deleting the pod does; if not, \
+                    cert-manager isn't renewing it",
             },
         }],
     })
@@ -3130,7 +3189,7 @@ mod tests {
         assert_eq!(v["automountServiceAccountToken"], false);
         assert_eq!(v["persistence"]["enabled"], false);
         assert!(v["podAnnotations"]["uzcode.ai/mesh-caller-config"].is_string());
-        assert_eq!(v["extraVolumes"].as_array().unwrap().len(), 3);
+        assert_eq!(v["extraVolumes"].as_array().unwrap().len(), 4);
         assert_eq!(
             alerts_caller().identity(),
             "spiffe://cluster.local/ns/obs/svc/alertmanager"
@@ -3189,6 +3248,13 @@ mod tests {
             expr.contains(&format!("-falco.rule:=\"{FALCO_HEARTBEAT}\"")),
             "{expr}"
         );
+        // gVisor's own ptrace is left out, a pod's that looks like it isn't:
+        // that one has a namespace.
+        assert!(
+            expr.contains(&format!(" -({GVISOR_PTRACE}) | stats ")),
+            "{expr}"
+        );
+        assert!(GVISOR_PTRACE.ends_with("falco.k8s.ns.name:=\"\""));
         assert!(expr.contains("| stats by (host, falco.rule, "), "{expr}");
         assert!(expr.contains("falco.k8s.pod.name as pod"), "{expr}");
         assert_eq!(rule["keep_firing_for"], RUNTIME_KEEP);
@@ -3238,6 +3304,27 @@ mod tests {
         assert!(expr.contains("\"Main process exited\""), "{expr}");
         assert!(expr.contains("| stats by (host, systemd.unit, "), "{expr}");
         assert!(expr.contains("| filter exits:>0"), "{expr}");
+    }
+
+    #[test]
+    fn a_mesh_certificate_about_to_end_alerts_through_victoria_logs() {
+        let v = settings(Some("http://agent:8080")).values(release(LOG_ALERTS));
+        let group = &v["server"]["config"]["alerts"]["groups"][4];
+        assert_eq!(group["name"], "mesh");
+        assert_eq!(group["type"], "vlogs");
+        let rule = &group["rules"][0];
+        assert_eq!(rule["alert"], "MeshCertificateEnding");
+        let expr = rule["expr"].as_str().unwrap();
+        assert!(
+            expr.starts_with(
+                "_time:15m kubernetes.container_name:in(mesh-gate, mesh-caller) \
+                 \"mesh certificate ends\" | extract "
+            ),
+            "{expr}"
+        );
+        // The last line of each decides, so a renewed one ends it.
+        assert!(expr.contains("row_max(_time, ends, days)"), "{expr}");
+        assert!(expr.contains("| filter days:=0 "), "{expr}");
     }
 
     #[test]
@@ -3385,7 +3472,7 @@ mod tests {
         // (#191).
         assert_eq!(sidecar["env"][2]["value"], "http://127.0.0.1:9000");
         assert_eq!(server["initContainers"][0]["name"], "mesh-caller");
-        assert_eq!(server["extraVolumes"].as_array().unwrap().len(), 3);
+        assert_eq!(server["extraVolumes"].as_array().unwrap().len(), 4);
         assert!(server["podAnnotations"]["uzcode.ai/mesh-caller-config"].is_string());
         assert_eq!(
             dashboards_caller().identity(),

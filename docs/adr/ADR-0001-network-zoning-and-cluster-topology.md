@@ -604,7 +604,8 @@ and a gate in each backend's pods.**
   client certificate from the CA whose identity is on the gate's list of
   callers, and passes the bytes on to the app on 127.0.0.1. No
   certificate, or one for another service, fails the handshake. It picks
-  up a renewed certificate on its own.
+  up a renewed certificate on its own: every 30 seconds it reads the files
+  again, since on gVisor it doesn't hear of the kubelet's change (#276).
 - **Address and identity together.** The namespace's NetworkPolicy lets
   the Envoys in on the gate's port only, so a backend takes the edge only
   from the Envoys' pods *and* only with their certificate.
@@ -936,7 +937,10 @@ What that sets up:
   certificate, or a valid one for another service, fails the handshake.
   `mesh/check` checks the CA, the Envoys' certificate and every gate's
   policy, and names each backend of an HTTP, TCP or TLS route the Envoys
-  still reach by address alone, but DNS, which stays so by design.
+  still reach by address alone, but DNS, which stays so by design. It
+  also holds the certificate every gate and caller serves, which each says
+  in its log, against the one its Secret has (#276); between syncs
+  `MeshCertificateEnding` fires for one with less than a day left.
   `mesh/probe` proves the refusal on every sync (#194): in each namespace
   with a gate, a throwaway pod with a short-lived certificate from the CA
   for an identity no gate lets in tries every door of every gated pod,

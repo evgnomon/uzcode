@@ -28,8 +28,8 @@
 //!   certificate from the CA whose identity is one of the gate's callers,
 //!   and passes the bytes on to the app on 127.0.0.1, opening that
 //!   connection only once the handshake is done. Anything else fails the
-//!   handshake and never reaches the app. It reloads its certificate when
-//!   cert-manager renews it. A gate can have several [`Door`]s, each a port
+//!   handshake and never reaches the app. It takes a renewed certificate
+//!   on its own ([`tick`]). A gate can have several [`Door`]s, each a port
 //!   of its own with its callers and its app port: Stalwart's takes the
 //!   contact form onto 465 and the Envoys onto each mail port and the web
 //!   admin, Forgejo's the Envoys onto the web and git over SSH. Callers
@@ -47,13 +47,24 @@
 //!   only. clusterlean's contact form reaches Stalwart's submission (465)
 //!   this way, and VictoriaMetrics' dashboards sidecar RustFS (S3).
 //!
+//! * A renewal (#276): Envoy reads its certificate again on an inotify
+//!   event, and on gVisor the kubelet's change to the volume, made outside
+//!   the sandbox, raises none inside it: the gates served the certificate
+//!   they started with until it ended. So each Envoy raises one itself
+//!   every [`TICK_SECS`] seconds ([`tick`]), and says in its log which
+//!   certificate it serves ([`SERVES`]). `vmalert-logs` fires
+//!   `MeshCertificateEnding` from it when one has less than a day left
+//!   (`obs`).
+//!
 //! Tasks:
 //!
 //! * `mesh/ca`: the CA and its ClusterIssuer, and the Envoys' client
 //!   certificate, once cert-manager is there. `envoy_gateway/edge` gives
 //!   the Envoys the certificate once its Secret is there.
 //! * `mesh/check`: the CA is ready, the Envoys have their certificate, and
-//!   every gated Service's `BackendTLSPolicy` is accepted; the backends'
+//!   every gated Service's `BackendTLSPolicy` is accepted, and every
+//!   running gate and caller serves the certificate its Secret has now
+//!   (it waits for one just renewed to get there); the backends'
 //!   HTTP, TCP and TLS routes that still go to a port no policy names are
 //!   named in a note, but the ones by address by design ([`BY_ADDRESS`]:
 //!   DNS).
@@ -110,9 +121,27 @@ const CALLER_CONFIG_ANNOTATION: &str = "uzcode.ai/mesh-caller-config";
 const EARLY_DATA: u32 = 65536;
 /// Where the gate finds its config and its certificate.
 const CONFIG_DIR: &str = "/etc/mesh/config";
-/// The gate's container in a gated pod.
-const GATE_CONTAINER: &str = "mesh-gate";
+/// The gate's container in a gated pod, and a [`Caller`]'s.
+pub const GATE_CONTAINER: &str = "mesh-gate";
+pub const CALLER_CONTAINER: &str = "mesh-caller";
 const TLS_DIR: &str = "/etc/mesh/tls";
+/// An Envoy's own directory, in memory, which no other container mounts:
+/// the one it watches ([`tick`]), with its two sockets.
+const RUN_DIR: &str = "/run/mesh";
+/// How often an Envoy reads its certificate again. The kubelet brings a
+/// renewed one to the pod in a minute or two.
+const TICK_SECS: u32 = 30;
+/// After how many ticks an Envoy says again which certificate it serves
+/// (ten minutes); it says a new one at once.
+const TICKS_PER_LINE: u32 = 20;
+/// What an Envoy's line on the certificate it serves starts with, before
+/// `ends=TIME days=DAYS serial=SERIAL`.
+pub const SERVES: &str = "mesh certificate";
+/// How far back such a line is looked for: wider than the time between two.
+pub const SERVES_WINDOW: &str = "15m";
+/// How long [`check`] waits for the Envoys to serve what their Secrets
+/// have: the kubelet's sync, a tick, and some.
+const SERVES_WAIT_SECS: u64 = 240;
 
 /// The identity of `name` in `namespace`, as its certificate says it.
 pub fn identity(namespace: &str, name: &str) -> String {
@@ -319,7 +348,7 @@ impl Gate<'_> {
     /// certificate from the CA naming one of the door's callers, passed on
     /// as bytes to its app port (with the PROXY protocol, as the door says)
     /// once the handshake is done. The certificate and the CA come over
-    /// SDS from files in the Secret's directory, so a renewal is picked up.
+    /// SDS from files in the Secret's directory ([`bootstrap`]).
     /// The first door keeps the names it had when it was the only one
     /// (`gate`, `app`).
     fn envoy_config(&self) -> Value {
@@ -430,11 +459,7 @@ impl Gate<'_> {
                 c
             })
             .collect();
-        json!({
-            "node": {"id": self.name, "cluster": self.namespace},
-            "overload_manager": overload_manager(),
-            "static_resources": {"listeners": listeners, "clusters": clusters},
-        })
+        bootstrap(self.namespace, self.name, listeners, clusters)
     }
 
     /// The gate's files.
@@ -530,7 +555,7 @@ impl Gate<'_> {
     }
 
     /// The gate's volumes.
-    pub fn volumes(&self) -> [Value; 2] {
+    pub fn volumes(&self) -> [Value; 3] {
         volumes("mesh", &self.object_name())
     }
 
@@ -658,11 +683,7 @@ impl Caller<'_> {
                 })
             })
             .collect();
-        json!({
-            "node": {"id": self.name, "cluster": self.namespace},
-            "overload_manager": overload_manager(),
-            "static_resources": {"listeners": listeners, "clusters": clusters},
-        })
+        bootstrap(self.namespace, self.name, listeners, clusters)
     }
 
     /// The caller's gate's files.
@@ -688,11 +709,11 @@ impl Caller<'_> {
     /// stops after it. It listens on the pod's loopback only, which the
     /// kubelet's probes don't reach, so it has none.
     pub fn sidecar(&self) -> Value {
-        sidecar("mesh-caller", "mesh-caller")
+        sidecar(CALLER_CONTAINER, "mesh-caller")
     }
 
     /// The sidecar's volumes.
-    pub fn volumes(&self) -> [Value; 2] {
+    pub fn volumes(&self) -> [Value; 3] {
         volumes("mesh-caller", &self.object_name())
     }
 
@@ -715,13 +736,147 @@ fn uri(id: &str) -> Value {
     json!({"san_type": "URI", "matcher": {"exact": id}})
 }
 
-/// Where an Envoy finds a secret: the SDS file `file`, read again when the
-/// Secret's directory changes (a renewal).
+/// Where an Envoy finds a secret: the SDS file `file`. The file stays as
+/// it is; what it names is read again on each [`tick`] ([`files`]).
 fn sds(file: &str) -> Value {
-    json!({"path_config_source": {
-        "path": format!("{CONFIG_DIR}/{file}"),
-        "watched_directory": {"path": TLS_DIR},
-    }})
+    json!({"path_config_source": {"path": format!("{CONFIG_DIR}/{file}")}})
+}
+
+/// An Envoy's bootstrap: its listeners and clusters, and what has it take
+/// a renewed certificate ([`tick`]).
+fn bootstrap(
+    namespace: &str,
+    name: &str,
+    mut listeners: Vec<Value>,
+    mut clusters: Vec<Value>,
+) -> Value {
+    let (listener, tick_clusters) = tick();
+    listeners.push(listener);
+    clusters.extend(tick_clusters);
+    json!({
+        "node": {"id": name, "cluster": namespace},
+        "overload_manager": overload_manager(),
+        // Its admin API, for the tick alone: a socket no other container
+        // sees, answering for the certificates and nothing else.
+        "admin": {
+            "address": {"pipe": {"path": format!("{RUN_DIR}/admin.sock"), "mode": 0o600}},
+            "allow_paths": [{"exact": "/certs"}],
+        },
+        "static_resources": {"listeners": listeners, "clusters": clusters},
+    })
+}
+
+/// What has an Envoy take a renewed certificate (#276): a listener on a
+/// socket in [`RUN_DIR`], and the clusters around it.
+///
+/// Envoy reads its certificate again when a file is moved into the
+/// directory it watches, which it hears of by inotify. The kubelet moves
+/// the renewed one in from outside the pod's sandbox, and gVisor raises no
+/// event for that. It does for a move made in the same container (not for
+/// another container's in the pod, each having a view of its own of a
+/// shared volume), and the image has no shell to make one with. So Envoy
+/// makes it: a health check of its own calls the listener every
+/// [`TICK_SECS`], whose Lua ([`tick_script`]) moves an empty file in
+/// [`RUN_DIR`], the directory watched. Envoy then reads the certificate's
+/// files, and changes nothing unless they changed.
+fn tick() -> (Value, [Value; 2]) {
+    let socket = format!("{RUN_DIR}/tick.sock");
+    let cluster = |name: &str, path: &str| {
+        json!({
+            "name": name,
+            "type": "STATIC",
+            "connect_timeout": "5s",
+            "load_assignment": {"cluster_name": name, "endpoints": [{"lb_endpoints": [{
+                "endpoint": {"address": {"pipe": {"path": path}}},
+            }]}]},
+        })
+    };
+    let every = format!("{TICK_SECS}s");
+    let mut ticker = cluster("tick", &socket);
+    ticker["health_checks"] = json!([{
+        "timeout": "5s",
+        "interval": every,
+        // The cluster carries nothing but the check, and Envoy slows the
+        // checks of such a one to a minute by default.
+        "no_traffic_interval": every,
+        "healthy_threshold": 1,
+        "unhealthy_threshold": 1,
+        "http_health_check": {"host": "mesh", "path": "/certs"},
+    }]);
+    let listener = json!({
+        "name": "tick",
+        "address": {"pipe": {"path": socket, "mode": 0o600}},
+        // A flood at the doors doesn't stop the ticks.
+        "ignore_global_conn_limit": true,
+        "filter_chains": [{"filters": [{
+            "name": "envoy.filters.network.http_connection_manager",
+            "typed_config": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager",
+                "stat_prefix": "tick",
+                "route_config": {"virtual_hosts": [{
+                    "name": "admin",
+                    "domains": ["*"],
+                    "routes": [{"match": {"path": "/certs"}, "route": {"cluster": "admin"}}],
+                }]},
+                "http_filters": [
+                    {
+                        "name": "envoy.filters.http.lua",
+                        "typed_config": {
+                            "@type": "type.googleapis.com/envoy.extensions.filters.http.lua.v3.Lua",
+                            "default_source_code": {"inline_string": tick_script()},
+                        },
+                    },
+                    {
+                        "name": "envoy.filters.http.router",
+                        "typed_config": {
+                            "@type": "type.googleapis.com/envoy.extensions.filters.http.router.v3.Router",
+                        },
+                    },
+                ],
+            },
+        }]}],
+    });
+    let admin = cluster("admin", &format!("{RUN_DIR}/admin.sock"));
+    (listener, [ticker, admin])
+}
+
+/// The Lua of [`tick`]: on the request it moves a file in [`RUN_DIR`]; on
+/// the answer, the admin API's list of the certificates Envoy serves, it
+/// logs the one that ends first ([`SERVES`]) when that changed, and every
+/// [`TICKS_PER_LINE`] ticks. The CA is in the list as `ca_cert`, and left
+/// out.
+fn tick_script() -> String {
+    format!(
+        r#"local said, ticks = nil, 0
+function envoy_on_request(h)
+  local f, err = io.open("{RUN_DIR}/.tick", "w")
+  if f then
+    f:close()
+    f, err = os.rename("{RUN_DIR}/.tick", "{RUN_DIR}/tick")
+  end
+  if not f then h:logErr("mesh: can't take a renewed certificate: " .. tostring(err)) end
+end
+function envoy_on_response(h)
+  local body = h:body()
+  if not body then return end
+  local first, line = nil, "{SERVES} missing"
+  for chain in body:getBytes(0, body:length()):gmatch('"cert_chain":%s*(%b[])') do
+    local ends = chain:match('"expiration_time":%s*"([^"]+)"')
+    if ends and (not first or ends < first) then
+      first = ends
+      line = "{SERVES} ends=" .. ends
+        .. " days=" .. tostring(chain:match('"days_until_expiration":%s*"(%d+)"'))
+        .. " serial=" .. tostring(chain:match('"serial_number":%s*"(%x+)"'))
+    end
+  end
+  ticks = ticks + 1
+  if line ~= said or ticks >= {TICKS_PER_LINE} then
+    said, ticks = line, 0
+    h:logInfo(line)
+  end
+end
+"#
+    )
 }
 
 /// A cap on an Envoy's connections, so a flood can't take its memory.
@@ -736,7 +891,8 @@ fn overload_manager() -> Value {
 }
 
 /// An Envoy's files: the bootstrap `envoy` and one SDS file per secret
-/// (Envoy takes one resource per file).
+/// (Envoy takes one resource per file). Each secret's files are read again
+/// when something moves in [`RUN_DIR`] ([`tick`]).
 fn files(envoy: &Value) -> Value {
     let secret = |name: &str, body: Value| {
         let mut resource = json!({
@@ -753,9 +909,11 @@ fn files(envoy: &Value) -> Value {
         "cert.yaml": secret("cert", json!({"tls_certificate": {
             "certificate_chain": {"filename": format!("{TLS_DIR}/tls.crt")},
             "private_key": {"filename": format!("{TLS_DIR}/tls.key")},
+            "watched_directory": {"path": RUN_DIR},
         }})),
         "ca.yaml": secret("ca", json!({"validation_context": {
             "trusted_ca": {"filename": format!("{TLS_DIR}/ca.crt")},
+            "watched_directory": {"path": RUN_DIR},
         }})),
     })
 }
@@ -775,8 +933,8 @@ fn config_map(namespace: &str, name: &str, data: Value) -> Value {
     })
 }
 
-/// An Envoy as a native sidecar, its files in the volumes `<volume>-config`
-/// and `<volume>-tls` ([`volumes`]).
+/// An Envoy as a native sidecar, its files in the volumes `<volume>-config`,
+/// `<volume>-tls` and `<volume>-run` ([`volumes`]).
 fn sidecar(name: &str, volume: &str) -> Value {
     let mut sc = restricted_container();
     sc["readOnlyRootFilesystem"] = json!(true);
@@ -788,6 +946,8 @@ fn sidecar(name: &str, volume: &str) -> Value {
         "args": [
             "-c", format!("{CONFIG_DIR}/envoy.yaml"),
             "--disable-hot-restart", "--concurrency", "1", "-l", "warning",
+            // The lines on the certificate it serves (SERVES).
+            "--component-log-level", "lua:info",
         ],
         "resources": {
             "requests": {"cpu": "5m", "memory": "24Mi"},
@@ -797,16 +957,18 @@ fn sidecar(name: &str, volume: &str) -> Value {
         "volumeMounts": [
             {"name": format!("{volume}-config"), "mountPath": CONFIG_DIR, "readOnly": true},
             {"name": format!("{volume}-tls"), "mountPath": TLS_DIR, "readOnly": true},
+            {"name": format!("{volume}-run"), "mountPath": RUN_DIR},
         ],
     })
 }
 
 /// A sidecar's volumes: the ConfigMap and the certificate's Secret, both
-/// `object`.
-fn volumes(volume: &str, object: &str) -> [Value; 2] {
+/// `object`, and its [`RUN_DIR`].
+fn volumes(volume: &str, object: &str) -> [Value; 3] {
     [
         json!({"name": format!("{volume}-config"), "configMap": {"name": object}}),
         json!({"name": format!("{volume}-tls"), "secret": {"secretName": object}}),
+        json!({"name": format!("{volume}-run"), "emptyDir": {"medium": "Memory", "sizeLimit": "1Mi"}}),
     ]
 }
 
@@ -836,10 +998,11 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>) {
     plan.add(
         Task::new(
             "mesh/check",
-            "Check the backends take the Envoys by their certificate",
+            "Check the backends take the Envoys by their certificate, and every gate serves the one it has now",
         )
         .tags(&["mesh", "security"])
-        .after(["mesh/ca", envoy_gateway::READY])
+        // obs has callers of its own.
+        .after(["mesh/ca", envoy_gateway::READY, "obs/*"])
         .after(envoy_gateway::SITE_ROLES)
         .run(move |ctx| async move { check(&ctx, &c).await }),
     );
@@ -1025,6 +1188,142 @@ pub fn findings(routes: &Value, policies: &Value, services: &Value) -> (Vec<Stri
     (problems, notes)
 }
 
+/// A gate or a caller as it runs: its pod and container, and the
+/// Certificate it serves (its Secret has the same name).
+#[derive(Debug, Clone, PartialEq)]
+struct Serving {
+    namespace: String,
+    pod: String,
+    container: &'static str,
+    certificate: String,
+}
+
+impl Serving {
+    fn what(&self) -> String {
+        format!("{}/{}'s {}", self.namespace, self.pod, self.container)
+    }
+}
+
+/// Every running gate and caller in `pods`.
+fn serving(pods: &Value) -> Vec<Serving> {
+    let mut found = Vec::new();
+    for pod in pods["items"].as_array().into_iter().flatten() {
+        if pod["status"]["phase"] != "Running" || !pod["metadata"]["deletionTimestamp"].is_null() {
+            continue;
+        }
+        for (container, volume) in [
+            (GATE_CONTAINER, "mesh-tls"),
+            (CALLER_CONTAINER, "mesh-caller-tls"),
+        ] {
+            let secret = pod["spec"]["volumes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|v| v["name"] == volume)
+                .and_then(|v| v["secret"]["secretName"].as_str());
+            let (true, Some(secret)) = (has_container(pod, container), secret) else {
+                continue;
+            };
+            let of = |key: &str| {
+                pod["metadata"][key]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            found.push(Serving {
+                namespace: of("namespace"),
+                pod: of("name"),
+                container,
+                certificate: secret.to_string(),
+            });
+        }
+    }
+    found
+}
+
+/// When the certificate an Envoy serves ends, by its last line on it
+/// ([`SERVES`]) in `log`.
+fn served_until(log: &str) -> Option<&str> {
+    let line = log.lines().rev().find(|l| l.contains(SERVES))?;
+    let (_, ends) = line.split_once(" ends=")?;
+    ends.split_whitespace().next()
+}
+
+/// What is wrong with the certificate `envoy` serves, by its `log`: it has
+/// to be the one its Secret has now. cert-manager keeps when that one ends
+/// in the Certificate's status, to the second as Envoy says it, and two of
+/// a service's never end at the same one, so no Secret is read.
+fn behind(envoy: &Serving, certificates: &Value, log: &str) -> Option<String> {
+    let what = envoy.what();
+    let cert = certificates["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|c| {
+            c["metadata"]["namespace"] == envoy.namespace.as_str()
+                && c["spec"]["secretName"] == envoy.certificate.as_str()
+        });
+    let Some(has) = cert.and_then(|c| c["status"]["notAfter"].as_str()) else {
+        return Some(format!(
+            "{what}: its Certificate {} isn't there, or was never issued",
+            envoy.certificate
+        ));
+    };
+    match served_until(log) {
+        Some(serves) if serves == has => None,
+        Some(serves) => Some(format!(
+            "{what} serves a certificate that ends {serves}, and its Secret {} has one that ends {has}",
+            envoy.certificate
+        )),
+        None => Some(format!(
+            "{what} doesn't say which certificate it serves (kubectl -n {} logs {} -c {})",
+            envoy.namespace, envoy.pod, envoy.container
+        )),
+    }
+}
+
+/// Holds the certificate every running gate and caller serves against the
+/// one its Secret has, and waits up to [`SERVES_WAIT_SECS`] for a pod just
+/// started or a certificate just renewed. Returns how many it found, and
+/// the problems left. Reads only.
+async fn stale(ctx: &Ctx, cluster: &Cluster) -> Result<(usize, Vec<String>)> {
+    let since = format!("--since={SERVES_WINDOW}");
+    let end = tokio::time::Instant::now() + std::time::Duration::from_secs(SERVES_WAIT_SECS);
+    let mut waited = false;
+    loop {
+        let pods = get_json(ctx, cluster, &["get", "pods", "-A"]).await?;
+        let certificates =
+            get_json(ctx, cluster, &["get", "certificates.cert-manager.io", "-A"]).await?;
+        let envoys = serving(&pods);
+        let logs = envoys.iter().map(|e| {
+            kubectl(ctx, cluster)
+                .args(["-n", &e.namespace, "logs", &e.pod, "-c", e.container])
+                .arg(&since)
+                .any_code()
+                .read_only()
+                .output()
+        });
+        let mut problems = Vec::new();
+        for (envoy, log) in envoys
+            .iter()
+            .zip(futures_util::future::join_all(logs).await)
+        {
+            problems.extend(behind(envoy, &certificates, &log?.stdout));
+        }
+        if problems.is_empty() || tokio::time::Instant::now() >= end {
+            return Ok((envoys.len(), problems));
+        }
+        if !waited {
+            waited = true;
+            ctx.log(&format!(
+                "waiting up to {SERVES_WAIT_SECS}s for the certificates to get there:\n{}",
+                problems.join("\n")
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+    }
+}
+
 async fn check(ctx: &Ctx, cluster: &Cluster) -> Result<Outcome> {
     if ctx.check() && ctx.deps_changed() {
         return Ok(Outcome::Skipped("checked once it is installed".into()));
@@ -1072,12 +1371,15 @@ async fn check(ctx: &Ctx, cluster: &Cluster) -> Result<Outcome> {
     for (_, why) in BY_ADDRESS {
         ctx.log(&format!("by address by design: {why}"));
     }
+    let (envoys, behind) = stale(ctx, cluster).await?;
+    problems.extend(behind);
     if !problems.is_empty() {
         bail!("{}", problems.join("\n"));
     }
     let gated = policies["items"].as_array().map_or(0, Vec::len);
     ctx.log(&format!(
-        "{gated} services take the Envoys by their certificate, {} still by address",
+        "{gated} services take the Envoys by their certificate, {} still by address; \
+         {envoys} gates and callers serve the certificate their Secret has",
         notes.len()
     ));
     Ok(Outcome::Ok)
@@ -1140,10 +1442,15 @@ impl Doorway {
 /// Whether `pod` has a gate: a native sidecar ([`Gate::sidecar`]) or a
 /// container beside the app ([`Gate::container`]).
 fn gated(pod: &Value) -> bool {
+    has_container(pod, GATE_CONTAINER)
+}
+
+/// Whether `pod` runs a container `name`, a native sidecar or a plain one.
+fn has_container(pod: &Value, name: &str) -> bool {
     ["initContainers", "containers"]
         .iter()
         .flat_map(|k| pod["spec"][*k].as_array().into_iter().flatten())
-        .any(|c| c["name"] == GATE_CONTAINER)
+        .any(|c| c["name"] == name)
 }
 
 /// The doors of every running gate in `pods`, each read from its gate's
@@ -1536,6 +1843,104 @@ mod tests {
     }
 
     #[test]
+    fn an_envoy_makes_the_move_that_has_it_read_its_certificate_again() {
+        for (data, config, sidecar) in [
+            (
+                gate().config_data(),
+                gate().envoy_config(),
+                gate().sidecar(),
+            ),
+            (
+                caller().config_data(),
+                caller().envoy_config(),
+                caller().sidecar(),
+            ),
+        ] {
+            // What the secrets watch is its own directory, not the volume
+            // the kubelet writes to: gVisor raises no event for that.
+            for (file, kind) in [
+                ("cert.yaml", "tls_certificate"),
+                ("ca.yaml", "validation_context"),
+            ] {
+                let parsed: Value = serde_json::from_str(data[file].as_str().unwrap()).unwrap();
+                assert_eq!(
+                    parsed["resources"][0][kind]["watched_directory"]["path"], RUN_DIR,
+                    "{file}"
+                );
+            }
+            let mounts = sidecar["volumeMounts"].as_array().unwrap();
+            let run = mounts.iter().find(|m| m["mountPath"] == RUN_DIR).unwrap();
+            assert!(run.get("readOnly").is_none());
+            let resources = &config["static_resources"];
+            let find = |kind: &str, name: &str| {
+                resources[kind]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|o| o["name"] == name)
+                    .unwrap()
+                    .clone()
+            };
+            let listener = find("listeners", "tick");
+            let ticker = find("clusters", "tick");
+            assert_eq!(
+                ticker["load_assignment"]["endpoints"][0]["lb_endpoints"][0]["endpoint"]["address"]
+                    ["pipe"]["path"],
+                listener["address"]["pipe"]["path"]
+            );
+            assert_eq!(ticker["health_checks"][0]["no_traffic_interval"], "30s");
+            // Neither it nor the admin API is on a port.
+            assert!(listener["address"].get("socket_address").is_none());
+            assert!(config["admin"]["address"].get("socket_address").is_none());
+            assert_eq!(config["admin"]["allow_paths"], json!([{"exact": "/certs"}]));
+        }
+        assert!(tick_script().contains(r#"os.rename("/run/mesh/.tick", "/run/mesh/tick")"#));
+    }
+
+    #[test]
+    fn the_check_names_an_envoy_that_serves_another_certificate_than_its_secrets() {
+        let (web, _) = running(&gate(), "web-1", "10.42.2.6");
+        let mut both = web.clone();
+        let mut d = json!({"spec": {"template": {"spec": both["spec"]}}});
+        caller().add_to(&mut d);
+        both["spec"] = d["spec"]["template"]["spec"].clone();
+        let mut gone = web.clone();
+        gone["metadata"]["deletionTimestamp"] = json!("2026-01-01T00:00:00Z");
+        let envoys = serving(&json!({"items": [both, gone]}));
+        assert_eq!(envoys.len(), 2, "{envoys:?}");
+        assert_eq!(envoys[0].certificate, "mesh-web");
+        assert_eq!(envoys[1].certificate, "mesh-caller-web");
+        assert_eq!(envoys[1].container, "mesh-caller");
+
+        let certs = json!({"items": [{
+            "metadata": {"namespace": "clusterlean", "name": "mesh-web"},
+            "spec": {"secretName": "mesh-web"},
+            "status": {"notAfter": "2027-01-08T03:46:20Z"},
+        }]});
+        let line = |ends: &str| {
+            format!(
+                "[2027-01-01 03:47:11.394][6][info][lua] [source/extensions/filters/common/lua/lua.cc:28] \
+                 script log: {SERVES} ends={ends} days=6 serial=477c57cb\n"
+            )
+        };
+        let old = line("2027-01-03T11:46:20Z");
+        let new = line("2027-01-08T03:46:20Z");
+        let wrong = behind(&envoys[0], &certs, &old).unwrap();
+        assert!(
+            wrong.contains("clusterlean/web-1's mesh-gate serves"),
+            "{wrong}"
+        );
+        assert!(wrong.contains("2027-01-03T11:46:20Z"), "{wrong}");
+        // Its last line counts.
+        assert_eq!(behind(&envoys[0], &certs, &format!("{old}{new}")), None);
+        assert!(behind(&envoys[0], &certs, &format!("{new}{old}")).is_some());
+        let silent = behind(&envoys[0], &certs, "[warning] something else\n").unwrap();
+        assert!(silent.contains("doesn't say"), "{silent}");
+        let lost = behind(&envoys[1], &certs, &new).unwrap();
+        assert!(lost.contains("mesh-caller-web isn't there"), "{lost}");
+    }
+
+    #[test]
     fn the_policy_checks_the_gates_name_and_identity() {
         let objects = gate().objects();
         let policy = objects
@@ -1572,7 +1977,7 @@ mod tests {
             restricted_violations(spec)
         );
         assert_eq!(spec["initContainers"][0]["restartPolicy"], "Always");
-        assert_eq!(spec["volumes"].as_array().unwrap().len(), 2);
+        assert_eq!(spec["volumes"].as_array().unwrap().len(), 3);
         let before = d["spec"]["template"]["metadata"]["annotations"][CONFIG_ANNOTATION].clone();
         let mut other = gate();
         other.doors[0].callers.push(identity("mail", "stalwart"));
@@ -1662,7 +2067,8 @@ mod tests {
             .iter()
             .map(|v| v["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names.len(), 4);
+        // Each Envoy has its own, its socket directory too.
+        assert_eq!(names.len(), 6);
         let sidecar = &spec["initContainers"][1];
         assert_eq!(sidecar["name"], "mesh-caller");
         assert!(sidecar.get("ports").is_none());
@@ -1710,7 +2116,9 @@ mod tests {
         let config = g.envoy_config();
         let listeners = config["static_resources"]["listeners"].as_array().unwrap();
         let clusters = config["static_resources"]["clusters"].as_array().unwrap();
-        assert_eq!(listeners.len(), 2);
+        // The two doors, and the tick after them.
+        assert_eq!(listeners.len(), 3);
+        assert_eq!(listeners[2]["name"], "tick");
         assert_eq!(
             listeners[1]["address"]["socket_address"]["port_value"],
             15025
@@ -1738,7 +2146,7 @@ mod tests {
             "envoy.filters.listener.proxy_protocol"
         );
         assert!(listeners[0].get("listener_filters").is_none());
-        for c in clusters {
+        for c in &clusters[..2] {
             assert_eq!(
                 c["transport_socket"]["name"],
                 "envoy.transport_sockets.upstream_proxy_protocol"
