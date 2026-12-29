@@ -6,13 +6,14 @@
 # ever, and uz --drive --silent as the workspace's user beside it.
 set -u
 
-# The folder of the Secret as agent.yaml (JSON is YAML): a file is a setting,
-# dots in its name for what's nested.
+# agent.yaml (JSON is YAML): the settings of workspace_drive in the config,
+# and the folder of the Secret over them, where a file is a key, dots in its
+# name for what's nested.
 settings() {
     python3 - "$1" <<'PY'
 import json, os, sys
 
-settings = {}
+settings = json.loads(os.environ.get("UZ_DRIVE_AGENT") or "{}")
 for name in os.listdir(sys.argv[1]):
     # Kubernetes' own links, and what git gets.
     if name.startswith("..") or name in ("forge_token", "author", "email"):
@@ -50,8 +51,8 @@ drive() {
     fi
 
     # Git for the whole container, which is new on each start.
-    git config --system user.name "$(cat "$from/author")"
-    git config --system user.email "$(cat "$from/email")"
+    git config --system user.name "$UZ_DRIVE_AUTHOR"
+    git config --system user.email "$UZ_DRIVE_EMAIL"
     git config --system "credential.$UZ_FORGE.helper" \
         "!f() { [ \"\$1\" != get ] || cat $to/git-credential; }; f"
 

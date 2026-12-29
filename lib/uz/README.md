@@ -856,14 +856,28 @@ along: their keys are one Secret, `workspace/drive`, that
 [`vault-sync`](../infra/README.md) makes from the item `drive` in the
 collection `workspace` of your vault's `core` organization. Its fields:
 
-- `providers.claude.api_key`, or another provider's. Any setting of
-  `agent.yaml` goes in like this, with dots for what's nested.
+- `providers.claude.api_key`, or another provider's. Any key of
+  `agent.yaml` goes in like this, with dots for what's nested:
+  `search.parallel.api_key`.
 - `drive_api_key`: uz-drive's (`uz work drive-key`).
 - `forge_token`: a token that pushes to your forge.
-- `author` and `email`: who the commits are by.
 
 Change a key in the vault, and a few minutes later they all run on the new
-one. `uz --drive` on your own machine joins in just the same, two side by side
+one. Only secrets go there. The rest is `workspace_drive` in your config
+(`kube.yaml`), where `agent:` takes any setting of `agent.yaml` that isn't
+a key:
+
+```yaml
+kube:
+  core:
+    workspace_drive:
+      author: Ada Lovelace        # who the commits are by
+      email: ada@example.com
+      agent:
+        model: anthropic/claude-opus-5.6
+```
+
+Changed it? `uz ws up dev-1 --drive` again takes it there. `uz --drive` on your own machine joins in just the same, two side by side
 as well; it goes by the machine's name, or `--drive-name` (`UZ_DRIVE_NAME`,
 `drive_name:`). One that's restarted in the middle of a package picks it up
 again.
