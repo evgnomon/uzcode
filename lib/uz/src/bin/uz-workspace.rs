@@ -68,9 +68,8 @@ enum Command {
         /// from the board (`uz work`), which shows it under the
         /// workspace's name. Make as many as you like. Their keys are the
         /// Secret workspace/drive, which vault-sync makes from the item
-        /// `drive` in the vault; the rest, like the model, is
-        /// workspace_drive in the config. Without the flag, one that drove
-        /// stops driving.
+        /// `drive` in the vault; the rest, like the model, is the ConfigMap
+        /// workspace/drive. Without the flag, one that drove stops driving.
         #[arg(long)]
         drive: bool,
         /// Set a variable, e.g. -e registry_host=registry.example.com.
@@ -216,12 +215,12 @@ async fn run(cli: Cli) -> Result<()> {
             extra_vars,
             config,
         } => {
-            let vars = load_vars(&context, extra_vars, config)?;
             // Before anything is made: what's missing for it is said here.
             let drive = match drive {
-                true => Some(find_drive(&context, &vars).await?),
+                true => Some(find_drive(&context).await?),
                 false => None,
             };
+            let vars = load_vars(&context, extra_vars, config)?;
             let registry = registry_host(&vars)?;
             let image = match (image.or(var(&vars, "workspace_image")?), &registry) {
                 (Some(image), _) => image,
@@ -337,28 +336,29 @@ async fn run(cli: Cli) -> Result<()> {
     }
 }
 
-/// What a workspace drives with, once the Secret with its keys is there.
-async fn find_drive(context: &str, vars: &Vars) -> Result<ws::Drive> {
-    let config = var(vars, "workspace_drive")?.with_context(|| {
-        format!(
-            "workspace_drive is not set: put `workspace_drive: {{author: NAME, email: ADDRESS}}` \
-             under kube: {context}: in ~/.config/uzcode/kube.yaml"
-        )
-    })?;
-    let args = ["-n", NAMESPACE, "get", "secret", ws::DRIVE_SECRET];
+/// What a workspace drives with, once the Secret with its keys and the
+/// ConfigMap with the rest are there.
+async fn find_drive(context: &str) -> Result<ws::Drive> {
+    let secret = find(context, "secret").await?;
+    if let Some(why) = ws::drive_problem(secret.as_ref()) {
+        bail!("{why}");
+    }
+    let config = ws::DriveConfig::read(find(context, "configmap").await?.as_ref())?;
+    ws::Drive::find(context, config)
+}
+
+/// The object of `kind` drive has in the workspaces' namespace, if it's there.
+async fn find(context: &str, kind: &str) -> Result<Option<Value>> {
+    let args = ["-n", NAMESPACE, "get", kind, ws::DRIVE_SECRET];
     let found = kubectl(
         context,
         &[&args[..], &["--ignore-not-found", "-o", "json"]].concat(),
     )
     .await?;
-    let secret: Option<Value> = match found.trim() {
+    Ok(match found.trim() {
         "" => None,
         json => Some(serde_json::from_str(json)?),
-    };
-    if let Some(why) = ws::drive_problem(secret.as_ref()) {
-        bail!("{why}");
-    }
-    ws::Drive::find(context, config)
+    })
 }
 
 /// The user config for `context`, as `uz kube sync` reads it.

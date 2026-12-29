@@ -863,18 +863,18 @@ collection `workspace` of your vault's `core` organization. Its fields:
 - `forge_token`: a token that pushes to your forge.
 
 Change a key in the vault, and a few minutes later they all run on the new
-one. Only secrets go there. The rest is `workspace_drive` in your config
-(`kube.yaml`), where `agent:` takes any setting of `agent.yaml` that isn't
-a key:
+one. Only secrets go there. The rest is a ConfigMap of the same name on the
+cluster, where `agent.yaml` takes any setting that isn't a key:
 
 ```yaml
-kube:
-  core:
-    workspace_drive:
-      author: Ada Lovelace        # who the commits are by
-      email: ada@example.com
-      agent:
-        model: anthropic/claude-opus-5.6
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: drive, namespace: workspace}
+data:
+  author: Ada Lovelace        # who the commits are by
+  email: ada@example.com
+  agent.yaml: |
+    model: anthropic/claude-opus-5.6
 ```
 
 Changed it? `uz ws up dev-1 --drive` again takes it there. `uz --drive` on your own machine joins in just the same, two side by side

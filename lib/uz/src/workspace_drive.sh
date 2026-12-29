@@ -6,7 +6,7 @@
 # ever, and uz --drive --silent as the workspace's user beside it.
 set -u
 
-# agent.yaml (JSON is YAML): the settings of workspace_drive in the config,
+# agent.yaml (JSON is YAML): the settings of the ConfigMap workspace/drive,
 # and the folder of the Secret over them, where a file is a key, dots in its
 # name for what's nested.
 settings() {

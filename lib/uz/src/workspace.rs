@@ -41,7 +41,6 @@
 //! crate, which `uzcoded` makes them with too when the console asks.
 
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::path::Path;
 
@@ -131,7 +130,7 @@ pub fn runtime_class(nodes: &[Node]) -> Option<String> {
 ///
 /// The Secret's keys are [`DRIVE_NEEDS`], and any other is a key of
 /// `agent.yaml`, with dots for what's nested: `providers.claude.api_key`.
-/// What's no secret is in the config instead: [`DriveConfig`].
+/// What's no secret is in a ConfigMap instead: [`DriveConfig`].
 pub struct Drive {
     /// The board's API, `https://api.example.com`.
     pub api: String,
@@ -140,33 +139,52 @@ pub struct Drive {
     pub config: DriveConfig,
 }
 
-/// `workspace_drive` under `kube.<context>` in the user config: what the
-/// workspaces that drive run on, without the keys. It goes in the pod's
-/// environment, so an `up` after a change restarts it.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// The ConfigMap [`DRIVE_SECRET`], beside the Secret: what the workspaces
+/// that drive run on, without the keys. It goes in the pod's environment, so
+/// an `up` after a change restarts it.
+#[derive(Debug, Clone)]
 pub struct DriveConfig {
     /// Who the commits are by.
     pub author: String,
     pub email: String,
-    /// Settings of `agent.yaml`, written as they are there.
-    #[serde(default)]
+    /// Settings of `agent.yaml`, the key of that name.
     pub agent: Map<String, Value>,
 }
 
 impl DriveConfig {
-    /// Says what's wrong with it here, not in a pod's log: a setting uz
-    /// doesn't know, or a key, which belongs in the vault.
-    pub fn check(&self) -> Result<()> {
-        if let Some(key) = secret_in("", &self.agent) {
+    /// Reads `configmap`, as the cluster has it. What's wrong with it is said
+    /// here, not in a pod's log: a setting uz doesn't know, or a key, which
+    /// belongs in the vault.
+    pub fn read(configmap: Option<&Value>) -> Result<DriveConfig> {
+        let at = format!("the ConfigMap {NAMESPACE}/{DRIVE_SECRET}");
+        let Some(configmap) = configmap else {
             bail!(
-                "workspace_drive.agent.{key} is a secret: it goes in the vault, as the field \
-                 {key} of the item {DRIVE_SECRET}"
+                "there is no {}: it has author and email, who the commits are by, and \
+                 agent.yaml, the settings that are no keys",
+                at.trim_start_matches("the ")
+            );
+        };
+        let text = |key: &str| configmap["data"][key].as_str().unwrap_or_default().trim();
+        let needed = |key: &str| match text(key) {
+            "" => bail!("{at} has no {key}"),
+            value => Ok(value.to_string()),
+        };
+        let agent: Option<Map<String, Value>> = serde_yaml::from_str(text("agent.yaml"))
+            .with_context(|| format!("agent.yaml in {at}"))?;
+        let agent = agent.unwrap_or_default();
+        if let Some(key) = secret_in("", &agent) {
+            bail!(
+                "{key} in {at} is a secret: it goes in the vault, as the field {key} of the \
+                 item {DRIVE_SECRET}"
             );
         }
-        crate::providers::parse_settings(&serde_yaml::to_string(&self.agent)?)
-            .context("workspace_drive.agent")?;
-        Ok(())
+        crate::providers::parse_settings(text("agent.yaml"))
+            .with_context(|| format!("agent.yaml in {at}"))?;
+        Ok(DriveConfig {
+            author: needed("author")?,
+            email: needed("email")?,
+            agent,
+        })
     }
 }
 
@@ -181,7 +199,7 @@ fn secret_in(at: &str, map: &Map<String, Value>) -> Option<String> {
     })
 }
 
-/// The Secret drive's keys are in.
+/// The Secret drive's keys are in, and the ConfigMap with the rest.
 pub const DRIVE_SECRET: &str = "drive";
 /// What it can't do without, beside a provider: uz-drive's API key
 /// (`uz work drive-key`) and a token that pushes to the forge.
@@ -199,7 +217,6 @@ const DRIVE_SCRIPT: &str = include_str!("workspace_drive.sh");
 impl Drive {
     /// The board and the forge of the cluster `context`, with its `config`.
     pub fn find(context: &str, config: DriveConfig) -> Result<Drive> {
-        config.check()?;
         let api = match crate::flag::value(None, "--api") {
             Some(api) => crate::login::address(&api)?,
             None => crate::work::Where::find(None, None, None, Some(context.into()))?.api,
@@ -680,20 +697,27 @@ mod tests {
         assert!(pod.get("tolerations").is_none());
     }
 
-    fn drive_config(agent: Value) -> DriveConfig {
-        let config = json!({"author": "Ada", "email": "ada@example.com", "agent": agent});
-        serde_json::from_value(config).unwrap()
+    fn drive_config(agent: &str) -> Result<DriveConfig> {
+        DriveConfig::read(Some(&json!({"data": {
+            "author": "Ada", "email": "ada@example.com", "agent.yaml": agent,
+        }})))
     }
 
     #[test]
     fn drives_config_takes_settings_but_no_secrets() {
-        let good = json!({"model": "m1", "provider_order": ["claude"], "skills": ["uz"]});
-        drive_config(good).check().unwrap();
-        let why = |agent| format!("{:#}", drive_config(agent).check().unwrap_err());
-        let secret = why(json!({"search": {"parallel": {"api_key": "s3cret"}}}));
+        let good = drive_config("model: m1\nprovider_order: [claude]\nskills: [uz]\n").unwrap();
+        assert_eq!(good.author, "Ada");
+        assert_eq!(good.agent["provider_order"][0], "claude");
+        assert!(drive_config("").unwrap().agent.is_empty());
+        let why = |agent| format!("{:#}", drive_config(agent).unwrap_err());
+        let secret = why("search: {parallel: {api_key: s3cret}}");
         assert!(secret.contains("search.parallel.api_key") && secret.contains("vault"));
         assert!(!secret.contains("s3cret"), "{secret}");
-        assert!(why(json!({"modle": "m1"})).contains("modle"));
+        assert!(why("modle: m1").contains("modle"));
+        let none = format!("{:#}", DriveConfig::read(None).unwrap_err());
+        assert!(none.contains("no ConfigMap workspace/drive"), "{none}");
+        let empty = DriveConfig::read(Some(&json!({"data": {"author": "Ada"}})));
+        assert!(empty.unwrap_err().to_string().contains("no email"));
     }
 
     #[test]
@@ -701,7 +725,7 @@ mod tests {
         let drive = Drive {
             api: "https://api.example.com".into(),
             forge: "https://git.example.com".into(),
-            config: drive_config(json!({"model": "m1"})),
+            config: drive_config("model: m1").unwrap(),
         };
         let mut m = manifests(&spec(), "");
         assert!(!drives(&m[1]));
