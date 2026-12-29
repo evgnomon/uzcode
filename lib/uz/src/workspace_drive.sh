@@ -6,6 +6,27 @@
 # ever, and uz --drive --silent as the workspace's user beside it.
 set -u
 
+# The folder of the Secret as agent.yaml (JSON is YAML): a file is a setting,
+# dots in its name for what's nested.
+settings() {
+    python3 - "$1" <<'PY'
+import json, os, sys
+
+settings = {}
+for name in os.listdir(sys.argv[1]):
+    # Kubernetes' own links, and what git gets.
+    if name.startswith("..") or name in ("forge_token", "author", "email"):
+        continue
+    *path, last = name.split(".")
+    at = settings
+    for part in path:
+        at = at.setdefault(part, {})
+    with open(os.path.join(sys.argv[1], name)) as file:
+        at[last] = file.read().strip()
+print(json.dumps(settings))
+PY
+}
+
 drive() {
     user=${UZCODE_USER:-dev}
     from=/etc/uzcode-drive
@@ -17,9 +38,9 @@ drive() {
 
     # What's secret stays out of /home, which is on a volume.
     install -d -m 0700 -o "$user" -g "$user" "$to"
-    for file in agent.yaml git-credential; do
-        install -m 0600 -o "$user" -g "$user" "$from/$file" "$to/$file"
-    done
+    settings "$from" | install -m 0600 -o "$user" -g "$user" /dev/stdin "$to/agent.yaml"
+    printf 'username=uz\npassword=%s\n' "$(cat "$from/forge_token")" |
+        install -m 0600 -o "$user" -g "$user" /dev/stdin "$to/git-credential"
     install -d -o "$user" -g "$user" "$home/.config" "$home/.config/uzcode"
     config=$home/.config/uzcode/agent.yaml
     if [ -e "$config" ] && [ ! -L "$config" ]; then
@@ -29,10 +50,9 @@ drive() {
     fi
 
     # Git for the whole container, which is new on each start.
-    forge=$(cat "$from/forge")
     git config --system user.name "$(cat "$from/author")"
     git config --system user.email "$(cat "$from/email")"
-    git config --system "credential.$forge.helper" \
+    git config --system "credential.$UZ_FORGE.helper" \
         "!f() { [ \"\$1\" != get ] || cat $to/git-credential; }; f"
 
     if ! uz help 2>/dev/null | grep -q -e --drive-name; then
@@ -40,8 +60,8 @@ drive() {
         return
     fi
     while :; do
+        # UZ_API, UZ_FORGE and UZ_DRIVE_NAME are the pod's.
         runuser -u "$user" -- env HOME="$home" USER="$user" LOGNAME="$user" SHELL=/bin/bash \
-            UZ_API="$(cat "$from/api")" UZ_FORGE="$forge" UZ_DRIVE_NAME="$UZCODE_WORKSPACE" \
             bash -c 'cd && exec uz --drive --silent' </dev/null
         echo "uz drive: uz ended ($?); again in a minute"
         sleep 60

@@ -42,7 +42,6 @@
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::path::Path;
 
 use crate::kube::cluster::{Node, ZONE_TAINT_KEY};
@@ -122,27 +121,31 @@ pub fn runtime_class(nodes: &[Node]) -> Option<String> {
 /// sshd: `uz --drive --silent`, as its user, on the board under the
 /// workspace's name.
 ///
-/// It gets what it needs from a Secret of its own, named like the rest of
-/// the workspace: the agent's settings (its providers' keys and uz-drive's),
-/// the forge's token and who the commits are by. The pod mounts it for root;
-/// [`DRIVE_SCRIPT`] hands it to the user outside `/home`, so none of it
-/// stays on the volume.
+/// Its keys are the Secret [`DRIVE_SECRET`] of the workspaces' namespace,
+/// one for all that drive: the item `drive` in the collection `workspace`
+/// of the vault's `core`, which [`vault-sync`](crate::kube::roles::vault_sync)
+/// keeps there and restarts them on a change of. Nothing is copied from this
+/// machine. The pod mounts it for root; [`DRIVE_SCRIPT`] hands it to the user
+/// outside `/home`, so none of it stays on the volume.
+///
+/// The Secret's keys are [`DRIVE_NEEDS`], and any other is a setting of
+/// `agent.yaml`, with dots for what's nested: `providers.claude.api_key`.
 pub struct Drive {
-    /// `agent.yaml`, with `drive_api_key:`.
-    pub agent: String,
     /// The board's API, `https://api.example.com`.
     pub api: String,
     /// The forge repositories are cloned from, `https://git.example.com`.
     pub forge: String,
-    /// A token that pushes there.
-    pub token: String,
-    /// Who the commits are by.
-    pub author: (String, String),
 }
 
-/// Where the pod has the Secret, and the annotation with its fingerprint.
+/// The Secret drive's keys are in.
+pub const DRIVE_SECRET: &str = "drive";
+/// What it can't do without, beside a provider: uz-drive's API key
+/// (`uz work drive-key`), a token that pushes to the forge, and who the
+/// commits are by.
+const DRIVE_NEEDS: [&str; 4] = ["drive_api_key", "forge_token", "author", "email"];
+/// Where the pod has the Secret, and the annotation of a pod that drives.
 const DRIVE_MOUNT: &str = "/etc/uzcode-drive";
-const DRIVE_FINGERPRINT: &str = "uzcode.ai/drive-fingerprint";
+const DRIVES: &str = "uzcode.ai/drives";
 
 /// The command of a workspace that drives. The image's entrypoint is the
 /// pod's main process as in any workspace; beside it, once it has made the
@@ -151,71 +154,33 @@ const DRIVE_FINGERPRINT: &str = "uzcode.ai/drive-fingerprint";
 const DRIVE_SCRIPT: &str = include_str!("workspace_drive.sh");
 
 impl Drive {
-    /// What uz drives with on this machine, for a workspace on `context`.
+    /// The board and the forge of the cluster `context`.
     pub fn find(context: &str) -> Result<Drive> {
         let api = match crate::flag::value(None, "--api") {
             Some(api) => crate::login::address(&api)?,
             None => crate::work::Where::find(None, None, None, Some(context.into()))?.api,
         };
-        let forge = crate::work::forge()?;
-        let token = crate::chat::forge_token(&forge)?;
-        let ident = std::process::Command::new("git")
-            .args(["var", "GIT_AUTHOR_IDENT"])
-            .stderr(std::process::Stdio::null())
-            .output()
-            .context("running git")?;
-        let author = author(&String::from_utf8_lossy(&ident.stdout)).context(
-            "git doesn't know who the commits are by: set user.name and user.email, or \
-             GIT_AUTHOR_NAME and GIT_AUTHOR_EMAIL",
-        )?;
         Ok(Drive {
-            agent: crate::providers::for_drive()?,
             api,
-            forge,
-            token,
-            author,
-        })
-    }
-
-    /// The Secret for workspace `name`.
-    pub fn secret(&self, name: &str) -> Value {
-        let (author, email) = &self.author;
-        json!({
-            "apiVersion": "v1",
-            "kind": "Secret",
-            "metadata": {
-                "name": object(name),
-                "namespace": NAMESPACE,
-                "labels": {"app.kubernetes.io/name": "workspace", LABEL: name},
-            },
-            "type": "Opaque",
-            "stringData": {
-                "agent.yaml": self.agent,
-                "git-credential": format!("username=uz\npassword={}\n", self.token),
-                "author": author,
-                "email": email,
-                "api": self.api,
-                "forge": self.forge,
-            },
+            forge: crate::work::forge()?,
         })
     }
 
     /// Makes the Deployment in `objects` ([`manifests`] for `name`) one
     /// that drives.
     pub fn add_to(&self, name: &str, objects: &mut [Value]) {
-        let secret = self.secret(name);
-        let fingerprint: String = Sha256::digest(secret["stringData"].to_string().as_bytes())[..8]
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
         for deployment in objects.iter_mut().filter(|o| o["kind"] == "Deployment") {
             let template = &mut deployment["spec"]["template"];
-            template["metadata"]["annotations"][DRIVE_FINGERPRINT] = json!(fingerprint);
+            template["metadata"]["annotations"][DRIVES] = json!("true");
             let pod = &mut template["spec"];
             let main = &mut pod["containers"][0];
             main["command"] = json!(["/usr/bin/tini", "--", "/bin/bash", "-c", DRIVE_SCRIPT]);
             if let Some(env) = main["env"].as_array_mut() {
-                env.push(json!({"name": "UZCODE_WORKSPACE", "value": name}));
+                env.extend([
+                    json!({"name": "UZ_DRIVE_NAME", "value": name}),
+                    json!({"name": "UZ_API", "value": self.api}),
+                    json!({"name": "UZ_FORGE", "value": self.forge}),
+                ]);
             }
             if let Some(mounts) = main["volumeMounts"].as_array_mut() {
                 mounts.push(json!({"name": "drive", "mountPath": DRIVE_MOUNT, "readOnly": true}));
@@ -223,25 +188,44 @@ impl Drive {
             if let Some(volumes) = pod["volumes"].as_array_mut() {
                 volumes.push(json!({
                     "name": "drive",
-                    "secret": {"secretName": object(name), "defaultMode": 0o400},
+                    "secret": {"secretName": DRIVE_SECRET, "defaultMode": 0o400},
                 }));
             }
         }
     }
 }
 
-/// The name and email in what `git var GIT_AUTHOR_IDENT` prints:
-/// `Ada L <ada@example.com> 1798000000 +0100`.
-fn author(ident: &str) -> Option<(String, String)> {
-    let (name, rest) = ident.split_once('<')?;
-    let (email, _) = rest.split_once('>')?;
-    let (name, email) = (name.trim(), email.trim());
-    (!name.is_empty() && !email.is_empty()).then(|| (name.into(), email.into()))
+/// Why nothing can drive on `secret`, [`DRIVE_SECRET`] as the cluster has
+/// it, by the names of its keys.
+pub fn drive_problem(secret: Option<&Value>) -> Option<String> {
+    let how = format!(
+        "in the vault's core organization, the item {DRIVE_SECRET} of the collection {NAMESPACE} \
+         is what vault-sync makes it from (with {NAMESPACE} in vault_sync_namespaces)"
+    );
+    let Some(secret) = secret else {
+        return Some(format!(
+            "there is no Secret {NAMESPACE}/{DRIVE_SECRET}: {how}"
+        ));
+    };
+    let has = |key: &str| secret["data"][key].as_str().is_some_and(|v| !v.is_empty());
+    let mut missing: Vec<&str> = DRIVE_NEEDS.into_iter().filter(|k| !has(k)).collect();
+    let provider = secret["data"]
+        .as_object()
+        .is_some_and(|d| d.keys().any(|k| k.starts_with("providers.")));
+    if !provider {
+        missing.push("providers.claude.api_key (or another provider's)");
+    }
+    (!missing.is_empty()).then(|| {
+        format!(
+            "the Secret {NAMESPACE}/{DRIVE_SECRET} has no {}: {how}",
+            missing.join(", ")
+        )
+    })
 }
 
 /// Whether a workspace's Deployment is one that drives.
 fn drives(deployment: &Value) -> bool {
-    deployment["spec"]["template"]["metadata"]["annotations"][DRIVE_FINGERPRINT].is_string()
+    deployment["spec"]["template"]["metadata"]["annotations"][DRIVES].is_string()
 }
 
 /// You on this machine: `name`, else `$USER` (or `$LOGNAME`), with the
@@ -647,23 +631,9 @@ mod tests {
     #[test]
     fn one_that_drives_runs_uz_next_to_its_sshd() {
         let drive = Drive {
-            agent: "drive_api_key: k1\n".into(),
             api: "https://api.example.com".into(),
             forge: "https://git.example.com".into(),
-            token: "t0k3n".into(),
-            author: ("Ada L".into(), "ada@example.com".into()),
         };
-        let secret = drive.secret("ada");
-        assert_eq!(secret["metadata"]["name"], "ws-ada");
-        assert_eq!(
-            secret["stringData"]["git-credential"],
-            "username=uz\npassword=t0k3n\n"
-        );
-        assert_eq!(
-            author("Ada L <ada@example.com> 1798000000 +0100\n"),
-            Some(drive.author.clone())
-        );
-        assert_eq!(author(""), None);
         let mut m = manifests(&spec(), "");
         assert!(!drives(&m[1]));
         drive.add_to("ada", &mut m);
@@ -671,24 +641,66 @@ mod tests {
         let pod = &m[1]["spec"]["template"]["spec"];
         let main = &pod["containers"][0];
         assert_eq!(main["command"][0], "/usr/bin/tini");
-        assert_eq!(main["env"][2]["value"], "ada");
-        assert_eq!(main["volumeMounts"][2]["mountPath"], "/etc/uzcode-drive");
-        assert_eq!(pod["volumes"][2]["secret"]["secretName"], "ws-ada");
-        // What's secret is in the Secret alone.
-        let deployment = m[1].to_string();
-        assert!(!deployment.contains("t0k3n") && !deployment.contains("k1"));
-
-        // A new key restarts the pod.
-        let mut other = manifests(&spec(), "");
-        let changed = Drive {
-            agent: "drive_api_key: k2\n".into(),
-            ..drive
-        };
-        changed.add_to("ada", &mut other);
-        assert_ne!(
-            m[1]["spec"]["template"]["metadata"],
-            other[1]["spec"]["template"]["metadata"]
+        assert_eq!(
+            main["env"][2],
+            json!({"name": "UZ_DRIVE_NAME", "value": "ada"})
         );
+        assert_eq!(main["env"][3]["value"], "https://api.example.com");
+        assert_eq!(main["volumeMounts"][2]["mountPath"], "/etc/uzcode-drive");
+        // A volume of the pod: that's how vault-sync knows to restart it.
+        assert_eq!(pod["volumes"][2]["secret"]["secretName"], "drive");
+    }
+
+    #[test]
+    fn says_what_drives_secret_lacks() {
+        assert!(drive_problem(None).unwrap().contains("workspace/drive"));
+        let mut secret = json!({"data": {
+            "drive_api_key": "eA==", "forge_token": "eA==", "author": "eA==", "email": "eA==",
+        }});
+        let why = drive_problem(Some(&secret)).unwrap();
+        assert!(why.contains("providers.") && !why.contains("forge_token"));
+        secret["data"]["providers.claude.api_key"] = json!("eA==");
+        assert_eq!(drive_problem(Some(&secret)), None);
+        secret["data"]["forge_token"] = json!("");
+        assert!(
+            drive_problem(Some(&secret))
+                .unwrap()
+                .contains("forge_token")
+        );
+    }
+
+    /// The script's own Python, on a folder like the one the pod mounts.
+    #[test]
+    fn the_secrets_keys_become_agent_yaml() {
+        let python = DRIVE_SCRIPT
+            .split_once("<<'PY'\n")
+            .and_then(|(_, rest)| rest.split_once("\nPY\n"))
+            .unwrap()
+            .0;
+        let dir = std::env::temp_dir().join(format!("uz-drive-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("..data")).unwrap();
+        for (key, value) in [
+            ("providers.claude.api_key", "k: 1\n"),
+            ("drive_api_key", "k2"),
+            ("forge_token", "t0k3n"),
+            ("author", "Ada"),
+            ("email", "ada@example.com"),
+        ] {
+            std::fs::write(dir.join(key), value).unwrap();
+        }
+        let out = std::process::Command::new("python3")
+            .args(["-c", python])
+            .arg(&dir)
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(!text.contains("t0k3n"), "{text}");
+        let providers = crate::providers::parse(&text).unwrap();
+        assert_eq!(providers[0].name, "claude");
+        assert_eq!(providers[0].key, "k: 1");
+        let read: Value = serde_yaml::from_str(&text).unwrap();
+        assert_eq!(read["drive_api_key"], "k2");
     }
 
     #[test]

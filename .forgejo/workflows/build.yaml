@@ -32,6 +32,9 @@ jobs:
     runs-on: build
     env:
       SKIP: alacritty python vim
+      # The tests of the whole workspace with debug info fill the node's
+      # disk, and the kubelet then kills the job. A panic still says where.
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@v7
         with:

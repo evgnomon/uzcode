@@ -66,10 +66,10 @@ enum Command {
         user: Option<String>,
         /// Run uz --drive --silent in it: it takes approved work packages
         /// from the board (`uz work`), which shows it under the
-        /// workspace's name. Make as many as you like. Your agent.yaml
-        /// (the models' keys and uz-drive's), your forge token and your git
-        /// name go in a Secret of the workspace's own. Without it, one
-        /// that drove stops driving.
+        /// workspace's name. Make as many as you like. Their keys are the
+        /// Secret workspace/drive, which vault-sync makes from the item
+        /// `drive` in the vault. Without the flag, one that drove stops
+        /// driving.
         #[arg(long)]
         drive: bool,
         /// Set a variable, e.g. -e registry_host=registry.example.com.
@@ -216,7 +216,10 @@ async fn run(cli: Cli) -> Result<()> {
             config,
         } => {
             // Before anything is made: what's missing for it is said here.
-            let drive = drive.then(|| ws::Drive::find(&context)).transpose()?;
+            let drive = match drive {
+                true => Some(find_drive(&context).await?),
+                false => None,
+            };
             let vars = load_vars(&context, extra_vars, config)?;
             let registry = registry_host(&vars)?;
             let image = match (image.or(var(&vars, "workspace_image")?), &registry) {
@@ -333,6 +336,24 @@ async fn run(cli: Cli) -> Result<()> {
     }
 }
 
+/// What a workspace drives with, once the Secret with its keys is there.
+async fn find_drive(context: &str) -> Result<ws::Drive> {
+    let args = ["-n", NAMESPACE, "get", "secret", ws::DRIVE_SECRET];
+    let found = kubectl(
+        context,
+        &[&args[..], &["--ignore-not-found", "-o", "json"]].concat(),
+    )
+    .await?;
+    let secret: Option<Value> = match found.trim() {
+        "" => None,
+        json => Some(serde_json::from_str(json)?),
+    };
+    if let Some(why) = ws::drive_problem(secret.as_ref()) {
+        bail!("{why}");
+    }
+    ws::Drive::find(context)
+}
+
 /// The user config for `context`, as `uz kube sync` reads it.
 fn load_vars(context: &str, extra: Vec<String>, config: Option<PathBuf>) -> Result<Vars> {
     Vars::load(LoadOptions {
@@ -401,22 +422,9 @@ async fn up(
     let mut objects = ws::manifests(spec, keys);
     if let Some(drive) = drive {
         drive.add_to(&spec.name, &mut objects);
-        objects.insert(0, drive.secret(&spec.name));
     }
     let list = json!({"apiVersion": "v1", "kind": "List", "items": objects});
     kubectl_stdin(context, &["apply", "-f", "-"], &list.to_string()).await?;
-    if drive.is_none() {
-        // One that drove before: its keys go with it.
-        let gone = [
-            "-n",
-            NAMESPACE,
-            "delete",
-            "secret",
-            &obj,
-            "--ignore-not-found",
-        ];
-        kubectl(context, &gone).await?;
-    }
     // An `up` on a stopped workspace starts it, too.
     scale(context, &spec.name, 1).await?;
     let kernel = match &spec.runtime_class {
@@ -583,7 +591,7 @@ fn ssh(context: &str, name: &str, user: &str, args: &[String]) -> Result<()> {
 
 async fn down(context: &str, name: &str, purge: bool) -> Result<()> {
     let obj = ws::object(name);
-    let mut kinds = String::from("deployment,service,configmap,secret");
+    let mut kinds = String::from("deployment,service,configmap");
     if purge {
         kinds += ",persistentvolumeclaim";
     }
