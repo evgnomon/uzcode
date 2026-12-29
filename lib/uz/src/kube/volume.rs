@@ -879,7 +879,7 @@ mod tests {
         let sts = json!({"metadata": {"name": "postgres", "annotations": {REPLICAS_ANNOTATION: "1"}},
             "spec": {"replicas": 0, "template": {"spec": {}},
                      "volumeClaimTemplates": [{"metadata": {"name": "data"}}]}});
-        let w = writer("data-postgres-0", &[], &[sts.clone()], &[], &[])
+        let w = writer("data-postgres-0", &[], std::slice::from_ref(&sts), &[], &[])
             .unwrap()
             .unwrap();
         assert_eq!(w.id(), "statefulset/postgres");

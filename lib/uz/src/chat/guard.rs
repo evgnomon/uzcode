@@ -209,13 +209,13 @@ impl Checker<'_> {
         for words in commands(line) {
             self.command(&words);
         }
-        if self.sql {
-            if let Some(m) = dropping().find(&line.to_lowercase()) {
-                self.refuse(
-                    Kind::Drop,
-                    format!("`{}` to a database drops data", m.as_str().trim()),
-                );
-            }
+        if self.sql
+            && let Some(m) = dropping().find(&line.to_lowercase())
+        {
+            self.refuse(
+                Kind::Drop,
+                format!("`{}` to a database drops data", m.as_str().trim()),
+            );
         }
         self.sql |= outer;
         self.depth -= 1;

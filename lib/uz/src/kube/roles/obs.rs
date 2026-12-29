@@ -3387,7 +3387,7 @@ mod tests {
         assert!(expr("LogsVolumeFilling").contains("vlsingle-data\"} > 0.9"));
         // Past the point VictoriaLogs trims at, or it would always fire.
         assert!(LOGS_FULL * 100.0 > f64::from(LOGS_TRIM_PERCENT));
-        assert!(METRICS_FULL_ALERT < METRICS_FULL_VERIFY);
+        const { assert!(METRICS_FULL_ALERT < METRICS_FULL_VERIFY) };
         let summary = rules
             .iter()
             .find(|r| r["alert"] == "MetricsVolumeFilling")
