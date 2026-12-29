@@ -33,6 +33,11 @@ General rules for working in the uzcode project.
 * `uz daemon install` only puts `uzcoded` and the unit on a host. The control node only delivers files (`uzcoded join`, one bundle section per module, e.g. `uz net mesh apply`).
 * No Ansible role or playbook for installing. See `lib/daemon/AGENTS.md` for details.
 
+# Nothing may depend on one machine
+* `evgnomon/config` (`~/.config/uzcode`) is being decommissioned (#274). Assume nothing from the machine you're on: not its `~/.config/uzcode`, its keyring, its `~/.ssh` or its logins. Access to `core` and to the vault has to be enough for everything uz does.
+* So a new setting doesn't get its home in `~/.config/uzcode`. A secret goes in the vault, and `vault-sync` delivers it. What isn't secret goes in the cluster's config repo (#249), never in the vault. While that repo doesn't exist, say so and ask where the setting goes; don't fall back to this machine.
+* The section below is how it works until then, for the settings that are already there.
+
 # The user's config
 * The user config is `~/.config/uzcode` (a link to `config` in the user's source home: `UZ_SRC_HOME`, `~/src/github.com/<user>` by default).
 * Settings a command makes for a host or service (firewall allow-lists and their DDNS names, mesh, DNS, kube values, ...) are stored in the user config first (for a host, its `inventory/host_vars/<host>.yml`) and delivered from there. A host or a provider never holds the only copy: a new setting comes with the stored place it lives, and a way to deliver it again (`apply`) and to take in what a host has now (`save`).
