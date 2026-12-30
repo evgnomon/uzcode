@@ -5,7 +5,7 @@ Copyright (C) The uzcode Authors (see AUTHORS)
 
 # ADR-0006: The vault, mail and the metrics UIs answer only on the mesh
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-29 (rewritten 2026-12-30: an address of their own instead
   of port 8443, mail as a whole, and the workspace zone let in)
 - **Deciders:** Platform team

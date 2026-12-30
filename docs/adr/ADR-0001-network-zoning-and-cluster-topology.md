@@ -738,7 +738,7 @@ and nothing else of them, straight from the pod network and not through
 ## Amendment 6: the cluster owner, and who starts pods
 
 - **Date:** 2026-12-30
-- **Status:** Proposed
+- **Status:** Accepted
 
 ### Context
 
