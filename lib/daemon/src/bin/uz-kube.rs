@@ -200,6 +200,10 @@ starts it, and keeps it running.
   egress                      the egress Floating IPs (#113): who holds
                               each, and what leaves the cluster from it.
                               `uz kube egress -h`
+  exposure                    what the cluster answers to someone on the
+                              internet: each name and address, port by
+                              port. Run it off the mesh.
+                              `uz kube exposure -h`
   volume [ls|move]            the claims and where their volumes are;
                               move takes a claim's data to another
                               location or provider (#106), the app down
@@ -242,8 +246,8 @@ fn run(args: &[String]) -> Result<()> {
             println!("{USAGE}");
             Ok(())
         }
-        // sync, logs, usage, group, snapshot, egress and volume answer -h
-        // themselves.
+        // sync, logs, usage, group, snapshot, egress, exposure and volume
+        // answer -h themselves.
         "enable" | "connect" | "config" | "status" | "disable" | "lock" | "unlock" | "remove"
         | "replace" | "traefik"
             if wants_help(rest) =>
@@ -271,6 +275,7 @@ fn run(args: &[String]) -> Result<()> {
         "vault" => hand_over("uz-kube-vault", rest),
         "kit" => hand_over("uz-kube-kit", rest),
         "egress" => hand_over("uz-kube-egress", rest),
+        "exposure" => hand_over("uz-kube-exposure", rest),
         "volume" => hand_over("uz-kube-volume", rest),
         other => bail!("{USAGE}\n\nunknown command {other:?}"),
     }

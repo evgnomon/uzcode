@@ -13,6 +13,7 @@
 pub mod bucket;
 pub mod cloudflare;
 pub mod cluster;
+pub mod exposure;
 pub mod groups;
 pub mod heal;
 pub mod join;

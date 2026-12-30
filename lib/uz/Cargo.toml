@@ -162,6 +162,10 @@ name = "uz-kube-egress"
 path = "src/bin/uz-kube-egress.rs"
 
 [[bin]]
+name = "uz-kube-exposure"
+path = "src/bin/uz-kube-exposure.rs"
+
+[[bin]]
 name = "uz-kube-volume"
 path = "src/bin/uz-kube-volume.rs"
 

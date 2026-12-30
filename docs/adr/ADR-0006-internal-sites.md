@@ -42,15 +42,38 @@ password vault, mail, metrics and logs. What we want for them:
   need the same services. They're inside the cluster already, so they don't go
   around through the bastion.
 
-What `core` does today, checked on 2026-12-30:
+What `core` does today, seen from outside with `uz kube exposure` on
+2026-12-30. The edge has four public addresses: the Floating IPs of the two
+ingress nodes, which the names point to, and the nodes' own. All four answer
+the same.
 
 | Thing | Where it answers | Public? |
 |---|---|---|
 | Vault (`vaultwarden`) | `https://vault.clusterlean.com` | **Yes**, the whole site |
 | Mail's web port (`mail`, Stalwart): admin, JMAP, CalDAV, CardDAV | `https://mail.clusterlean.net` | **Yes**, logins included |
-| Mail's own ports: 25, 465, 587, 993, 995 | `mail.clusterlean.net` | **Yes**. Other mail servers need 25 only |
-| Metrics and logs (`obs`) | In the cluster; `uz forward obs` | No. They have no login |
-| Staff paths of IAM and the API | Port 8443 of their own names | No. From outside, 8443 times out on both edge addresses |
+| Mail for people: 465, 587, 993, 995 | Every edge address, whatever the name | **Yes**, and all four take logins |
+| Mail from other servers: 25 | Every edge address, whatever the name | **Yes**, as it has to be. Seen in the edge's log, not by the command: the network it ran from lets nobody out on 25 |
+| DNS: 53, UDP and TCP | Every edge address | **Yes**, as it has to be. It answers for its own zones only |
+| Metrics and logs (`obs`) | In the cluster; `uz forward obs` | No. They have no login, and no name on the edge |
+| Staff paths of IAM and the API | Port 8443 of their own names | No. From outside, 8443 times out on all four addresses, for every name |
+
+The other names on the edge are the public sites: IAM, the forge, the registry,
+S3, the console and its API, and the websites. They answer on 443, and on 80
+with a redirect to it (`archive.uzcode.ai` and `archive.usecode.dev` answer 80
+with a 404).
+
+These domains have the cluster's mail server as their MX, all as
+`10 mail.clusterlean.net`. They're also exactly the domains Stalwart takes mail
+for, so these are the records that move in section 5:
+
+- `clusterlean.net`
+- `idiomatic.rs`
+- `rayafan.ir`
+- `usecode.dev`
+- `uzcode.ai`
+
+`clusterlean.com` and `evgnomon.org` get their mail at Microsoft, and
+`clusterlean.org` at its registrar.
 
 Port 8443 works like this: the ingress nodes' firewall drops a new connection
 that isn't from a bastion or the cluster, and Envoy then takes the bastions'
