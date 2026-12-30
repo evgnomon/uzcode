@@ -25,6 +25,10 @@ pub const ZONE_LABEL: &str = "node-restriction.kubernetes.io/zone";
 /// The zone the edge proxies run in, and nothing else.
 pub const ZONE_INGRESS: &str = "ingress";
 
+/// The zone the workspaces run in, and nothing else (ADR-0001, Amendments
+/// 2 and 6).
+pub const ZONE_WORKSPACE: &str = "workspace";
+
 /// The taint key of a zone's nodes, and the namespace label that lets a
 /// namespace's pods tolerate it.
 pub const ZONE_TAINT_KEY: &str = "uzcode.ai/zone";
@@ -157,6 +161,16 @@ impl Cluster {
     /// The nodes of the ingress zone, none when the cluster has no zones.
     pub fn ingress_nodes(&self) -> Vec<&Node> {
         self.nodes.iter().filter(|n| n.ingress()).collect()
+    }
+
+    /// The addresses the workspace zone's pods get: its nodes' pod ranges,
+    /// as CIDRs. None when the cluster has no such zone.
+    pub fn workspace_pod_cidrs(&self) -> Vec<String> {
+        self.nodes
+            .iter()
+            .filter(|n| n.label(ZONE_LABEL) == Some(ZONE_WORKSPACE))
+            .flat_map(|n| n.pod_cidrs.iter().cloned())
+            .collect()
     }
 }
 
@@ -339,6 +353,33 @@ mod tests {
         assert_eq!(nodes[0].taints[0].effect, "NoSchedule");
         assert_eq!(nodes[0].pod_cidrs, ["10.42.0.0/24"]);
         assert_eq!(nodes[1].label("provider"), Some("hetzner"));
+    }
+
+    #[test]
+    fn the_workspace_pods_are_in_the_ranges_of_their_zones_nodes() {
+        let node = |zone: Option<&str>, cidrs: &[&str]| Node {
+            labels: zone
+                .map(|z| (ZONE_LABEL.to_string(), z.to_string()))
+                .into_iter()
+                .collect(),
+            pod_cidrs: cidrs.iter().map(|c| c.to_string()).collect(),
+            ..Node::default()
+        };
+        let mut cluster = Cluster {
+            nodes: vec![
+                node(None, &["10.42.0.0/24"]),
+                node(Some("ci"), &["10.42.1.0/24"]),
+                node(Some(ZONE_INGRESS), &["10.42.2.0/24"]),
+            ],
+            ..Cluster::default()
+        };
+        assert!(cluster.workspace_pod_cidrs().is_empty());
+        let workspace = node(Some(ZONE_WORKSPACE), &["10.42.3.0/24", "fd42:3::/64"]);
+        cluster.nodes.push(workspace);
+        assert_eq!(
+            cluster.workspace_pod_cidrs(),
+            ["10.42.3.0/24", "fd42:3::/64"]
+        );
     }
 
     #[test]

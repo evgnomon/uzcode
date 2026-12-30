@@ -59,7 +59,7 @@ use crate::configure::engine::{Outcome, Plan, Task};
 use crate::configure::vars::Vars;
 use crate::kube::cluster::{CONTROL_PLANE, Cluster};
 use crate::kube::roles::console::{registry_login, secret_field};
-use crate::kube::roles::envoy_gateway::{self, ISSUER, Site};
+use crate::kube::roles::envoy_gateway::{self, Exposure, ISSUER, Site};
 use crate::kube::roles::forgejo::{bytes, check_resolves, volume_workers};
 use crate::kube::roles::hcloud_csi::{GENERIC_CLASS, PROVIDER, PROVIDER_KEY};
 use crate::kube::roles::{clusterlean, mesh, netpol, sandbox};
@@ -215,7 +215,7 @@ impl Settings {
             port: mesh::PORT,
             also: &[],
             moved: &[],
-            staff: envoy_gateway::Staff::default(),
+            exposure: Exposure::Public,
         }
     }
 

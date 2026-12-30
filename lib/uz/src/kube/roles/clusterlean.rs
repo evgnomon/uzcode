@@ -56,7 +56,7 @@ use crate::configure::vars::Vars;
 use crate::dns::{self, names, pdns::RRset};
 use crate::kube::cluster::{CONTROL_PLANE, Cluster};
 use crate::kube::roles::console::{registry_login, secret_field};
-use crate::kube::roles::envoy_gateway::{self, ISSUER, Site};
+use crate::kube::roles::envoy_gateway::{self, Exposure, ISSUER, Site};
 use crate::kube::roles::forgejo::check_resolves;
 use crate::kube::roles::{ha, mail, mesh, sandbox};
 use crate::kube::{apply, get_json, kubectl, restricted_container, restricted_pod, unset, var};
@@ -210,7 +210,7 @@ impl Settings {
             port: mesh::PORT,
             also: &[],
             moved: &self.moved,
-            staff: envoy_gateway::Staff::default(),
+            exposure: Exposure::Public,
         }
     }
 

@@ -49,7 +49,7 @@ use crate::configure::ctx::Ctx;
 use crate::configure::engine::{Outcome, Plan, Task};
 use crate::configure::vars::Vars;
 use crate::kube::cluster::{CONTROL_PLANE, Cluster};
-use crate::kube::roles::envoy_gateway::{self, ISSUER, Leftovers, Site, forget_traefik};
+use crate::kube::roles::envoy_gateway::{self, Exposure, ISSUER, Leftovers, Site, forget_traefik};
 use crate::kube::roles::forgejo::{bytes, check_resolves, dns, volume_workers};
 use crate::kube::roles::hcloud_csi::{DRIVER, GENERIC_CLASS, PROVIDER, PROVIDER_KEY};
 use crate::kube::roles::{mesh, sandbox};
@@ -279,7 +279,7 @@ impl Settings {
             port: mesh::PORT,
             also: &[],
             moved: &[],
-            staff: envoy_gateway::Staff::default(),
+            exposure: Exposure::Public,
         }
     }
 }

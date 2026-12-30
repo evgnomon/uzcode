@@ -179,8 +179,8 @@ use crate::kube::cloudflare::{self, Cloudflare};
 use crate::kube::cluster::{CONTROL_PLANE, Cluster, Node};
 use crate::kube::roles::console::secret_field;
 use crate::kube::roles::envoy_gateway::{
-    self, ISSUER, Leftovers, Passthrough, Port, Site, TRAEFIK_REDIRECT, forget_traefik, release_lb,
-    traefik_redirect,
+    self, Exposure, ISSUER, Leftovers, Passthrough, Port, Site, TRAEFIK_REDIRECT, forget_traefik,
+    release_lb, traefik_redirect,
 };
 use crate::kube::roles::hcloud_csi::{
     DRIVER, GENERIC_CLASS, LOCATION_LABEL, PROVIDER, PROVIDER_KEY, TOPOLOGY_KEY,
@@ -693,7 +693,7 @@ impl Settings {
             port: mesh::PORT,
             also: &[],
             moved: &self.old_hosts,
-            staff: envoy_gateway::Staff::default(),
+            exposure: Exposure::Public,
         }
     }
 

@@ -82,7 +82,7 @@ use crate::kube::cluster::{CONTROL_PLANE, Cluster};
 use crate::kube::groups;
 use crate::kube::roles::cnpg;
 use crate::kube::roles::console::{registry_login, secret_field};
-use crate::kube::roles::envoy_gateway::{self, ISSUER, Site, Staff, StaffPath};
+use crate::kube::roles::envoy_gateway::{self, Exposure, ISSUER, Site, Staff, StaffPath};
 use crate::kube::roles::forgejo::{check_resolves, dns};
 use crate::kube::roles::ha::{self, HOST_KEY, REGION_KEY};
 use crate::kube::roles::hcloud_csi::{ANY_CLASS, GENERIC_CLASS, PROVIDER, PROVIDER_KEY};
@@ -302,10 +302,10 @@ impl Settings {
             port: mesh::PORT,
             also: &[],
             moved: &[],
-            staff: Staff {
+            exposure: Exposure::Staff(Staff {
                 paths: STAFF_PATHS,
                 from: &self.staff_from,
-            },
+            }),
         }
     }
 

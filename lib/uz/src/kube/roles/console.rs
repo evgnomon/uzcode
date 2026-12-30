@@ -120,7 +120,7 @@ use crate::kube::cluster::{CONTROL_PLANE, Cluster};
 use crate::kube::groups;
 use crate::kube::roles::cnpg;
 use crate::kube::roles::envoy_gateway::{
-    self, ISSUER, Leftovers, Site, Staff, StaffPath, forget_traefik,
+    self, Exposure, ISSUER, Leftovers, Site, Staff, StaffPath, forget_traefik,
 };
 use crate::kube::roles::forgejo::{self, bytes, check_resolves, dns, volume_workers};
 use crate::kube::roles::ha::{self, HOST_KEY, REGION_KEY};
@@ -582,7 +582,7 @@ impl Settings {
                 port: mesh::PORT,
                 also: &[],
                 moved: &self.old_hosts,
-                staff: Staff::default(),
+                exposure: Exposure::Public,
             },
             Site {
                 namespace: NAMESPACE,
@@ -593,10 +593,10 @@ impl Settings {
                 port: mesh::PORT,
                 also: &self.old_api_hosts,
                 moved: &[],
-                staff: Staff {
+                exposure: Exposure::Staff(Staff {
                     paths: API_STAFF_PATHS,
                     from: &self.staff_from,
-                },
+                }),
             },
         ]
     }

@@ -27,10 +27,13 @@
 //! * The `edge` Gateway: port 80 for every name. The roles put their
 //!   HTTP-to-HTTPS redirects on it, and cert-manager its HTTP-01 answers.
 //!   Each role brings its own Gateway for 443 (see [`Site`]), so its
-//!   certificate stays in its own namespace.
+//!   certificate stays in its own namespace. A site says who it's for
+//!   ([`Exposure`]): an internal one is on neither port (ADR-0006).
 //! * The `letsencrypt` ClusterIssuer, answering HTTP-01 through the edge,
 //!   once cert-manager is there (`lib/infra/k8s/cert-manager/install.sh`,
-//!   which turns its Gateway API support on).
+//!   which turns its Gateway API support on). With `envoy_gateway_dns01`
+//!   set there's `letsencrypt-dns` too, for the internal sites: it answers
+//!   DNS-01, so it needs nothing public but a DNS record.
 //!
 //! Every Gateway holds its connections to [`CONNECTION_LIMIT`] per Envoy
 //! ([`connection_limit`], #29), so a flood on one site, or on mail, can't
@@ -101,6 +104,12 @@
 //!   each route of an HTTPS Gateway, or `off` (default: [`RATE_LIMIT`]).
 //! * `envoy_gateway_rate_limits`: a Gateway's own, by its name or
 //!   `namespace/name`, e.g. `{registry/registry: 6000, rustfs: off}`.
+//! * `envoy_gateway_dns01`: how cert-manager answers DNS-01 for the zone
+//!   the internal sites' names are in, a `dns01` solver as cert-manager
+//!   takes it, e.g. `{cloudflare: {apiTokenSecretRef: {name:
+//!   cloudflare-api-token, key: api-token}}}`. The Secret it names is in
+//!   `cert-manager`. Without it there's no `letsencrypt-dns`, and an
+//!   internal site gets no certificate.
 
 use crate::configure::ctx::Ctx;
 use crate::configure::engine::{Outcome, Plan, Task};
@@ -134,8 +143,12 @@ pub const CLASS: &str = "uzcode";
 pub const EDGE: &str = "edge";
 /// Its one listener.
 pub const EDGE_HTTP: &str = "http";
-/// The ClusterIssuer every role's certificate comes from.
+/// The ClusterIssuer every role's certificate comes from, but an internal
+/// site's.
 pub const ISSUER: &str = "letsencrypt";
+/// The ClusterIssuer an [`Exposure::Internal`] site's certificate comes
+/// from, by DNS-01 ([`Settings::dns_issuer`]).
+pub const DNS_ISSUER: &str = "letsencrypt-dns";
 /// The label EG puts on the Envoys and their Service.
 pub const OWNING_CLASS: &str = "gateway.envoyproxy.io/owning-gatewayclass";
 /// The labels ServiceLB puts on the pods that publish a `LoadBalancer`.
@@ -288,6 +301,9 @@ pub struct Settings {
     /// The RuntimeClass the Envoys run with ([`sandbox::Settings::class`],
     /// #30): gVisor once every node has it, else none (runc).
     pub runtime_class: Option<String>,
+    /// cert-manager's `dns01` solver for [`DNS_ISSUER`]
+    /// (`envoy_gateway_dns01`); `None` is no such issuer.
+    pub dns01: Option<Value>,
 }
 
 /// On the Envoys' Service: [`STAFF_PORT`], and who may reach it
@@ -326,7 +342,11 @@ impl Settings {
                 Ok((site, limit))
             })
             .collect::<Result<_>>()?;
+        let dns01 = var::<Value>(vars, "envoy_gateway_dns01")?
+            .map(parse_dns01)
+            .transpose()?;
         Ok(Settings {
+            dns01,
             rate_limit,
             rate_limits,
             version: var(vars, "envoy_gateway_version")?.unwrap_or_else(|| CHART_VERSION.into()),
@@ -720,6 +740,35 @@ impl Settings {
             }},
         })
     }
+
+    /// The `letsencrypt-dns` ClusterIssuer, when `envoy_gateway_dns01` says
+    /// how: DNS-01 and nothing else, so a name it certifies never has to
+    /// answer on port 80 (ADR-0006).
+    pub fn dns_issuer(&self) -> Option<Value> {
+        let solver = self.dns01.as_ref()?;
+        Some(json!({
+            "apiVersion": "cert-manager.io/v1",
+            "kind": "ClusterIssuer",
+            "metadata": {"name": DNS_ISSUER},
+            "spec": {"acme": {
+                "server": "https://acme-v02.api.letsencrypt.org/directory",
+                "privateKeySecretRef": {"name": "letsencrypt-dns-account-key"},
+                "solvers": [{"dns01": solver}],
+            }},
+        }))
+    }
+}
+
+/// `envoy_gateway_dns01`, which cert-manager checks further: a map with
+/// the one provider in it.
+fn parse_dns01(value: Value) -> Result<Value> {
+    if value.as_object().is_none_or(|solver| solver.is_empty()) {
+        bail!(
+            "envoy_gateway_dns01 is a dns01 solver as cert-manager takes it, like \
+             {{cloudflare: {{apiTokenSecretRef: {{name: ..., key: ...}}}}}}, not {value}"
+        );
+    }
+    Ok(value)
 }
 
 /// The namespace the Envoys run in, labelled into the ingress zone, and
@@ -1584,6 +1633,11 @@ async fn issuer(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
     } else {
         ctx.log(&format!("HTTP-01 answers go through {NAMESPACE}/{EDGE}"));
     }
+    let Some(dns) = s.dns_issuer() else {
+        return Ok(outcome);
+    };
+    let outcome = outcome.and(apply(ctx, cluster, &dns.to_string()).await?);
+    ctx.log(&format!("{DNS_ISSUER} answers DNS-01"));
     Ok(outcome)
 }
 
@@ -1759,7 +1813,8 @@ pub const HSTS: (&str, &str) = ("Strict-Transport-Security", "max-age=31536000")
 /// to the same path on `host` with a 301. Each has a listener and a
 /// certificate of its own.
 ///
-/// What only staff call on a site ([`Staff`]) stays off the internet.
+/// That's a public site. Who it's for is its [`Exposure`], which every site
+/// has to say.
 #[derive(Debug, Clone, Copy)]
 pub struct Site<'a> {
     pub namespace: &'a str,
@@ -1773,8 +1828,117 @@ pub struct Site<'a> {
     pub also: &'a [String],
     /// Old names that redirect to `host`.
     pub moved: &'a [String],
-    /// The paths only staff call, and who may call them.
-    pub staff: Staff<'a>,
+    /// Who it's for.
+    pub exposure: Exposure<'a>,
+}
+
+/// Who a site is for (ADR-0006, section 4). It has no default, so a role
+/// that puts a page on the edge has to choose, and one that doesn't say
+/// doesn't compile:
+///
+/// ```compile_fail
+/// use uz::kube::roles::envoy_gateway::Site;
+/// let site = Site {
+///     namespace: "wiki",
+///     name: "wiki",
+///     host: "wiki.example",
+///     tls_secret: "wiki-tls",
+///     service: "wiki",
+///     port: 80,
+///     also: &[],
+///     moved: &[],
+/// };
+/// ```
+///
+/// The same one that says it does:
+///
+/// ```
+/// use uz::kube::roles::envoy_gateway::{Exposure, Site};
+/// let site = Site {
+///     namespace: "wiki",
+///     name: "wiki",
+///     host: "wiki.example",
+///     tls_secret: "wiki-tls",
+///     service: "wiki",
+///     port: 80,
+///     also: &[],
+///     moved: &[],
+///     exposure: Exposure::Public,
+/// };
+/// ```
+#[derive(Debug, Clone, Copy)]
+pub enum Exposure<'a> {
+    /// Anyone, on 443.
+    Public,
+    /// Anyone, but for the paths only staff call ([`Staff`]).
+    Staff(Staff<'a>),
+    /// The cluster owner's own people and agents only ([`Internal`]). A UI
+    /// without a login is one of these.
+    Internal(Internal<'a>),
+}
+
+/// The port an internal site's HTTPS listeners have inside the cluster. Not
+/// 443, so nothing public leads to it, and not [`STAFF_PORT`], so whoever
+/// is let in to the internal sites isn't let in to IAM's staff paths.
+pub const INTERNAL_PORT: u16 = 8444;
+
+/// Who gets in to an [`Exposure::Internal`] site (ADR-0006). It has
+/// listeners on [`INTERNAL_PORT`] and nowhere else: no listener or route on
+/// the public 80 and 443, no redirect, nothing for Traefik, and its
+/// certificate comes from [`DNS_ISSUER`]. Envoy turns everyone but these
+/// away with a 403, on every route of its Gateway. With neither, that's
+/// everyone.
+#[derive(Debug, Clone, Copy)]
+pub struct Internal<'a> {
+    /// The bastions' Floating IPs, which what a mesh member sends through a
+    /// bastion arrives from ([`groups::context_bastion_ips`]).
+    pub bastions: &'a [IpAddr],
+    /// The addresses of the workspace zone's pods
+    /// ([`Cluster::workspace_pod_cidrs`]).
+    pub workspaces: &'a [String],
+}
+
+impl Internal<'_> {
+    /// The `SecurityPolicy` on the whole Gateway `site`, so a route added
+    /// to it later is behind it too.
+    fn policy(&self, site: &Site) -> Value {
+        let mut rules = Vec::new();
+        rules.extend(allow("bastions", &cidrs(self.bastions)));
+        rules.extend(allow("workspaces", self.workspaces));
+        json!({
+            "apiVersion": "gateway.envoyproxy.io/v1alpha1",
+            "kind": "SecurityPolicy",
+            "metadata": {"name": format!("{}-internal", site.name), "namespace": site.namespace},
+            "spec": {
+                "targetRefs": targets(&[site.name.to_string()]),
+                // The Envoys see the client's own address, as in
+                // [`Staff::served`].
+                "authorization": {"defaultAction": "Deny", "rules": rules},
+            },
+        })
+    }
+}
+
+/// Each address as a CIDR of its own.
+fn cidrs(ips: &[IpAddr]) -> Vec<String> {
+    ips.iter()
+        .map(|ip| match ip {
+            IpAddr::V4(_) => format!("{ip}/32"),
+            IpAddr::V6(_) => format!("{ip}/128"),
+        })
+        .collect()
+}
+
+/// The `SecurityPolicy` rule `name` that lets `cidrs` in; none for nobody,
+/// as a rule without an address isn't valid.
+fn allow(name: &str, cidrs: &[String]) -> Option<Value> {
+    (!cidrs.is_empty()).then(|| {
+        json!({
+            "name": name,
+            "action": "Allow",
+            "principal": {"clientCIDRs": cidrs},
+        })
+    })
 }
 
 /// The port the staff listener answers on (ADR-0001's `staff` zone, #185).
@@ -1795,7 +1959,7 @@ pub const STAFF_LISTENER: &str = "staff";
 /// nodes' firewall drops their connections to the port (#187, the Envoys'
 /// Service says the port and the bastions, [`STAFF_PORT_ANNOTATION`]), and
 /// Envoy answers what slips through with a 403.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct Staff<'a> {
     pub paths: &'a [StaffPath],
     /// The addresses staff calls come from. None: nobody.
@@ -1876,22 +2040,7 @@ impl Staff<'_> {
                 }],
             },
         });
-        let cidrs: Vec<String> = self
-            .from
-            .iter()
-            .map(|ip| match ip {
-                IpAddr::V4(_) => format!("{ip}/32"),
-                IpAddr::V6(_) => format!("{ip}/128"),
-            })
-            .collect();
-        let mut rules = Vec::new();
-        if !cidrs.is_empty() {
-            rules.push(json!({
-                "name": "bastions",
-                "action": "Allow",
-                "principal": {"clientCIDRs": cidrs},
-            }));
-        }
+        let rules = Vec::from_iter(allow("bastions", &cidrs(self.from)));
         let policy = json!({
             "apiVersion": "gateway.envoyproxy.io/v1alpha1",
             "kind": "SecurityPolicy",
@@ -1930,13 +2079,21 @@ impl Site<'_> {
         certs
     }
 
-    /// The Gateway and its routes.
+    /// The Gateway and its routes, and the policy that guards them.
     pub fn objects(&self) -> Vec<Value> {
+        let (port, issuer) = match self.exposure {
+            Exposure::Public | Exposure::Staff(_) => (443, ISSUER),
+            Exposure::Internal(_) => (INTERNAL_PORT, DNS_ISSUER),
+        };
+        let internal = match self.exposure {
+            Exposure::Internal(internal) => Some(internal),
+            Exposure::Public | Exposure::Staff(_) => None,
+        };
         let meta = |name: &str| json!({"name": name, "namespace": self.namespace});
         let listener = |name: &str, host: &str, secret: &str| {
             json!({
                 "name": name,
-                "port": 443,
+                "port": port,
                 "protocol": "HTTPS",
                 "hostname": host,
                 "tls": {
@@ -1961,13 +2118,16 @@ impl Site<'_> {
             listeners.push(listener(&section, host, &secret));
             moved_sections.push(json!({"name": self.name, "sectionName": section}));
         }
-        let staffed = !self.staff.paths.is_empty();
-        if staffed {
+        let staff = match self.exposure {
+            Exposure::Staff(staff) if !staff.paths.is_empty() => Some(staff),
+            _ => None,
+        };
+        if staff.is_some() {
             // The same name and certificate, on the port only the mesh
             // reaches through a bastion.
-            let mut staff = listener(STAFF_LISTENER, self.host, self.tls_secret);
-            staff["port"] = json!(STAFF_PORT);
-            listeners.push(staff);
+            let mut listener = listener(STAFF_LISTENER, self.host, self.tls_secret);
+            listener["port"] = json!(STAFF_PORT);
+            listeners.push(listener);
         }
         let gateway = json!({
             "apiVersion": "gateway.networking.k8s.io/v1",
@@ -1975,7 +2135,7 @@ impl Site<'_> {
             "metadata": {
                 "name": self.name,
                 "namespace": self.namespace,
-                "annotations": {"cert-manager.io/cluster-issuer": ISSUER},
+                "annotations": {"cert-manager.io/cluster-issuer": issuer},
             },
             "spec": {
                 "gatewayClassName": CLASS,
@@ -2003,24 +2163,32 @@ impl Site<'_> {
             },
         });
         let mut staff_objects = Vec::new();
-        if staffed {
+        if let Some(staff) = staff {
             // A path match beats the catch-all, so the staff paths get the
             // 404 on every public name.
-            let (filter, rule) = self.staff.hidden(self.namespace, self.name);
+            let (filter, rule) = staff.hidden(self.namespace, self.name);
             if let Some(rules) = route["spec"]["rules"].as_array_mut() {
                 rules.push(rule);
             }
             staff_objects.push(filter);
-            staff_objects.extend(self.staff.served(self));
+            staff_objects.extend(staff.served(self));
         }
-        let mut plain = vec![self.host];
-        plain.extend(self.also.iter().map(String::as_str));
-        let mut objects = vec![gateway, route, redirect(self.namespace, self.name, &plain)];
+        // An internal site's policy goes first, so its routes are never
+        // there without it.
+        let mut objects: Vec<Value> = internal.iter().map(|i| i.policy(self)).collect();
+        objects.extend([gateway, route]);
+        if internal.is_none() {
+            let mut plain = vec![self.host];
+            plain.extend(self.also.iter().map(String::as_str));
+            objects.push(redirect(self.namespace, self.name, &plain));
+        }
         if !self.moved.is_empty() {
-            // Over HTTPS and plain HTTP alike, straight to the same path on
-            // the new name.
-            moved_sections
-                .push(json!({"name": EDGE, "namespace": NAMESPACE, "sectionName": EDGE_HTTP}));
+            // Over HTTPS and, on a public site, plain HTTP alike, straight
+            // to the same path on the new name.
+            if internal.is_none() {
+                moved_sections
+                    .push(json!({"name": EDGE, "namespace": NAMESPACE, "sectionName": EDGE_HTTP}));
+            }
             objects.push(json!({
                 "apiVersion": "gateway.networking.k8s.io/v1",
                 "kind": "HTTPRoute",
@@ -2047,9 +2215,13 @@ impl Site<'_> {
 
     /// The Ingress Traefik serves the name with until it is off. Its
     /// certificate is the Gateway's too: cert-manager keeps the Ingress's
-    /// and leaves the Gateway's alone while both are there.
-    pub fn traefik_ingress(&self) -> Value {
-        json!({
+    /// and leaves the Gateway's alone while both are there. None for an
+    /// internal site: Traefik only has the public ports.
+    pub fn traefik_ingress(&self) -> Option<Value> {
+        if matches!(self.exposure, Exposure::Internal(_)) {
+            return None;
+        }
+        Some(json!({
             "apiVersion": "networking.k8s.io/v1",
             "kind": "Ingress",
             "metadata": {
@@ -2070,7 +2242,7 @@ impl Site<'_> {
                     "backend": {"service": {"name": self.service, "port": {"number": self.port}}},
                 }]}}],
             },
-        })
+        }))
     }
 }
 
@@ -2598,12 +2770,13 @@ pub fn traefik_redirect(namespace: &str) -> Value {
 /// Adds the Ingresses Traefik serves `sites` with to the kubectl `List`
 /// `manifest`, and their redirect, while Traefik runs.
 pub fn with_traefik(mut manifest: Value, cluster: &Cluster, sites: &[Site]) -> Value {
-    if !cluster.traefik() || sites.is_empty() {
+    let ingresses: Vec<Value> = sites.iter().filter_map(Site::traefik_ingress).collect();
+    if !cluster.traefik() || ingresses.is_empty() {
         return manifest;
     }
     if let Some(items) = manifest["items"].as_array_mut() {
         items.push(traefik_redirect(sites[0].namespace));
-        items.extend(sites.iter().map(Site::traefik_ingress));
+        items.extend(ingresses);
     }
     manifest
 }
@@ -2975,7 +3148,7 @@ mod tests {
             port: 9000,
             also: &[],
             moved: &[],
-            staff: Staff::default(),
+            exposure: Exposure::Public,
         };
         let objects = site.objects();
         assert_eq!(objects.len(), 4);
@@ -3015,7 +3188,7 @@ mod tests {
             redirect["spec"]["rules"][0]["filters"][0]["requestRedirect"]["scheme"],
             "https"
         );
-        let ingress = site.traefik_ingress();
+        let ingress = site.traefik_ingress().unwrap();
         assert_eq!(ingress["spec"]["tls"][0]["secretName"], "rustfs-tls");
         assert_eq!(ingress["spec"]["ingressClassName"], TRAEFIK_CLASS);
     }
@@ -3033,7 +3206,7 @@ mod tests {
             port: 3000,
             also: &also,
             moved: &moved,
-            staff: Staff::default(),
+            exposure: Exposure::Public,
         };
         let objects = site.objects();
         let listeners = &objects[0]["spec"]["listeners"];
@@ -3070,6 +3243,101 @@ mod tests {
         assert_eq!(to["statusCode"], 301);
     }
 
+    /// What every role puts on the edge, one object a line: its site's
+    /// objects, and what Traefik serves it with while it runs.
+    fn todays_sites() -> String {
+        use crate::kube::roles::{
+            clusterlean, console, forgejo, iam, mail, registry, rustfs, vaultwarden,
+        };
+        let bastions: Vec<IpAddr> = vec![
+            "198.51.100.7".parse().unwrap(),
+            "2001:db8::7".parse().unwrap(),
+        ];
+        let clusterlean = clusterlean::Settings {
+            host: Some("company.example".into()),
+            moved: vec!["www.company.example".into()],
+            ..Default::default()
+        };
+        let console = console::Settings {
+            host: Some("app.example".into()),
+            old_hosts: vec!["app.old.example".into()],
+            old_api_hosts: vec!["api.app.old.example".into()],
+            staff_from: bastions.clone(),
+            ..Default::default()
+        };
+        let forgejo = forgejo::Settings {
+            host: Some("git.example".into()),
+            old_hosts: vec!["git.old.example".into()],
+            ..Default::default()
+        };
+        let iam = iam::Settings {
+            host: Some("id.example".into()),
+            staff_from: bastions,
+            ..Default::default()
+        };
+        let mail = mail::Settings {
+            host: Some("mail.example".into()),
+            edge: true,
+            ..Default::default()
+        };
+        let registry = registry::Settings {
+            host: Some("registry.example".into()),
+            ..Default::default()
+        };
+        let rustfs = rustfs::Settings {
+            host: Some("s3.example".into()),
+            ..Default::default()
+        };
+        let vaultwarden = vaultwarden::Settings {
+            host: Some("vault.example".into()),
+            ..Default::default()
+        };
+        let traefik = Cluster {
+            ingress_classes: vec![TRAEFIK_CLASS.into()],
+            ..Cluster::default()
+        };
+        let [app, api] = console.sites("api.app.example");
+        let mut lines = Vec::new();
+        for site in [
+            clusterlean.site(),
+            app,
+            api,
+            forgejo.site(),
+            iam.site(),
+            mail.site(),
+            registry.site(),
+            rustfs.site(),
+            vaultwarden.site(),
+        ] {
+            lines.extend(site.objects());
+            let ingress = with_traefik(json!({"items": []}), &traefik, &[site]);
+            lines.extend(ingress["items"].as_array().unwrap().iter().cloned());
+            lines.push(json!(site.certificates()));
+        }
+        lines.push(settings(true, false).issuer());
+        lines.push(settings(true, true).issuer());
+        lines.iter().map(|o| format!("{o}\n")).collect()
+    }
+
+    #[test]
+    fn todays_sites_are_rendered_byte_for_byte_as_they_were() {
+        // Made by the code from before a site had an exposure (WP-38). A
+        // change that's meant to change it: UPDATE_SITES=1 cargo test.
+        let today = todays_sites();
+        if std::env::var_os("UPDATE_SITES").is_some() {
+            let file = concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/kube/roles/envoy_gateway_sites.jsonl"
+            );
+            std::fs::write(file, &today).unwrap();
+        }
+        let before = include_str!("envoy_gateway_sites.jsonl");
+        for (was, is) in before.lines().zip(today.lines()) {
+            assert_eq!(was, is);
+        }
+        assert_eq!(before, today);
+    }
+
     #[test]
     fn staff_paths_are_a_404_on_the_internet_and_served_to_the_bastions() {
         let also = ["api.old.example".to_string()];
@@ -3083,10 +3351,10 @@ mod tests {
             port: 8000,
             also: &also,
             moved: &[],
-            staff: Staff {
+            exposure: Exposure::Staff(Staff {
                 paths: &[StaffPath::Exact("/servers/sync")],
                 from: std::slice::from_ref(&bastion),
-            },
+            }),
         };
         let objects = site.objects();
         let named = |kind: &str, name: &str| {
@@ -3153,10 +3421,10 @@ mod tests {
         );
         // Without a bastion, nobody.
         let none = Site {
-            staff: Staff {
+            exposure: Exposure::Staff(Staff {
                 paths: &[StaffPath::Prefix("/iam")],
                 from: &[],
-            },
+            }),
             ..site
         };
         let objects = none.objects();
@@ -3166,6 +3434,134 @@ mod tests {
             .unwrap();
         assert_eq!(policy["spec"]["authorization"]["rules"], json!([]));
         assert_eq!(policy["spec"]["authorization"]["defaultAction"], "Deny");
+    }
+
+    /// An internal site with another name and an old one.
+    fn internal_site<'a>(also: &'a [String], moved: &'a [String], who: Internal<'a>) -> Site<'a> {
+        Site {
+            namespace: "obs",
+            name: "obs",
+            host: "obs.example",
+            tls_secret: "obs-tls",
+            service: "obs",
+            port: 3000,
+            also,
+            moved,
+            exposure: Exposure::Internal(who),
+        }
+    }
+
+    const NOBODY: Internal<'static> = Internal {
+        bastions: &[],
+        workspaces: &[],
+    };
+
+    #[test]
+    fn an_internal_site_has_nothing_on_the_public_ports() {
+        let also = ["metrics.example".to_string()];
+        let moved = ["old.example".to_string()];
+        let site = internal_site(&also, &moved, NOBODY);
+        let objects = site.objects();
+        let gateways: Vec<&Value> = objects.iter().filter(|o| o["kind"] == "Gateway").collect();
+        assert_eq!(gateways.len(), 1);
+        let listeners = gateways[0]["spec"]["listeners"].as_array().unwrap();
+        let hosts: Vec<&Value> = listeners.iter().map(|l| &l["hostname"]).collect();
+        assert_eq!(hosts, ["obs.example", "metrics.example", "old.example"]);
+        for l in listeners {
+            assert_eq!(l["port"], INTERNAL_PORT);
+            assert_eq!(l["protocol"], "HTTPS");
+        }
+        assert!(![80, 443, STAFF_PORT].contains(&INTERNAL_PORT));
+        // Every route is on its own Gateway: none on the edge's port 80, so
+        // no redirect from there either.
+        let routes: Vec<&Value> = objects
+            .iter()
+            .filter(|o| o["kind"] == "HTTPRoute")
+            .collect();
+        let names: Vec<&Value> = routes.iter().map(|r| &r["metadata"]["name"]).collect();
+        assert_eq!(names, ["obs", "obs-moved"]);
+        for route in routes {
+            for parent in route["spec"]["parentRefs"].as_array().unwrap() {
+                assert_eq!(parent["name"], "obs");
+                assert!(parent.get("namespace").is_none());
+                assert!(listeners.iter().any(|l| l["name"] == parent["sectionName"]));
+            }
+        }
+        // Nor through Traefik, while it runs.
+        assert!(site.traefik_ingress().is_none());
+        let traefik = Cluster {
+            ingress_classes: vec![TRAEFIK_CLASS.into()],
+            ..Cluster::default()
+        };
+        let list = json!({"items": []});
+        assert_eq!(with_traefik(list.clone(), &traefik, &[site]), list);
+    }
+
+    #[test]
+    fn an_internal_site_gets_its_certificate_by_dns_01() {
+        let objects = internal_site(&[], &[], NOBODY).objects();
+        let gateway = objects.iter().find(|o| o["kind"] == "Gateway").unwrap();
+        let mut s = settings(true, false);
+        assert!(s.dns_issuer().is_none());
+        let solver = json!({"rfc2136": {"nameserver": "192.0.2.53"}});
+        s.dns01 = Some(parse_dns01(solver.clone()).unwrap());
+        let issuer = s.dns_issuer().unwrap();
+        assert_eq!(
+            gateway["metadata"]["annotations"]["cert-manager.io/cluster-issuer"],
+            issuer["metadata"]["name"]
+        );
+        // DNS-01 and no other way.
+        assert_eq!(
+            issuer["spec"]["acme"]["solvers"],
+            json!([{"dns01": solver}])
+        );
+        // The public sites' issuer is another one, with a key of its own.
+        assert_ne!(issuer["metadata"]["name"], s.issuer()["metadata"]["name"]);
+        assert_ne!(
+            issuer["spec"]["acme"]["privateKeySecretRef"],
+            s.issuer()["spec"]["acme"]["privateKeySecretRef"]
+        );
+        for wrong in [json!({}), json!("cloudflare"), json!(true)] {
+            assert!(parse_dns01(wrong).is_err());
+        }
+    }
+
+    #[test]
+    fn an_internal_site_takes_the_bastions_and_the_workspaces_and_no_one_else() {
+        let bastions: [IpAddr; 2] = [
+            "198.51.100.7".parse().unwrap(),
+            "2001:db8::7".parse().unwrap(),
+        ];
+        let workspaces = ["10.42.7.0/24".to_string()];
+        let policy = |who| {
+            let objects = internal_site(&[], &[], who).objects();
+            // Before the routes it guards.
+            assert_eq!(objects[0]["kind"], "SecurityPolicy");
+            let policies = objects.iter().filter(|o| o["kind"] == "SecurityPolicy");
+            assert_eq!(policies.count(), 1);
+            objects[0].clone()
+        };
+        let both = policy(Internal {
+            bastions: &bastions,
+            workspaces: &workspaces,
+        });
+        // The whole Gateway, so every route of it.
+        assert_eq!(both["metadata"]["namespace"], "obs");
+        assert_eq!(both["spec"]["targetRefs"], gateway_target("obs"));
+        assert_eq!(
+            both["spec"]["authorization"],
+            json!({"defaultAction": "Deny", "rules": [
+                {"name": "bastions", "action": "Allow",
+                 "principal": {"clientCIDRs": ["198.51.100.7/32", "2001:db8::7/128"]}},
+                {"name": "workspaces", "action": "Allow",
+                 "principal": {"clientCIDRs": ["10.42.7.0/24"]}},
+            ]})
+        );
+        // Without a bastion or a workspace zone, nobody.
+        assert_eq!(
+            policy(NOBODY)["spec"]["authorization"],
+            json!({"defaultAction": "Deny", "rules": []})
+        );
     }
 
     #[test]

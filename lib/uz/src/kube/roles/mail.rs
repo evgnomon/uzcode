@@ -94,7 +94,7 @@ use crate::kube::cloudflare;
 use crate::kube::cluster::{CONTROL_PLANE, Cluster};
 use crate::kube::groups::{self, EGRESS_ANNOTATION, EgressEntry};
 use crate::kube::roles::envoy_gateway::{
-    self, ISSUER, Leftovers, Passthrough, Port, Site, forget_traefik, release_lb,
+    self, Exposure, ISSUER, Leftovers, Passthrough, Port, Site, forget_traefik, release_lb,
 };
 use crate::kube::roles::forgejo::{bytes, volume_workers};
 use crate::kube::roles::hcloud_csi::{DRIVER, GENERIC_CLASS, PROVIDER, PROVIDER_KEY};
@@ -391,7 +391,7 @@ impl Settings {
             port: if self.edge { WEB_DOOR.1 } else { HTTP_PORT },
             also: &[],
             moved: &[],
-            staff: envoy_gateway::Staff::default(),
+            exposure: Exposure::Public,
         }
     }
 
