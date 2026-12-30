@@ -9,6 +9,8 @@ Copyright (C) The uzcode Authors (see AUTHORS)
 - **Date:** 2026-12-29
 - **Deciders:** Platform team
 - **Work package:** WP-32
+- **Followed by:** [ADR-0007](ADR-0007-uzcode-clusterlean-and-names.md): the
+  whole naming rule, with `.org` and uzcode.ai
 
 ## Context
 
