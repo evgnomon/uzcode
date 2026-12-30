@@ -20,6 +20,7 @@ use super::{
     pools_from_config, reconcile, refusal_log, runner_name, scope_path, waiting,
 };
 use anyhow::{Context, Result};
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -316,16 +317,18 @@ async fn find_origin(
     repos: &mut HashMap<i64, (String, Option<Suspects>)>,
     known: &mut Known,
 ) -> Result<Origin> {
-    if !repos.contains_key(&job.repo_id) {
-        let Some(repo) = forgejo.repo_name(job.repo_id).await? else {
-            return Ok(Origin::Unknown(format!(
-                "Forgejo has no repository {} for it",
-                job.repo_id
-            )));
-        };
-        repos.insert(job.repo_id, (repo, None));
-    }
-    let (repo, suspects) = repos.get_mut(&job.repo_id).expect("it was just put there");
+    let (repo, suspects) = match repos.entry(job.repo_id) {
+        Entry::Occupied(found) => found.into_mut(),
+        Entry::Vacant(free) => match forgejo.repo_name(job.repo_id).await? {
+            Some(repo) => free.insert((repo, None)),
+            None => {
+                return Ok(Origin::Unknown(format!(
+                    "Forgejo has no repository {} for it",
+                    job.repo_id
+                )));
+            }
+        },
+    };
     origin::of_job(forgejo, repo, job, suspects, known).await
 }
 

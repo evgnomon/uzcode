@@ -19,6 +19,7 @@ pub mod heal;
 pub mod join;
 pub mod kit;
 pub mod oci;
+pub mod outsider;
 pub mod probe;
 pub mod remote;
 pub mod roles;

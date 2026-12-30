@@ -204,6 +204,10 @@ starts it, and keeps it running.
                               internet: each name and address, port by
                               port. Run it off the mesh.
                               `uz kube exposure -h`
+  outsider [api|console|ci]   prove that no outsider starts a pod: an
+                              account made for it asks the API server,
+                              the console and CI for one, and each has to
+                              say no. `uz kube outsider -h`
   volume [ls|move]            the claims and where their volumes are;
                               move takes a claim's data to another
                               location or provider (#106), the app down
@@ -246,8 +250,8 @@ fn run(args: &[String]) -> Result<()> {
             println!("{USAGE}");
             Ok(())
         }
-        // sync, logs, usage, group, snapshot, egress, exposure and volume
-        // answer -h themselves.
+        // sync, logs, usage, group, snapshot, egress, exposure, outsider and
+        // volume answer -h themselves.
         "enable" | "connect" | "config" | "status" | "disable" | "lock" | "unlock" | "remove"
         | "replace" | "traefik"
             if wants_help(rest) =>
@@ -276,6 +280,7 @@ fn run(args: &[String]) -> Result<()> {
         "kit" => hand_over("uz-kube-kit", rest),
         "egress" => hand_over("uz-kube-egress", rest),
         "exposure" => hand_over("uz-kube-exposure", rest),
+        "outsider" => hand_over("uz-kube-outsider", rest),
         "volume" => hand_over("uz-kube-volume", rest),
         other => bail!("{USAGE}\n\nunknown command {other:?}"),
     }
