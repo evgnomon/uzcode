@@ -15,8 +15,8 @@ import json, os, sys
 
 settings = json.loads(os.environ.get("UZ_DRIVE_AGENT") or "{}")
 for name in os.listdir(sys.argv[1]):
-    # Kubernetes' own links, and what git gets.
-    if name.startswith("..") or name in ("forge_token", "author", "email"):
+    # Kubernetes' own links, what git gets, and what exports() is for.
+    if name.startswith(("..", "env.")) or name in ("forge_token", "author", "email", "kubeconfig"):
         continue
     *path, last = name.split(".")
     at = settings
@@ -26,6 +26,21 @@ for name in os.listdir(sys.argv[1]):
         at[last] = file.read().strip()
 print(json.dumps(settings))
 PY
+}
+
+# What uz gets in its environment, as lines for its shell: the Secret's
+# env.NAME as NAME, and KUBECONFIG ($2) when there's a kubeconfig.
+exports() {
+    for file in "$1"/env.*; do
+        [ -f "$file" ] || continue
+        name=${file##*/env.}
+        if [[ $name =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+            printf 'export %s=%q\n' "$name" "$(cat "$file")"
+        else
+            echo "uz drive: env.$name can't be the name of a variable; left out" >&2
+        fi
+    done
+    [ ! -s "$1/kubeconfig" ] || printf 'export KUBECONFIG=%q\n' "$2"
 }
 
 drive() {
@@ -42,6 +57,10 @@ drive() {
     settings "$from" | install -m 0600 -o "$user" -g "$user" /dev/stdin "$to/agent.yaml"
     printf 'username=uz\npassword=%s\n' "$(cat "$from/forge_token")" |
         install -m 0600 -o "$user" -g "$user" /dev/stdin "$to/git-credential"
+    if [ -s "$from/kubeconfig" ]; then
+        install -m 0600 -o "$user" -g "$user" "$from/kubeconfig" "$to/kubeconfig"
+    fi
+    exports "$from" "$to/kubeconfig" | install -m 0600 -o "$user" -g "$user" /dev/stdin "$to/env"
     install -d -o "$user" -g "$user" "$home/.config" "$home/.config/uzcode"
     config=$home/.config/uzcode/agent.yaml
     if [ -e "$config" ] && [ ! -L "$config" ]; then
@@ -63,7 +82,7 @@ drive() {
     while :; do
         # UZ_API, UZ_FORGE and UZ_DRIVE_NAME are the pod's.
         runuser -u "$user" -- env HOME="$home" USER="$user" LOGNAME="$user" SHELL=/bin/bash \
-            bash -c 'cd && exec uz --drive --silent' </dev/null
+            bash -c ". $to/env; cd && exec uz --drive --silent" </dev/null
         echo "uz drive: uz ended ($?); again in a minute"
         sleep 60
     done

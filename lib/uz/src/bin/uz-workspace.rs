@@ -69,7 +69,9 @@ enum Command {
         /// workspace's name. Make as many as you like. Their keys are the
         /// Secret workspace/drive, which vault-sync makes from the item
         /// `drive` in the vault; the rest, like the model, is the ConfigMap
-        /// workspace/drive. Without the flag, one that drove stops driving.
+        /// workspace/drive. It reaches the controllers' API, so with a
+        /// kubeconfig in that Secret it works on the cluster. Without the
+        /// flag, one that drove stops driving.
         #[arg(long)]
         drive: bool,
         /// Set a variable, e.g. -e registry_host=registry.example.com.
@@ -229,8 +231,13 @@ async fn run(cli: Cli) -> Result<()> {
             };
             let pull_from = registry.filter(|r| image.starts_with(&format!("{r}/")));
             let nodes = nodes(&context).await?;
-            let policy =
-                ws::network_policy(&nodes, &ws::edge_ports(var(&vars, "forgejo_ssh_port")?));
+            let mut policies = vec![ws::network_policy(
+                &nodes,
+                &ws::edge_ports(var(&vars, "forgejo_ssh_port")?),
+            )];
+            if drive.is_some() {
+                policies.extend(ws::drive_policy(&nodes));
+            }
             let spec = Spec {
                 user: ws::local_user(&vars.home, user)?,
                 pull_secret: pull_from.is_some(),
@@ -248,12 +255,19 @@ async fn run(cli: Cli) -> Result<()> {
             if let Some(note) = ws::runc_note(&nodes) {
                 eprintln!("{note}");
             }
+            if drive.is_some() && !spec.zoned {
+                eprintln!(
+                    "{context} has no workspace zone, so {} has its keys on a node it shares with \
+                     other pods; `uz kube enable HOST --zone workspace` gives workspaces their own",
+                    spec.name
+                );
+            }
             let keys = ws::authorized_keys(&vars.home, &key)?;
             up(
                 &context,
                 &spec,
                 &keys,
-                &policy,
+                &policies,
                 pull_from.as_deref(),
                 drive.as_ref(),
             )
@@ -396,14 +410,16 @@ async fn up(
     context: &str,
     spec: &Spec,
     keys: &str,
-    policy: &Value,
+    policies: &[Value],
     pull_from: Option<&str>,
     drive: Option<&ws::Drive>,
 ) -> Result<()> {
     let obj = ws::object(&spec.name);
-    // The namespace and its policy before any pod starts in it.
-    let account = uz::kube::roles::tokens::no_token_account(NAMESPACE);
-    let list = json!({"apiVersion": "v1", "kind": "List", "items": [ws::namespace(spec.runtime_class.as_deref()), policy, account]});
+    // The namespace and its policies before any pod starts in it.
+    let mut first = vec![ws::namespace(spec.runtime_class.as_deref())];
+    first.extend_from_slice(policies);
+    first.push(uz::kube::roles::tokens::no_token_account(NAMESPACE));
+    let list = json!({"apiVersion": "v1", "kind": "List", "items": first});
     kubectl_stdin(context, &["apply", "-f", "-"], &list.to_string()).await?;
     if let Some(registry) = pull_from {
         pull_secret(context, NAMESPACE, PULL_SECRET, registry).await?;

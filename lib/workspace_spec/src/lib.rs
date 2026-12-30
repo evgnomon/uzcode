@@ -15,7 +15,9 @@
 //! enforces Pod Security `baseline`. Once the cluster has a `workspace`
 //! zone the pods run on its nodes and nowhere else. Going out,
 //! [`network_policy`] lets a workspace reach DNS, the internet and the
-//! edge's public ports, and nothing of the cluster.
+//! edge's public ports, and nothing of the cluster. One that drives (`uz ws
+//! up --drive`) is ours, not a user's: it reaches the controllers' API too
+//! ([`drive_policy`]).
 //!
 //! Once every node it may run on has gVisor (`uzcoded`'s `sandbox` module
 //! labels them [`GVISOR_LABEL`]), the pod runs on the [`RUNTIME_CLASS`]
@@ -95,6 +97,13 @@ pub const EDGE_CLASS: &str = "uzcode";
 pub const OWNING_CLASS: &str = "gateway.envoyproxy.io/owning-gatewayclass";
 /// The name of [`network_policy`].
 pub const POLICY: &str = "workspaces";
+/// The label of a pod that drives (`uz ws up --drive`), `true`: what
+/// [`drive_policy`] goes by.
+pub const DRIVES: &str = "uzcode.ai/drives";
+/// The name of [`drive_policy`].
+pub const DRIVE_POLICY: &str = "drive-api";
+/// The port a controller serves the Kubernetes API on.
+pub const API_PORT: u16 = 6443;
 /// The namespace label that has the cluster's admission policy
 /// (`uzcode-sandbox`, `uz::kube::roles::sandbox::policy`) refuse every pod
 /// not on a gVisor RuntimeClass there: [`SANDBOX_REQUIRED`]. Each role
@@ -459,6 +468,39 @@ pub fn egress_policy(
     })
 }
 
+/// What the pods that drive ([`DRIVES`]) reach on top of
+/// [`network_policy`]: the API on the controllers among `nodes`, and nothing
+/// else of them (ADR-0001, Amendment 5). The `kubernetes` Service leads
+/// there too: the policy sees the controller it's sent on to. None when no
+/// controller's address is known: a rule without one would let them reach
+/// that port anywhere.
+pub fn drive_policy(nodes: &[Node]) -> Option<Value> {
+    let controllers: BTreeSet<String> = nodes
+        .iter()
+        .filter(|n| n.control_plane)
+        .flat_map(|n| &n.addresses)
+        .filter_map(|a| host_cidr(a))
+        .map(|(_, cidr)| cidr)
+        .collect();
+    if controllers.is_empty() {
+        return None;
+    }
+    let to: Vec<Value> = controllers
+        .iter()
+        .map(|c| json!({"ipBlock": {"cidr": c}}))
+        .collect();
+    Some(json!({
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "NetworkPolicy",
+        "metadata": {"name": DRIVE_POLICY, "namespace": NAMESPACE},
+        "spec": {
+            "podSelector": {"matchLabels": {DRIVES: "true"}},
+            "policyTypes": ["Egress"],
+            "egress": [{"to": to, "ports": [{"protocol": "TCP", "port": API_PORT}]}],
+        },
+    }))
+}
+
 fn fingerprint(keys: &str) -> String {
     let hash = Sha256::digest(keys.as_bytes());
     hash[..8].iter().map(|b| format!("{b:02x}")).collect()
@@ -738,6 +780,41 @@ mod tests {
         assert_eq!(without_gvisor(&nodes), ["worker-1"]);
         assert_eq!(runtime_class(&nodes), None);
         assert_eq!(runtime_class(&[]), None);
+    }
+
+    #[test]
+    fn those_that_drive_reach_the_controllers_api_only() {
+        let at = |name: &str, control_plane: bool, addresses: &[&str]| Node {
+            control_plane,
+            addresses: addresses.iter().map(|a| a.to_string()).collect(),
+            ..node(name, "", false)
+        };
+        let nodes = [
+            at("cp-1", true, &["10.0.0.2", "2001:db8::2", "cp-1"]),
+            at("cp-2", true, &["10.0.0.3"]),
+            at("worker-1", false, &["10.0.0.9"]),
+        ];
+        let p = drive_policy(&nodes).unwrap();
+        assert_eq!(p["metadata"]["namespace"], NAMESPACE);
+        assert_eq!(
+            p["spec"]["podSelector"],
+            json!({"matchLabels": {"uzcode.ai/drives": "true"}})
+        );
+        // It opens nothing inwards and takes nothing back.
+        assert_eq!(p["spec"]["policyTypes"], json!(["Egress"]));
+        assert_eq!(
+            p["spec"]["egress"],
+            json!([{
+                "to": [
+                    {"ipBlock": {"cidr": "10.0.0.2/32"}},
+                    {"ipBlock": {"cidr": "10.0.0.3/32"}},
+                    {"ipBlock": {"cidr": "2001:db8::2/128"}},
+                ],
+                "ports": [{"protocol": "TCP", "port": 6443}],
+            }])
+        );
+        // No controller known: no rule, rather than one to anywhere.
+        assert!(drive_policy(&nodes[2..]).is_none());
     }
 
     #[test]

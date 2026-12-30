@@ -861,6 +861,23 @@ collection `workspace` of your vault's `core` organization. Its fields:
   `search.parallel.api_key`.
 - `drive_api_key`: uz-drive's (`uz work drive-key`).
 - `forge_token`: a token that pushes to your forge.
+- `kubeconfig`, if they work on the cluster itself: it becomes uz's
+  `KUBECONFIG`. Whatever it may do, they may, so give it no more than that.
+- `env.NAME`: becomes `NAME` in uz's environment, for what else it needs
+  there: `env.HCLOUD_TOKEN`, `env.UPCLOUD_TOKEN`, `env.UZ_ETCD_S3_ACCESS_KEY`.
+
+A kubeconfig needs no way in from outside: these workspaces reach the
+controllers' API (port 6443, nothing else of the cluster), and the server in
+it can be `https://kubernetes.default.svc`, whichever controllers you have.
+A field in the vault is one line, and JSON is fine for a kubeconfig:
+
+```sh
+kubectl config view --raw --minify --flatten -o json | tr -d '\n'
+```
+
+The nodes' firewall has to agree: on a cluster with a workspace zone, its
+nodes need an `uzcoded` from after this came in. Your other workspaces still
+reach nothing of the cluster.
 
 Change a key in the vault, and a few minutes later they all run on the new
 one. Only secrets go there. The rest is a ConfigMap of the same name on the

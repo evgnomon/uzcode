@@ -1826,6 +1826,11 @@ pub const METADATA_V6: &str = "fd00:ec2::254/128";
 ///   node's own. `FORWARD` sees the address after kube-proxy, so the
 ///   edge's ports (a node's address, sent on to an Envoy) still work; the
 ///   `kubernetes` Service (sent on to a controller's 6443) doesn't.
+///   On a node of the workspace zone it does, as does the 6443 of the peers
+///   known to be controllers: the workspaces that drive work on the cluster
+///   (ADR-0001, Amendment 5). Which pods those are only the NetworkPolicies
+///   know (`drive-api`); for the others there, they are what keeps the API
+///   shut.
 ///
 /// The `filter` table is no place for them: kube-router's NetworkPolicy
 /// chain sits first in `FORWARD` and accepts what a policy lets through.
@@ -1849,6 +1854,16 @@ pub fn pod_guard_rules(settings: &Settings, ipv4: bool) -> PodGuard {
             .forward
             .push(words(&["-s", range, "-d", metadata, "-j", "DROP"]));
         for peer in settings.peers.iter().filter(|p| in_family(p, ipv4)) {
+            let controller = settings
+                .controllers
+                .as_ref()
+                .is_some_and(|c| c.contains(peer));
+            if settings.zone == ZONE_WORKSPACE && controller {
+                let port = API_PORT.to_string();
+                guard.forward.push(words(&[
+                    "-s", range, "-d", peer, "-p", "tcp", "--dport", &port, "-j", "RETURN",
+                ]));
+            }
             let mut r = words(&["-s", range, "-d", peer]);
             r.extend(words(&new));
             r.extend(words(&["-j", "DROP"]));
@@ -2950,6 +2965,34 @@ mod tests {
         ] {
             assert!(forward.contains(&want.to_string()), "{want}: {forward:?}");
         }
+
+        // On a workspace node, the API of a peer known to be a controller,
+        // ahead of its DROP; not a worker's, and not on a CI node.
+        let zone = |zone: &str| Settings {
+            zone: zone.into(),
+            controllers: Some(vec!["203.0.113.1".into()]),
+            untrusted_pods: vec!["10.42.9.0/24".into()],
+            ..ws.clone()
+        };
+        assert_eq!(
+            joined(&pod_guard_rules(&zone(ZONE_WORKSPACE), true).forward),
+            [
+                "-s 10.42.9.0/24 -d 169.254.169.254/32 -j DROP",
+                "-s 10.42.9.0/24 -d 203.0.113.1 -p tcp --dport 6443 -j RETURN",
+                "-s 10.42.9.0/24 -d 203.0.113.1 -m conntrack --ctstate NEW -j DROP",
+                "-s 10.42.9.0/24 -d 203.0.113.9 -m conntrack --ctstate NEW -j DROP",
+            ]
+        );
+        let no_api = |s: &Settings| {
+            let rules = joined(&pod_guard_rules(s, true).forward);
+            !rules.iter().any(|r| r.contains("RETURN"))
+        };
+        assert!(no_api(&zone(ZONE_CI)));
+        let roles_unknown = Settings {
+            controllers: None,
+            ..zone(ZONE_WORKSPACE)
+        };
+        assert!(no_api(&roles_unknown));
 
         // An IPv4 cluster has nothing to guard in IPv6.
         assert_eq!(pod_guard_rules(&ws, false), PodGuard::default());

@@ -6,7 +6,7 @@ Copyright (C) The uzcode Authors (see AUTHORS)
 # ADR-0001: Network zoning and cluster topology
 
 - **Status:** Proposed
-- **Date:** 2026-11-28 (revised 2026-11-28: role-based VM names; `dmz` renamed `ingress`, `app` renamed `worker`; amended 2026-11-28: public mail and DNS through `ingress`, see [Amendment 1](#amendment-1-public-mail-and-dns-through-the-ingress-zone); amended 2026-12-18: `workspace` and `ci` zones, CI in the cluster, see [Amendment 2](#amendment-2-workspace-and-ci-zones-ci-in-the-cluster); amended 2026-12-22: the open questions settled, the firewall gap where TLS ends in the app, DNS stays ours, the `staff` zone, see [Amendment 3](#amendment-3-the-open-questions-settled); amended 2026-12-22: mTLS between services without a service mesh, see [Amendment 4](#amendment-4-mtls-between-services-without-a-service-mesh); revised 2026-12-25: gVisor in force for the internet-facing and untrusted pods, and enforced by an admission policy, #238)
+- **Date:** 2026-11-28 (revised 2026-11-28: role-based VM names; `dmz` renamed `ingress`, `app` renamed `worker`; amended 2026-11-28: public mail and DNS through `ingress`, see [Amendment 1](#amendment-1-public-mail-and-dns-through-the-ingress-zone); amended 2026-12-18: `workspace` and `ci` zones, CI in the cluster, see [Amendment 2](#amendment-2-workspace-and-ci-zones-ci-in-the-cluster); amended 2026-12-22: the open questions settled, the firewall gap where TLS ends in the app, DNS stays ours, the `staff` zone, see [Amendment 3](#amendment-3-the-open-questions-settled); amended 2026-12-22: mTLS between services without a service mesh, see [Amendment 4](#amendment-4-mtls-between-services-without-a-service-mesh); amended 2026-12-30: the workspaces that drive reach the API, see [Amendment 5](#amendment-5-the-workspaces-that-drive-reach-the-api); revised 2026-12-25: gVisor in force for the internet-facing and untrusted pods, and enforced by an admission policy, #238)
 - **Deciders:** Platform team
 
 ## Context
@@ -57,7 +57,7 @@ We run **one Kubernetes cluster, `core`**, separated into zones by node pools, t
 | `control-plane` | `core` | `cp-1`, `cp-2`, `cp-3` | API server, etcd, scheduler, controller manager | Kubelets on all `core` nodes (via agent tunnels), `system` (admission webhooks) | `mgmt`, kubelets on all `core` nodes, `system` | Controls the whole cluster. Private, reachable only from `bastion` and the cluster's own nodes. |
 | `system` | `core` | `cp-1`, `cp-2`, `cp-3` (alongside `control-plane`) | GitOps agent, cert-manager, external-secrets, policy engine, mesh control plane, gateway controller, CoreDNS | `control-plane`, `egress` (Git, registry, secret store) | `control-plane` (webhooks), `worker` sidecars and `ingress` proxies (xDS config port only) | Holds the most powerful service accounts, so it shares nodes only with the control plane. |
 | `worker` | `core` | `worker-1`, `worker-2`, `worker-3` | The SaaS; the mail server (Stalwart) and the DNS server behind `ingress` (Amendment 1) | `worker` (mesh-authorized), `data`, `identity` (token validation), `egress` | `ingress`, `worker` | The product. Sees customer data, never raw internet traffic. |
-| `workspace` (Amendment 2) | `core` | `workspace-1` (`workspace` node pool, tainted, protected label) | Dev containers (`uz ws`): a root shell with sudo for each user, on gVisor (#234) | DNS (CoreDNS), `untrust`, the edge's public ports | Nothing over the pod network; its user through `kubectl exec`, which goes through `control-plane` | Users run whatever they like there. It must never become a way onto a node or into the product. |
+| `workspace` (Amendment 2) | `core` | `workspace-1` (`workspace` node pool, tainted, protected label) | Dev containers (`uz ws`): a root shell with sudo for each user, on gVisor (#234) | DNS (CoreDNS), `untrust`, the edge's public ports; `control-plane` on 6443 from those that drive (Amendment 5) | Nothing over the pod network; its user through `kubectl exec`, which goes through `control-plane` | Users run whatever they like there. It must never become a way onto a node or into the product. |
 | `ci` (Amendment 2) | `core` | `ci-1` (`ci` node pool, tainted, protected label) | One throwaway Forgejo Actions runner pod per job, on gVisor (#235) | DNS (CoreDNS), `untrust`, the edge's public ports | Nothing | Jobs run whatever a push or pull request brings, so they get the same treatment as `workspace`. |
 | `staff` (Amendment 3) | `core` | `worker-1`, `worker-2`, `worker-3` (separate route or hostname) | Staff-only functions (cross-tenant support, impersonation, billing overrides) | `worker`, `data` | `mgmt` only, never `ingress` | Staff powers require the VPN plus phishing-resistant MFA; every action is logged to the audit log bucket. |
 | `identity` | — | Managed IdP | Customer and engineer login, token issuing | Nothing | `untrust` (login pages), `worker`, `corp` (admin console) | Whoever controls it can issue valid tokens. Managed gives MFA, passkeys and patching for free. |
@@ -70,7 +70,7 @@ Implicit flows, allowed explicitly but only on their specific ports:
 - Kubelets on all `core` nodes → API server on 6443.
 - `worker` sidecars and `ingress` proxies → `system` mesh config port. With no mesh (Amendment 4) only the `ingress` proxies' xDS port is left.
 - Every VM → managed observability (logs, metrics) and the audit log bucket.
-- `workspace` and `ci` nodes → the API server on 6443 and the other nodes' flannel ports, and nothing else; their pods reach no node at all (Amendment 2).
+- `workspace` and `ci` nodes → the API server on 6443 and the other nodes' flannel ports, and nothing else; their pods reach no node at all (Amendment 2), but for the workspaces that drive, which reach the API server (Amendment 5).
 
 Everything not listed is denied.
 
@@ -681,6 +681,60 @@ from the zones: the gates' config is static, written by `uz kube sync`.
   the app, so no firewall looks inside it (Amendment 3); the gate only
   says who may connect.
 
+## Amendment 5: the workspaces that drive reach the API
+
+- **Date:** 2026-12-30
+- **Status:** Proposed
+
+### Context
+
+`uz ws up --drive` runs uz in a workspace, where it takes work packages a
+person approved (ADR-0005). Some of that work is on the cluster itself: the
+etcd snapshots, the controllers' size and memory (#254, #255). Amendment 2
+keeps every workspace from the API, so that work has waited for a laptop in
+the mesh that is awake and has the keys, and we want to do without those
+laptops.
+
+Amendment 2 takes a workspace for a stranger's: anyone runs anything there.
+The ones that drive aren't. They are Clusterlean's own, made by an admin, and
+hold keys already (the forge's, the board's, a model's).
+
+### Decision
+
+**A workspace that drives reaches the API server on the controllers, on 6443
+and nothing else of them, straight from the pod network and not through
+`bastion`.** Three things have to agree on it:
+
+- *NetworkPolicy.* `drive-api` picks the pods labelled
+  `uzcode.ai/drives=true` and opens the controllers' 6443. `uz ws up --drive`
+  sets the label and applies the policy. Every other workspace stays as in
+  Amendment 2.
+- *Host firewall.* On a `workspace` node the pod guard lets the zone's pods
+  on to a controller's 6443. It knows addresses and not labels, so there the
+  NetworkPolicies alone keep the other workspaces off the API. A `ci` node's
+  guard stays shut, as does every other port.
+- *Credentials.* The pod still mounts no service account token. What it may
+  do is the kubeconfig in the Secret `workspace/drive`, which `vault-sync`
+  makes from the vault, like the providers' tokens beside it (`env.NAME`). uz
+  gets them outside `/home`, so they aren't on the volume.
+
+**They run on the `workspace` zone's own nodes,** never beside `worker` or
+`ci` pods: a node holds the secrets of every pod on it.
+
+### Consequences
+
+- Work on the cluster needs no laptop, and no way in through `bastion`.
+- Whoever gets into a workspace that drives has what its kubeconfig allows,
+  and with an admin's that is the cluster. What it reads (an issue, a web
+  page, a dependency it builds) is a way to try. What stands against it: a
+  package runs only once a person approved its body, and steps that can't be
+  undone wait for an answer on the board.
+- For workspaces that don't drive, one wall is left before the API where
+  there were two, and the API still asks for credentials they don't have.
+  A user's workspaces and the ones that drive share the zone's nodes, on
+  gVisor; if someone outside Clusterlean gets a workspace, those that drive
+  need a zone of their own.
+
 ## In uzcode
 
 Here's how far `uz kube` and the uzcode daemon take this today, so you can
@@ -760,7 +814,9 @@ What that sets up:
   and the NetworkPolicy `workspaces` (DNS, the internet, the edge's 80, 443
   and Forgejo SSH port; nothing of the cluster). `uz ws up` and
   `uz kube sync` write the policy from the nodes the cluster has at the
-  time, so a new node is kept out from the next run on.
+  time, so a new node is kept out from the next run on. `uz ws up --drive`
+  adds `drive-api` (Amendment 5), also from the nodes at the time: after a
+  change of controllers, run it again.
 - CI on Forgejo Actions with `uz ci`:
 
   ```sh

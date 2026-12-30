@@ -34,7 +34,8 @@
 //! DNS, the internet and the edge's public ports, and nothing of the
 //! cluster: no node, no other namespace's pods or Services, not the cloud's
 //! metadata address. `uz ws up` and `uz kube sync` write it from the nodes
-//! the cluster has at the time.
+//! the cluster has at the time. One that drives is ours, so it reaches the
+//! controllers' API as well ([`drive_policy`]), from `uz ws up --drive` on.
 
 //!
 //! The objects and the policy themselves are in the `workspace_spec`
@@ -47,8 +48,8 @@ use std::path::Path;
 use crate::kube::cluster::{Node, ZONE_TAINT_KEY};
 
 pub use workspace_spec::{
-    CONTAINER, LABEL, NAMESPACE, POLICY, PULL_SECRET, RUNTIME_CLASS, SSH_PORT, SSHD_INETD, Spec,
-    User, ZONE, claim, edge_ports, manifests, namespace, object, start_patch,
+    CONTAINER, DRIVES, LABEL, NAMESPACE, POLICY, PULL_SECRET, RUNTIME_CLASS, SSH_PORT, SSHD_INETD,
+    Spec, User, ZONE, claim, edge_ports, manifests, namespace, object, start_patch,
 };
 
 /// The kubectl arguments that run `command` in workspace `name` on
@@ -128,8 +129,11 @@ pub fn runtime_class(nodes: &[Node]) -> Option<String> {
 /// machine. The pod mounts it for root; [`DRIVE_SCRIPT`] hands it to the user
 /// outside `/home`, so none of it stays on the volume.
 ///
-/// The Secret's keys are [`DRIVE_NEEDS`], and any other is a key of
-/// `agent.yaml`, with dots for what's nested: `providers.claude.api_key`.
+/// The Secret's keys are [`DRIVE_NEEDS`]; `kubeconfig`, which becomes uz's
+/// `KUBECONFIG`; `env.NAME`, which becomes `NAME` in its environment
+/// (`env.HCLOUD_TOKEN`); and any other is a key of `agent.yaml`, with dots
+/// for what's nested: `providers.claude.api_key`. With a kubeconfig it works
+/// on the cluster: [`drive_policy`] lets it reach the API.
 /// What's no secret is in a ConfigMap instead: [`DriveConfig`].
 pub struct Drive {
     /// The board's API, `https://api.example.com`.
@@ -204,9 +208,8 @@ pub const DRIVE_SECRET: &str = "drive";
 /// What it can't do without, beside a provider: uz-drive's API key
 /// (`uz work drive-key`) and a token that pushes to the forge.
 const DRIVE_NEEDS: [&str; 2] = ["drive_api_key", "forge_token"];
-/// Where the pod has the Secret, and the annotation of a pod that drives.
+/// Where the pod has the Secret.
 const DRIVE_MOUNT: &str = "/etc/uzcode-drive";
-const DRIVES: &str = "uzcode.ai/drives";
 
 /// The command of a workspace that drives. The image's entrypoint is the
 /// pod's main process as in any workspace; beside it, once it has made the
@@ -233,7 +236,7 @@ impl Drive {
     pub fn add_to(&self, name: &str, objects: &mut [Value]) {
         for deployment in objects.iter_mut().filter(|o| o["kind"] == "Deployment") {
             let template = &mut deployment["spec"]["template"];
-            template["metadata"]["annotations"][DRIVES] = json!("true");
+            template["metadata"]["labels"][DRIVES] = json!("true");
             let pod = &mut template["spec"];
             let main = &mut pod["containers"][0];
             main["command"] = json!(["/usr/bin/tini", "--", "/bin/bash", "-c", DRIVE_SCRIPT]);
@@ -292,9 +295,13 @@ pub fn drive_problem(secret: Option<&Value>) -> Option<String> {
     })
 }
 
-/// Whether a workspace's Deployment is one that drives.
+/// Whether a workspace's Deployment is one that drives. One from before the
+/// label has it as an annotation.
 fn drives(deployment: &Value) -> bool {
-    deployment["spec"]["template"]["metadata"]["annotations"][DRIVES].is_string()
+    let pod = &deployment["spec"]["template"]["metadata"];
+    [&pod["labels"], &pod["annotations"]]
+        .iter()
+        .any(|m| m[DRIVES].is_string())
 }
 
 /// You on this machine: `name`, else `$USER` (or `$LOGNAME`), with the
@@ -348,6 +355,12 @@ fn policy_nodes(nodes: &[Node]) -> Vec<workspace_spec::Node> {
 /// [`workspace_spec::network_policy`].
 pub fn network_policy(nodes: &[Node], edge_ports: &[u16]) -> Value {
     workspace_spec::network_policy(&policy_nodes(nodes), edge_ports)
+}
+
+/// What the workspaces that drive reach on top of it: the API of the
+/// controllers among `nodes`; see [`workspace_spec::drive_policy`].
+pub fn drive_policy(nodes: &[Node]) -> Option<Value> {
+    workspace_spec::drive_policy(&policy_nodes(nodes))
 }
 
 /// [`network_policy`] for the pods of any untrusted zone's `namespace`
@@ -731,6 +744,14 @@ mod tests {
         assert!(!drives(&m[1]));
         drive.add_to("ada", &mut m);
         assert!(drives(&m[1]));
+        // The label drive-api goes by, not in the Deployment's selector.
+        let template = &m[1]["spec"]["template"];
+        assert_eq!(template["metadata"]["labels"][DRIVES], "true");
+        assert!(
+            m[1]["spec"]["selector"]["matchLabels"]
+                .get(DRIVES)
+                .is_none()
+        );
         let pod = &m[1]["spec"]["template"]["spec"];
         let main = &pod["containers"][0];
         assert_eq!(main["command"][0], "/usr/bin/tini");
@@ -784,6 +805,8 @@ mod tests {
             ("forge_token", "t0k3n"),
             ("author", "Ada"),
             ("email", "ada@example.com"),
+            ("kubeconfig", "clusters: [k8s]"),
+            ("env.HCLOUD_TOKEN", "hc10ud"),
         ] {
             std::fs::write(dir.join(key), value).unwrap();
         }
@@ -798,7 +821,9 @@ mod tests {
             .unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         let text = String::from_utf8(out.stdout).unwrap();
-        assert!(!text.contains("t0k3n"), "{text}");
+        for no in ["t0k3n", "k8s", "hc10ud"] {
+            assert!(!text.contains(no), "{text}");
+        }
         let providers = crate::providers::parse(&text).unwrap();
         assert_eq!(providers[0].name, "claude");
         assert_eq!(providers[0].key, "k: 1");
@@ -807,6 +832,43 @@ mod tests {
         assert_eq!(read["model"], "m1");
         assert_eq!(read["providers"]["claude"]["models"][0], "m1");
         assert!(read.get("author").is_none());
+    }
+
+    /// The script's own `exports`, read back by a shell as uz's is.
+    #[test]
+    fn the_secrets_env_and_kubeconfig_are_uzs_environment() {
+        let body = DRIVE_SCRIPT
+            .split_once("\nexports() {\n")
+            .and_then(|(_, rest)| rest.split_once("\n}\n"))
+            .unwrap()
+            .0;
+        let dir = std::env::temp_dir().join(format!("uz-drive-env-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = || {
+            let script = format!(
+                "exports() {{\n{body}\n}}\nlines=$(exports \"$1\" /run/k) || exit 1\n\
+                 unset KUBECONFIG\neval \"$lines\"\n\
+                 printf '%s|' \"$HCLOUD_TOKEN\" \"${{KUBECONFIG-none}}\""
+            );
+            let out = std::process::Command::new("bash")
+                .args(["-uc", &script, "bash"])
+                .arg(&dir)
+                .output()
+                .unwrap();
+            (
+                String::from_utf8(out.stdout).unwrap(),
+                String::from_utf8(out.stderr).unwrap(),
+            )
+        };
+        let odd = "a'b $(echo no) \"c\"";
+        std::fs::write(dir.join("env.HCLOUD_TOKEN"), format!("{odd}\n")).unwrap();
+        std::fs::write(dir.join("env.not-a-name"), "s3cret").unwrap();
+        let (without, said) = run();
+        assert_eq!(without, format!("{odd}|none|"));
+        assert!(said.contains("env.not-a-name") && !said.contains("s3cret"));
+        std::fs::write(dir.join("kubeconfig"), "{}").unwrap();
+        assert_eq!(run().0, format!("{odd}|/run/k|"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
