@@ -15,6 +15,9 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
+# First, so a machine that can't deploy says so.
+host=$(../../scripts/route-host.sh console console console)
+
 # A console whose features new hosts' uzcoded can't do yet isn't shipped.
 ./scripts/uzcoded.sh
 
@@ -30,9 +33,6 @@ ahead=$(git rev-list --count '@{u}..HEAD')
 git diff --quiet HEAD -- . || echo "warning: uncommitted changes in lib/console are left out" >&2
 
 live=$(kubectl -n console get deployment console -o jsonpath='{.spec.template.spec.containers[0].image}')
-# The site is on the Gateway now (an HTTPRoute); clusters from before it, an Ingress.
-host=$(kubectl -n console get httproute console -o jsonpath='{.spec.hostnames[0]}' 2>/dev/null ||
-    kubectl -n console get ingress console -o jsonpath='{.spec.rules[0].host}')
 echo "deploying $tag to https://$host (live now: ${live##*:})"
 
 ./scripts/k8s.sh image "$image"

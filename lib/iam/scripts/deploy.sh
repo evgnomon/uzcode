@@ -47,10 +47,7 @@ push() {
 }
 
 rollout() {
-  if ! host=$(kubectl -n iam get httproute iam -o jsonpath='{.spec.hostnames[0]}' 2>/dev/null); then
-    echo "iam/iam isn't on the cluster yet: run \`uz kube sync -t iam\` once, then deploy again" >&2
-    exit 1
-  fi
+  host=$(./scripts/route-host.sh iam iam iam)
   live=$(kubectl -n iam get statefulset iam -o jsonpath='{.spec.template.spec.containers[0].image}')
   echo "rolling IAM out at $tag on https://$host (live now: ${live##*:})"
   kubectl -n iam set image statefulset/iam "iam=$registry/uzcode-iam:$tag"
