@@ -175,6 +175,65 @@ machine's (a workspace's is the workspace's), or `--drive-name`.
   package it was on up again when it's back, told that the turn before was
   cut off. One that never comes back leaves its package in progress.
 
+### What a package needs, and what a uz has
+
+*Added 2026-12-30, after WP-48. Decided, not built yet.*
+
+Not every uz can do every package. One on a workstation reaches `core` and
+its secrets, one in a workspace pod may have no `kubectl`, and some work
+will need Arm, Windows or a device plugged into the machine. `next` handed
+packages out without looking at that. On WP-48 a pod without `kubectl` took
+a deploy, read the failure as "the site isn't on the cluster" and parked it
+with a question that had no right answer. On WP-47 and WP-51 the runway of
+a pod parked packages for everyone because its own keyring lacked a token.
+
+So a package says what it needs, a uz says what it has, and `next` gives a
+uz only packages whose needs it meets.
+
+- **A capability is `kind:name`**: `kube:core`, `secret:cloudflare`,
+  `tool:podman`, `arch:arm64`, `os:windows`, `hw:yubikey`. It's never the
+  name of a machine: which machine does the work may change, what the work
+  takes doesn't.
+- **uz tests what it has**, when it starts and before each package it
+  takes: the OS and architecture it runs on, the tools on its PATH, a real
+  call to the cluster, the secrets it can read with nobody there. Only
+  `hw:` is declared, with `--drive-has` (`UZ_DRIVE_HAS`, `drive_has:`),
+  since there's no general way to test for it.
+- **`next` matches**: the caller sends what it has, and gets the first
+  package by priority whose needs are all in it. At the same priority the
+  one with more needs goes first, so a uz that can do much isn't on what
+  any other could do. A uz that sends nothing gets only packages that need
+  nothing.
+- **A capability a uz lacks is no question for a person.** It adds the need
+  and hands the package back (`in_progress` to `backlog`) for one that has
+  it. It can add only what it tested and lacks, so a package can't go round
+  between uz that say they have it: what fails in spite of the capability
+  is parked, with the error. Handing back isn't a turn that failed, so it
+  doesn't count towards triage.
+- **Nothing stays behind**: before it hands a package back, uz pushes what
+  it did to a branch, and the log names it. A commit that's only in one
+  pod's checkout is lost to the next uz.
+- **The runway** leaves out packages the uz can't do. When it finds that
+  one needs something the uz lacks, it adds the need instead of parking it.
+- **Who sets needs**: whoever writes the proposal, drive and the drafts
+  from issues included, and the approver sees them next to the body. They
+  aren't part of the approved sha256: a need only narrows who may take the
+  package, never what is done. Drive can add one, only a person takes one
+  away.
+- **The board says what waits for whom**: a package whose needs no uz seen
+  lately meets says so, with the needs that are missing. The same list,
+  per capability only one machine has, is the order in which to add
+  capabilities to pods; once it's empty for a machine, uz needn't drive
+  there any more.
+
+Needs send work to the right place; they give no access. Whoever holds
+drive's key can claim any capability, so what a uz can really do is still
+set by the credentials it was given. A pod gets `kube:core` by being given
+a kubeconfig, on nodes meant for that, not by saying it has it.
+
+Work that needs little and a step that needs much (write the text, deploy
+it) are better as two packages, the first blocking the second.
+
 ### Many to many
 
 An issue can become several packages, and a package can cover several
@@ -193,6 +252,7 @@ proposal ──approve──▶ backlog ──next──▶ in_progress ──�
    └─── editing an approved body (from backlog, parked)
 
 backlog ──park (the runway asks ahead)──▶ parked
+in_progress ──hand back (this uz lacks a need)──▶ backlog
 dropped: from any state before done
 ```
 
@@ -230,8 +290,8 @@ Permissions in IAM (ADR-0003's `area.action`), first cut:
 | `work.read` | see packages, their log and links |
 | `work.propose` | create and edit proposals, and link packages; drafts from issues land here under the proposer's name |
 | `work.approve` | `proposal` → `backlog`, pinning the body; `dropped` |
-| `work.plan` | priority and order in the backlog |
-| `work.run` | drive's own identity: `backlog` → `in_progress` by priority, `parked` (from `in_progress`, or from `backlog` ahead of its turn), `review`, appending updates, giving the package in progress a better title, proposing under its own name (#228) |
+| `work.plan` | priority and order in the backlog, and the needs of an approved package |
+| `work.run` | drive's own identity: `backlog` → `in_progress` by priority, `parked` (from `in_progress`, or from `backlog` ahead of its turn), `review`, appending updates, giving the package in progress a better title, proposing under its own name (#228), adding a need and handing back the package it's on for it |
 | `work.answer` | answer a parked decision (`parked` → `backlog`), and comment on any package that isn't closed |
 | `work.accept` | `review` → `done`, or back to `backlog` with notes, which a comment by someone who also holds `work.answer` does too |
 
@@ -354,6 +414,8 @@ cluster with `forgejo_host` and keeps the token in console/forgejo-work.
 | A parked package is unparked by a Forgejo reply out of habit | `answered` stops reading comments (#227); only `/answer` with `work.answer` unparks |
 | The log is rewritten after the fact | Events are append-only; no route updates or deletes them |
 | One approval covers too much | Keep packages small enough for one session, like issues today; drive parks what the package doesn't cover |
+| A package needs what no uz has, and waits in silence | The board names the package and the needs that are missing |
+| A uz claims a capability it doesn't have | Capabilities are tested, not declared, except `hw:`; they give no access, the credentials do |
 
 ## Open questions
 
