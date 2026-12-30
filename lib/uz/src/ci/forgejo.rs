@@ -2,11 +2,15 @@
 // Copyright (C) The uzcode Authors (see AUTHORS)
 
 //! The part of Forgejo's API (15 and up) `uz ci` uses: the jobs waiting
-//! for a runner in a scope, and ephemeral runners, registered for one job
-//! and removed by Forgejo once it is done.
+//! for a runner in a scope, the runs they come from, and ephemeral runners,
+//! registered for one job and removed by Forgejo once it is done. And the
+//! runners' own protocol (Connect, as JSON), as far as it takes to refuse a
+//! job: a runner is the only one who can end a job and write in its log.
 
+use super::origin::Run;
 use super::{Job, Runner};
 use anyhow::{Context, Result, bail};
+use base64::Engine;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -14,6 +18,7 @@ use std::time::Duration;
 /// Forgejo's API at `url`, as the holder of `token`.
 pub struct Forgejo {
     client: reqwest::Client,
+    url: String,
     api: String,
     token: String,
 }
@@ -34,9 +39,11 @@ impl Forgejo {
             .timeout(Duration::from_secs(30))
             .build()
             .context("making the HTTP client")?;
+        let url = url.trim_end_matches('/').to_string();
         Ok(Self {
             client,
-            api: format!("{}/api/v1", url.trim_end_matches('/')),
+            api: format!("{url}/api/v1"),
+            url,
             token: token.trim().to_string(),
         })
     }
@@ -95,6 +102,162 @@ impl Forgejo {
         Ok(jobs.unwrap_or_default())
     }
 
+    /// GETs `path`; `None` when there is no such thing.
+    async fn find(&self, path: &str) -> Result<Option<Value>> {
+        let (status, text) = self.send(reqwest::Method::GET, path, &[], None).await?;
+        match status {
+            404 => Ok(None),
+            200 => serde_json::from_str(&text)
+                .map(Some)
+                .with_context(|| format!("reading GET {path}")),
+            _ => bail!("GET {path}: {status} {}", text.trim()),
+        }
+    }
+
+    /// The name (`OWNER/REPO`) of repository `id`.
+    pub async fn repo_name(&self, id: i64) -> Result<Option<String>> {
+        let repo = self.find(&format!("/repositories/{id}")).await?;
+        Ok(repo.and_then(|r| r["full_name"].as_str().map(String::from)))
+    }
+
+    /// Pull request `number` of `repo`.
+    pub async fn pull(&self, repo: &str, number: i64) -> Result<Option<Value>> {
+        self.find(&format!("/repos/{repo}/pulls/{number}")).await
+    }
+
+    /// Run `id` of `repo`.
+    pub async fn run(&self, repo: &str, id: i64) -> Result<Option<Run>> {
+        let path = format!("/repos/{repo}/actions/runs/{id}");
+        let Some(run) = self.find(&path).await? else {
+            return Ok(None);
+        };
+        serde_json::from_value(run)
+            .map(Some)
+            .with_context(|| format!("reading GET {path}"))
+    }
+
+    /// Every run of `repo` made by one of `events` and in one of
+    /// `statuses`, or an error when the list came out short.
+    pub async fn runs(&self, repo: &str, events: &[&str], statuses: &[&str]) -> Result<Vec<Run>> {
+        #[derive(Deserialize)]
+        struct Page {
+            total_count: usize,
+            workflow_runs: Option<Vec<Run>>,
+        }
+        let path = format!("/repos/{repo}/actions/runs");
+        let filter = events
+            .iter()
+            .map(|e| ("event", e.to_string()))
+            .chain(statuses.iter().map(|s| ("status", s.to_string())));
+        let mut all: std::collections::BTreeMap<i64, Run> = Default::default();
+        for page in 1.. {
+            let query: Vec<(&str, String)> = filter
+                .clone()
+                .chain([("limit", "50".to_string()), ("page", page.to_string())])
+                .collect();
+            let text = self.ok(reqwest::Method::GET, &path, &query, None).await?;
+            let found: Page =
+                serde_json::from_str(&text).with_context(|| format!("reading GET {path}"))?;
+            let runs = found.workflow_runs.unwrap_or_default();
+            let none = runs.is_empty();
+            all.extend(runs.into_iter().map(|r| (r.id, r)));
+            if all.len() >= found.total_count {
+                break;
+            }
+            if none {
+                bail!(
+                    "GET {path}: {} of the {} runs came",
+                    all.len(),
+                    found.total_count
+                );
+            }
+        }
+        Ok(all.into_values().collect())
+    }
+
+    /// The ids of the jobs of run `index` of `repo`, and whether they're
+    /// all done, as the run's page says it: no API of Forgejo 15 does. A
+    /// token doesn't log in to a page, so it's asked for without one, and
+    /// `None` is a page only people who are logged in get to see.
+    pub async fn jobs_of_run(&self, repo: &str, index: i64) -> Result<Option<(Vec<i64>, bool)>> {
+        let url = format!("{}/{repo}/actions/runs/{index}", self.url);
+        let what = format!("POST {url}");
+        let resp = self
+            .client
+            .post(&url)
+            .json(&json!({"logCursors": []}))
+            .send()
+            .await
+            .with_context(|| what.clone())?;
+        let status = resp.status().as_u16();
+        let text = resp.text().await.with_context(|| what.clone())?;
+        if status == 429 || status >= 500 {
+            bail!("{what}: {status}");
+        }
+        Ok((status == 200)
+            .then(|| parse_run_page(&text, index))
+            .flatten())
+    }
+
+    /// One call of the runners' protocol, as `runner`.
+    async fn rpc(&self, runner: &Runner, method: &str, body: Value) -> Result<Value> {
+        let resp = self
+            .client
+            .post(format!(
+                "{}/api/actions/runner.v1.RunnerService/{method}",
+                self.url
+            ))
+            .header("x-runner-uuid", &runner.uuid)
+            .header("x-runner-token", &runner.token)
+            .json(&body)
+            .send()
+            .await
+            .with_context(|| method.to_string())?;
+        let status = resp.status();
+        let text = resp.text().await.with_context(|| method.to_string())?;
+        if !status.is_success() {
+            bail!("{method}: {status} {}", text.trim());
+        }
+        serde_json::from_str(&text).with_context(|| format!("reading {method}"))
+    }
+
+    /// Takes `job` as `runner`, which answers to `labels`, and ends it as
+    /// failed with `lines` in its log. No pod has anything to do with it.
+    pub async fn fail_job(
+        &self,
+        runner: &Runner,
+        labels: &[String],
+        job: &Job,
+        lines: &[String],
+    ) -> Result<()> {
+        let me = json!({"version": env!("UZCODE_VERSION"), "labels": labels});
+        self.rpc(runner, "Declare", me).await?;
+        let asked = json!({"tasksVersion": "0", "handle": job.handle});
+        let got = self.rpc(runner, "FetchSingleTask", asked).await?;
+        let task = &got["task"];
+        // An int64 is a string in Protobuf's JSON.
+        let Some(id) = task["id"].as_str() else {
+            bail!("Forgejo didn't hand the job over: it's gone, or waits for another one");
+        };
+        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let rows: Vec<Value> = lines
+            .iter()
+            .map(|l| json!({"time": now, "content": l}))
+            .collect();
+        let log = json!({"taskId": id, "index": "0", "rows": rows, "noMore": true});
+        let logged = self.rpc(runner, "UpdateLog", log).await;
+        // Its steps never ran, and the log is the job's own.
+        let steps: Vec<Value> = (0..steps_of(task))
+            .map(|i| json!({"id": i.to_string(), "result": "RESULT_SKIPPED"}))
+            .collect();
+        let state = json!({"state": {
+            "id": id, "result": "RESULT_FAILURE",
+            "startedAt": now, "stoppedAt": now, "steps": steps,
+        }});
+        self.rpc(runner, "UpdateTask", state).await?;
+        logged.map(|_| ())
+    }
+
     /// Registers an ephemeral runner named `name` in `scope`.
     pub async fn register(&self, scope: &str, name: &str, description: &str) -> Result<Runner> {
         let path = format!("{scope}/actions/runners");
@@ -135,6 +298,38 @@ impl Forgejo {
         }
         Ok(())
     }
+}
+
+/// The jobs in the JSON of run `index`'s page, and whether they're all
+/// done; `None` when it isn't that.
+fn parse_run_page(text: &str, index: i64) -> Option<(Vec<i64>, bool)> {
+    let page: Value = serde_json::from_str(text).ok()?;
+    let run = &page["state"]["run"];
+    if !run["link"]
+        .as_str()?
+        .ends_with(&format!("/actions/runs/{index}"))
+    {
+        return None;
+    }
+    let jobs = run["jobs"]
+        .as_array()?
+        .iter()
+        .map(|j| j["id"].as_i64())
+        .collect::<Option<Vec<i64>>>()?;
+    (!jobs.is_empty()).then_some((jobs, run["done"] == true))
+}
+
+/// How many steps the task's job has: its workflow has that one job.
+fn steps_of(task: &Value) -> usize {
+    task["workflowPayload"]
+        .as_str()
+        .and_then(|p| base64::engine::general_purpose::STANDARD.decode(p).ok())
+        .and_then(|p| serde_yaml::from_slice::<Value>(&p).ok())
+        .and_then(|w| {
+            let job = w["jobs"].as_object()?.values().next()?.clone();
+            job["steps"].as_array().map(Vec::len)
+        })
+        .unwrap_or(0)
 }
 
 /// The runners in a list, which is an array, or an object with one in

@@ -243,3 +243,7 @@ age = { version = "0.13", default-features = false }
 # The key pairs of the password vault's accounts (bitwarden.rs).
 rsa = { version = "0.9", default-features = false, features = ["std", "getrandom"] }
 sha1 = "0.10"
+
+[dev-dependencies]
+# The stand-in Forgejo of `uz ci`'s tests.
+axum = { workspace = true, default-features = false, features = ["json"] }

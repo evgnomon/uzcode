@@ -34,6 +34,12 @@
 //! work through gVisor's kernel. The compile cache is no
 //! slower through gVisor's network stack (0.11-0.13 s a hit, as on runc).
 //!
+//! A job that comes from a pull request from a fork never gets a pod: the
+//! controller takes it itself and ends it, saying why in its log
+//! ([`origin`]; ADR-0001, Amendment 6). So does one whose origin can't be
+//! told. Someone who may write to the repository reads the change and
+//! pushes it to a branch there, and its jobs run then.
+//!
 //! A job runs in the pod itself (the runner's `host` mode), in the image
 //! its pool gives its `runs-on` label: the runner binary is copied in from
 //! the controller's image first, so any image with a shell will do.
@@ -45,15 +51,17 @@
 
 pub mod forgejo;
 pub mod kubeapi;
+pub mod origin;
 pub mod serve;
 
 use crate::kube::cluster::{Node, ZONE_LABEL, ZONE_TAINT_KEY};
 use crate::kube::roles::sandbox;
 use crate::kube::{restricted_container, restricted_pod};
 use anyhow::{Context, Result, bail};
+use origin::Origin;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 /// Where the jobs run.
@@ -635,9 +643,17 @@ pub struct Job {
     pub status: String,
     #[serde(default)]
     pub repo_id: i64,
+    /// The run it's a job of, from Forgejo 16 on.
+    #[serde(default)]
+    pub run_id: Option<i64>,
 }
 
 impl Job {
+    /// The run it says it's a job of, if it says so.
+    fn run(&self) -> Option<i64> {
+        self.run_id.filter(|id| *id > 0)
+    }
+
     fn runs_on(&self) -> &[String] {
         self.runs_on.as_deref().unwrap_or_default()
     }
@@ -858,11 +874,26 @@ pub fn pod_states(list: &Value) -> Vec<PodState> {
         .collect()
 }
 
+/// What a refused job's log says.
+pub fn refusal_log(why: &str) -> Vec<String> {
+    vec![
+        format!("uz ci doesn't run this job: {why}."),
+        "Only a commit pushed by someone who may write to the repository gets a pod on this \
+         cluster, whatever the settings or an approval here say (uzcode's ADR-0001, Amendment 6)."
+            .into(),
+        "Someone who may can read the change and push it to a branch of the repository: its \
+         jobs run then."
+            .into(),
+    ]
+}
+
 /// Something the controller does about a pool.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     /// Register a runner for the job and start its pod.
     Start(Job),
+    /// End the job without a pod, saying why in its log.
+    Refuse { job: Job, why: String },
     /// Remove a pod, its token and its runner.
     Remove {
         pod: String,
@@ -880,23 +911,40 @@ pub const ORPHAN_GRACE: u64 = 180;
 /// How long past its timeout a pod may hang on, e.g. waiting for a node.
 pub const STUCK_GRACE: u64 = 600;
 
+/// The `jobs` that wait for a pod of `pool` and have none yet.
+pub fn waiting<'a>(name: &str, pool: &Pool, jobs: &'a [Job], pods: &[PodState]) -> Vec<&'a Job> {
+    let have: BTreeSet<&str> = pods
+        .iter()
+        .filter(|p| p.pool == name)
+        .map(|p| p.handle.as_str())
+        .collect();
+    jobs.iter()
+        .filter(|j| j.status == "waiting" && !j.handle.is_empty())
+        .filter(|j| !have.contains(j.handle.as_str()))
+        .filter(|j| j.runs_on().iter().all(|l| pool.labels.contains_key(l)))
+        .collect()
+}
+
 /// What to do about `pool` with the `jobs` Forgejo has for it and the
 /// pods there are of it, at `now`: remove the pods that are done, stuck or
 /// whose job is gone, and start one for each waiting job, up to `max`.
+///
+/// Only a job that `origins` (by its handle) says is the repository's own
+/// gets a pod. One from a fork, or that can't be told, is refused, however
+/// many run. One that isn't in `origins` yet waits.
 pub fn reconcile(
     name: &str,
     pool: &Pool,
     jobs: &[Job],
     pods: &[PodState],
+    origins: &HashMap<String, Origin>,
     now: u64,
 ) -> Vec<Action> {
     let timeout = parse_duration(&pool.timeout).unwrap_or(3 * 3600);
     let listed: BTreeSet<&str> = jobs.iter().map(|j| j.handle.as_str()).collect();
     let mut actions = Vec::new();
     let mut live = 0;
-    let mut have: BTreeSet<&str> = BTreeSet::new();
     for pod in pods.iter().filter(|p| p.pool == name) {
-        have.insert(&pod.handle);
         let age = now.saturating_sub(pod.started);
         let why = if pod.done() {
             Some(format!("its job is done ({})", pod.phase.to_lowercase()))
@@ -918,17 +966,19 @@ pub fn reconcile(
             None => live += 1,
         }
     }
-    let waiting = jobs
-        .iter()
-        .filter(|j| j.status == "waiting" && !j.handle.is_empty())
-        .filter(|j| !have.contains(j.handle.as_str()))
-        .filter(|j| j.runs_on().iter().all(|l| pool.labels.contains_key(l)));
-    for job in waiting {
-        if live >= pool.max {
-            break;
+    for job in waiting(name, pool, jobs, pods) {
+        let Some(origin) = origins.get(&job.handle) else {
+            continue;
+        };
+        if let Some(why) = origin.refusal() {
+            actions.push(Action::Refuse {
+                job: job.clone(),
+                why,
+            });
+        } else if live < pool.max {
+            live += 1;
+            actions.push(Action::Start(job.clone()));
         }
-        live += 1;
-        actions.push(Action::Start(job.clone()));
     }
     actions
 }
@@ -1059,7 +1109,15 @@ mod tests {
             runs_on: Some(runs_on.iter().map(|s| s.to_string()).collect()),
             status: status.into(),
             repo_id: 7,
+            run_id: None,
         }
+    }
+
+    /// Every one of `jobs` is the repository's own.
+    fn own(jobs: &[Job]) -> HashMap<String, Origin> {
+        jobs.iter()
+            .map(|j| (j.handle.clone(), Origin::Own))
+            .collect()
     }
 
     fn pod(name: &str, handle: &str, phase: &str, started: u64) -> PodState {
@@ -1343,7 +1401,7 @@ mod tests {
             job(5, "", "waiting", &["debian"]),
             job(6, "f", "waiting", &["windows"]),
         ];
-        let actions = reconcile("uzcode", &pool(), &jobs, &[], 100);
+        let actions = reconcile("uzcode", &pool(), &jobs, &[], &own(&jobs), 100);
         assert_eq!(
             actions,
             vec![
@@ -1353,14 +1411,53 @@ mod tests {
         );
         // A job with a pod already gets no other, and counts against max.
         let pods = [pod("p-a", "a", "Running", 90)];
-        let actions = reconcile("uzcode", &pool(), &jobs, &pods, 100);
+        let actions = reconcile("uzcode", &pool(), &jobs, &pods, &own(&jobs), 100);
         assert_eq!(actions, vec![Action::Start(jobs[1].clone())]);
         // Another pool's pods don't count.
         let other = PodState {
             pool: "other".into(),
             ..pod("p-x", "x", "Running", 90)
         };
-        assert_eq!(reconcile("uzcode", &pool(), &jobs, &[other], 100).len(), 2);
+        let actions = reconcile("uzcode", &pool(), &jobs, &[other], &own(&jobs), 100);
+        assert_eq!(actions.len(), 2);
+    }
+
+    #[test]
+    fn a_job_from_a_fork_never_starts() {
+        let jobs = vec![
+            job(1, "fork", "waiting", &["debian"]),
+            job(2, "untold", "waiting", &["debian"]),
+            job(3, "not-asked-yet", "waiting", &["debian"]),
+            job(4, "own", "waiting", &["debian"]),
+            // Not this pool's to refuse.
+            job(5, "elsewhere", "waiting", &["windows"]),
+        ];
+        let fork = Origin::Fork("pull request #1 from eve/app".into());
+        let origins = HashMap::from([
+            ("fork".to_string(), fork.clone()),
+            ("untold".into(), Origin::Unknown("no idea".into())),
+            ("own".into(), Origin::Own),
+            ("elsewhere".into(), fork.clone()),
+        ]);
+        let refused = |i: usize, o: &Origin| Action::Refuse {
+            job: jobs[i].clone(),
+            why: o.refusal().unwrap(),
+        };
+        let expected = [
+            refused(0, &fork),
+            refused(1, &Origin::Unknown("no idea".into())),
+        ];
+        let actions = reconcile("uzcode", &pool(), &jobs, &[], &origins, 100);
+        assert_eq!(actions[..2], expected);
+        assert_eq!(actions[2..], [Action::Start(jobs[3].clone())]);
+        // A full pool still refuses: that takes no pod.
+        let full = [pod("a", "x", "Running", 90), pod("b", "y", "Running", 90)];
+        let actions = reconcile("uzcode", &pool(), &jobs, &full, &origins, 100);
+        assert_eq!(actions, expected);
+        // Nothing told: nothing starts.
+        assert!(reconcile("uzcode", &pool(), &jobs, &[], &HashMap::new(), 100).is_empty());
+        let log = refusal_log(&fork.refusal().unwrap()).join("\n");
+        assert!(log.contains("pull request #1 from eve/app"), "{log}");
     }
 
     #[test]
@@ -1374,21 +1471,21 @@ mod tests {
             pod("young", "w", "Pending", 10_000 - 10),
             pod("fine", "a", "Running", 9_000),
         ];
-        let removed: Vec<String> = reconcile("uzcode", &pool(), &jobs, &pods, 10_000)
+        let removed: Vec<String> = reconcile("uzcode", &pool(), &jobs, &pods, &own(&jobs), 10_000)
             .into_iter()
             .filter_map(|a| match a {
                 Action::Remove { pod, .. } => Some(pod),
-                Action::Start(_) => None,
+                Action::Start(_) | Action::Refuse { .. } => None,
             })
             .collect();
         assert_eq!(removed, ["done", "failed", "stuck", "gone"]);
         // A runner that failed with its job still there: tried again later.
         let pods = [pod("p", "a", "Failed", 0)];
-        let failed: Vec<_> = reconcile("uzcode", &pool(), &jobs, &pods, 10)
+        let failed: Vec<_> = reconcile("uzcode", &pool(), &jobs, &pods, &own(&jobs), 10)
             .into_iter()
             .filter_map(|a| match a {
                 Action::Remove { failed, .. } => failed,
-                Action::Start(_) => None,
+                Action::Start(_) | Action::Refuse { .. } => None,
             })
             .collect();
         assert_eq!(failed, ["a"]);
