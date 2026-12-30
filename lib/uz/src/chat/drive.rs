@@ -77,7 +77,9 @@
 //! Any number of uz may drive from one board at a time, on other machines
 //! or in workspaces (`uz ws up NAME --drive`): each takes a package of its
 //! own, under a name the board shows (see [`seat`]). One that was cut off
-//! takes the package it was on up again when it's back.
+//! takes the package it was on up again when it's back. `-j 10` starts ten
+//! on this machine and keeps them running, on the new uz once one is
+//! installed (see [`many`]). The uz of one machine build one at a time.
 //!
 //! The board is `--api` (`UZ_API`, `api:`), else the cluster's in the user
 //! config, and uz calls it as `uz-drive` with `UZ_DRIVE_API_KEY`. Forgejo is
@@ -99,10 +101,12 @@ use super::guard::{self, Kind, Refusal};
 use super::out;
 
 mod has;
+mod many;
 mod packages;
 mod seat;
 mod trace;
 
+pub use many::{drive_child, drive_jobs, drive_many};
 use seat::seat;
 pub(super) use trace::set_agent;
 
@@ -204,7 +208,12 @@ fn note(text: &str) {
         return out::notice(&format!("drive: {text}"));
     }
     let now = chrono::Local::now();
-    out::notice(&format!("{} drive: {text}", now.format("%H:%M:%S")));
+    // Those kept together print on one terminal, so each says who it is.
+    let who = match drive_child() {
+        Some(_) => format!("[{}] ", seat().name),
+        None => String::new(),
+    };
+    out::notice(&format!("{} drive: {who}{text}", now.format("%H:%M:%S")));
     if let Some(file) = super::state_dir().map(|d| d.join("drive.log")) {
         use std::io::Write;
         let _ = std::fs::create_dir_all(file.parent().unwrap_or(Path::new("/")));
@@ -436,8 +445,10 @@ impl Drive {
         }
         set_package(None);
         self.hand_in_again().await;
+        // A new uz is installed: this one ends its run and leaves for it.
+        let leaving = !self.hold && self.unhanded.is_empty() && many::replaced().await;
         if !self.hold
-            && let Some(step) = self.board_step().await
+            && let Some(step) = self.board_step(leaving).await
         {
             self.board_waiting = false;
             self.seen = None;
@@ -449,6 +460,10 @@ impl Drive {
         }
         if let Some(run) = self.run.take() {
             digest(run).await;
+        }
+        if leaving {
+            note("a new uz is installed; starting again as that one");
+            many::leave();
         }
         if std::mem::take(&mut self.suggest) {
             note("what next");
@@ -486,8 +501,9 @@ impl Drive {
     }
 
     /// The next turn the board calls for: a runway, a triage, the next
-    /// approved package, or the review once none is left.
-    async fn board_step(&mut self) -> Option<Step> {
+    /// approved package, or the review once none is left. `leaving`, it
+    /// takes nothing new: only what ends the run is left.
+    async fn board_step(&mut self, leaving: bool) -> Option<Step> {
         let runner = match packages::runner() {
             Ok(runner) => runner,
             Err(err) => {
@@ -540,7 +556,7 @@ impl Drive {
             .filter(|p| !self.planned.contains(p["key"].as_str().unwrap_or_default()))
             .cloned()
             .collect();
-        if coming.len() >= RUNWAY_AT {
+        if coming.len() >= RUNWAY_AT && !leaving && many::looks_ahead() {
             for p in &coming {
                 self.planned
                     .insert(p["key"].as_str().unwrap_or_default().to_string());
@@ -553,7 +569,7 @@ impl Drive {
             let shown = shown(runner, &coming).await;
             return Some(Step::turn(packages::runway_prompt(&shown, &has)));
         }
-        if let Some(step) = self.package_step(runner, &board, &has).await {
+        if !leaving && let Some(step) = self.package_step(runner, &board, &has).await {
             return Some(step);
         }
         let run = self.run.as_mut()?;
@@ -563,7 +579,11 @@ impl Drive {
         }
         run.reviewed = true;
         note(&format!(
-            "nothing approved is left; review of {}",
+            "{}; review of {}",
+            match leaving {
+                true => "a new uz is installed",
+                false => "nothing approved is left",
+            },
             handed.join(", ")
         ));
         let handed: Vec<Value> = handed.iter().map(|k| json!({"key": k})).collect();
@@ -1559,11 +1579,12 @@ fn shim_dir() -> Option<PathBuf> {
 /// Writes `gpg` and `gpg2` into `dir`, each the real one found on `path`
 /// with `--pinentry-mode error`: a key that needs a passphrase or a card's
 /// PIN fails straight away instead of a pinentry waiting for the night.
-/// Whether at least one is there.
+/// And `cargo`, which has the uz of this machine build one at a time: each
+/// build takes all the cores and memory it gets. Whether at least one is
+/// there.
 fn write_shims(dir: &Path, path: &[PathBuf]) -> bool {
-    use std::os::unix::fs::PermissionsExt;
     let mut any = false;
-    for name in ["gpg", "gpg2"] {
+    for name in ["gpg", "gpg2", "cargo"] {
         let Some(real) = path
             .iter()
             .map(|d| d.join(name))
@@ -1575,21 +1596,69 @@ fn write_shims(dir: &Path, path: &[PathBuf]) -> bool {
         if real.contains('\'') {
             continue;
         }
-        let script = format!(
-            "#!/bin/sh\n# uz --drive: nobody is at the terminal, so gpg asks no passphrase \
-             or PIN.\nexec '{real}' --pinentry-mode error \"$@\"\n"
-        );
+        let script = match name {
+            "cargo" => {
+                let lock = dir.join("build.lock").to_string_lossy().into_owned();
+                if lock.contains('\'') {
+                    continue;
+                }
+                CARGO_SHIM
+                    .replace("@CARGO@", &real)
+                    .replace("@LOCK@", &lock)
+            }
+            _ => format!(
+                "#!/bin/sh\n# uz --drive: nobody is at the terminal, so gpg asks no passphrase \
+                 or PIN.\nexec '{real}' --pinentry-mode error \"$@\"\n"
+            ),
+        };
         let file = dir.join(name);
         if std::fs::read_to_string(&file).ok().as_deref() != Some(script.as_str())
-            && (std::fs::create_dir_all(dir).is_err()
-                || std::fs::write(&file, &script).is_err()
-                || std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).is_err())
+            && write_program(&file, &script).is_err()
         {
             continue;
         }
         any = true;
     }
     any
+}
+
+/// `cargo` for the uz that drive: what builds waits for the build of any
+/// other one here. What such a build runs itself (a test that calls cargo)
+/// has the lock already, and `-o` keeps it from what a build leaves running,
+/// like sccache's server. `cargo run` may run for good, so it doesn't wait.
+const CARGO_SHIM: &str = r#"#!/bin/sh
+# uz --drive: the uz side by side on this machine build one at a time.
+for arg; do
+    case $arg in
+    -* | +*) ;;
+    *) break ;;
+    esac
+done
+case $arg in
+b | build | c | check | clippy | t | test | bench | d | doc | rustc | install | nextest)
+    if [ -z "$UZ_BUILD_LOCKED" ] && command -v flock >/dev/null; then
+        export UZ_BUILD_LOCKED=1
+        flock -n '@LOCK@' true ||
+            echo "uz: another uz on this machine is building; this waits for its turn" >&2
+        exec flock -o '@LOCK@' '@CARGO@' "$@"
+    fi
+    ;;
+esac
+exec '@CARGO@' "$@"
+"#;
+
+/// Writes an executable, whole or not at all: other uz may run it now.
+fn write_program(file: &Path, text: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = file.parent().unwrap_or(Path::new("/"));
+    std::fs::create_dir_all(dir)?;
+    let mut new = tempfile::NamedTempFile::new_in(dir)?;
+    std::io::Write::write_all(&mut new, text.as_bytes())?;
+    new.as_file()
+        .set_permissions(std::fs::Permissions::from_mode(0o755))?;
+    // Closed before it's in place, as a file open for writing can't run.
+    new.into_temp_path().persist(file)?;
+    Ok(())
 }
 
 /// Sets a command's environment for whether anyone is at the terminal:
@@ -2074,6 +2143,50 @@ mod tests {
         assert_eq!(get(&env, "GIT_TERMINAL_PROMPT"), None);
         assert_eq!(get(&env, "PATH"), Some(path));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_uz_of_a_machine_build_one_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, shims) = (dir.path().join("bin"), dir.path().join("shims"));
+        let ran = dir.path().join("ran");
+        // A cargo that says when it begins and ends, and runs one inside.
+        let real = format!(
+            "#!/bin/sh\necho begin $1 >> '{0}'\nsleep 0.2\n\
+             [ \"$1\" != test ] || '{1}/cargo' build\necho end $1 >> '{0}'\n",
+            ran.display(),
+            shims.display()
+        );
+        write_program(&bin.join("cargo"), &real).unwrap();
+        assert!(write_shims(&shims, std::slice::from_ref(&bin)));
+        let start = |args: &[&str]| {
+            std::process::Command::new(shims.join("cargo"))
+                .args(args)
+                .env_remove("UZ_BUILD_LOCKED")
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        // A command another test is starting may hold the new files open for
+        // writing until it runs, and such a file can't run.
+        let warm = || {
+            std::process::Command::new(shims.join("cargo"))
+                .arg("warm")
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        assert!((0..50).any(|_| warm()));
+        std::fs::remove_file(&ran).unwrap();
+        for mut child in [start(&["check"]), start(&["check"])] {
+            assert!(child.wait().unwrap().success());
+        }
+        let text = std::fs::read_to_string(&ran).unwrap();
+        assert_eq!(text, "begin check\nend check\n".repeat(2));
+        // A build inside a build has the lock already.
+        assert!(start(&["test"]).wait().unwrap().success());
+        let text = std::fs::read_to_string(&ran).unwrap();
+        assert!(text.ends_with("begin test\nbegin build\nend build\nend test\n"));
     }
 
     #[test]

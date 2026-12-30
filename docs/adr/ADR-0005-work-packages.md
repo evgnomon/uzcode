@@ -174,6 +174,13 @@ machine's (a workspace's is the workspace's), or `--drive-name`.
 - A uz that was cut off (stopped, restarted, its pod moved) takes the
   package it was on up again when it's back, told that the turn before was
   cut off. One that never comes back leaves its package in progress.
+- `uz --drive -j N` starts N on one machine and keeps them running
+  (`lib/uz/src/chat/drive/many.rs`): processes of their own, so one that
+  fails takes no other with it. When a new uz is installed, each takes
+  nothing more, reviews what its run handed in, and is started again as the
+  new one. Only the first of them takes runway turns.
+- The uz that drive on one machine run cargo one at a time, through a
+  `cargo` before the real one on their PATH that holds a lock.
 
 ### What a package needs, and what a uz has
 

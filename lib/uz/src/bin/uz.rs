@@ -52,6 +52,7 @@ fn is_value_flag(flag: &str) -> bool {
         || flag == "--drive-repo"
         || flag == "--drive-name"
         || flag == "--drive-has"
+        || flag == "--drive-jobs"
         || flag == "--forge"
         || flag == "--provider-order"
         || flag
@@ -62,6 +63,12 @@ fn is_value_flag(flag: &str) -> bool {
 /// Environment variables to set: names and values.
 type Vars = Vec<(String, String)>;
 
+/// The count in `-j10`, `--drive-jobs 10` for short.
+fn short_jobs(arg: &str) -> Option<&str> {
+    arg.strip_prefix("-j")
+        .filter(|n| n.starts_with(|c: char| c.is_ascii_digit()))
+}
+
 /// `args` without the agent's flags that take a value, and those as the
 /// `UZ_<FLAG>` variables they stand for; `None` when one has no value.
 fn split_values(args: &[String]) -> Option<(Vec<String>, Vars)> {
@@ -71,6 +78,8 @@ fn split_values(args: &[String]) -> Option<(Vec<String>, Vars)> {
         let (flag, value) = match arg.split_once('=') {
             Some((flag, value)) if is_value_flag(flag) => (flag, value.to_string()),
             _ if is_value_flag(arg) => (arg.as_str(), args.next()?.clone()),
+            _ if arg == "-j" => ("--drive-jobs", args.next()?.clone()),
+            _ if let Some(n) = short_jobs(arg) => ("--drive-jobs", n.to_string()),
             _ => {
                 rest.push(arg.clone());
                 continue;
@@ -109,6 +118,11 @@ fn main() -> ExitCode {
         && !values.is_empty()
         && rest.iter().all(|a| CHAT_FLAGS.contains(&a.as_str()))
     {
+        if values.iter().any(|(name, _)| name == "UZ_DRIVE_JOBS") && !uz::flag::on(&rest, "--drive")
+        {
+            eprintln!("uz: -j is how many uz drive: give it with --drive");
+            return ExitCode::from(2);
+        }
         for (name, value) in values {
             // SAFETY: at the start of main, before any other thread runs.
             unsafe { std::env::set_var(name, value) };
@@ -143,6 +157,17 @@ fn main() -> ExitCode {
         {
             eprintln!("uz: {why}");
             return ExitCode::from(2);
+        }
+        // `-j`: this uz only keeps that many others driving.
+        if has("--drive") && !session && uz::chat::drive_child().is_none() {
+            match uz::chat::drive_jobs() {
+                Ok(Some(n)) => return uz::chat::drive_many(n, &args),
+                Ok(None) => {}
+                Err(why) => {
+                    eprintln!("uz: {why}");
+                    return ExitCode::from(2);
+                }
+            }
         }
         uz::chat::DRIVE.store(has("--drive"), std::sync::atomic::Ordering::Relaxed);
         uz::chat::SILENT.store(has("--silent"), std::sync::atomic::Ordering::Relaxed);
@@ -188,7 +213,7 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     println!(
-        "Usage: uz --remote [--listen ADDR] [--new-url] [agent flags] | uz --tui [URL]\n       uz [--ask] [--output] [--commands] [--no-shell] [--long-cache] [--no-subagents] [--drive [--silent] [--drive-name NAME] [--drive-has DEVICES] [--drive-repo REPO] [--forge URL]] [--subagent-model MODEL] [--subagent-effort LEVEL] [--provider-order P1,P2] [--parallel|--exa|--duckduckgo] | <command> [<args>]\n"
+        "Usage: uz --remote [--listen ADDR] [--new-url] [agent flags] | uz --tui [URL]\n       uz [--ask] [--output] [--commands] [--no-shell] [--long-cache] [--no-subagents] [--drive [--silent] [-j N] [--drive-name NAME] [--drive-has DEVICES] [--drive-repo REPO] [--forge URL]] [--subagent-model MODEL] [--subagent-effort LEVEL] [--provider-order P1,P2] [--parallel|--exa|--duckduckgo] | <command> [<args>]\n"
     );
     println!("With no command, uz is a coding agent: talk to it and it runs commands and");
     println!("edits files for you, through the providers in ~/.config/uzcode/agent.yaml:");
@@ -227,6 +252,9 @@ fn print_usage() {
     println!("Run as many as you like, here or in workspaces (`uz ws up NAME --drive`): each");
     println!("takes a package of its own, and the board says which is on what, by the name");
     println!("of its machine or --drive-name. --forge is where it clones repositories from.");
+    println!("`-j 4` (--drive-jobs) runs four here, silent, and keeps them running: one that");
+    println!("ends is started again, on the new uz when one was installed. They build one at");
+    println!("a time, and Ctrl-C stops them all.");
     println!("Each tests what it has (tools, clusters, secrets, OS and architecture) and gets");
     println!("only packages that need no more; `--drive-has hw:yubikey` names a device on it.");
     println!("`--ephemeral` (set in those workspaces) says it runs on a machine that's made");
@@ -325,6 +353,12 @@ mod tests {
         );
         let (_, values) = split_values(&words("--subagent-model-research strong")).unwrap();
         assert_eq!(values[0].0, "UZ_SUBAGENT_MODEL_RESEARCH");
+        for line in ["--drive -j 10", "--drive -j10", "--drive-jobs=10 --drive"] {
+            let (rest, values) = split_values(&words(line)).unwrap();
+            assert_eq!(rest, ["--drive"], "{line}");
+            assert_eq!(values, [("UZ_DRIVE_JOBS".to_string(), "10".to_string())]);
+        }
+        assert!(split_values(&words("--drive -j")).is_none());
         assert!(split_values(&words("--subagent-model")).is_none());
         let (rest, values) = split_values(&words("vm create --name x")).unwrap();
         assert_eq!((rest.len(), values.len()), (4, 0));

@@ -808,8 +808,8 @@ pub(super) fn review_prompt(handed: &[Value], board: &[Value]) -> String {
         list.push_str(&entry);
     }
     format!(
-        "[uz --drive] Review: nothing approved is left for uz to take. Before it waits for \
-         the board, look at what this run handed in (below). {BOARD_ALONE}\n\n\
+        "[uz --drive] Review: this run takes no more packages. Before it ends, look at what \
+         it handed in (below). {BOARD_ALONE}\n\n\
          Check each package's approved body against what was done (git log --grep \
          'Work-Package: KEY' in its repo, and the code) and against the summary it was \
          handed in with. For what a body asked that isn't done, and what a summary named as \

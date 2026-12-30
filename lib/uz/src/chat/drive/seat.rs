@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 /// The most uz side by side on one machine.
-const SEATS: usize = 64;
+pub(super) const SEATS: usize = 64;
 /// The most characters of a name, short of the board's 64 for the seat's
 /// number.
 const NAME_CHARS: usize = 60;
@@ -36,7 +36,7 @@ pub(super) struct Seat {
     pub nth: usize,
     dir: Option<PathBuf>,
     /// Held until uz exits.
-    _lock: Option<File>,
+    lock: Option<File>,
 }
 
 /// This uz's seat, taken the first time it's asked for.
@@ -84,7 +84,7 @@ impl Seat {
             machine: clean(&crate::remote::hostname()),
             nth,
             dir,
-            _lock: lock,
+            lock,
         }
     }
 
@@ -118,6 +118,16 @@ impl Seat {
     }
 }
 
+/// Closing the file isn't enough: a command another thread is starting right
+/// then holds a copy of it until it runs, and the lock with it.
+impl Drop for Seat {
+    fn drop(&mut self) {
+        if let Some(lock) = &self.lock {
+            let _ = lock.unlock();
+        }
+    }
+}
+
 /// The number and the lock of the first seat in `dir` nobody holds.
 fn free(dir: &Path) -> Option<(usize, File)> {
     std::fs::create_dir_all(dir).ok()?;
@@ -133,10 +143,49 @@ fn free(dir: &Path) -> Option<(usize, File)> {
     })
 }
 
+/// The packages kept on free seats beyond the first `n` free ones, each with
+/// its seat's number: the next `n` uz started here won't take those up.
+pub(super) fn left(n: usize) -> Vec<(String, usize)> {
+    let dir = super::super::state_dir().map(|d| d.join("drive-seats"));
+    dir.map(|d| left_in(&d, n)).unwrap_or_default()
+}
+
+fn left_in(dir: &Path, n: usize) -> Vec<(String, usize)> {
+    let is_free = |nth: &usize| match File::open(dir.join(format!("{nth}.lock"))) {
+        // Unlocked, not only closed, as below.
+        Ok(lock) => lock.try_lock().is_ok() && lock.unlock().is_ok(),
+        Err(_) => true,
+    };
+    let kept = |nth: usize| {
+        let key = std::fs::read_to_string(dir.join(format!("{nth}.package"))).ok()?;
+        Some((key.trim().to_string(), nth)).filter(|(key, _)| !key.is_empty())
+    };
+    (1..=SEATS)
+        .filter(is_free)
+        .skip(n)
+        .filter_map(kept)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn says_which_packages_too_few_uz_leave_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let take = || Seat::take("dev", Some(dir.path().to_path_buf()));
+        let (one, two, three) = (take(), take(), take());
+        two.keep(Some("WP-7"));
+        three.keep(Some("WP-9"));
+        assert_eq!(left_in(dir.path(), 0), [], "each is still on its own");
+        drop((two, three));
+        assert_eq!(left_in(dir.path(), 1), [("WP-9".to_string(), 3)]);
+        assert_eq!(left_in(dir.path(), 2), []);
+        drop(one);
+        assert_eq!(left_in(dir.path(), 2), [("WP-9".to_string(), 3)]);
+    }
 
     #[test]
     fn each_uz_on_a_machine_has_a_seat_of_its_own() {

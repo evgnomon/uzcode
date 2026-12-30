@@ -49,6 +49,7 @@ pub fn value(given: Option<String>, flag: &str) -> Option<String> {
     }
     match config().get(name.as_str()) {
         Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+        Some(Value::Number(n)) => Some(n.to_string()),
         _ => None,
     }
 }

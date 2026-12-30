@@ -899,6 +899,22 @@ as well; it goes by the machine's name, or `--drive-name` (`UZ_DRIVE_NAME`,
 `drive_name:`). One that's restarted in the middle of a package picks it up
 again.
 
+Want a few on your own machine without a terminal for each? Ask for as many
+as you like, up to 64:
+
+```sh
+uz --drive -j 4              # or UZ_DRIVE_JOBS=4, or drive_jobs: 4 under uz:
+```
+
+They share that one terminal, each line with the name of the uz that says it,
+and Ctrl-C stops them all. One that ends is started again. When the work is on
+uz itself and a new one gets installed, each finishes the package it's on, looks
+over what it handed in, and comes back as the new uz, so you never have to
+restart them. (The uz that watches over them stays the one you started.) They
+cost next to nothing in memory, but builds do: the uz driving on one machine
+run cargo one at a time, so for a lot of Rust three or four go about as fast
+as ten, and more of them are better off in workspaces.
+
 Not every machine can do everything, and you don't have to remember which one
 can. Say what a package needs, and only a uz that has it takes it:
 
