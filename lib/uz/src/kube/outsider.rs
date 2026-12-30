@@ -248,7 +248,7 @@ impl Site {
     }
 
     /// Removes the throwaway accounts there are. The API erases what it
-    /// kept of one by itself once IAM no longer has it.
+    /// kept of one by itself within a day of IAM no longer having it.
     async fn sweep(&self) -> Result<()> {
         self.iam_sql(&format!(
             "DELETE FROM users WHERE username LIKE '{PREFIX}%' AND email LIKE '{PREFIX}%.invalid';"

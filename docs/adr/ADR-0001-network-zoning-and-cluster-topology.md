@@ -942,6 +942,24 @@ What that sets up:
   `hostUsers: false` until then): `uz ci enable` tells the controller,
   `uz kube sync` keeps it up to date, and the controller logs which kernel
   the jobs get and, on runc, the nodes it waits for.
+- No outsider's job gets a pod (Amendment 6). Before the controller starts
+  one, it asks Forgejo which run the job is from and where that run comes
+  from. From a pull request from a fork (`pull_request_target`, a comment on
+  one and AGit included), it takes the job itself and ends it as failed, with
+  the reason in the job's log. No setting, trust or approval in Forgejo
+  changes that: someone who may write to the repository reads the change and
+  pushes it to a branch there. A job whose origin can't be told is refused
+  the same way. Forgejo 15 doesn't name a job's run, so there the run's
+  public page says which jobs are a fork's. In a repository that isn't
+  public nobody can read that page, so once it has a fork's run that didn't
+  succeed, all its jobs are refused. Forgejo 16 and later name the run, which
+  ends that.
+- `uz kube outsider` is Amendment 6's test. A throwaway account asks the API
+  server for a pod, the console for a workspace on the cluster (in its trial,
+  and holding nothing), and CI for a job through a fork's pull request with a
+  workflow of its own, once more after Forgejo was told to trust it. All of
+  it has to fail, and an insider's push to the same throwaway repository has
+  to run its job. It takes about five minutes and removes what it made.
 - gVisor is in force for everything that takes the internet's traffic or
   runs untrusted code, and enforced (#238). `uz kube sync` makes the
   `gvisor`, `gvisor-hostnet` and `gvisor-workspace` RuntimeClasses
