@@ -6,7 +6,7 @@ Copyright (C) The uzcode Authors (see AUTHORS)
 # ADR-0001: Network zoning and cluster topology
 
 - **Status:** Proposed
-- **Date:** 2026-11-28 (revised 2026-11-28: role-based VM names; `dmz` renamed `ingress`, `app` renamed `worker`; amended 2026-11-28: public mail and DNS through `ingress`, see [Amendment 1](#amendment-1-public-mail-and-dns-through-the-ingress-zone); amended 2026-12-18: `workspace` and `ci` zones, CI in the cluster, see [Amendment 2](#amendment-2-workspace-and-ci-zones-ci-in-the-cluster); amended 2026-12-22: the open questions settled, the firewall gap where TLS ends in the app, DNS stays ours, the `staff` zone, see [Amendment 3](#amendment-3-the-open-questions-settled); amended 2026-12-22: mTLS between services without a service mesh, see [Amendment 4](#amendment-4-mtls-between-services-without-a-service-mesh); amended 2026-12-30: the workspaces that drive reach the API, see [Amendment 5](#amendment-5-the-workspaces-that-drive-reach-the-api); revised 2026-12-25: gVisor in force for the internet-facing and untrusted pods, and enforced by an admission policy, #238)
+- **Date:** 2026-11-28 (revised 2026-11-28: role-based VM names; `dmz` renamed `ingress`, `app` renamed `worker`; amended 2026-11-28: public mail and DNS through `ingress`, see [Amendment 1](#amendment-1-public-mail-and-dns-through-the-ingress-zone); amended 2026-12-18: `workspace` and `ci` zones, CI in the cluster, see [Amendment 2](#amendment-2-workspace-and-ci-zones-ci-in-the-cluster); amended 2026-12-22: the open questions settled, the firewall gap where TLS ends in the app, DNS stays ours, the `staff` zone, see [Amendment 3](#amendment-3-the-open-questions-settled); amended 2026-12-22: mTLS between services without a service mesh, see [Amendment 4](#amendment-4-mtls-between-services-without-a-service-mesh); amended 2026-12-30: the workspaces that drive reach the API, see [Amendment 5](#amendment-5-the-workspaces-that-drive-reach-the-api); amended 2026-12-30: the cluster owner, and who starts pods, see [Amendment 6](#amendment-6-the-cluster-owner-and-who-starts-pods); revised 2026-12-25: gVisor in force for the internet-facing and untrusted pods, and enforced by an admission policy, #238)
 - **Deciders:** Platform team
 
 ## Context
@@ -57,7 +57,7 @@ We run **one Kubernetes cluster, `core`**, separated into zones by node pools, t
 | `control-plane` | `core` | `cp-1`, `cp-2`, `cp-3` | API server, etcd, scheduler, controller manager | Kubelets on all `core` nodes (via agent tunnels), `system` (admission webhooks) | `mgmt`, kubelets on all `core` nodes, `system` | Controls the whole cluster. Private, reachable only from `bastion` and the cluster's own nodes. |
 | `system` | `core` | `cp-1`, `cp-2`, `cp-3` (alongside `control-plane`) | GitOps agent, cert-manager, external-secrets, policy engine, mesh control plane, gateway controller, CoreDNS | `control-plane`, `egress` (Git, registry, secret store) | `control-plane` (webhooks), `worker` sidecars and `ingress` proxies (xDS config port only) | Holds the most powerful service accounts, so it shares nodes only with the control plane. |
 | `worker` | `core` | `worker-1`, `worker-2`, `worker-3` | The SaaS; the mail server (Stalwart) and the DNS server behind `ingress` (Amendment 1) | `worker` (mesh-authorized), `data`, `identity` (token validation), `egress` | `ingress`, `worker` | The product. Sees customer data, never raw internet traffic. |
-| `workspace` (Amendment 2) | `core` | `workspace-1` (`workspace` node pool, tainted, protected label) | Dev containers (`uz ws`): a root shell with sudo for each user, on gVisor (#234) | DNS (CoreDNS), `untrust`, the edge's public ports; `control-plane` on 6443 from those that drive (Amendment 5) | Nothing over the pod network; its user through `kubectl exec`, which goes through `control-plane` | Users run whatever they like there. It must never become a way onto a node or into the product. |
+| `workspace` (Amendment 2) | `core` | `workspace-1` (`workspace` node pool, tainted, protected label) | Dev containers (`uz ws`): a root shell with sudo for each user, on gVisor (#234) | DNS (CoreDNS), `untrust`, the edge's public ports; `control-plane` on 6443 from those that drive (Amendment 5); the internal sites (Amendment 6, ADR-0006) | Nothing over the pod network; its user through `kubectl exec`, which goes through `control-plane` | The cluster owner's people and agents (Amendment 6) run whatever they like there. It must never become a way onto a node or into the product. |
 | `ci` (Amendment 2) | `core` | `ci-1` (`ci` node pool, tainted, protected label) | One throwaway Forgejo Actions runner pod per job, on gVisor (#235) | DNS (CoreDNS), `untrust`, the edge's public ports | Nothing | Jobs run whatever a push or pull request brings, so they get the same treatment as `workspace`. |
 | `staff` (Amendment 3) | `core` | `worker-1`, `worker-2`, `worker-3` (separate route or hostname) | Staff-only functions (cross-tenant support, impersonation, billing overrides) | `worker`, `data` | `mgmt` only, never `ingress` | Staff powers require the VPN plus phishing-resistant MFA; every action is logged to the audit log bucket. |
 | `identity` | — | Managed IdP | Customer and engineer login, token issuing | Nothing | `untrust` (login pages), `worker`, `corp` (admin console) | Whoever controls it can issue valid tokens. Managed gives MFA, passkeys and patching for free. |
@@ -193,7 +193,7 @@ None left. Each one and where it was settled:
 ## Revisit when
 
 - Anyone outside the platform team needs admin or internal access: split `access` from `mgmt` onto its own VM.
-- Customers, not only staff, get workspaces or CI, or CI runs pull requests from strangers: add a `sandbox` cluster or ephemeral VMs. Staff's untrusted code already runs in the `workspace` and `ci` zones (Amendment 2).
+- An outsider (Amendment 6) has to run something: that gets a cluster of its own, never a zone in this one. The untrusted code of the cluster owner's own people already runs in the `workspace` and `ci` zones (Amendment 2).
 - Compliance scope (e.g. PCI) requires a hard segmentation boundary: move `ingress` to standalone VMs or a separate cluster, and consider a separate cluster for `data`.
 - Partners need more access than ordinary users: add a `partner-edge` zone.
 - A flood on port 53 fills the ingress nodes' uplink, or DNS has to answer
@@ -732,8 +732,106 @@ and nothing else of them, straight from the pod network and not through
 - For workspaces that don't drive, one wall is left before the API where
   there were two, and the API still asks for credentials they don't have.
   A user's workspaces and the ones that drive share the zone's nodes, on
-  gVisor; if someone outside Clusterlean gets a workspace, those that drive
-  need a zone of their own.
+  gVisor. That's fine as long as all of them are the cluster owner's, which
+  Amendment 6 makes a rule.
+
+## Amendment 6: the cluster owner, and who starts pods
+
+- **Date:** 2026-12-30
+- **Status:** Proposed
+
+### Context
+
+This ADR says "we", "staff" and "Clusterlean" as if they were one thing. For
+the cluster `core` they are. But uzcode is open source, and other companies run
+it on clusters of their own (ADR-0004, ADR-0007). A rule like "only our own
+people" means nothing to them until it says whose.
+
+Amendment 2 also treats a workspace as a stranger's, while Amendment 5 gives
+some of them keys to the cluster. Any workspace may drive, so both can't hold.
+
+### Definitions
+
+**Cluster owner:** the organization a uzcode cluster belongs to. It decides
+what runs there, holds the admin access, and answers for it. Every cluster has
+exactly one. It's usually a company, and can be an association or one person.
+
+- `core` is owned by Clusterlean AB. Where these ADRs name Clusterlean, its
+  domains or its machines as part of a decision about a cluster, read "the
+  cluster owner" and its own.
+- It's not whoever makes uzcode. Clusterlean develops uzcode too, with others,
+  and that gives it no rights on another owner's cluster.
+- It's not whoever rents out the machines, or helped set the cluster up.
+- It's not the role `owner` in IAM (ADR-0004). That's a person, who acts for
+  the cluster owner. One IAM holds one company's identities, and that company
+  is the cluster owner.
+
+**Insider:** a person the cluster owner has let in to work for it (an employee,
+or a contractor it answers for), or an agent working for one. The cluster owner
+lets each one in by name, and can take it back. The software it installed on
+the cluster (operators, the autoscaler, the CI controller) acts for it too.
+
+**Outsider:** everyone else. That includes the cluster owner's customers, people
+who made an account by themselves, whoever opens an issue or a pull request, and
+other companies that use uzcode. Having an account doesn't make someone an
+insider.
+
+### Decision
+
+**No outsider can start a pod on the cluster, directly or indirectly.** This
+holds for every uzcode cluster, with its own cluster owner.
+
+*Indirectly* covers everything that makes a pod for someone: a CI job, a
+workspace started from the console, a work package an agent takes, a preview of
+a pull request. For each of them:
+
+- *The API.* Only insiders have credentials that can make a pod.
+- *Workspaces.* Only insiders have one on the cluster owner's cluster. A
+  customer's workspaces run on the customer's own cluster, where the customer
+  is the cluster owner.
+- *CI.* A job runs only for a commit an insider pushed. The CI controller
+  itself refuses a job for a pull request from a fork, whatever the forge's
+  settings or an approval there say. An outsider's change runs after an insider
+  has read it and pushed it to a branch of the repository.
+- *Work packages.* An agent takes only what an insider approved (ADR-0005). An
+  issue or a comment by an outsider is text to read, not something to run.
+
+A visitor to a public site causes work in pods that already run, and may make
+the autoscaler add one. That's not starting a pod in this sense: the outsider
+chooses neither the image nor the command.
+
+An outsider who has to run something gets a cluster of their own. There is no
+zone for them in this one.
+
+**The workspace zone is the cluster owner's, and trusted as such:**
+
+- It keeps nodes of its own, with the taint and the admission policy of
+  Amendment 2. Nothing else runs there but workspaces and the node's own
+  plugins, because workspaces get at more secrets than most pods do.
+- Every workspace may drive, so there's one zone for all of them and none
+  apart for those that drive.
+- Its pods reach the cluster owner's internal sites from inside the cluster,
+  not through `bastion` (ADR-0006).
+- gVisor, the closed way in, and the walls to the nodes and the product all
+  stay. An insider's workspace still runs code nobody has read.
+
+The `ci` zone isn't trusted that way. A job runs dependencies nobody has read
+and needs none of this, so it gets no internal sites.
+
+### Consequences
+
+- Another company can read these rules and know which side of them it's on.
+- Contributing from outside takes an insider's hand before CI runs.
+- Whoever takes over one workspace is on a node with the others, with only
+  gVisor between them and the others' keys.
+- One account taken over is an outsider with an insider's name. What limits it
+  is what each account and kubeconfig may do, not the zone.
+
+### Checked by
+
+A test with an account that has no rights: it asks the API server for a pod, the
+console for a workspace on the cluster, and CI for a job by a pull request from
+a fork. All three have to fail.
 
 ## In uzcode
 
