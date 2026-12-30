@@ -305,6 +305,10 @@ async fn list(context: &str) -> Result<()> {
 }
 
 async fn apply(context: &str, take_one: bool) -> Result<()> {
+    // Before it takes a key that's kept elsewhere for one to make.
+    if Keys::read_from_env().is_none() {
+        uz::secret::shared::may_keep("", READ_VAULT_KEY)?;
+    }
     let path = snapshot::path(&home()?, context);
     let mut bucket = match snapshot::read(&path)? {
         Some(b) => b,

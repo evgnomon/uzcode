@@ -213,6 +213,8 @@ fn need_settings(dir: &Path) -> Result<Settings> {
 }
 
 async fn apply(context: &str, dir: &Path) -> Result<()> {
+    // Before it takes a key that's kept elsewhere for one to make.
+    uz::secret::shared::may_keep("", READ_FIELD)?;
     let mut settings = need_settings(dir)?;
     let all = store()?.get()?;
     let creds = uz::vm::cloud_credentials(&settings.bucket.provider)?;

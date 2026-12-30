@@ -265,6 +265,8 @@ fn print_usage() {
     println!("--uzcode-mirror, --uzcode-image and --uzcode-archive, before any command,");
     println!("point it at your own console, API, repository (releases and source), GitHub");
     println!("mirror, workspace image and apt archive instead of uzcode.ai's.");
+    println!("--secrets-vault and --secrets-organization, there too, say which cluster's");
+    println!("password vault uz's secrets are in, and which of its organizations (Workspace).");
     println!("It searches the web with Parallel, else Exa (their keys under search: in");
     println!("agent.yaml), else DuckDuckGo; `uz --exa` or `uz --duckduckgo` picks one.");
     println!("`uz --remote` runs it headless on another machine (or this one) and prints a");

@@ -26,7 +26,8 @@ pub fn get() -> anyhow::Result<Endpoints> {
 /// Environment variables to set: names and values.
 type Vars = Vec<(String, String)>;
 
-/// `args` without the endpoints given before the command, and those as the
+/// `args` without the endpoints, and where the secrets are
+/// ([`crate::secret::shared`]), given before the command, and those as the
 /// variables they stand for; an error when one has no value.
 pub fn take(args: Vec<String>) -> Result<(Vec<String>, Vars), String> {
     let (mut rest, mut vars) = (Vec::new(), Vec::new());
@@ -36,7 +37,7 @@ pub fn take(args: Vec<String>) -> Result<(Vec<String>, Vars), String> {
             Some((flag, value)) => (flag, Some(value.to_string())),
             None => (arg.as_str(), None),
         };
-        if FLAGS.contains(&flag) {
+        if FLAGS.contains(&flag) || crate::secret::shared::FLAGS.contains(&flag) {
             let value = inline
                 .or_else(|| args.next())
                 .ok_or_else(|| format!("{flag} needs a value"))?;
@@ -93,5 +94,8 @@ mod tests {
             ]
         );
         assert!(take(args("--uzcode-repo")).is_err());
+        let (rest, vars) = take(args("--secrets-organization Owners kube vault")).unwrap();
+        assert_eq!(rest, args("kube vault"));
+        assert_eq!(vars, [var("UZ_SECRETS_ORGANIZATION", "Owners")]);
     }
 }

@@ -1,9 +1,9 @@
 // License-Identifier: HGL
 // Copyright (C) The uzcode Authors (see AUTHORS)
 
-//! The stores in the password vault (#266, #267): what uz and your
-//! colleagues use, in the vault's organization [`ORGANIZATION`] instead of
-//! files in the config repository.
+//! The stores in the password vault (#266, #267): what uz works with, in
+//! one of the vault's organizations instead of files in the config
+//! repository.
 //!
 //! A store is a collection there, the default one [`DEFAULT`], and each of
 //! its top-level keys an item. What's nested in a key is the item's fields,
@@ -17,9 +17,15 @@
 //! with its own account ([`vault_items`]), whose login is in the desktop's
 //! keyring, so nobody has to be there.
 //!
+//! The organization is [`WORKSPACE`], or the one `--secrets-organization`
+//! (`UZ_SECRETS_ORGANIZATION`, `secrets_organization:`) names (#281).
+//! Everything that runs as uz reads all of it, the pods that drive too, so
+//! the keys to your backups, the recovery kit and the mesh stay out of
+//! [`WORKSPACE`]: see [`may_keep`].
+//!
 //! [`vault_items`]: crate::kube::vault_items
 
-use crate::bitwarden::{NewItem, Session, Vault};
+use crate::bitwarden::{NewItem, Organization, Session, Vault};
 use crate::kube::vault_items;
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Map, Value, json};
@@ -27,12 +33,28 @@ use std::future::Future;
 use std::sync::Mutex;
 use zeroize::Zeroizing;
 
-/// The organization in the vault that people, and uz for them, use.
-pub const ORGANIZATION: &str = "Clusterlean";
+/// The organization with what uz works with, unless another is named.
+pub const WORKSPACE: &str = "Workspace";
+/// The flags here, which are given before any command.
+pub const FLAGS: [&str; 2] = ["--secrets-vault", "--secrets-organization"];
 /// The collection of the default store.
 pub const DEFAULT: &str = "uz";
 /// The field of a key that has one value and nothing nested.
 const SCALAR: &str = "value";
+
+/// The stores that stay out of [`WORKSPACE`]: the mesh's private keys, and
+/// the password of the file they were in.
+const OWNERS_STORES: [&str; 2] = ["mesh", "uzcode"];
+/// The keys of the default store that stay out of it: they open or read the
+/// copies of everything the cluster has.
+const OWNERS_KEYS: [&str; 6] = [
+    crate::kube::vault::KEY_FIELD,
+    crate::kube::vault::READ_FIELD,
+    crate::kube::vault::WRITE_FIELD,
+    crate::kube::kit::READ_FIELD,
+    crate::kube::kit::WRITE_FIELD,
+    crate::kube::snapshot::READ_VAULT_KEY,
+];
 
 /// Every store there, by collection, read once in a run.
 static READ: Mutex<Option<Map<String, Value>>> = Mutex::new(None);
@@ -44,6 +66,36 @@ pub fn context() -> Option<String> {
         return None;
     }
     crate::flag::value(None, "--secrets-vault")
+}
+
+/// The organization that has the stores.
+pub fn organization() -> String {
+    crate::flag::value(None, "--secrets-organization").unwrap_or_else(|| WORKSPACE.into())
+}
+
+/// Whether the key `top` of the store `name` may be made and kept where the
+/// stores are. An owner's key that isn't in [`WORKSPACE`] isn't missing:
+/// it's kept elsewhere. A new one in its place would lock you out of your
+/// backups, or cut the mesh, and be there for every pod that drives. So ask
+/// before making one.
+pub fn may_keep(name: &str, top: &str) -> Result<()> {
+    match context() {
+        Some(_) => allowed(&organization(), collection(name), top),
+        None => Ok(()),
+    }
+}
+
+fn allowed(organization: &str, collection: &str, top: &str) -> Result<()> {
+    let owners = OWNERS_STORES.contains(&collection)
+        || (collection == DEFAULT && OWNERS_KEYS.contains(&top));
+    if owners && organization == WORKSPACE {
+        bail!(
+            "{collection}/{top} stays out of the vault's organization {WORKSPACE}, which every \
+             workspace that drives can read: name the one that has it with \
+             --secrets-organization, with an account that is in it"
+        );
+    }
+    Ok(())
 }
 
 /// The collection of the store `name`.
@@ -119,9 +171,28 @@ fn nested(fields: &[(String, Zeroizing<String>)]) -> Value {
     all
 }
 
-/// The stores in `vault`, by collection.
-fn stores(vault: &Vault) -> Result<Map<String, Value>> {
-    let organization = vault.organization(ORGANIZATION)?;
+/// `name` in `vault`, or which ones uz's account is in instead.
+fn find<'a>(vault: &'a Vault, name: &str) -> Result<&'a Organization> {
+    vault.organization(name).with_context(|| {
+        let names: Vec<&str> = vault
+            .organizations
+            .iter()
+            .map(|o| o.name.as_str())
+            .collect();
+        let there = match names.is_empty() {
+            true => "none".to_string(),
+            false => names.join(", "),
+        };
+        format!(
+            "uz's account is in these organizations: {there}. Invite it to {name}, or name \
+             another with secrets_organization"
+        )
+    })
+}
+
+/// The stores in the organization `name` of `vault`, by collection.
+fn stores(vault: &Vault, name: &str) -> Result<Map<String, Value>> {
+    let organization = find(vault, name)?;
     let mut all = Map::new();
     let collections = vault
         .collections
@@ -132,11 +203,7 @@ fn stores(vault: &Vault) -> Result<Map<String, Value>> {
         for item in vault.items_in(collection) {
             let value = nested(&item.values);
             if store.insert(item.name.clone(), value).is_some() {
-                bail!(
-                    "{ORGANIZATION} has two items {}/{}",
-                    collection.name,
-                    item.name
-                );
+                bail!("{name} has two items {}/{}", collection.name, item.name);
             }
         }
         all.insert(collection.name.clone(), Value::Object(store));
@@ -158,15 +225,21 @@ pub fn get(name: &str) -> Result<Option<Value>> {
     if read.is_none() {
         let all = wait(async {
             let session = vault_items::session(&context).await?;
-            stores(&session.vault().await?)
+            stores(&session.vault().await?, &organization())
         })
         .with_context(|| format!("the stores in {context}'s vault"))?;
         *read = Some(all);
     }
-    Ok(read
+    let found = read
         .as_ref()
         .and_then(|all| all.get(collection(name)))
-        .cloned())
+        .cloned();
+    // Said, not taken for a store nobody made yet: the mesh's keys would be
+    // made anew.
+    if found.is_none() && OWNERS_STORES.contains(&collection(name)) {
+        allowed(&organization(), collection(name), "*")?;
+    }
+    Ok(found)
 }
 
 /// Puts `value` at the dotted `path` of the store `name` in the vault, with
@@ -189,12 +262,13 @@ pub fn set(name: &str, path: &str, value: Value, reason: Option<&str>) -> Result
 /// notes (what they say already without one), and reads it back.
 pub fn put(name: &str, top: &str, value: &Value, reason: Option<&str>) -> Result<()> {
     let context = context().context("no vault has the stores (secrets_vault)")?;
+    may_keep(name, top)?;
     let fields = flatten(value).with_context(|| top.to_string())?;
     let collection = collection(name);
     let back = wait(async {
         let session = vault_items::session(&context).await?;
         write(&session, collection, top, &fields, reason).await?;
-        stores(&session.vault().await?)
+        stores(&session.vault().await?, &organization())
     })?;
     let there = back.get(collection).and_then(|s| s.get(top));
     let same = there.is_some_and(|v| flatten(v).is_ok_and(|f| sorted(f) == sorted(fields)));
@@ -218,7 +292,7 @@ async fn write(
     reason: Option<&str>,
 ) -> Result<()> {
     let vault = session.vault().await?;
-    let organization = vault.organization(ORGANIZATION)?;
+    let organization = find(&vault, &organization())?;
     let place = match vault.collection(organization, collection) {
         Some(c) => c.clone(),
         None => {
@@ -264,6 +338,37 @@ mod tests {
         }
         let fields = flatten(&json!({"core": {"access_key": "a"}})).unwrap();
         assert_eq!(fields[0].0, "core/access_key");
+    }
+
+    #[test]
+    fn the_owners_keys_stay_out_of_the_workspaces() {
+        for (collection, top) in [
+            ("uz", "vault_backup_key"),
+            ("uz", "recovery_kit_read"),
+            ("uz", "etcd_snapshots_read"),
+            ("mesh", "uzcode_private_keys"),
+        ] {
+            let refused = allowed(WORKSPACE, collection, top).unwrap_err().to_string();
+            assert!(refused.contains("--secrets-organization"), "{refused}");
+            // The daemon takes this for no store at all, and makes new keys.
+            assert!(!refused.contains("secret file not found"), "{refused}");
+            allowed("Owners", collection, top).unwrap();
+        }
+        allowed(WORKSPACE, "uz", "hetzner").unwrap();
+        // A key of the same name in a store of your own is another key.
+        allowed(WORKSPACE, "shop", "vault_backup").unwrap();
+    }
+
+    #[test]
+    fn a_missing_organization_says_which_there_are() {
+        let vault = Vault {
+            organizations: vec![Organization::for_tests("1", "core")],
+            ..Default::default()
+        };
+        let said = format!("{:#}", stores(&vault, WORKSPACE).unwrap_err());
+        assert!(said.contains("organizations: core."), "{said}");
+        assert!(said.contains("Invite it to Workspace"), "{said}");
+        assert!(stores(&vault, "core").unwrap().is_empty());
     }
 
     #[test]

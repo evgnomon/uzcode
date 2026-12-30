@@ -615,14 +615,21 @@ kept in `/dev/shm` when there is one.
 ### Stores in your password vault
 
 Got [a vault on your cluster](../infra/README.md#your-password-vault)? Then the
-secrets you and your colleagues share needn't be files at all. Make an
-organization `Clusterlean` there, let uz's account join it, and say whose vault it
-is:
+secrets uz works with needn't be files at all. Make an organization `Workspace`
+there, let uz's account join it, and say whose vault it is:
 
 ```yaml
 uz:
   secrets_vault: core      # the kubeconfig context; or UZ_SECRETS_VAULT
 ```
+
+Your organization has another name? `secrets_organization: Ops`,
+`UZ_SECRETS_ORGANIZATION=Ops` or `uz --secrets-organization Ops ...` it is.
+
+uz can read everything in that organization, so give it only what it works with.
+The keys to your backups, your recovery kit and your mesh belong in another one,
+for people: uz won't put those in `Workspace`, nor make new ones because they
+aren't there. When you need them, name the organization that has them.
 
 A store is a collection in it (the default one is `uz`), and each top-level key an
 item. uz looks there first and in the file after, so you can move one key at a

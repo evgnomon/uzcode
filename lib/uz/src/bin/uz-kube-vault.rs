@@ -286,6 +286,8 @@ async fn list(context: &str) -> Result<()> {
 }
 
 async fn apply(context: &str) -> Result<()> {
+    // Before it takes a key that's kept elsewhere for one to make.
+    uz::secret::shared::may_keep("", KEY_FIELD)?;
     let path = vault::path(&home()?, context);
     let mut bucket = match snapshot::read(&path)? {
         Some(b) => b,
