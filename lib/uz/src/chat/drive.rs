@@ -52,7 +52,13 @@
 //!   password prompt, gpg never asks for a PIN (see [`quiet_env`]). The
 //!   secrets the commands need come from the desktop keyring; the ones it
 //!   lacks (`uz secret keyring check`) go in the "what next" question while
-//!   the user is there, and on the packages in the runway turn.
+//!   the user is there.
+//! - It takes only what it can do. uz tests what it has (the machine, its
+//!   tools, the clusters and secrets it reaches, see [`has`]) and says so as
+//!   it asks for a package, and the board keeps the ones that need more for
+//!   a uz that has it. A turn that finds the package takes something uz
+//!   lacks hands it back with `drive needs`, its work pushed, instead of
+//!   asking a person.
 //! - It doesn't leave what can't be undone to the model. While it runs
 //!   alone, the bash tool refuses, in code, force pushes, pushes to `main`,
 //!   `rm` outside the work tree, `kubectl delete`/`helm uninstall` and
@@ -92,6 +98,7 @@ use std::time::Duration;
 use super::guard::{self, Kind, Refusal};
 use super::out;
 
+mod has;
 mod packages;
 mod seat;
 mod trace;
@@ -154,6 +161,10 @@ static GRANTED: Mutex<BTreeSet<Kind>> = Mutex::new(BTreeSet::new());
 
 /// The kinds refused this turn: one question goes up for each.
 static REFUSED: Mutex<BTreeSet<Kind>> = Mutex::new(BTreeSet::new());
+
+/// The turn was told of the changes nobody committed as it handed its
+/// package back: the second time, they're somebody else's.
+static UNCOMMITTED_SAID: AtomicBool = AtomicBool::new(false);
 /// How long uz waits between looks at the board, when nothing on it is
 /// for uz.
 const POLL: Duration = Duration::from_secs(15);
@@ -170,6 +181,8 @@ enum Did {
     Decided,
     Parked,
     Proposed,
+    /// Left for a uz that has what the package needs.
+    Left,
 }
 
 /// On which turn on the same package a triage turn follows it.
@@ -222,6 +235,29 @@ fn counts(board: &[Value]) -> String {
         })
         .collect::<Vec<_>>()
         .join(" · ")
+}
+
+/// The packages in the backlog this uz lacks something for, after the
+/// [`counts`]: ` · for another uz: WP-7 (kube:core)`.
+fn for_others(board: &[Value], has: &[String]) -> String {
+    let list: Vec<String> = board
+        .iter()
+        .filter(|p| p["state"] == "backlog")
+        .filter_map(|p| {
+            let lacks = has::lacks(&has::needs(p), has);
+            let key = p["key"].as_str().unwrap_or_default();
+            (!lacks.is_empty()).then(|| format!("{key} ({})", lacks.join(", ")))
+        })
+        .collect();
+    match list.is_empty() {
+        true => String::new(),
+        false => format!(" · for another uz: {}", list.join(", ")),
+    }
+}
+
+/// What's wrong with `--drive-has`, if anything: uz says so at start.
+pub fn drive_has_problem() -> Option<String> {
+    has::declared().err().map(|err| format!("{err:#}"))
 }
 
 /// The next line uz sends on its own, and how.
@@ -335,6 +371,8 @@ pub(super) struct Drive {
     seen: Option<String>,
     /// When the turn uz sent last began, for how long it took.
     since: Option<std::time::Instant>,
+    /// What this uz has, as it last said.
+    has: Vec<String>,
 }
 
 impl Drive {
@@ -472,7 +510,13 @@ impl Drive {
         if !std::mem::replace(&mut self.named, true) {
             note(&format!("on the board as {}", seat().name));
         }
-        self.looked = Some(counts(&board));
+        let named: BTreeSet<String> = board.iter().flat_map(has::needs).collect();
+        let has = has::now(&named.into_iter().collect::<Vec<_>>()).await;
+        if self.has != has {
+            note(&format!("this uz has {}", has.join(", ")));
+            self.has = has.clone();
+        }
+        self.looked = Some(format!("{}{}", counts(&board), for_others(&board, &has)));
         let column = |state: &str| -> Vec<Value> {
             board
                 .iter()
@@ -489,8 +533,10 @@ impl Drive {
             let shown = shown(runner, &again).await;
             return Some(Step::turn(packages::triage_prompt(&shown, &board)));
         }
+        // What another uz is to do is that one's to look ahead at, too.
         let coming: Vec<Value> = backlog
             .iter()
+            .filter(|p| has::lacks(&has::needs(p), &has).is_empty())
             .filter(|p| !self.planned.contains(p["key"].as_str().unwrap_or_default()))
             .cloned()
             .collect();
@@ -505,13 +551,9 @@ impl Drive {
                 coming.len()
             ));
             let shown = shown(runner, &coming).await;
-            let secrets = missing_secrets().await;
-            return Some(Step::turn(packages::runway_prompt(
-                &shown,
-                secrets.as_deref(),
-            )));
+            return Some(Step::turn(packages::runway_prompt(&shown, &has)));
         }
-        if let Some(step) = self.package_step(runner, &board).await {
+        if let Some(step) = self.package_step(runner, &board, &has).await {
             return Some(step);
         }
         let run = self.run.as_mut()?;
@@ -549,14 +591,39 @@ impl Drive {
     /// The turn on the package uz was cut off on, else on the next approved
     /// one, if the board has one. A package whose body isn't the one
     /// approved is parked, not run.
-    async fn package_step(&mut self, runner: &packages::Runner, board: &[Value]) -> Option<Step> {
+    async fn package_step(
+        &mut self,
+        runner: &packages::Runner,
+        board: &[Value],
+        has: &[String],
+    ) -> Option<Step> {
         // Each refused package is parked; a few in a row are enough.
         for _ in 0..8 {
-            let cut_off = self.cut_off(board);
+            let mut cut_off = self.cut_off(board);
+            // It came back without what the package needs: a pod made anew
+            // on other keys, say.
+            if let Some(package) = &cut_off
+                && let lacks = has::lacks(&has::needs(package), has)
+                && !lacks.is_empty()
+            {
+                let key = package["key"].as_str().unwrap_or_default();
+                let why = format!(
+                    "The turn on it was cut off, and {} came back without that. What it \
+                     hadn't pushed is in its checkout there.",
+                    seat().name
+                );
+                if let Err(err) = runner.need(key, &lacks, &why, has).await {
+                    note(&format!("handing {key} back failed: {err:#}"));
+                    return None;
+                }
+                note(&format!("{key} handed back: it takes {}", lacks.join(", ")));
+                seat().keep(None);
+                cut_off = None;
+            }
             let again = cut_off.is_some();
             let taken = match cut_off {
                 Some(package) => Ok(Some(package)),
-                None => runner.next().await,
+                None => runner.next(has).await,
             };
             let taken = match taken {
                 Ok(Some(taken)) => taken,
@@ -623,6 +690,7 @@ impl Drive {
                 &package,
                 &packages::Checkouts::find(seat().nth),
                 again,
+                has,
             )));
         }
         None
@@ -785,6 +853,7 @@ fn set_package(key: Option<String>) {
     }
     GRANTED.lock().unwrap_or_else(|e| e.into_inner()).clear();
     REFUSED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    UNCOMMITTED_SAID.store(false, Ordering::Relaxed);
     *PACKAGE.lock().unwrap_or_else(|e| e.into_inner()) = key;
 }
 
@@ -982,6 +1051,7 @@ async fn digest(run: Run) {
         "review" => "handed in for review".to_string(),
         "parked" => "parked, waiting for an answer".to_string(),
         "in_progress" => "still in progress".to_string(),
+        "backlog" => "back in the backlog".to_string(),
         other => format!("now {other}"),
     };
     let mine = |what: Did| -> Vec<String> {
@@ -1017,6 +1087,10 @@ async fn digest(run: Run) {
         decided.clone(),
     ));
     text.push_str(&section("Parked with a question", parked.clone()));
+    let left = mine(Did::Left);
+    if !left.is_empty() {
+        text.push_str(&section("Left for a uz that has what it takes", left));
+    }
     text.push_str(&section("Proposed, waiting for approval", proposed.clone()));
     let counts = format!(
         "{} worked on, {} handed in, {} decided, {} parked, {} proposed",
@@ -1059,7 +1133,84 @@ async fn digest(run: Run) {
     *DIGEST.lock().unwrap_or_else(|e| e.into_inner()) = Some(text);
 }
 
-/// The `drive` tool: `remember`, `decide`, `park`, `title` and `propose`.
+/// The strings in the list `args[name]`.
+fn strings_in(args: &Value, name: &str) -> Vec<String> {
+    args[name]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(String::from))
+        .collect()
+}
+
+/// `drive needs`: this uz lacks what `key` takes. The package the turn is
+/// on goes back to the backlog, with what it did on a remote, for a uz that
+/// has it; one in the backlog waits for such a uz.
+async fn need(key: &str, args: &Value) -> Result<String> {
+    let key = crate::work::package_key(key)?;
+    let needs = crate::work::needs_of(&strings_in(args, "needs"))?;
+    if needs.is_empty() {
+        bail!("needs takes needs: {}", crate::work::NEEDS_HOW);
+    }
+    // Tested now: what was there as the turn began may be gone, or be
+    // there since.
+    let has = has::again(&needs).await;
+    let lacks = has::lacks(&needs, &has);
+    if lacks.is_empty() {
+        bail!(
+            "this uz has {}, tested just now, so another one would do no better. If it fails \
+             in spite of that, fix it, or drive park with the error",
+            needs.join(", ")
+        );
+    }
+    let mut why = args["note"].as_str().unwrap_or_default().trim().to_string();
+    let runner = packages::runner()?;
+    let mine = current_package().as_deref() == Some(key.as_str());
+    if mine {
+        let package = runner.show(&key).await?;
+        let mut dirs: Vec<PathBuf> = std::env::current_dir().into_iter().collect();
+        if let Some(repo) = package["repo"].as_str() {
+            dirs.push(packages::Checkouts::find(seat().nth).of(repo));
+        }
+        let left = trace::left(&key, &dirs);
+        let branch = key.to_lowercase();
+        if !left.unpushed.is_empty() {
+            bail!(
+                "{key} isn't handed back yet: these commits are only on this machine, where \
+                 the next uz can't get them: {}. Push them to a branch (git push origin \
+                 HEAD:refs/heads/{branch}), then call this again",
+                left.unpushed.join("; ")
+            );
+        }
+        let told = UNCOMMITTED_SAID.swap(true, Ordering::Relaxed);
+        if !left.uncommitted.is_empty() && !told {
+            bail!(
+                "{key} isn't handed back yet: there are changes nobody committed in {}. \
+                 Commit what's yours and push it to the branch {branch}, then call this \
+                 again. Leave what isn't yours as it is",
+                left.uncommitted.join(", ")
+            );
+        }
+        if !left.pushed.is_empty() {
+            why.push_str(&format!("\n\nIts work so far: {}", left.pushed.join("; ")));
+        }
+    }
+    runner.need(&key, &lacks, why.trim(), &has).await?;
+    let takes = lacks.join(", ");
+    note(&format!("{key} left for a uz that has {takes}"));
+    keep(&format!("left {key} for a uz that has {takes}"));
+    log(&key, Did::Left, &format!("it takes {takes}"));
+    Ok(match mine {
+        true => format!(
+            "{key} is back in the backlog, for a uz that has {takes}. Do nothing more on it: \
+             another uz may be on it already. End your turn with a short summary."
+        ),
+        false => format!("{key} waits for a uz that has {takes}"),
+    })
+}
+
+/// The `drive` tool: `remember`, `decide`, `park`, `needs`, `title` and
+/// `propose`.
 pub(super) async fn tool(args: &Value) -> Result<String> {
     let arg = |k: &str| args[k].as_str().unwrap_or_default().trim().to_string();
     match arg("action").as_str() {
@@ -1071,11 +1222,14 @@ pub(super) async fn tool(args: &Value) -> Result<String> {
             keep(&format!("note: {what}"));
             Ok("kept for the next suggestions".into())
         }
-        "decide" | "park" => {
+        "decide" | "park" | "needs" => {
             let key = Some(arg("package"))
                 .filter(|k| !k.is_empty())
                 .or_else(current_package)
                 .context("which package? give package (its key, like WP-7)")?;
+            if arg("action") == "needs" {
+                return need(&key, args).await;
+            }
             package_tool(&key, arg("action") == "park", args).await
         }
         "title" => {
@@ -1090,7 +1244,8 @@ pub(super) async fn tool(args: &Value) -> Result<String> {
         }
         "propose" => propose(args).await,
         other => Err(anyhow!(
-            "there is no drive action '{other}'; one of remember, decide, park, title, propose"
+            "there is no drive action '{other}'; one of remember, decide, park, needs, title, \
+             propose"
         )),
     }
 }
@@ -1160,6 +1315,7 @@ async fn propose(args: &Value) -> Result<String> {
     if repo.is_some_and(|r| r.split('/').filter(|p| !p.is_empty()).count() != 2) {
         bail!("propose takes repo as owner/name: where the work is done");
     }
+    let needs = crate::work::needs_of(&strings_in(args, "needs"))?;
     let mut links = Vec::new();
     for key in args["packages"].as_array().into_iter().flatten() {
         let key = crate::work::package_key(key.as_str().unwrap_or_default())?;
@@ -1171,7 +1327,7 @@ async fn propose(args: &Value) -> Result<String> {
         );
     }
     let made = packages::runner()?
-        .propose(&title, &body, repo, &links)
+        .propose(&title, &body, repo, &needs, &links)
         .await?;
     let key = made["key"].as_str().unwrap_or_default().to_string();
     note(&format!("proposed {key} {}", cut(&one_line(&title), 100)));
@@ -1197,25 +1353,33 @@ pub(super) fn tool_spec() -> Value {
                         with why and how to change it), for anything that can be undone; \
                         park puts a question on a package (question, options, note) and holds \
                         it until a person answers on the board, for a step that can't be \
-                        undone or needs something only a person has. Both act on the package \
-                        the turn is on, or on the one package names (the runway parks coming \
-                        packages that way). title gives the package the turn is on a better \
+                        undone or needs something only a person has; needs says what a \
+                        package takes that this machine lacks (needs, note), so it goes to a \
+                        uz that has it: never park for that. All three act on the package \
+                        the turn is on, or on the one package names (the runway handles \
+                        coming packages that way). title gives the package the turn is on a better \
                         title. propose makes a new package under uz's name \
                         (title, body, repo, and the packages and issues it comes from), which \
                         waits as a proposal until a person approves it: uz never approves.",
         "parameters": {"type": "object", "properties": {
             "action": {
                 "type": "string",
-                "enum": ["remember", "decide", "park", "title", "propose"],
+                "enum": ["remember", "decide", "park", "needs", "title", "propose"],
                 "description": "what to do",
             },
-            "package": string("for decide and park, the package's key (WP-7); without it, \
-                               the package the turn is on"),
+            "package": string("for decide, park and needs, the package's key (WP-7); without \
+                               it, the package the turn is on"),
+            "needs": strings(&format!(
+                "for needs, what the package takes that this uz lacks; for propose, what a uz \
+                 has to have to take it, when it's out of the ordinary; {}",
+                crate::work::NEEDS_HOW
+            )),
             "choice": string("for decide, what you chose, in a line"),
             "question": string("for park, the question, in a line"),
             "options": strings("for park, the answers to pick from, the best first"),
             "note": string("for remember, what to keep, in one line; for decide, why and how \
-                            to change it later; for park, why it can't go on without a person"),
+                            to change it later; for park, why it can't go on without a person; \
+                            for needs, what's done and what's left"),
             "title": string("for title and propose, the package's title: one short line, 80 \
                              characters at most"),
             "body": string("for propose, what to do and how it's checked: the prompt a turn \
@@ -1722,6 +1886,21 @@ mod tests {
             counts(&board),
             "backlog 0 · in_progress 0 · proposal 2 · parked 1 · review 0"
         );
+    }
+
+    #[test]
+    fn a_look_says_what_is_for_another_uz() {
+        let board = [
+            json!({"key": "WP-1", "state": "backlog", "needs": ["kube:core", "os:linux"]}),
+            json!({"key": "WP-2", "state": "backlog", "needs": ["os:linux"]}),
+            json!({"key": "WP-3", "state": "proposal", "needs": ["hw:yubikey"]}),
+        ];
+        let has = ["os:linux".to_string()];
+        assert_eq!(
+            for_others(&board, &has),
+            " · for another uz: WP-1 (kube:core)"
+        );
+        assert_eq!(for_others(&board[1..], &has), "");
     }
 
     #[test]

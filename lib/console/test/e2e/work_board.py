@@ -325,6 +325,24 @@ async def main():
         await goto("/work?wp=WP-3")
         check("so does its page", await until(said("header [data-testid=worker]"), "on it: dev-1") == "on it: dev-1")
         check("and its log", await until(has("uz-drive on dev-1 started it"), True))
+
+        # A package that needs what no running uz has says so, until a
+        # person changes what it needs.
+        await at_mock("_board")
+        await at_mock("_need", {"WP-3": ["secret:cloudflare"]})
+        await goto("/work")
+        waits = "needs secret:cloudflare · no running uz has secret:cloudflare"
+        check("a card says what no uz has", await until(said("[data-package=WP-3] [data-testid=needs]"), waits) == waits)
+        await goto("/work?wp=WP-3")
+        check("so does the package's page", await until(said("header [data-testid=needs]"), waits) == waits)
+        needs = "form[aria-label=Needs]"
+        await fill(f"{needs} input", "silvermoon")
+        check("a machine's name is no need", await until(has("Each is kind:name"), True))
+        await fill(f"{needs} input", "tool:podman, kube:core")
+        check("its needs change", await until(lambda: button("Set", f"document.querySelector('{needs}')"), True))
+        check("in the API", await logged(http, "needs WP-3 kube:core tool:podman"), str(await log(http)))
+        want = "needs kube:core, tool:podman"
+        check("and the page has them", await until(said("header [data-testid=needs]"), want) == want)
     sys.exit(1 if failures else 0)
 
 

@@ -74,6 +74,11 @@ enum Command {
         /// The body from a file, `-` for stdin.
         #[arg(long, value_name = "FILE")]
         body_file: Option<String>,
+        /// What a uz has to have to take it, with commas: kube:core,
+        /// secret:cloudflare, tool:podman, arch:arm64, os:windows,
+        /// hw:yubikey.
+        #[arg(long, value_name = "NEEDS", value_delimiter = ',')]
+        needs: Vec<String>,
         /// Where it goes in the backlog, higher first (takes work.plan).
         #[arg(long, default_value_t = 0, allow_negative_numbers = true)]
         priority: i32,
@@ -127,6 +132,21 @@ enum Command {
         #[arg(allow_negative_numbers = true)]
         priority: i32,
     },
+    /// What a uz has to have to take a package; --add and --remove change
+    /// it (on an approved one that takes work.plan, and the approval
+    /// stands).
+    Needs {
+        key: String,
+        /// kube:core, secret:cloudflare, tool:podman, arch:arm64,
+        /// os:windows, hw:yubikey; several with commas.
+        #[arg(long, value_name = "NEEDS", value_delimiter = ',')]
+        add: Vec<String>,
+        #[arg(long, value_name = "NEEDS", value_delimiter = ',')]
+        remove: Vec<String>,
+    },
+    /// The uz that ask for work: which run, what each has, and what only
+    /// one machine has, with the open packages that need it.
+    Uz,
     /// Answer the decision a parked package waits on, sending it back to
     /// the backlog; without an answer, show the question.
     Answer {
@@ -204,6 +224,8 @@ const EXAMPLES: &str = "Examples:
   uz work approve WP-3                      shows the body and its sha256, then asks
   uz work approve WP-3 --sha 3f2a9c01b4d7   approves only that body
   uz work plan WP-3 10
+  uz work needs WP-3 --add kube:core        only a uz that reaches core takes it
+  uz work uz                                which uz ask for work, and what each has
   uz work answer WP-3 --option 2
   uz work accept WP-3
   uz work reopen WP-3 the tests are missing
@@ -292,15 +314,20 @@ async fn run(cli: Cli) -> Result<()> {
             repo,
             body,
             body_file,
+            needs,
             priority,
         } => {
+            let needs = work::needs_of(&needs)?;
             let repo = uz::flag::value(repo, "--repo");
             let body = body_of(body, body_file)?.unwrap_or_default();
             if title.is_none() && body.trim().is_empty() {
                 bail!("say what it's about: --body, --body-file or --title");
             }
             let made = board
-                .propose(json!({"title": title, "body": body, "repo": repo, "priority": priority}))
+                .propose(json!({
+                    "title": title, "body": body, "repo": repo, "needs": needs,
+                    "priority": priority,
+                }))
                 .await?;
             format!(
                 "Proposed {}: {}\nIts body's sha256 is {}; it needs an approval before drive takes it.\n",
@@ -368,6 +395,28 @@ async fn run(cli: Cli) -> Result<()> {
                 package["priority"]
             )
         }
+        Command::Needs { key, add, remove } => {
+            let (add, remove) = (work::needs_of(&add)?, work::needs_of(&remove)?);
+            let mut package = board.show(&key).await?;
+            if !add.is_empty() || !remove.is_empty() {
+                let had = package["needs"].as_array().cloned().unwrap_or_default();
+                let mut needs: Vec<String> = had
+                    .iter()
+                    .filter_map(|n| n.as_str().map(String::from))
+                    .collect();
+                needs.extend(add);
+                needs.retain(|n| !remove.contains(n));
+                let change = json!({"needs": needs});
+                // A proposal's are its author's to edit; an approved one's
+                // are planned, its approval as it was.
+                package = match package["state"].as_str() {
+                    Some("proposal") => board.edit(&key, change).await?,
+                    _ => board.post(&key, "plan", change).await?,
+                };
+            }
+            work::needs_text(&package)
+        }
+        Command::Uz => work::workers_text(&board.list(None).await?),
         Command::Answer { key, text, option } => {
             let answer = match option {
                 Some(n) => {

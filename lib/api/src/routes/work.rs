@@ -12,8 +12,11 @@
 //! - reading the board and a package's log and links: `work.read`;
 //! - proposing and editing, and linking: `work.propose`;
 //! - approving (with the sha256 of the body the approver was shown) and
-//!   dropping: `work.approve`; the priority: `work.plan`;
-//! - taking the next package, parking (one in progress, or a coming one
+//!   dropping: `work.approve`; the priority, and what an approved package
+//!   needs: `work.plan`;
+//! - taking the next package the caller has all the needs of
+//!   (`crate::work::needs`), handing it back when it turns out to lack one,
+//!   parking (one in progress, or a coming one
 //!   from the backlog), handing in for review, writing updates, giving the
 //!   package in progress a better title and
 //!   proposing what its triage and review found missing, under its own
@@ -52,6 +55,7 @@ use crate::routes::access::Api;
 use crate::work::{
     self, Action, By, Edit, Event, Link, LinkKind, NewPackage, Relation, Trace, WorkError,
     WorkPackage, WorkSession,
+    needs::{self, Worker},
 };
 use crate::work_reflect;
 
@@ -67,6 +71,7 @@ pub fn routes(api: Api) -> Api {
         .post("/work/{key}/drop", "work.approve", drop)
         .post("/work/{key}/plan", "work.plan", plan)
         .post("/work/{key}/park", iam::WORK_RUN, park)
+        .post("/work/{key}/needs", iam::WORK_RUN, need)
         .post("/work/{key}/review", iam::WORK_RUN, review)
         .post("/work/{key}/events", iam::WORK_RUN, update)
         .post("/work/{key}/title", iam::WORK_RUN, retitle)
@@ -202,9 +207,13 @@ async fn drive_key(
     ))
 }
 
+/// The board: its packages, the uz that ask for work, and what each package
+/// in the backlog waits for that no running uz has, by key.
 #[derive(Serialize)]
-struct PackagesOut {
+struct BoardOut {
     packages: Vec<WorkPackage>,
+    workers: Vec<Worker>,
+    waits_for: BTreeMap<String, Vec<String>>,
 }
 
 /// A package with its log and links, and who each person in it is.
@@ -217,6 +226,8 @@ struct PackageOut {
     /// The username (or else the email) of everyone the package names:
     /// its author, its approver and each event's actor.
     people: BTreeMap<Uuid, String>,
+    /// In the backlog: what it needs that no running uz has.
+    waits_for: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -233,7 +244,7 @@ struct ListQuery {
 async fn list(
     State(app): State<Arc<App>>,
     Query(query): Query<ListQuery>,
-) -> AppResult<Json<PackagesOut>> {
+) -> AppResult<Json<BoardOut>> {
     let state = match query.state.as_deref().filter(|s| !s.is_empty()) {
         Some(name) => Some(work::State::parse(name).ok_or_else(|| {
             AppError::bad_request(format!(
@@ -243,7 +254,13 @@ async fn list(
         None => None,
     };
     let packages = app.store.work_packages(state).await?;
-    Ok(Json(PackagesOut { packages }))
+    let workers = app.store.work_workers().await?;
+    let waits_for = needs::waiting(&packages, &workers);
+    Ok(Json(BoardOut {
+        packages,
+        workers,
+        waits_for,
+    }))
 }
 
 async fn show(State(app): State<Arc<App>>, Path(key): Path<String>) -> AppResult<Json<PackageOut>> {
@@ -264,11 +281,16 @@ async fn show(State(app): State<Arc<App>>, Path(key): Path<String>) -> AppResult
             people.insert(id, name);
         }
     }
+    let workers = app.store.work_workers().await?;
+    let waits_for = needs::waiting(std::slice::from_ref(&package), &workers)
+        .remove(&package.key)
+        .unwrap_or_default();
     Ok(Json(PackageOut {
         package,
         events,
         links,
         people,
+        waits_for,
     }))
 }
 
@@ -280,6 +302,9 @@ struct ProposeIn {
     body: String,
     /// Without one, drive works out from the body where the work is done.
     repo: Option<String>,
+    /// The capabilities a uz has to have to take it, like `kube:core`.
+    #[serde(default)]
+    needs: Vec<String>,
     /// Setting one takes `work.plan` too.
     #[serde(default)]
     priority: i32,
@@ -310,6 +335,7 @@ async fn propose(
         title: input.title.as_deref().unwrap_or_default(),
         body: &input.body,
         repo: input.repo.as_deref().unwrap_or_default(),
+        needs: &input.needs,
         priority: input.priority,
         drafted_with: input.drafted_with.as_deref(),
         links: &links,
@@ -333,6 +359,8 @@ struct SuggestIn {
     /// Without one, drive works out from the body where the work is done.
     repo: Option<String>,
     #[serde(default)]
+    needs: Vec<String>,
+    #[serde(default)]
     links: Vec<LinkIn>,
 }
 
@@ -354,6 +382,7 @@ async fn suggest(
         title: input.title.as_deref().unwrap_or_default(),
         body: &input.body,
         repo: input.repo.as_deref().unwrap_or_default(),
+        needs: &input.needs,
         priority: 0,
         drafted_with: None,
         links: &links,
@@ -369,10 +398,11 @@ async fn suggest(
 struct EditIn {
     title: Option<String>,
     body: Option<String>,
+    needs: Option<Vec<String>>,
 }
 
-/// A new title or body; a new body on an approved package sends it back
-/// to `proposal`, its approval cleared.
+/// A new title or body, or a proposal's needs; a new body on an approved
+/// package sends it back to `proposal`, its approval cleared.
 async fn edit(
     State(app): State<Arc<App>>,
     Client(client, _): Client,
@@ -382,6 +412,7 @@ async fn edit(
     let edit = Edit {
         title: input.title.as_deref(),
         body: input.body.as_deref(),
+        needs: input.needs.as_deref(),
     };
     let package = app
         .store
@@ -467,26 +498,67 @@ async fn drop(
 
 #[derive(Deserialize)]
 struct PlanIn {
-    priority: i32,
+    priority: Option<i32>,
+    needs: Option<Vec<String>>,
 }
 
+/// When a package goes, and to which uz: its priority, what it needs, or
+/// both. Its approval stands.
 async fn plan(
     State(app): State<Arc<App>>,
     Client(client, _): Client,
     Path(key): Path<String>,
     Json(input): Json<PlanIn>,
 ) -> AppResult<Json<WorkPackage>> {
-    Ok(Json(
-        app.store
-            .plan_work_package(&key, &client.user_id, input.priority)
-            .await?,
-    ))
+    let mut package = None;
+    if let Some(needs) = &input.needs {
+        package = Some(
+            app.store
+                .set_work_package_needs(&key, &client.user_id, needs)
+                .await?,
+        );
+    }
+    if let Some(priority) = input.priority {
+        package = Some(
+            app.store
+                .plan_work_package(&key, &client.user_id, priority)
+                .await?,
+        );
+    }
+    package
+        .map(Json)
+        .ok_or_else(|| AppError::bad_request("planning sets a priority, needs, or both"))
 }
 
-/// Drive taking the top unblocked backlog package, now `in_progress`; 204
-/// when there's none.
-async fn next(State(app): State<Arc<App>>, drive: Drive) -> AppResult<Response> {
-    Ok(match app.store.next_work_package(drive.by()).await? {
+/// What the uz that asks for work has; one from before this sends nothing,
+/// and gets only packages that need nothing.
+#[derive(Default, Deserialize)]
+struct NextIn {
+    #[serde(default)]
+    has: Vec<String>,
+    /// The machine or workspace it runs on, when that isn't its name.
+    machine: Option<String>,
+}
+
+/// Drive taking the top unblocked backlog package it has all the needs of,
+/// now `in_progress`; 204 when there's none.
+async fn next(
+    State(app): State<Arc<App>>,
+    drive: Drive,
+    input: Option<Json<NextIn>>,
+) -> AppResult<Response> {
+    let input = input.map(|Json(input)| input).unwrap_or_default();
+    let machine = input
+        .machine
+        .as_deref()
+        .filter(|m| work::is_worker(m))
+        .or(drive.worker.as_deref())
+        .unwrap_or_default();
+    let taken = app
+        .store
+        .next_work_package(drive.by(), machine, &input.has)
+        .await?;
+    Ok(match taken {
         Some(package) => {
             work_reflect::queue(&app, &drive.id, &package.key).await;
             Json(package).into_response()
@@ -513,6 +585,39 @@ async fn park(
         options: input.options,
     };
     advance_by(&app, drive.by(), &key, action).await
+}
+
+#[derive(Deserialize)]
+struct NeedsIn {
+    needs: Vec<String>,
+    /// Why, and where the work so far is.
+    #[serde(default)]
+    note: String,
+    /// What the uz has now, when it tested again.
+    has: Option<Vec<String>>,
+}
+
+/// Drive naming what a package needs that it doesn't have: the one it's on
+/// goes back to the backlog for a uz that does, one in the backlog waits
+/// for such a uz.
+async fn need(
+    State(app): State<Arc<App>>,
+    drive: Drive,
+    Path(key): Path<String>,
+    Json(input): Json<NeedsIn>,
+) -> AppResult<Json<WorkPackage>> {
+    let package = app
+        .store
+        .need_for_work_package(
+            &key,
+            drive.by(),
+            &input.needs,
+            &input.note,
+            input.has.as_deref(),
+        )
+        .await?;
+    work_reflect::queue(&app, &drive.id, &package.key).await;
+    Ok(Json(package))
 }
 
 /// A link as it's asked for.
@@ -1376,6 +1481,69 @@ mod tests {
 
         let bad = uz("no spaces", "/work/next", json!({})).await;
         assert_eq!(bad.status, StatusCode::BAD_REQUEST, "{}", bad.body);
+    }
+
+    /// A package's needs, from the proposal to the uz that has them: who may
+    /// set them, and what the board says of one no uz can take.
+    #[tokio::test]
+    async fn a_package_waits_for_a_uz_that_has_what_it_needs() {
+        let Some(t) = testing::app(|_| {}).await else {
+            return;
+        };
+        let b = board(&t.app).await;
+        let (get, post) = (Method::GET, Method::POST);
+        let made = b
+            .call(
+                "owner",
+                &post,
+                "/work",
+                Some(json!({"body": "deploy it", "needs": ["Kube:core"]})),
+            )
+            .await;
+        assert_eq!(made.body["needs"], json!(["kube:core"]), "{}", made.body);
+        let key = made.body["key"].as_str().unwrap().to_string();
+        let path = |tail: &str| format!("/work/{key}{tail}");
+        let bad = json!({"body": "x", "needs": ["silvermoon"]});
+        let refused = b.call("owner", &post, "/work", Some(bad)).await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+        let sha = json!({"sha": work::body_sha("deploy it")});
+        b.call("owner", &post, &path("/approve"), Some(sha)).await;
+
+        // One from before needs sends nothing, and gets nothing.
+        let none = b.call("drive", &post, "/work/next", None).await;
+        assert_eq!(none.status, StatusCode::NO_CONTENT, "{}", none.body);
+        let seen = b.call("owner", &get, "/work", None).await;
+        assert_eq!(seen.body["waits_for"][&key], json!(["kube:core"]));
+        let shown = b.call("owner", &get, &path(""), None).await;
+        assert_eq!(shown.body["waits_for"], json!(["kube:core"]));
+
+        // Drive adds a need, and never takes one away or plans.
+        let needs = json!({"needs": ["secret:cloudflare"]});
+        let added = b
+            .call("drive", &post, &path("/needs"), Some(needs.clone()))
+            .await;
+        assert_eq!(
+            added.body["needs"],
+            json!(["kube:core", "secret:cloudflare"]),
+            "{}",
+            added.body
+        );
+        let refused = b.call("drive", &post, &path("/plan"), Some(needs)).await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN);
+        let nothing = b
+            .call("owner", &post, &path("/plan"), Some(json!({})))
+            .await;
+        assert_eq!(nothing.status, StatusCode::BAD_REQUEST);
+        let planned = json!({"needs": ["kube:core"], "priority": 3});
+        let planned = b.call("owner", &post, &path("/plan"), Some(planned)).await;
+        assert_eq!(planned.body["needs"], json!(["kube:core"]));
+        assert_eq!(
+            (&planned.body["priority"], &planned.body["state"]),
+            (&json!(3), &json!("backlog"))
+        );
+        let has = json!({"has": ["kube:core", "os:linux"], "machine": "desk"});
+        let taken = b.call("drive", &post, "/work/next", Some(has)).await;
+        assert_eq!(taken.body["key"], key.as_str(), "{}", taken.body);
     }
 
     /// Drive's trace of a turn (#229): its session, kept as exported, and

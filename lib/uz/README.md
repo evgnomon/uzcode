@@ -899,6 +899,25 @@ as well; it goes by the machine's name, or `--drive-name` (`UZ_DRIVE_NAME`,
 `drive_name:`). One that's restarted in the middle of a package picks it up
 again.
 
+Not every machine can do everything, and you don't have to remember which one
+can. Say what a package needs, and only a uz that has it takes it:
+
+```sh
+uz work propose --body-file deploy.md --needs kube:core,tool:podman
+uz work needs WP-3 --add secret:cloudflare   # the approval stands
+uz work uz                                   # which uz ask for work, and what each has
+```
+
+A need is a kind and a name: `kube:` a context of your kubeconfig, `secret:`
+one that `uz secret keyring check` finds, `tool:` a command, `arch:amd64` or
+`arch:arm64`, `os:linux`, `os:windows`, `hw:` a device. Each uz tests what it
+has by itself; only a device you tell it, with `--drive-has hw:yubikey`
+(`UZ_DRIVE_HAS`, `drive_has:`). Forgot one? A uz that finds out halfway
+pushes what it did to the branch `wp-3` and hands the package back for one
+that can finish it, without a question for you. When no running uz has it,
+the board says so. And if you'd like to retire a machine, `uz work uz` ends
+with what only that one has, and which open packages need it.
+
 The pod is made new on each start, so it runs with `--ephemeral`
 (`UZ_EPHEMERAL`): there uz pushes to `main` and removes files without asking, since a push
 can be reverted and the pod made again. Force pushes, other hosts and

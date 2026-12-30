@@ -30,6 +30,8 @@ const NAME_CHARS: usize = 60;
 pub(super) struct Seat {
     /// How the board knows this uz.
     pub name: String,
+    /// The machine or workspace it runs on, which others may share.
+    pub machine: String,
     /// 1 for the first on this machine.
     pub nth: usize,
     dir: Option<PathBuf>,
@@ -79,6 +81,7 @@ impl Seat {
                 1 => name,
                 n => format!("{name}-{n}"),
             },
+            machine: clean(&crate::remote::hostname()),
             nth,
             dir,
             _lock: lock,

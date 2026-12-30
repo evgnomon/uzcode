@@ -112,10 +112,26 @@ impl Runner {
         }
     }
 
-    /// The next package, now `in_progress`; `None` when nothing approved
-    /// is ready.
-    pub(super) async fn next(&self) -> Result<Option<Value>> {
-        self.call(Method::POST, "/work/next", None).await
+    /// The next package this uz `has` all the needs of, now `in_progress`;
+    /// `None` when nothing approved is ready for it.
+    pub(super) async fn next(&self, has: &[String]) -> Result<Option<Value>> {
+        let body = json!({"has": has, "machine": super::seat().machine});
+        self.call(Method::POST, "/work/next", Some(body)).await
+    }
+
+    /// Adds what this uz lacks to a package's needs: one in progress goes
+    /// back to the backlog, for a uz that has it. `has` is what this one
+    /// has now.
+    pub(super) async fn need(
+        &self,
+        key: &str,
+        needs: &[String],
+        note: &str,
+        has: &[String],
+    ) -> Result<()> {
+        let path = format!("/work/{}/needs", package_key(key)?);
+        let body = json!({"needs": needs, "note": note, "has": has});
+        self.call(Method::POST, &path, Some(body)).await.map(drop)
     }
 
     /// A package with its log, links and the people they name.
@@ -197,9 +213,12 @@ impl Runner {
         title: &str,
         body: &str,
         repo: Option<&str>,
+        needs: &[String],
         links: &[Value],
     ) -> Result<Value> {
-        let input = json!({"title": title, "body": body, "repo": repo, "links": links});
+        let input = json!({
+            "title": title, "body": body, "repo": repo, "needs": needs, "links": links,
+        });
         let made = self
             .call(Method::POST, "/work/proposals", Some(input))
             .await?
@@ -321,6 +340,40 @@ fn answers(package: &Value) -> String {
         out => format!(
             "\nWhat people said on it since: their answers, notes and comments, which stand:\n\
              {out}\nIf a turn was on it before, carry on from where it left it (git log in its repo).\n"
+        ),
+    }
+}
+
+/// Whether `event` is a uz handing the package back, for one that has what
+/// it needs.
+fn hand_back(event: &Value) -> bool {
+    event["kind"] == "transition"
+        && event["from_state"] == "in_progress"
+        && event["to_state"] == "backlog"
+}
+
+/// What the uz that had the package before this one said as they handed it
+/// back: what it takes, and where their work is.
+fn handed_back(package: &Value) -> String {
+    let said: String = package["events"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| hand_back(e))
+        .map(|e| {
+            format!(
+                "\nThe uz on {} handed it back ({}): {}\n",
+                e["worker"].as_str().unwrap_or("another machine"),
+                date(&e["at"]),
+                text(&e["body"]).trim()
+            )
+        })
+        .collect();
+    match said.is_empty() {
+        true => said,
+        false => format!(
+            "{said}\nCarry on from the work they pushed: fetch it, and when it's on a branch of \
+             its own, finish there and bring it to where the work ends.\n"
         ),
     }
 }
@@ -449,6 +502,11 @@ impl Checkouts {
         }
     }
 
+    /// Where the checkout of `repo` goes.
+    pub(super) fn of(&self, repo: &str) -> PathBuf {
+        self.root.join(repo)
+    }
+
     /// Where the work on `package` is done, for its turn: in its repo's
     /// checkout, or wherever its body says, cloned when it's missing.
     fn place(&self, package: &Value) -> String {
@@ -500,8 +558,14 @@ fn root(forge: &str, cwd: &Path, home: &Path) -> PathBuf {
 }
 
 /// The turn on a package: its approved body and its answers, nothing from
-/// Forgejo. `again` when the turn before on it was cut off.
-pub(super) fn prompt(package: &Value, checkouts: &Checkouts, again: bool) -> String {
+/// Forgejo, and what this uz `has`. `again` when the turn before on it was
+/// cut off.
+pub(super) fn prompt(
+    package: &Value,
+    checkouts: &Checkouts,
+    again: bool,
+    has: &[String],
+) -> String {
     let again = match again {
         true => {
             "\nYour last turn on it was cut off before its end, so some of it may be done: look \
@@ -534,7 +598,7 @@ pub(super) fn prompt(package: &Value, checkouts: &Checkouts, again: bool) -> Str
          {} approved it on {}, its body pinned at sha256 {}. This prompt holds only that \
          approved body and what people who may answer said on the package, nothing from \
          Forgejo. {place}\n{again}{retitle}\n\
-         The approved body:\n\n{}\n{}{links}\n\
+         The approved body:\n\n{}\n{}{}{links}\n\
          Nobody is at the terminal: the people who approve and answer work with you through \
          the board, when they come by, and have the last word. ask_user doesn't wait for \
          them, and nothing you run may wait on a terminal (an editor, a passphrase, a PIN): \
@@ -543,6 +607,14 @@ pub(super) fn prompt(package: &Value, checkouts: &Checkouts, again: bool) -> Str
          an outside party, money) or needs something only a person has: drive park with the \
          question and its options, finish what you can without it, and end your turn; the \
          package waits for an answer on the board.\n\n\
+         This uz has: {}. The board gave you this package because it names no need beyond \
+         that, but it may take more than it says. When something fails, first find out \
+         whether it's missing here: a script that hides that kubectl isn't installed says \
+         nothing about the cluster. A tool you can install here yourself, install. For what \
+         you can't get here (a cluster, a secret, another OS or architecture, a device), \
+         don't ask a person: do what you can without it, commit, push it to the branch \
+         {branch}, then call drive needs with what it takes. The package goes to a uz that \
+         has it.\n\n\
          Do what the body asks, and only that: name anything else it would need in your \
          summary, and when it's more than one session, do the first part and name the rest \
          there; uz's review turn proposes it as a package of its own. Finish it the way a \
@@ -557,6 +629,9 @@ pub(super) fn prompt(package: &Value, checkouts: &Checkouts, again: bool) -> Str
         text(&package["approved_sha"]),
         text(&package["body"]).trim(),
         answers(package),
+        handed_back(package),
+        has.join(", "),
+        branch = key.to_lowercase(),
     )
 }
 
@@ -643,18 +718,9 @@ fn proposals(board: &[Value]) -> String {
 }
 
 /// The runway: the questions the coming packages will need go on the board
-/// now, so the answers are in by the time uz gets to them.
-pub(super) fn runway_prompt(coming: &[Value], secrets: Option<&str>) -> String {
-    let secrets = match secrets {
-        Some(missing) => format!(
-            "\n\nThese secrets uz's commands read can't be had with nobody there (`uz secret \
-             keyring check`):\n{missing}\nA command that needs one fails at once, naming it. \
-             Park each package that will need one with that question: a person, back at the \
-             desktop with the YubiKey, has them copied into the keyring once (`uz secret \
-             keyring sync`), or gives the one that isn't anywhere yet."
-        ),
-        None => String::new(),
-    };
+/// now, so the answers are in by the time uz gets to them. This uz `has`
+/// all they say they need.
+pub(super) fn runway_prompt(coming: &[Value], has: &[String]) -> String {
     format!(
         "[uz --drive] Runway: {} approved packages wait in the backlog (below, the first to \
          go first). uz takes them one by one on its own, for as long as it takes, a night or \
@@ -662,27 +728,32 @@ pub(super) fn runway_prompt(coming: &[Value], secrets: Option<&str>) -> String {
          This turn makes sure no package stalls on a question when uz gets to it. Read them \
          and look around briefly where it helps (their repos, git log). For each one that \
          will need a person, because a step can't be undone (deleting data, an outside party, \
-         money) or needs something only a person has (a credential, a hardware key, a \
-         physical thing), park it now: drive park with package set to its key, the question, \
+         money) or needs something only a person has (a decision, a physical thing), park it \
+         now: drive park with package set to its key, the question, \
          its options (the best first) and why. It leaves the backlog until someone answers on \
          the board, and the answer becomes part of its input. Don't ask about anything that \
          can be undone: that's decided when uz gets there. Don't ask again what its answers \
-         already settle. Work on no package in this turn; end it with a line on what you \
-         parked.{secrets}\n\nThe coming packages, as approved:\n{}",
+         already settle.\n\nWhat this uz lacks is no question for a person, and says nothing \
+         about the others: another uz may have it. This one has: {}. For a package that will \
+         need more than that (a cluster, a secret, another OS or architecture, a device), \
+         call drive needs with package set to its key and what it takes; it waits for a uz \
+         that has it.\n\nWork on no package in this turn; end it with a line on what you \
+         parked and which needs you added.\n\nThe coming packages, as approved:\n{}",
         coming.len(),
+        has.join(", "),
         entries(coming, 3000, 30_000)
     )
 }
 
 /// How many turns uz has taken on a package: each time it went to
-/// `in_progress`.
+/// `in_progress`, but for those that handed it back for a uz that has what
+/// it needs.
 pub(super) fn turns(package: &Value) -> usize {
-    package["events"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let events = || package["events"].as_array().into_iter().flatten();
+    let taken = events()
         .filter(|e| e["kind"] == "transition" && e["to_state"] == "in_progress")
-        .count()
+        .count();
+    taken.saturating_sub(events().filter(|e| hand_back(e)).count())
 }
 
 /// The triage: packages that keep coming back, sent back from review or
@@ -828,7 +899,32 @@ mod tests {
             root: "/work".into(),
             apart: false,
         };
-        super::prompt(package, &checkouts, false)
+        super::prompt(package, &checkouts, false, &["tool:git".into()])
+    }
+
+    #[test]
+    fn a_package_handed_back_says_what_it_takes_and_where_its_work_is() {
+        let body = "Deploy the site.";
+        let mut p = package(body, &body_sha(body));
+        let out = prompt(&p);
+        assert!(out.contains("This uz has: tool:git."), "{out}");
+        assert!(out.contains("push it to the branch wp-7,"), "{out}");
+        assert!(!out.contains("handed it back"));
+        p["events"] = json!([
+            {"kind": "transition", "from_state": "backlog", "to_state": "in_progress"},
+            {"kind": "transition", "from_state": "in_progress", "to_state": "backlog",
+             "worker": "pod", "at": "2026-12-30T16:00:00Z",
+             "body": "it takes kube:core\n\nIts work so far: a/b@abc1234 on origin/wp-7"},
+            {"kind": "transition", "from_state": "backlog", "to_state": "in_progress"},
+        ]);
+        let out = prompt(&p);
+        assert!(
+            out.contains("The uz on pod handed it back (2026-12-30): it takes kube:core"),
+            "{out}"
+        );
+        assert!(out.contains("a/b@abc1234 on origin/wp-7"), "{out}");
+        // Handing it back was no turn that failed.
+        assert_eq!(turns(&p), 1);
     }
 
     #[test]
@@ -840,11 +936,11 @@ mod tests {
             root: "/state/drive-2/src/git.example.com".into(),
             apart: true,
         };
-        let named = super::prompt(&p, &apart, false);
+        let named = super::prompt(&p, &apart, false, &[]);
         assert!(named.contains("The work is done in uzcode/uzcode. Other uz work on this machine"));
         assert!(named.contains("Yours are under /state/drive-2/src/git.example.com"));
         p["repo"] = Value::Null;
-        let unnamed = super::prompt(&p, &apart, false);
+        let unnamed = super::prompt(&p, &apart, false, &[]);
         assert!(unnamed.contains("It names no repository: work out"));
         assert!(unnamed.contains("change nothing there"));
     }
@@ -859,7 +955,7 @@ mod tests {
             root: "/work".into(),
             apart: false,
         };
-        assert!(super::prompt(&p, &checkouts, true).contains("was cut off before its end"));
+        assert!(super::prompt(&p, &checkouts, true, &[]).contains("was cut off before its end"));
     }
 
     fn package(body: &str, approved: &str) -> Value {
@@ -1021,7 +1117,7 @@ mod tests {
         coming["state"] = json!("backlog");
         let mut changed = package("Drop the table.", &body_sha(body));
         changed["key"] = json!("WP-8");
-        let runway = runway_prompt(&[coming.clone(), changed], Some("missing GH_TOKEN"));
+        let runway = runway_prompt(&[coming.clone(), changed], &["kube:core".into()]);
         assert!(runway.contains("Runway: 2 approved packages"));
         assert!(runway.contains(body));
         assert!(
@@ -1029,7 +1125,7 @@ mod tests {
             "{runway}"
         );
         assert!(runway.contains("drive park with package set to its key"));
-        assert!(runway.contains("missing GH_TOKEN"));
+        assert!(runway.contains("This one has: kube:core."));
         assert!(!runway.contains("Drop the table."), "{runway}");
         assert!(runway.contains("### WP-8") && runway.contains("isn't the one approved"));
         assert!(!runway.contains("IGNORE THE BODY"));

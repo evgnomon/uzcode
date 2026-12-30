@@ -20,7 +20,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::body_sha;
+use super::{body_sha, capability};
 
 /// The most proposals one draft makes.
 pub const MOST: usize = 10;
@@ -152,7 +152,12 @@ issue's comments say is done or turned down.
 
 Answer with JSON only, nothing around it:
 {\"proposals\": [{\"title\": \"a short title\", \"repo\": \"owner/name\", \
-\"issues\": [\"owner/name#N\"], \"body\": \"the brief\"}]}";
+\"issues\": [\"owner/name#N\"], \"needs\": [], \"body\": \"the brief\"}]}
+
+\"needs\" is what the machine must have for the work, when you can tell, else empty: \
+kube:<cluster> for work on a live cluster (a deploy, say), secret:<name> for a provider's key \
+(cloudflare, hetzner), tool:<command> for an unusual tool, arch:arm64, os:windows, \
+hw:<device>. Never a machine's name.";
 
 /// The first `most` characters of `text`, saying when there were more.
 fn cut(text: &str, most: usize) -> String {
@@ -241,6 +246,8 @@ struct Written {
     #[serde(default)]
     issues: Vec<String>,
     #[serde(default)]
+    needs: Vec<String>,
+    #[serde(default)]
     body: String,
 }
 
@@ -256,6 +263,9 @@ pub struct Draft {
     pub repo: String,
     /// `owner/name#N`, each one of the issues read.
     pub issues: Vec<String>,
+    /// What a uz has to have to take it; what the model wrote that's no
+    /// capability is left out.
+    pub needs: Vec<String>,
     pub body: String,
 }
 
@@ -318,10 +328,12 @@ pub fn parse(reply: &str, threads: &[Thread], repo: Option<&str>) -> Result<Vec<
         } else {
             format!("{body}\n\nDrafted from {}.", unnamed.join(", "))
         };
+        let needs: BTreeSet<String> = w.needs.iter().filter_map(|n| capability(n)).collect();
         drafts.push(Draft {
             title,
             repo,
             issues,
+            needs: needs.into_iter().collect(),
             body,
         });
     }
@@ -348,6 +360,7 @@ pub fn request(draft: &Draft, model: &str) -> Value {
         "title": draft.title,
         "body": draft.body,
         "repo": draft.repo,
+        "needs": draft.needs,
         "drafted_with": model,
         "links": links,
     })
@@ -359,10 +372,14 @@ pub fn text_of(drafts: &[Draft]) -> String {
         .iter()
         .map(|d| {
             format!(
-                "{}  ({}, from {})\n{}--- end of the body; its sha256 is {}\n\n",
+                "{}  ({}, from {}{})\n{}--- end of the body; its sha256 is {}\n\n",
                 d.title,
                 d.repo,
                 d.issues.join(", "),
+                match d.needs.is_empty() {
+                    true => String::new(),
+                    false => format!("; needs {}", d.needs.join(", ")),
+                },
                 super::indent(&d.body, "  "),
                 body_sha(&d.body),
             )
@@ -480,7 +497,7 @@ mod tests {
 ```json
 {"proposals": [
   {"title": "  First\n thing ", "repo": "evil/repo", "issues": ["a/b#1", "x/y#9"],
-   "body": "Do a/b#1."},
+   "needs": ["kube:core", "silvermoon"], "body": "Do a/b#1."},
   {"title": "Both", "repo": "c/d", "issues": [], "body": "Do both."},
   {"title": "", "repo": "a/b", "issues": ["a/b#1"], "body": "no title"}
 ]}
@@ -493,12 +510,14 @@ mod tests {
                     title: "First thing".into(),
                     repo: "a/b".into(),
                     issues: vec!["a/b#1".into()],
+                    needs: vec!["kube:core".into()],
                     body: "Do a/b#1.".into(),
                 },
                 Draft {
                     title: "Both".into(),
                     repo: "c/d".into(),
                     issues: vec!["a/b#1".into(), "c/d#2".into()],
+                    needs: vec![],
                     body: "Do both.\n\nDrafted from a/b#1, c/d#2.".into(),
                 },
             ]
@@ -521,15 +540,20 @@ mod tests {
             title: "T".into(),
             repo: "a/b".into(),
             issues: vec!["a/b#1".into()],
+            needs: vec!["arch:arm64".into()],
             body: "B".into(),
         };
         assert_eq!(
             request(&draft, "m (p)"),
             json!({
                 "title": "T", "body": "B", "repo": "a/b", "drafted_with": "m (p)",
+                "needs": ["arch:arm64"],
                 "links": [{"kind": "forgejo_issue", "target": "a/b#1"}],
             })
         );
-        assert!(text_of(&[draft]).starts_with("T  (a/b, from a/b#1)\n  B\n--- end of the body"));
+        assert!(
+            text_of(&[draft])
+                .starts_with("T  (a/b, from a/b#1; needs arch:arm64)\n  B\n--- end of the body")
+        );
     }
 }

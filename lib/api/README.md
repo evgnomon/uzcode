@@ -254,5 +254,6 @@ The tests that need Postgres run against `make test-db` (podman, port
 - `src/work.rs`, `src/routes/work.rs`, `src/work_reflect.rs` — work packages (ADR-0005): the
   store and its state machine, the `/work` routes, and telling linked Forgejo issues. Several
   uz may run as drive at a time, each naming itself in the `X-Uz-Worker` header.
+  `src/work/needs.rs`: what a package needs, what each uz has, and who waits for what.
 - `../cloud/` — Hetzner and UpCloud clients (the `cloud` crate, shared with the autoscaler).
 - `src/routes/` — the JSON API.

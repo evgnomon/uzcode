@@ -7,7 +7,8 @@ ones, tickets, a fake shell on each socket that echoes and ends on
 `exit`, and a work package board with one package in each state that
 moves as it's told. GET /_log tells what it saw; POST /_permissions sets
 what the account holds, POST /_refuse has the next move refused with a
-reason, POST /_take has drive take packages, and POST /_board puts the
+reason, POST /_take has drive take packages, POST /_need has packages need
+what no running uz has, and POST /_board puts the
 board back as it was.
 """
 import hashlib
@@ -56,6 +57,7 @@ packages = {}
 events = {}
 links = {}
 refusals = []
+waits = {}
 
 
 def package(n, title, state, priority, body="", drafted_with=None, repo="uzcode/uzcode"):
@@ -86,7 +88,7 @@ NAMING = ("Follows WP-2 and uzcode/uzcode#259 (also #12), as of uzcode/uzcode@17
 
 def board():
     """The board as the tests find it: a package in each state."""
-    for kept in (packages, events, links):
+    for kept in (packages, events, links, waits):
         kept.clear()
     package(1, "a proposal", "proposal", 0, "Line one.\nLine two, with ünïcode.", "a-model (openrouter)")
     package(2, "first in line", "backlog", 5)
@@ -122,6 +124,14 @@ async def take(request):
     return web.Response(status=204)
 
 
+async def need(request):
+    """A package needs what no running uz has: {"WP-2": ["kube:core"]}."""
+    for key, needs in (await request.json()).items():
+        packages[key].update(needs=needs)
+        waits[key] = needs
+    return web.Response(status=204)
+
+
 async def refuse(request):
     """The next move is refused with the reason it's given."""
     refusals.append(await request.json())
@@ -129,7 +139,8 @@ async def refuse(request):
 
 
 async def work_list(_):
-    return web.json_response({"packages": sorted(packages.values(), key=lambda p: (-p["priority"], p["id"]))})
+    return web.json_response({"packages": sorted(packages.values(), key=lambda p: (-p["priority"], p["id"])),
+                              "workers": [], "waits_for": waits})
 
 
 async def work_show(request):
@@ -137,7 +148,7 @@ async def work_show(request):
     if key not in packages:
         return web.json_response({"detail": f"There's no work package {key}."}, status=404)
     return web.json_response({**packages[key], "events": events[key], "links": links[key],
-                              "people": {ME: "t", DRIVE: "uz-drive"}})
+                              "people": {ME: "t", DRIVE: "uz-drive"}, "waits_for": waits.get(key, [])})
 
 
 async def work_propose(request):
@@ -161,6 +172,10 @@ async def work_move(request):
             return web.json_response({"detail": "The body changed since you read it."}, status=409)
         p.update(approved_by=ME, approved_at=AT, approved_sha=body["sha"])
         moved(key, "transition", ME, body["sha"], "backlog")
+    elif act == "plan" and "needs" in body:
+        log.append(f"needs {key} {' '.join(body['needs'])}")
+        p["needs"] = body["needs"]
+        waits.pop(key, None)
     elif act == "plan":
         log.append(f"plan {key} {body['priority']}")
         p["priority"] = body["priority"]
@@ -304,5 +319,6 @@ app.router.add_get("/_log", get_log)
 app.router.add_post("/_board", board_again)
 app.router.add_post("/_refuse", refuse)
 app.router.add_post("/_take", take)
+app.router.add_post("/_need", need)
 app.router.add_post("/_permissions", set_permissions)
 web.run_app(app, host="localhost", port=8000, print=None)

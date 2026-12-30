@@ -288,6 +288,11 @@ pub const TABLES: &[Table] = &[
         },
     },
     Table {
+        // The uz that ask for work, and what each has.
+        name: "work_workers",
+        placement: Placement::WholeSpace("a few rows, read together with the board"),
+    },
+    Table {
         // How far each linked issue has been told of its package's moves.
         name: "work_package_reflections",
         placement: Placement::InheritsFrom {

@@ -51,6 +51,7 @@ fn is_value_flag(flag: &str) -> bool {
         || flag == "--subagent-model"
         || flag == "--drive-repo"
         || flag == "--drive-name"
+        || flag == "--drive-has"
         || flag == "--forge"
         || flag == "--provider-order"
         || flag
@@ -137,6 +138,12 @@ fn main() -> ExitCode {
         let search = SEARCH_FLAGS.iter().find(|(f, _)| has(f)).map(|(_, s)| *s);
         uz::claude::LONG_CACHE.store(has("--long-cache"), std::sync::atomic::Ordering::Relaxed);
         uz::chat::NO_SUBAGENTS.store(has("--no-subagents"), std::sync::atomic::Ordering::Relaxed);
+        if has("--drive")
+            && let Some(why) = uz::chat::drive_has_problem()
+        {
+            eprintln!("uz: {why}");
+            return ExitCode::from(2);
+        }
         uz::chat::DRIVE.store(has("--drive"), std::sync::atomic::Ordering::Relaxed);
         uz::chat::SILENT.store(has("--silent"), std::sync::atomic::Ordering::Relaxed);
         uz::chat::EPHEMERAL.store(has("--ephemeral"), std::sync::atomic::Ordering::Relaxed);
@@ -181,7 +188,7 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     println!(
-        "Usage: uz --remote [--listen ADDR] [--new-url] [agent flags] | uz --tui [URL]\n       uz [--ask] [--output] [--commands] [--no-shell] [--long-cache] [--no-subagents] [--drive [--silent] [--drive-name NAME] [--drive-repo REPO] [--forge URL]] [--subagent-model MODEL] [--subagent-effort LEVEL] [--provider-order P1,P2] [--parallel|--exa|--duckduckgo] | <command> [<args>]\n"
+        "Usage: uz --remote [--listen ADDR] [--new-url] [agent flags] | uz --tui [URL]\n       uz [--ask] [--output] [--commands] [--no-shell] [--long-cache] [--no-subagents] [--drive [--silent] [--drive-name NAME] [--drive-has DEVICES] [--drive-repo REPO] [--forge URL]] [--subagent-model MODEL] [--subagent-effort LEVEL] [--provider-order P1,P2] [--parallel|--exa|--duckduckgo] | <command> [<args>]\n"
     );
     println!("With no command, uz is a coding agent: talk to it and it runs commands and");
     println!("edits files for you, through the providers in ~/.config/uzcode/agent.yaml:");
@@ -220,6 +227,8 @@ fn print_usage() {
     println!("Run as many as you like, here or in workspaces (`uz ws up NAME --drive`): each");
     println!("takes a package of its own, and the board says which is on what, by the name");
     println!("of its machine or --drive-name. --forge is where it clones repositories from.");
+    println!("Each tests what it has (tools, clusters, secrets, OS and architecture) and gets");
+    println!("only packages that need no more; `--drive-has hw:yubikey` names a device on it.");
     println!("`--ephemeral` (set in those workspaces) says it runs on a machine that's made");
     println!("new each time: pushing to main and removing files there need no yes.");
     println!("Every flag can also be set as UZ_<FLAG> (UZ_NO_SHELL=1) or under `uz:` in");

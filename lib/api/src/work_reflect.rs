@@ -610,6 +610,7 @@ mod tests {
             auto_title: false,
             body: "the body stays on the package".into(),
             repo: Some("uzcode/uzcode".into()),
+            needs: Vec::new(),
             state: State::Done,
             priority: 0,
             created_by: Uuid::nil(),
@@ -723,7 +724,11 @@ mod tests {
             .advance_work_package(key, &person, &Action::Approve { sha })
             .await
             .unwrap();
-        store.next_work_package(&drive).await.unwrap().unwrap();
+        store
+            .next_work_package(&drive, "", &[])
+            .await
+            .unwrap()
+            .unwrap();
         reflect(app, &forge, key).await.unwrap();
         let comments = comments_on(&mock, 7);
         assert_eq!(comments.len(), 3, "{comments:#?}");
@@ -746,7 +751,11 @@ mod tests {
             .advance_work_package(key, &person, &answer)
             .await
             .unwrap();
-        store.next_work_package(&drive).await.unwrap().unwrap();
+        store
+            .next_work_package(&drive, "", &[])
+            .await
+            .unwrap()
+            .unwrap();
         let commit = Link::new(LinkKind::Commit, "uzcode/uzcode@abcdef0123456789", None).unwrap();
         store
             .review_work_package(key, &drive, "made it", &[commit])

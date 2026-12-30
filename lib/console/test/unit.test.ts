@@ -41,6 +41,7 @@ import {
   moves,
   movesTo,
   packageKey,
+  parseNeeds,
   reorder,
   sha256,
   textPieces,
@@ -611,6 +612,12 @@ test("a package names the uz on it, or that handed it in", () => {
   assert.equal(workerOf({ state: "in_progress", worker: null }), null);
   // An API from before it says none.
   assert.equal(workerOf({ state: "in_progress" }), null);
+});
+
+test("needs are kind:name, as the API keeps them", () => {
+  assert.deepEqual(parseNeeds("Tool:podman, kube:core kube:core"), ["kube:core", "tool:podman"]);
+  assert.deepEqual(parseNeeds("  "), []);
+  for (const bad of ["silvermoon", "host:silvermoon", "kube:", "tool:a:b"]) assert.equal(parseNeeds(bad), null, bad);
 });
 
 test("a package's links go to the forge, its log says who did what", async () => {

@@ -20,7 +20,7 @@
 //! - the client: `--iam-client` (`UZ_IAM_CLIENT`, `iam_client:`), else
 //!   `uz-work`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -64,6 +64,47 @@ pub fn body_sha(body: &str) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+/// The kinds of capability a package can need, as the API has them.
+pub const CAPABILITY_KINDS: [&str; 6] = ["kube", "secret", "tool", "arch", "os", "hw"];
+
+/// How a need is written, for whoever writes one.
+pub const NEEDS_HOW: &str = "each as kind:name: kube:<kubectl context>, secret:<name> \
+     (cloudflare, hetzner, upcloud, s3), tool:<command>, arch:amd64 or arm64, os:linux, windows \
+     or macos, hw:<device>; never a machine's name";
+
+/// `value` as a capability: `kind:name` in lower case, `arch:` by its
+/// Debian name; `None` when it isn't one.
+pub fn capability(value: &str) -> Option<String> {
+    let value = value.trim().to_ascii_lowercase();
+    let (kind, name) = value.split_once(':')?;
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"._+-".contains(&b);
+    if !CAPABILITY_KINDS.contains(&kind)
+        || !(1..=64).contains(&name.len())
+        || !name.bytes().all(plain)
+    {
+        return None;
+    }
+    Some(match (kind, name) {
+        ("arch", "x86_64") => "arch:amd64".into(),
+        ("arch", "aarch64") => "arch:arm64".into(),
+        _ => value,
+    })
+}
+
+/// The needs in `given`, each once; an error naming the first that isn't
+/// one.
+pub fn needs_of<S: AsRef<str>>(given: &[S]) -> Result<Vec<String>> {
+    let mut needs = Vec::new();
+    for need in given.iter().map(S::as_ref).filter(|n| !n.trim().is_empty()) {
+        match capability(need) {
+            Some(need) if needs.contains(&need) => {}
+            Some(need) => needs.push(need),
+            None => bail!("{need:?} is no need: {NEEDS_HOW}"),
+        }
+    }
+    Ok(needs)
 }
 
 /// Where the API and IAM are, as the flags or the user config say.
@@ -372,6 +413,12 @@ fn indent(body: &str, by: &str) -> String {
         .collect()
 }
 
+/// A list in the API's answer, joined with commas; empty for none.
+fn listed(value: &Value) -> String {
+    let names: Vec<&str> = value.as_array().into_iter().flatten().map(text).collect();
+    names.join(", ")
+}
+
 /// The board, a package a line, first to go first.
 pub fn list_text(answer: &Value) -> String {
     let packages = answer["packages"].as_array().cloned().unwrap_or_default();
@@ -387,7 +434,7 @@ pub fn list_text(answer: &Value) -> String {
         .iter()
         .map(|p| {
             format!(
-                "{:width$}  {:<11}  {:>4}  {}{}{}{}\n",
+                "{:width$}  {:<11}  {:>4}  {}{}{}{}{}\n",
                 text(&p["key"]),
                 text(&p["state"]),
                 p["priority"].as_i64().unwrap_or(0),
@@ -405,9 +452,114 @@ pub fn list_text(answer: &Value) -> String {
                     Some(worker) => format!("  [{worker}]"),
                     None => String::new(),
                 },
+                match listed(&answer["waits_for"][text(&p["key"])]) {
+                    waits if waits.is_empty() => String::new(),
+                    waits => format!("  waits for {waits}: no running uz has it"),
+                },
             )
         })
         .collect()
+}
+
+/// What a package needs, in a line.
+pub fn needs_text(package: &Value) -> String {
+    let key = text(&package["key"]);
+    match listed(&package["needs"]) {
+        needs if needs.is_empty() => format!("{key} needs nothing: any uz may take it\n"),
+        needs => format!("{key} needs {needs}\n"),
+    }
+}
+
+/// The uz that asked for work lately and what each has, then what only one
+/// machine has, with the open packages that need it: what the others have
+/// to get before that machine can stop.
+pub fn workers_text(answer: &Value) -> String {
+    let workers: Vec<&Value> = answer["workers"].as_array().into_iter().flatten().collect();
+    if workers.is_empty() {
+        return "No uz asked for work in the last week.\n".into();
+    }
+    let mut out = String::new();
+    let mut on: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for w in &workers {
+        let (name, machine) = (text(&w["name"]), text(&w["machine"]));
+        out += &format!(
+            "{name}{}  {}\n",
+            match machine == name {
+                true => String::new(),
+                false => format!(" on {machine}"),
+            },
+            match w["running"].as_bool() {
+                Some(true) => "running".to_string(),
+                _ => format!("last seen {}", when(&w["seen_at"])),
+            }
+        );
+        out += &match listed(&w["has"]) {
+            has if has.is_empty() => "  didn't say what it has\n".into(),
+            has => wrapped(&has, "  ", 78),
+        };
+        for has in w["has"].as_array().into_iter().flatten() {
+            on.entry(text(has)).or_default().insert(machine);
+        }
+    }
+    let needed = |capability: &str| -> Vec<&str> {
+        answer["packages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|p| !matches!(text(&p["state"]), "done" | "dropped"))
+            .filter(|p| {
+                let needs = p["needs"].as_array();
+                needs.into_iter().flatten().any(|n| n == capability)
+            })
+            .map(|p| text(&p["key"]))
+            .collect()
+    };
+    let machines: BTreeSet<&str> = workers.iter().map(|w| text(&w["machine"])).collect();
+    if machines.len() < 2 {
+        return out;
+    }
+    for machine in machines {
+        let mut only: Vec<(&str, Vec<&str>)> = on
+            .iter()
+            .filter(|(_, at)| at.len() == 1 && at.contains(machine))
+            .map(|(capability, _)| (*capability, needed(capability)))
+            .collect();
+        if only.is_empty() {
+            continue;
+        }
+        only.sort_by_key(|(capability, keys)| (std::cmp::Reverse(keys.len()), *capability));
+        out += &format!("\nOnly {machine} has:\n");
+        for (capability, keys) in only.iter().filter(|(_, keys)| !keys.is_empty()) {
+            out += &format!("  {capability}, for {}\n", keys.join(", "));
+        }
+        let idle: Vec<&str> = only
+            .iter()
+            .filter(|(_, keys)| keys.is_empty())
+            .map(|(capability, _)| *capability)
+            .collect();
+        if !idle.is_empty() {
+            let idle = format!("no open package needs: {}", idle.join(", "));
+            out += &wrapped(&idle, "  ", 78);
+        }
+    }
+    out
+}
+
+/// `text` broken at spaces into lines of `width` at most, each after `by`.
+fn wrapped(text: &str, by: &str, width: usize) -> String {
+    let mut out = String::new();
+    let mut line = String::new();
+    for word in text.split(' ') {
+        if !line.is_empty() && by.len() + line.len() + 1 + word.len() > width {
+            out += &format!("{by}{line}\n");
+            line.clear();
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    out + &format!("{by}{line}\n")
 }
 
 /// How many uz are at work, and which packages each is on: those in
@@ -505,6 +657,14 @@ pub fn head_text(answer: &Value, people: &BTreeMap<String, String>) -> String {
             "review" => format!("handed in by the uz on {worker}\n"),
             _ => format!("the uz on {worker} is on it\n"),
         };
+    }
+    match listed(&answer["needs"]) {
+        needs if needs.is_empty() => {}
+        needs => out += &format!("needs {needs}\n"),
+    }
+    match listed(&answer["waits_for"]) {
+        waits if waits.is_empty() => {}
+        waits => out += &format!("waits for {waits}: no running uz has it\n"),
     }
     if let Some(model) = answer["drafted_with"].as_str() {
         out += &format!(
@@ -913,6 +1073,76 @@ mod tests {
         p["state"] = json!("review");
         let out = show_text(&p);
         assert!(out.contains("\nhanded in by the uz on dev-1\n"), "{out}");
+    }
+
+    #[test]
+    fn a_need_is_a_kind_and_a_name() {
+        assert_eq!(
+            needs_of(&["kube:core", " Arch:aarch64", "kube:core", ""]).unwrap(),
+            ["kube:core", "arch:arm64"]
+        );
+        for bad in ["core", "host:silvermoon", "kube:", "tool:a b"] {
+            assert!(needs_of(&[bad]).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn says_what_a_package_needs_and_waits_for() {
+        let mut p = package();
+        assert!(!show_text(&p).contains("needs"));
+        p["state"] = json!("backlog");
+        p["needs"] = json!(["kube:core", "tool:podman"]);
+        p["waits_for"] = json!(["kube:core"]);
+        let out = show_text(&p);
+        assert!(
+            out.contains(
+                "\nneeds kube:core, tool:podman\nwaits for kube:core: no running uz has it\n"
+            ),
+            "{out}"
+        );
+        let board = json!({"packages": [p], "waits_for": {"WP-3": ["kube:core"]}});
+        assert!(
+            list_text(&board).ends_with("  waits for kube:core: no running uz has it\n"),
+            "{}",
+            list_text(&board)
+        );
+    }
+
+    #[test]
+    fn says_what_only_one_machine_has() {
+        let uz = |name: &str, machine: &str, has: &[&str], running: bool| {
+            json!({"name": name, "machine": machine, "has": has, "running": running,
+                   "seen_at": "2026-12-30T10:00:00Z"})
+        };
+        let answer = json!({
+            "packages": [
+                {"key": "WP-1", "state": "backlog", "needs": ["kube:core"]},
+                {"key": "WP-2", "state": "parked", "needs": ["kube:core", "secret:s3"]},
+                {"key": "WP-3", "state": "done", "needs": ["tool:hugo"]},
+            ],
+            "workers": [
+                uz("desk", "desk", &["kube:core", "os:linux", "secret:s3", "tool:hugo"], true),
+                uz("desk-2", "desk", &["kube:core", "os:linux", "secret:s3", "tool:hugo"], false),
+                uz("pod", "pod", &["os:linux"], true),
+            ],
+        });
+        let out = workers_text(&answer);
+        assert!(
+            out.starts_with("desk  running\n  kube:core, os:linux"),
+            "{out}"
+        );
+        assert!(
+            out.contains("desk-2 on desk  last seen 2026-12-30 10:00 UTC\n"),
+            "{out}"
+        );
+        assert!(
+            out.ends_with(
+                "\nOnly desk has:\n  kube:core, for WP-1, WP-2\n  secret:s3, for WP-2\n  no \
+                 open package needs: tool:hugo\n"
+            ),
+            "{out}"
+        );
+        assert!(workers_text(&json!({"packages": []})).starts_with("No uz asked"));
     }
 
     #[test]

@@ -320,6 +320,78 @@ pub(super) fn made(key: &str) -> Vec<Made> {
     out
 }
 
+/// What the turns on a package left, for the uz that takes it over.
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct Left {
+    /// The newest commit in each repo that's on a remote, with its branches:
+    /// `owner/name@sha on origin/wp-7`.
+    pub pushed: Vec<String>,
+    /// The commits only this machine has: `sha in <dir>`.
+    pub unpushed: Vec<String>,
+    /// The checkouts with changes nobody committed, not all of them this
+    /// turn's, maybe.
+    pub uncommitted: Vec<String>,
+}
+
+/// What the turns on `key` left in the checkouts `dirs` are in, and in
+/// those this turn committed in.
+pub(super) fn left(key: &str, dirs: &[PathBuf]) -> Left {
+    let noted = commits_file()
+        .and_then(|f| std::fs::read_to_string(f).ok())
+        .unwrap_or_default();
+    let mut tops: Vec<String> = dirs
+        .iter()
+        .filter_map(|d| git(&d.to_string_lossy(), &["rev-parse", "--show-toplevel"]))
+        .chain(
+            noted
+                .lines()
+                .filter_map(|l| Some(l.split_once('\t')?.0.to_string())),
+        )
+        .collect();
+    tops.sort_unstable();
+    tops.dedup();
+    let mut left = Left::default();
+    for top in &tops {
+        left_in(top, key, &mut left);
+    }
+    left
+}
+
+fn left_in(dir: &str, key: &str, left: &mut Left) {
+    // Whichever turn made them: by the trailer, not by what this one noted.
+    let grep = format!("--grep=^Work-Package: {key}$");
+    let log = |args: &[&str]| {
+        let args = [&["log", "--format=%h", &grep], args].concat();
+        git(dir, &args).unwrap_or_default()
+    };
+    for sha in log(&["--branches", "HEAD", "--not", "--remotes"]).lines() {
+        left.unpushed.push(format!("{sha} in {dir}"));
+    }
+    let newest = log(&["-1", "--remotes"]);
+    if !newest.is_empty() {
+        let refs = git(
+            dir,
+            &[
+                "for-each-ref",
+                "--format=%(refname:lstrip=2)",
+                "--contains",
+                &newest,
+                "refs/remotes",
+            ],
+        )
+        .unwrap_or_default();
+        let on: Vec<&str> = refs.lines().filter(|r| !r.ends_with("/HEAD")).collect();
+        left.pushed.push(format!(
+            "{}@{newest} on {}",
+            repo_of(dir).unwrap_or_else(|| dir.to_string()),
+            on.join(", ")
+        ));
+    }
+    if git(dir, &["status", "--porcelain"]).is_some_and(|s| !s.is_empty()) {
+        left.uncommitted.push(dir.to_string());
+    }
+}
+
 /// A string cut to `max` chars, saying how much was left out.
 fn cut(text: &str, max: usize) -> String {
     match text.char_indices().nth(max) {
@@ -589,6 +661,50 @@ mod tests {
         run(&["commit", "-q", "--allow-empty", "-m", "plain"], &quiet);
         let message = run(&["log", "-1", "--format=%B"], &[]);
         assert!(!message.contains("Work-Package"), "{message}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// WP-48's first commit was only in one pod's checkout: what isn't on a
+    /// remote is seen, whichever turn made it, and what is names its branch.
+    #[test]
+    fn sees_what_only_this_machine_has() {
+        let tmp = std::env::temp_dir().join(format!("uz-left-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let run = |dir: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(dir)
+                .args(["-c", "user.name=a", "-c", "user.email=a@b"])
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+        };
+        run(&tmp, &["init", "-q", "--bare", "remote"]);
+        run(&tmp, &["init", "-q", "-b", "main", "repo"]);
+        let repo = tmp.join("repo");
+        run(&repo, &["remote", "add", "origin", "../remote"]);
+        let commit = |message: &str| run(&repo, &["commit", "-q", "--allow-empty", "-m", message]);
+        commit("another package's\n\nWork-Package: WP-48");
+        commit("mine\n\nWork-Package: WP-4");
+        let see = || {
+            let mut left = Left::default();
+            left_in(&repo.to_string_lossy(), "WP-4", &mut left);
+            left
+        };
+        let left = see();
+        assert_eq!(left.unpushed.len(), 1, "{left:?}");
+        assert!(left.pushed.is_empty() && left.uncommitted.is_empty());
+
+        run(&repo, &["push", "-q", "origin", "HEAD:refs/heads/wp-4"]);
+        std::fs::write(repo.join("new"), "x").unwrap();
+        let left = see();
+        assert!(left.unpushed.is_empty(), "{left:?}");
+        assert_eq!(left.pushed.len(), 1);
+        assert!(left.pushed[0].ends_with(" on origin/wp-4"), "{left:?}");
+        assert_eq!(left.uncommitted.len(), 1);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

@@ -33,7 +33,9 @@ import {
   linkText,
   moves,
   movesTo,
+  NEEDS_HINT,
   packageKey,
+  parseNeeds,
   personName,
   REORDERED,
   reorder,
@@ -45,6 +47,7 @@ import {
   workHref,
   WORK_STATES,
   type MoveAct,
+  type WorkBoard,
   type WorkDetail,
   type WorkEvent,
   type WorkPackage,
@@ -117,6 +120,7 @@ type Moving = {
 
 function Board({ permissions }: { permissions?: string[] }) {
   const [packages, setPackages] = useState<WorkPackage[] | null>(null);
+  const [waits, setWaits] = useState<Record<string, string[]>>({});
   const [error, setError] = useState<ReactNode>("");
   /** Why the last move didn't happen; it stays until the next one. */
   const [refusal, setRefusal] = useState<ReactNode>("");
@@ -136,10 +140,11 @@ function Board({ permissions }: { permissions?: string[] }) {
     if (inHand.current) return;
     const n = ++looks.current;
     const latest = () => n === looks.current && !inHand.current;
-    get<{ packages: WorkPackage[] }>("/work")
+    get<WorkBoard>("/work")
       .then((l) => {
         if (!latest()) return;
         setPackages(l.packages);
+        setWaits(l.waits_for ?? {});
         setError("");
       })
       .catch((err: Error) => latest() && setError(problem(err)));
@@ -275,6 +280,7 @@ function Board({ permissions }: { permissions?: string[] }) {
                 key={s}
                 state={s}
                 packages={cols[s]}
+                waits={waits}
                 permissions={permissions}
                 reorderable={canPlan && REORDERED.includes(s)}
                 onOrder={(from, to) => void order(s, from, to)}
@@ -304,6 +310,22 @@ function Board({ permissions }: { permissions?: string[] }) {
         />
       ) : null}
     </>
+  );
+}
+
+/** What a uz has to have to take a package, and which of it no running uz has. */
+function Needs({ needs = [], waits = [], className }: { needs?: string[]; waits?: string[]; className?: string }) {
+  if (needs.length === 0) return null;
+  return (
+    <span className={className} data-testid="needs">
+      needs <span className="font-mono text-foreground">{needs.join(", ")}</span>
+      {waits.length > 0 ? (
+        <span className="text-failed" data-testid="waits">
+          {" "}
+          · no running uz has {waits.join(", ")}
+        </span>
+      ) : null}
+    </span>
   );
 }
 
@@ -487,6 +509,7 @@ function ApproveForm({ wp, onChanged, onCancel }: { wp: WorkDetail; onChanged: (
 function Column({
   state,
   packages,
+  waits,
   permissions,
   reorderable,
   onOrder,
@@ -500,6 +523,8 @@ function Column({
 }: {
   state: WorkState;
   packages: WorkPackage[];
+  /** What packages need that no running uz has, by key. */
+  waits: Record<string, string[]>;
   permissions?: string[];
   reorderable: boolean;
   onOrder: (from: number, to: number) => void;
@@ -590,6 +615,7 @@ function Column({
                 <span className="font-mono text-foreground">{workerOf(p)}</span>
               </p>
             ) : null}
+            <Needs needs={p.needs} waits={waits[p.key]} className="mt-1 block text-xs text-muted-foreground [overflow-wrap:anywhere]" />
             <div className="mt-1 flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground">
               <span className="truncate font-mono" title={p.repo ? `Priority ${p.priority}, in ${p.repo}` : `Priority ${p.priority}`}>
                 {p.repo ? `${p.repo} · ` : ""}
@@ -759,6 +785,7 @@ function PackageView({ wp, permissions, onChanged }: { wp: WorkDetail; permissio
             </a>
           ) : null}
           <span>priority {wp.priority}</span>
+          <Needs needs={wp.needs} waits={wp.waits_for} />
           <span title={new Date(wp.created_at).toLocaleString()}>
             proposed by {who(wp.created_by)} {when(wp.created_at)}
           </span>
@@ -789,6 +816,7 @@ function PackageView({ wp, permissions, onChanged }: { wp: WorkDetail; permissio
       {may.drop || may.plan ? (
         <div className="mb-6 flex flex-wrap items-start gap-6">
           {may.plan ? <Plan wp={wp} onChanged={onChanged} /> : null}
+          {may.plan ? <PlanNeeds wp={wp} onChanged={onChanged} /> : null}
           {may.drop ? <Drop wp={wp} onChanged={onChanged} /> : null}
         </div>
       ) : null}
@@ -952,6 +980,38 @@ function Plan({ wp, onChanged }: { wp: WorkDetail; onChanged: () => void }) {
           </Button>
         </span>
       </label>
+      {error ? <ErrorNote>{error}</ErrorNote> : null}
+    </form>
+  );
+}
+
+/** What a uz has to have to take it; the approval stands, as this changes who does it and not what. */
+function PlanNeeds({ wp, onChanged }: { wp: WorkDetail; onChanged: () => void }) {
+  const now = (wp.needs ?? []).join(", ");
+  const [text, setText] = useState(now);
+  const { busy, error, act } = useAct(onChanged);
+  useEffect(() => setText(now), [now]);
+  const needs = parseNeeds(text);
+  const same = needs?.join(", ") === now;
+  return (
+    <form
+      aria-label="Needs"
+      className="text-xs"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (needs && !same) void act(() => post(path(wp, "plan"), { needs }));
+      }}
+    >
+      <label className="block text-muted-foreground">
+        Needs (only a uz that has them takes it)
+        <span className="mt-1 flex gap-2">
+          <Input value={text} onChange={(e) => setText(e.target.value)} placeholder="kube:core" title={NEEDS_HINT} aria-invalid={!needs} className="h-8 w-64 font-mono" />
+          <Button type="submit" size="sm" variant="outline" disabled={busy || !needs || same}>
+            Set
+          </Button>
+        </span>
+      </label>
+      {needs ? null : <p className="mt-1 text-failed">Each is kind:name, like {NEEDS_HINT}.</p>}
       {error ? <ErrorNote>{error}</ErrorNote> : null}
     </form>
   );

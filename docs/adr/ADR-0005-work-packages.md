@@ -177,7 +177,7 @@ machine's (a workspace's is the workspace's), or `--drive-name`.
 
 ### What a package needs, and what a uz has
 
-*Added 2026-12-30, after WP-48. Decided, not built yet.*
+*Added 2026-12-30, after WP-48.*
 
 Not every uz can do every package. One on a workstation reaches `core` and
 its secrets, one in a workspace pod may have no `kubectl`, and some work
@@ -194,9 +194,10 @@ uz only packages whose needs it meets.
   `tool:podman`, `arch:arm64`, `os:windows`, `hw:yubikey`. It's never the
   name of a machine: which machine does the work may change, what the work
   takes doesn't.
-- **uz tests what it has**, when it starts and before each package it
-  takes: the OS and architecture it runs on, the tools on its PATH, a real
-  call to the cluster, the secrets it can read with nobody there. Only
+- **uz tests what it has**: the OS and architecture it runs on, the tools
+  on its PATH, a real call to the cluster, the secrets it can read with
+  nobody there. The last two are tested again every five minutes, and
+  whenever a turn says the package needs something. Only
   `hw:` is declared, with `--drive-has` (`UZ_DRIVE_HAS`, `drive_has:`),
   since there's no general way to test for it.
 - **`next` matches**: the caller sends what it has, and gets the first
@@ -211,8 +212,10 @@ uz only packages whose needs it meets.
   is parked, with the error. Handing back isn't a turn that failed, so it
   doesn't count towards triage.
 - **Nothing stays behind**: before it hands a package back, uz pushes what
-  it did to a branch, and the log names it. A commit that's only in one
-  pod's checkout is lost to the next uz.
+  it did to a branch (`wp-48`), and the log names it. A commit that's only
+  in one pod's checkout is lost to the next uz, so code refuses to hand
+  back while there is one, whichever turn made it. Changes nobody committed
+  are refused once: they may be somebody else's.
 - **The runway** leaves out packages the uz can't do. When it finds that
   one needs something the uz lacks, it adds the need instead of parking it.
 - **Who sets needs**: whoever writes the proposal, drive and the drafts
@@ -220,11 +223,18 @@ uz only packages whose needs it meets.
   aren't part of the approved sha256: a need only narrows who may take the
   package, never what is done. Drive can add one, only a person takes one
   away.
-- **The board says what waits for whom**: a package whose needs no uz seen
-  lately meets says so, with the needs that are missing. The same list,
-  per capability only one machine has, is the order in which to add
-  capabilities to pods; once it's empty for a machine, uz needn't drive
-  there any more.
+- **The board says what waits for whom**: a package in the backlog whose
+  needs no running uz meets says so, with the needs that are missing. A uz
+  runs when it asked for work in the last ten minutes, or is on a package
+  and asked in the last day. `uz work uz` lists them, and per machine what
+  only that one has, with the open packages that need it: the order in
+  which to add capabilities to pods. Once no open package needs any of it,
+  uz needn't drive there any more.
+
+As built: `needs` on `work_packages`, and `work_workers` for what each uz
+said it has (`lib/api/src/work/needs.rs`); `POST /work/{key}/needs`
+(`work.run`) hands back or adds a need, `POST /work/{key}/plan` sets them;
+uz's tests are `lib/uz/src/chat/drive/has.rs`.
 
 Needs send work to the right place; they give no access. Whoever holds
 drive's key can claim any capability, so what a uz can really do is still

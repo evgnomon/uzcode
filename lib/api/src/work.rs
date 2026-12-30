@@ -15,6 +15,7 @@
 //!    │                    └──────answer──── parked ◀──park
 //!    └─── editing an approved body (from backlog, parked)
 //!
+//! in_progress ──hand back, for a uz that has what it needs──▶ backlog
 //! dropped: from any state before done
 //! ```
 //!
@@ -51,6 +52,8 @@ use uuid::Uuid;
 use crate::error::AppError;
 use crate::schema;
 use crate::store::{self, Store};
+
+pub mod needs;
 
 /// Where a package is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -284,6 +287,9 @@ pub enum Action {
     Answer { answer: String },
     /// `in_progress` → `review`, with drive's summary.
     Finish { summary: String },
+    /// `in_progress` → `backlog`: the uz on it lacks what it needs, which
+    /// [`Store::need_for_work_package`] adds to it in the same transaction.
+    HandBack { note: String },
     /// `review` → `done`.
     Accept,
     /// `review` → `backlog`, the notes becoming part of drive's input:
@@ -304,6 +310,7 @@ impl Action {
             (Action::Park { .. }, InProgress | Backlog) => Some(Parked),
             (Action::Answer { .. }, Parked) => Some(Backlog),
             (Action::Finish { .. }, InProgress) => Some(Review),
+            (Action::HandBack { .. }, InProgress) => Some(Backlog),
             (Action::Accept, Review) => Some(Done),
             (Action::Reopen { .. }, Review) => Some(Backlog),
             (Action::Drop { .. }, from) if !from.is_closed() => Some(Dropped),
@@ -319,6 +326,7 @@ impl Action {
             Action::Park { .. } => "parked",
             Action::Answer { .. } => "answered",
             Action::Finish { .. } => "finished",
+            Action::HandBack { .. } => "handed back",
             Action::Accept => "accepted",
             Action::Reopen { .. } => "reopened",
             Action::Drop { .. } => "dropped",
@@ -335,6 +343,7 @@ impl Action {
             }
             Action::Answer { answer } => (EventKind::Answer, answer, None),
             Action::Finish { summary } => (EventKind::Summary, summary, None),
+            Action::HandBack { note } => (EventKind::Transition, note, None),
             Action::Reopen { notes } => (EventKind::Answer, notes, None),
             Action::Drop { reason } => (EventKind::Transition, reason, None),
         }
@@ -483,6 +492,8 @@ pub struct WorkPackage {
     /// `owner/name` on the forge: where the work is done; `None` leaves it
     /// to drive to work out from the body.
     pub repo: Option<String>,
+    /// The capabilities a uz has to have to take it ([`needs`]).
+    pub needs: Vec<String>,
     pub state: State,
     /// Higher goes first; the older package wins a tie.
     pub priority: i32,
@@ -502,7 +513,7 @@ pub struct WorkPackage {
     pub updated_at: DateTime<Utc>,
 }
 
-const PACKAGE: &str = "id, key, title, auto_title, body, repo, state, priority, created_by, \
+const PACKAGE: &str = "id, key, title, auto_title, body, repo, needs, state, priority, created_by, \
                        approved_by, approved_at, approved_sha, drafted_with, worker, created_at, \
                        updated_at";
 
@@ -639,6 +650,8 @@ pub struct NewPackage<'a> {
     pub body: &'a str,
     /// `owner/name`, or empty for none.
     pub repo: &'a str,
+    /// The capabilities it takes, `kind:name` each.
+    pub needs: &'a [String],
     pub priority: i32,
     /// The model that drafted it from issues; it then links at least one
     /// issue in `links`, the ones it was drafted from.
@@ -652,6 +665,9 @@ pub struct NewPackage<'a> {
 pub struct Edit<'a> {
     pub title: Option<&'a str>,
     pub body: Option<&'a str>,
+    /// Only a proposal's: an approved package's are planned
+    /// ([`Store::set_work_package_needs`]).
+    pub needs: Option<&'a [String]>,
 }
 
 fn check_title(title: &str) -> WorkResult<&str> {
@@ -912,7 +928,10 @@ async fn apply(
             action: action.verb(),
         });
     };
-    if matches!(action, Action::Park { .. } | Action::Finish { .. }) {
+    if matches!(
+        action,
+        Action::Park { .. } | Action::Finish { .. } | Action::HandBack { .. }
+    ) {
         with_worker(package, actor, action.verb())?;
     }
     if let Some(missing) = action.missing() {
@@ -1033,13 +1052,14 @@ impl Store {
             }
             None => None,
         };
+        let needs = needs::checked(new.needs)?;
         let now = Utc::now();
         let mut tx = self.work_tx().await?;
         let package: WorkPackage = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "INSERT INTO work_packages
                  (title, auto_title, body, repo, state, priority, created_by, drafted_with,
-                  created_at, updated_at)
-             VALUES ($1, $2, $3, $4, 'proposal', $5, $6, $7, $8, $8)
+                  created_at, updated_at, needs)
+             VALUES ($1, $2, $3, $4, 'proposal', $5, $6, $7, $8, $8, $9)
              RETURNING {PACKAGE}"
         )))
         .bind(title)
@@ -1050,6 +1070,7 @@ impl Store {
         .bind(actor)
         .bind(drafted_with)
         .bind(now)
+        .bind(needs)
         .fetch_one(&mut *tx)
         .await?;
         let event = NewEvent {
@@ -1117,28 +1138,39 @@ impl Store {
     }
 
     /// Drive taking its next package: the backlog's first by priority with
-    /// nothing blocking it, now `in_progress` with the uz that asked as its
-    /// `worker`; `None` when there's none. Any number of them may ask at
-    /// once: each gets a package of its own.
+    /// nothing blocking it and all it needs in what the uz that asked
+    /// `has`, now `in_progress` with that uz, on `machine`, as its
+    /// `worker`; `None` when there's none. At one priority the package that
+    /// needs more goes first, so a uz that can do much isn't on what any
+    /// other could do. Any number of them may ask at once: each gets a
+    /// package of its own.
     /// One whose body doesn't match its approval (changed behind the
     /// store's back) goes back to `proposal` instead, like an edit would
     /// have sent it, and the next one is taken.
     pub async fn next_work_package(
         &self,
         actor: impl Into<By<'_>>,
+        machine: &str,
+        has: &[String],
     ) -> WorkResult<Option<WorkPackage>> {
         let actor = actor.into();
+        let has = needs::understood(has);
+        if let Some(name) = actor.worker {
+            self.saw_worker(name, machine, &has).await?;
+        }
         loop {
             let mut tx = self.work_tx().await?;
             let package: Option<WorkPackage> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "SELECT {PACKAGE} FROM work_packages p WHERE state = 'backlog'
+                   AND needs <@ $1
                    AND NOT EXISTS (
                        SELECT 1 FROM work_package_links l JOIN work_packages b ON b.id = l.package_id
                        WHERE l.kind = 'package' AND l.relation = 'blocks'
                          AND l.target_package_id = p.id AND b.state NOT IN ('done', 'dropped'))
-                 ORDER BY priority DESC, id LIMIT 1
+                 ORDER BY priority DESC, cardinality(needs) DESC, id LIMIT 1
                  FOR UPDATE OF p SKIP LOCKED"
             )))
+            .bind(&has)
             .fetch_optional(&mut *tx)
             .await?;
             let Some(package) = package else {
@@ -1179,6 +1211,15 @@ impl Store {
                 action: "edited",
             });
         };
+        if let Some(needs) = edit.needs {
+            if package.state != State::Proposal {
+                return Err(WorkError::Invalid(format!(
+                    "{} is approved: what it needs is planned (work.plan), not edited",
+                    package.key
+                )));
+            }
+            needs::change(&mut tx, &package, actor, &needs::checked(needs)?, "").await?;
+        }
         let now = Utc::now();
         if let Some(title) = title {
             set_title(&mut tx, &package, actor, title, false, now).await?;
@@ -1588,6 +1629,9 @@ mod tests {
             Action::Finish {
                 summary: "done it".into(),
             },
+            Action::HandBack {
+                note: "it takes kube:core".into(),
+            },
             Action::Accept,
             Action::Reopen {
                 notes: "one more thing".into(),
@@ -1607,6 +1651,7 @@ mod tests {
             Action::Park { .. } => &[(InProgress, Parked), (Backlog, Parked)],
             Action::Answer { .. } => &[(Parked, Backlog)],
             Action::Finish { .. } => &[(InProgress, Review)],
+            Action::HandBack { .. } => &[(InProgress, Backlog)],
             Action::Accept => &[(Review, Done)],
             Action::Reopen { .. } => &[(Review, Backlog)],
             Action::Drop { .. } => &[
@@ -1727,7 +1772,7 @@ mod tests {
 
     // -- On a database ---------------------------------------------------
 
-    fn new_package(title: &str) -> NewPackage<'_> {
+    pub(crate) fn new_package(title: &str) -> NewPackage<'_> {
         NewPackage {
             title,
             body: "do the thing",
@@ -1736,7 +1781,7 @@ mod tests {
         }
     }
 
-    async fn approve(store: &Store, key: &str, by: &Uuid) -> WorkPackage {
+    pub(crate) async fn approve(store: &Store, key: &str, by: &Uuid) -> WorkPackage {
         let body = store.work_package(key).await.unwrap().body;
         let sha = body_sha(&body);
         store
@@ -1912,6 +1957,7 @@ mod tests {
         let edit = Edit {
             title: Some("pinned"),
             body: Some("do the thing"),
+            ..Edit::default()
         };
         let renamed = store.edit_work_package(key, &person, edit).await.unwrap();
         assert_eq!(renamed.title, "pinned");
@@ -2027,7 +2073,11 @@ mod tests {
         let early = store.retitle_work_package(key, &drive, "Board speed").await;
         assert!(matches!(early, Err(WorkError::Refused { .. })));
         let approved = approve(store, key, &person).await;
-        let taken = store.next_work_package(&drive).await.unwrap().unwrap();
+        let taken = store
+            .next_work_package(&drive, "", &[])
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(taken.key, key);
         for bad in [" ", "two\nlines", &"x".repeat(TITLE_CHARS + 1)] {
             let refused = store.retitle_work_package(key, &drive, bad).await;
@@ -2160,7 +2210,11 @@ mod tests {
             .await
             .unwrap();
 
-        let next = store.next_work_package(&drive).await.unwrap().unwrap();
+        let next = store
+            .next_work_package(&drive, "", &[])
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!((&next.key, next.state), (high, State::InProgress));
         let tampered = store.work_package(tampered).await.unwrap();
         assert_eq!(
@@ -2176,9 +2230,16 @@ mod tests {
         assert_eq!((event.kind, event.actor), (EventKind::Edit, drive));
         assert_eq!(event.to_state, Some(State::Proposal));
 
-        let next = store.next_work_package(&drive).await.unwrap().unwrap();
+        let next = store
+            .next_work_package(&drive, "", &[])
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(&next.key, low);
-        assert_eq!(store.next_work_package(&drive).await.unwrap(), None);
+        assert_eq!(
+            store.next_work_package(&drive, "", &[]).await.unwrap(),
+            None
+        );
 
         // Once its blocker is done, the blocked one comes up.
         let finish = Action::Finish {
@@ -2188,12 +2249,19 @@ mod tests {
             .advance_work_package(low, &drive, &finish)
             .await
             .unwrap();
-        assert_eq!(store.next_work_package(&drive).await.unwrap(), None);
+        assert_eq!(
+            store.next_work_package(&drive, "", &[]).await.unwrap(),
+            None
+        );
         store
             .advance_work_package(low, &person, &Action::Accept)
             .await
             .unwrap();
-        let next = store.next_work_package(&drive).await.unwrap().unwrap();
+        let next = store
+            .next_work_package(&drive, "", &[])
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(&next.key, blocked);
 
         // The board lists a column first to go first.

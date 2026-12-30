@@ -46,6 +46,8 @@ export type WorkPackage = {
   /** `owner/name` on the forge: where the work is done; null leaves it to
    * drive to work out from the body. */
   repo: string | null;
+  /** What a uz has to have to take it, `kind:name` each: `kube:core`. */
+  needs?: string[];
   state: WorkState;
   /** Higher goes first; the older package wins a tie. */
   priority: number;
@@ -93,7 +95,21 @@ export type WorkDetail = WorkPackage & {
   links: WorkLink[];
   /** A name for each id the package names. */
   people: Record<string, string>;
+  /** In the backlog: what it needs that no running uz has. */
+  waits_for?: string[];
 };
+
+/** GET /work: the packages, and what each in the backlog needs that no running uz has, by key. */
+export type WorkBoard = { packages: WorkPackage[]; waits_for?: Record<string, string[]> };
+
+/** What a need is, for whoever types one. */
+export const NEEDS_HINT = "kube:core, secret:cloudflare, tool:podman, arch:arm64, os:windows, hw:yubikey";
+
+/** The needs typed as `text`, with commas or spaces between, as the API keeps them; null when one isn't kind:name. */
+export function parseNeeds(text: string): string[] | null {
+  const needs = [...new Set(text.toLowerCase().split(/[\s,]+/).filter(Boolean))].sort();
+  return needs.every((n) => /^(kube|secret|tool|arch|os|hw):[a-z0-9._+-]{1,64}$/.test(n)) ? needs : null;
+}
 
 /** Where the work is: the forge the links point into. */
 export const FORGE = "https://git.clusterlean.com";
@@ -319,6 +335,7 @@ export function eventText(e: WorkEvent): string {
       if (!e.from_state) return "proposed it";
       if (e.to_state === "backlog" && e.from_state === "proposal") return "approved it";
       if (e.to_state === "in_progress" && e.from_state === "backlog") return "started it";
+      if (e.to_state === "backlog" && e.from_state === "in_progress") return "handed it back";
       if (e.to_state === "done") return "accepted it";
       if (e.to_state === "dropped") return "dropped it";
       return `moved it to ${moved}`;
