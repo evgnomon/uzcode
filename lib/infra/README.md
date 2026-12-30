@@ -377,6 +377,11 @@ uz forward          # what else there is to forward, by namespace
 It works for any namespace, your own apps too (`uz forward shop`), and picks
 the same local ports every time, so bookmarks keep working.
 
+Pods on gVisor and services behind the mTLS gate come along as well: those
+connections go over `kubectl exec`, so they need the right to exec into the pod
+and open nothing on the cluster. Each port is tried first, and one that doesn't
+answer is listed with the reason.
+
 With RustFS on the cluster, vmui's Dashboards tab shows dashboards you keep
 in code: drop `.json` files in `~/.config/uzcode/kube/<context>/dashboards`
 (or wherever `obs_dashboards_dir` says) and run `uz kube sync -t obs`.
@@ -490,6 +495,12 @@ uz kube vault key FILE       # the key that opens them, locked with a passphrase
 Put that last file on a USB stick: without the key, nobody opens a backup, you
 included. With obs on, `VaultBackupStale` fires when the newest is over two
 hours old.
+
+**When its address doesn't answer,** `uz forward vaultwarden` goes straight to the
+vault's pod with your kubeconfig, past your edge and your DNS. Open the
+`https://localhost:8080` it prints in a browser and log in as always. The
+certificate is one uz makes for localhost, so the browser asks once whether to go
+on. For `bw`, set `NODE_EXTRA_CA_CERTS` to the file it names.
 
 ## A recovery kit, for the day the cluster is gone
 

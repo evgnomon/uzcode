@@ -68,7 +68,25 @@ pub async fn kubectl_json(context: &str, args: &[&str]) -> Result<Value> {
 pub struct Forward {
     /// `http://127.0.0.1:<local port>`.
     pub url: String,
-    _child: Child,
+    child: Child,
+}
+
+impl Forward {
+    /// Why kubectl couldn't open a connection in the pod, when it says so
+    /// within `wait`. It takes one on localhost before it knows.
+    pub async fn refusal(mut self, wait: std::time::Duration) -> Option<String> {
+        let mut lines = BufReader::new(self.child.stderr.take()?).lines();
+        tokio::time::timeout(wait, async {
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Some((_, why)) = line.split_once("an error occurred forwarding ") {
+                    return Some(why.trim_matches(['"', ' ']).to_string());
+                }
+            }
+            None
+        })
+        .await
+        .ok()?
+    }
 }
 
 /// Forwards a free local port to `port` of `target` (`svc/stalwart`,
@@ -124,7 +142,7 @@ pub async fn port_forward(
     tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
     Ok(Forward {
         url: format!("http://{local}"),
-        _child: child,
+        child,
     })
 }
 

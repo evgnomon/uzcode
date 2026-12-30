@@ -8,7 +8,7 @@ use clap::Parser;
 use std::collections::BTreeMap;
 use std::process::ExitCode;
 use tokio::signal::unix::{SignalKind, signal};
-use uz::forward::{self, Service, Taken};
+use uz::forward::{self, Dead, Service, Taken};
 use uz::kube::cluster::current_context;
 use uz::kube::remote::kubectl_json;
 use uz::workspace;
@@ -17,7 +17,9 @@ use uz::workspace;
 ///
 /// Name a namespace and every Service in it with a TCP port is forwarded,
 /// each to the same port on localhost when it's free, and started again
-/// when it drops. Ctrl-C stops them all.
+/// when it drops. Pods on gVisor and behind the mTLS gate work too, for
+/// whoever may `kubectl exec` into them. A port that doesn't answer is
+/// named with the reason. Ctrl-C stops them all.
 #[derive(Parser)]
 #[command(name = "uz forward", bin_name = "uz forward", version = env!("UZCODE_VERSION"), after_help = EXAMPLES)]
 struct Cli {
@@ -39,6 +41,7 @@ Examples:
   uz forward obs rustfs          more than one namespace
   uz forward obs/vmsingle        one Service
   uz forward rustfs/rustfs:9001  one port of it, the RustFS console
+  uz forward vaultwarden         the password vault, straight to its pod
   uz forward idiomatic-rs        your own apps, the same way
   uz forward ws                  what listens in your workspaces, as it comes and goes
   uz forward ws/dev:3000         one port of workspace dev, listening yet or not";
@@ -84,6 +87,7 @@ async fn run(cli: Cli) -> Result<()> {
         }
     }
     let mut services: Vec<Service> = Vec::new();
+    let mut dead: Vec<Dead> = Vec::new();
     // Workspaces whose ports are followed rather than named.
     let mut follow: Vec<String> = Vec::new();
     for (ns, picks) in &wanted {
@@ -98,7 +102,21 @@ async fn run(cli: Cli) -> Result<()> {
                 "{ns} has no Service with a TCP port to forward (uz forward lists the ones that do)"
             );
         }
-        services.extend(found);
+        let (found, lost) = forward::locate(&context, ns, found, &list).await?;
+        dead.extend(lost);
+        // Each is tried first, so what is printed answers.
+        let tried =
+            futures_util::future::join_all(found.into_iter().map(|s| forward::check(&context, s)));
+        for (service, lost) in tried.await {
+            services.extend(service);
+            dead.extend(lost);
+        }
+    }
+    for Dead { what, why } in &dead {
+        eprintln!("can't forward {what}: {why}");
+    }
+    if services.is_empty() && follow.is_empty() {
+        bail!("nothing left to forward on {context}");
     }
     let taken = Taken::default();
     forward::assign(&mut services, &taken, forward::is_free)?;
@@ -118,6 +136,17 @@ async fn run(cli: Cli) -> Result<()> {
     });
     for (service, at, what) in &rows {
         println!("  {service:w1$}  {at:w2$}  {what}");
+    }
+    if services
+        .iter()
+        .any(|s| s.ports.iter().any(|p| forward::https(s, p)))
+    {
+        let (_, pem) = uz::remote::localhost_tls()?;
+        println!(
+            "  https is with a certificate uz made for localhost: tell the browser to go on, \
+             or a client to trust {}",
+            pem.display()
+        );
     }
     for name in &follow {
         println!(

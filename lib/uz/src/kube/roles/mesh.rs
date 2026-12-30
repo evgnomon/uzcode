@@ -87,7 +87,7 @@ use crate::kube::{apply, get_json, kubectl, restricted_container};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// The ClusterIssuer every service's certificate comes from.
@@ -1453,6 +1453,41 @@ fn has_container(pod: &Value, name: &str) -> bool {
         .any(|c| c["name"] == name)
 }
 
+/// The ConfigMap of `pod`'s gate, when it has one.
+pub fn gate_config(pod: &Value) -> Option<&str> {
+    pod["spec"]["volumes"]
+        .as_array()?
+        .iter()
+        .find(|v| gated(pod) && v["name"] == "mesh-config")?["configMap"]["name"]
+        .as_str()
+}
+
+/// The app's port behind each door of a gate, by the door's, from the
+/// gate's ConfigMap (the bootstrap [`Gate::envoy_config`] wrote).
+pub fn app_ports(config: &Value) -> BTreeMap<u16, u16> {
+    let envoy: Value = config["data"]["envoy.yaml"]
+        .as_str()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+    let port = |address: &Value| {
+        let port = address["socket_address"]["port_value"].as_u64()?;
+        u16::try_from(port).ok()
+    };
+    let resources = &envoy["static_resources"];
+    let list = |k: &str| resources[k].as_array().into_iter().flatten();
+    list("listeners")
+        .filter_map(|l| {
+            let to = &l["filter_chains"][0]["filters"][0]["typed_config"]["cluster"];
+            let cluster = list("clusters").find(|c| c["name"] == *to)?;
+            let endpoint = &cluster["load_assignment"]["endpoints"][0]["lb_endpoints"][0];
+            Some((
+                port(&l["address"])?,
+                port(&endpoint["endpoint"]["address"])?,
+            ))
+        })
+        .collect()
+}
+
 /// The doors of every running gate in `pods`, each read from its gate's
 /// ConfigMap in `configs` (the bootstrap [`Gate::envoy_config`] wrote):
 /// its port, its callers and whether it takes a PROXY header. A gate
@@ -1464,7 +1499,6 @@ pub fn doorways(pods: &Value, configs: &Value) -> (Vec<Doorway>, Vec<String>) {
         let ns = pod["metadata"]["namespace"].as_str().unwrap_or_default();
         let name = pod["metadata"]["name"].as_str().unwrap_or_default();
         let ip = pod["status"]["podIP"].as_str().unwrap_or_default();
-        let spec = &pod["spec"];
         if !gated(pod)
             || pod["status"]["phase"] != "Running"
             || !pod["metadata"]["deletionTimestamp"].is_null()
@@ -1472,13 +1506,7 @@ pub fn doorways(pods: &Value, configs: &Value) -> (Vec<Doorway>, Vec<String>) {
         {
             continue;
         }
-        let config = spec["volumes"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|v| v["name"] == "mesh-config")
-            .and_then(|v| v["configMap"]["name"].as_str())
-            .unwrap_or_default();
+        let config = gate_config(pod).unwrap_or_default();
         let envoy = configs["items"]
             .as_array()
             .into_iter()

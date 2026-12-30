@@ -74,24 +74,6 @@ pub fn exec_args(context: &str, name: &str, command: &[&str]) -> Vec<String> {
     .collect()
 }
 
-/// What `kubectl exec` runs in a workspace for one connection `uz forward`
-/// brings home: connects to the port (its argument) on the workspace's
-/// loopback and relays it to stdin and stdout, passing on an end of
-/// input as a half close. Python, which every workspace image has.
-pub const RELAY: &str = r#"import socket, sys, threading
-s = socket.create_connection(("localhost", int(sys.argv[1])))
-def up():
-    i = sys.stdin.buffer.raw
-    while b := i.read(65536):
-        s.sendall(b)
-    s.shutdown(socket.SHUT_WR)
-threading.Thread(target=up, daemon=True).start()
-o = sys.stdout.buffer
-while b := s.recv(65536):
-    o.write(b)
-    o.flush()
-"#;
-
 /// The nodes `uz ws up` would put a workspace on that have no gVisor yet,
 /// as a line to say, or none when it runs on gVisor.
 pub fn runc_note(nodes: &[Node]) -> Option<String> {

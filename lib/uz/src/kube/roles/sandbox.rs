@@ -39,7 +39,8 @@
 //!   gate) and its own outgoing ones (mail, the issuer) use them.
 //! * The registry on [`CLASS`] ([`Settings::registry_class`]): nothing
 //!   reaches it but the Envoys, through its gate; its Service has the
-//!   gate's port alone, so a port-forward has nothing to talk to.
+//!   gate's port alone, so a port-forward has nothing to talk to (`uz
+//!   forward` goes over `kubectl exec` for such pods).
 //! * The console, its API and IAM on [`CLASS`] ([`Settings::console_class`],
 //!   [`Settings::iam_class`], #237): the pages, the API, and IAM's login
 //!   page and OpenID Connect issuer. Nothing port-forwards to them either:

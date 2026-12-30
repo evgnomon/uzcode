@@ -158,16 +158,22 @@ impl Identity {
                 key: std::fs::read(&key)?,
             });
         }
-        let made = Self::generate(name)?;
+        let params = rcgen::CertificateParams::new(vec![TLS_NAME.to_string()])?;
+        Self::create(dir, name, params)
+    }
+
+    /// A new one in `dir`, instead of any that's there.
+    fn create(dir: &Path, name: &str, params: rcgen::CertificateParams) -> Result<Self> {
+        let (crt, key) = (dir.join("identity.crt"), dir.join("identity.key"));
+        let made = Self::generate(name, params)?;
         write_private(&key, &made.key)?;
         write_private(&crt, &made.cert)?;
         Ok(made)
     }
 
-    fn generate(name: &str) -> Result<Self> {
+    fn generate(name: &str, mut params: rcgen::CertificateParams) -> Result<Self> {
         use p256::pkcs8::EncodePrivateKey;
         let key = P256Key::random();
-        let mut params = rcgen::CertificateParams::new(vec![TLS_NAME.to_string()])?;
         params
             .distinguished_name
             .push(rcgen::DnType::CommonName, name);
@@ -334,6 +340,66 @@ impl ServerCertVerifier for Pinned {
     }
 }
 
+/// How long [`localhost_tls`]'s certificate is good for, and used.
+const LOCALHOST_DAYS: i64 = 365;
+const LOCALHOST_USED_DAYS: u64 = 300;
+
+/// TLS for a server on this machine's loopback (`uz forward`), and the
+/// certificate as a PEM file, for a client that takes one to trust. It's
+/// self-signed, for `localhost` and the loopback addresses only, and can't
+/// sign another. It's kept in `dir`, so a browser told to trust it
+/// remembers, and made again before its year is over.
+fn localhost_tls_in(dir: &Path) -> Result<(rustls::ServerConfig, PathBuf)> {
+    let old = std::fs::metadata(dir.join("identity.crt"))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_none_or(|age| age.as_secs() > LOCALHOST_USED_DAYS * 86_400);
+    let name = "uz forward on localhost";
+    let identity = if old {
+        let names = ["localhost", "127.0.0.1", "::1"].map(String::from);
+        let mut params = rcgen::CertificateParams::new(names)?;
+        let day = |days: i64| {
+            use chrono::Datelike;
+            let d = chrono::Utc::now() + chrono::Duration::days(days);
+            rcgen::date_time_ymd(d.year(), d.month() as u8, d.day() as u8)
+        };
+        params.not_before = day(-1);
+        params.not_after = day(LOCALHOST_DAYS);
+        params.is_ca = rcgen::IsCa::ExplicitNoCa;
+        params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        Identity::create(dir, name, params)?
+    } else {
+        Identity::load_or_create(dir, name)?
+    };
+    use base64::Engine;
+    let text = base64::engine::general_purpose::STANDARD.encode(&identity.cert);
+    let lines: Vec<&str> = text
+        .as_bytes()
+        .chunks(64)
+        .filter_map(|l| std::str::from_utf8(l).ok())
+        .collect();
+    let pem = dir.join("localhost.pem");
+    write_private(
+        &pem,
+        format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            lines.join("\n")
+        )
+        .as_bytes(),
+    )?;
+    let config = rustls::ServerConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(vec![identity.cert.clone()], identity.key())?;
+    Ok((config, pem))
+}
+
+/// [`localhost_tls_in`] the user's own directory for it.
+pub fn localhost_tls() -> Result<(rustls::ServerConfig, PathBuf)> {
+    localhost_tls_in(&state_dir("forward")?)
+}
+
 /// The remote's TLS: its identity, and every client asked for a certificate.
 fn server_tls(identity: &Identity) -> Result<rustls::ServerConfig> {
     let provider = provider();
@@ -454,6 +520,10 @@ async fn recv<R: AsyncBufRead + Unpin>(reader: &mut R, max: u64) -> Result<Optio
 mod tests {
     use super::*;
 
+    fn params() -> rcgen::CertificateParams {
+        rcgen::CertificateParams::new(vec![TLS_NAME.to_string()]).unwrap()
+    }
+
     #[test]
     fn urls_round_trip() {
         let url = PairUrl {
@@ -480,8 +550,8 @@ mod tests {
     /// with another certificate is turned away.
     #[tokio::test]
     async fn mutual_tls_with_pinning() {
-        let server = Identity::generate("server").unwrap();
-        let client = Identity::generate("client").unwrap();
+        let server = Identity::generate("server", params()).unwrap();
+        let client = Identity::generate("client", params()).unwrap();
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_tls(&server).unwrap()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -524,5 +594,25 @@ mod tests {
             .connect(name, tcp)
             .await;
         assert!(wrong.is_err());
+    }
+
+    #[test]
+    fn the_certificate_for_localhost_is_kept_and_signs_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, pem) = localhost_tls_in(dir.path()).unwrap();
+        let first = std::fs::read(&pem).unwrap();
+        assert!(first.starts_with(b"-----BEGIN CERTIFICATE-----\n"));
+        // Kept from one run to the next: a browser's yes stays good.
+        localhost_tls_in(dir.path()).unwrap();
+        assert_eq!(std::fs::read(&pem).unwrap(), first);
+        // An old one is made again.
+        let aged = std::time::SystemTime::now()
+            - std::time::Duration::from_secs((LOCALHOST_USED_DAYS + 1) * 86_400);
+        std::fs::File::open(dir.path().join("identity.crt"))
+            .unwrap()
+            .set_modified(aged)
+            .unwrap();
+        localhost_tls_in(dir.path()).unwrap();
+        assert_ne!(std::fs::read(&pem).unwrap(), first);
     }
 }
