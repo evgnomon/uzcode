@@ -31,6 +31,7 @@ use sha2::{Digest, Sha256};
 
 use crate::login::{self, Login};
 
+pub mod budget;
 pub mod draft;
 pub mod rewrite;
 pub mod stats;
@@ -777,6 +778,9 @@ pub fn head_text(answer: &Value, people: &BTreeMap<String, String>) -> String {
     match listed(&answer["waits_for"]) {
         waits if waits.is_empty() => {}
         waits => out += &format!("waits for {waits}: no running uz has it\n"),
+    }
+    if let Some(line) = budget::line(answer) {
+        out += &format!("{line}\n");
     }
     if let Some(model) = answer["drafted_with"].as_str() {
         out += &format!(

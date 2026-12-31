@@ -187,6 +187,25 @@ impl Runner {
         self.call(Method::POST, &path, Some(body)).await.map(drop)
     }
 
+    /// What the turn named `turn` on a package has used so far, in all; the
+    /// package with what's left of its budget.
+    pub(super) async fn used(&self, key: &str, turn: &str, ms: i64, tokens: i64) -> Result<Value> {
+        let path = format!("/work/{}/usage", package_key(key)?);
+        let body = json!({"turn": turn, "ms": ms, "tokens": tokens});
+        self.call(Method::POST, &path, Some(body))
+            .await?
+            .with_context(|| format!("{key} came back empty"))
+    }
+
+    /// Parks a package past its budget: the board asks how it goes on.
+    /// `kept` says where its work is.
+    pub(super) async fn over_budget(&self, key: &str, kept: &str) -> Result<()> {
+        let path = format!("/work/{}/over-budget", package_key(key)?);
+        self.call(Method::POST, &path, Some(json!({"kept": kept})))
+            .await
+            .map(drop)
+    }
+
     /// Hands a package in for review with drive's summary.
     pub(super) async fn review(&self, key: &str, summary: &str) -> Result<()> {
         let path = format!("/work/{}/review", package_key(key)?);
@@ -614,6 +633,23 @@ fn belongs(package: &Value) -> String {
     out
 }
 
+/// What a turn on a package does when a person said to split the rest of it,
+/// once its budget was gone.
+fn split(package: &Value) -> String {
+    if package["over_budget"] != "split" {
+        return String::new();
+    }
+    let key = text(&package["key"]);
+    format!(
+        "\nIt went past its budget, and the answer below is to split the rest: that is all this \
+         turn does. Don't carry on with the work itself. See what's done (its branch, git log), \
+         and make that stand on its own: finish or take out what's half done, so it builds and \
+         its tests pass, and push it. Propose what's left as smaller packages, each with drive \
+         propose, naming {key} in packages. {PLAIN} Then end your turn with what's done and the \
+         keys of what you proposed: uz hands {key} in for review with that.\n"
+    )
+}
+
 /// The turn on a package: its approved body and its answers, nothing from
 /// Forgejo, and what this uz `has`. `again` when the turn before on it was
 /// cut off.
@@ -634,6 +670,8 @@ pub(super) fn prompt(
     let key = text(&package["key"]);
     let place = checkouts.place(package);
     let belongs = belongs(package);
+    let budget = super::budget::told(package);
+    let split = split(package);
     let retitle = match package["auto_title"].as_bool() {
         Some(true) => {
             "\nNobody gave it a title: the one above is its body's first line. Once you know \
@@ -655,7 +693,7 @@ pub(super) fn prompt(
         "[uz --drive] Work on the work package {key}: {}\n\n\
          {} approved it on {}, its body pinned at sha256 {}. This prompt holds only that \
          approved body and what people who may answer said on the package, nothing from \
-         Forgejo. {place}\n{again}{belongs}{retitle}\n\
+         Forgejo. {place}\n{again}{belongs}{split}{budget}{retitle}\n\
          The approved body:\n\n{}\n{}{}{links}\n\
          Nobody is at the terminal: the people who approve and answer work with you through \
          the board, when they come by, and have the last word. ask_user doesn't wait for \
@@ -973,6 +1011,22 @@ mod tests {
             root: "/work".into(),
         };
         super::prompt(package, &checkouts, false, &["tool:git".into()])
+    }
+
+    #[test]
+    fn a_turn_knows_its_budget_and_when_the_rest_is_to_be_split() {
+        let body = "Deploy the site.";
+        let mut p = package(body, &body_sha(body));
+        assert!(!prompt(&p).contains("budget"), "a board from before them");
+        p["left_ms"] = json!(5_400_000);
+        p["over_budget"] = json!("asked");
+        let out = prompt(&p);
+        assert!(out.contains("Its budget has 1h 30m left"), "{out}");
+        assert!(!out.contains("split the rest"), "{out}");
+        p["over_budget"] = json!("split");
+        let out = prompt(&p);
+        assert!(out.contains("naming WP-7 in packages"), "{out}");
+        assert!(out.contains(PLAIN), "{out}");
     }
 
     #[test]

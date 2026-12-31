@@ -144,6 +144,26 @@ async def main():
         check("and it's done", await until(exists("[data-package=WP-7][data-state=done]"), True))
         check("the log says who accepted it", await until(has("t accepted it"), True))
 
+        # A package's budget, and the limit for a day.
+        await goto("/work?wp=WP-3")
+        used = lambda: cdp.js("document.querySelector('[data-testid=used]')?.innerText")
+        said = "1h 12m and 23.4M tokens used, 48m 00s left of 2h 00m"
+        check("a package says what it used of its budget", await until(used, said) == said, str(await used()))
+        await fill("form[aria-label=Budget] input[aria-label='Working time']", "")
+        check("a budget needs an amount", await until(has("one of them at least"), True))
+        await fill("form[aria-label=Budget] input[aria-label='Working time']", "1h30m")
+        await fill("form[aria-label=Budget] input[aria-label=Tokens]", "5M")
+        await button("Set", "document.querySelector('form[aria-label=Budget]')")
+        check("another budget goes to the API", await logged(http, "budget WP-3 5400000 5000000"), str(await log(http)))
+        await goto(COLUMNS)
+        today = lambda: cdp.js("document.querySelector('[data-testid=today]')?.innerText")
+        check("the board says what today used", await until(has("Today: 3h 05m and 60.2M tokens, with no limit."), True), str(await today()))
+        check("a day's limit has a form", await button("Daily limit…"))
+        await fill("form[aria-label='Daily limit'] input[aria-label='Working time']", "3h")
+        await button("Set", "document.querySelector('form[aria-label=\"Daily limit\"]')")
+        check("the limit goes to the API", await logged(http, "limit 10800000 None True"), str(await log(http)))
+        check("past it, the board says new packages wait", await until(has("limit of 3h 00m is reached: new packages wait until"), True), str(await today()))
+
         # Proposing: a form, then the new package's page.
         await goto(COLUMNS)
         check("Propose opens a form", await until(lambda: button("Propose a package"), True))

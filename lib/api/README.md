@@ -268,5 +268,7 @@ where uz itself drives a package there a built uz (`make -C ../uz`). A
   uz may run as drive at a time, each naming itself in the `X-Uz-Worker` header.
   `src/work/projects.rs`: the packages for one result, a package's parts, and the score that says
   which project goes first. `src/work/needs.rs`: what a package needs, what each uz has, and who waits for what.
+  `src/work/budgets.rs`: what a package may use before it's parked, what its turns used, and the
+  limit for a day.
 - `../cloud/` — Hetzner and UpCloud clients (the `cloud` crate, shared with the autoscaler).
 - `src/routes/` — the JSON API.
