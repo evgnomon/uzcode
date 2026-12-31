@@ -1573,7 +1573,13 @@ impl Store {
 
     /// Link `key` to what `link` points at, by `actor`; a link it already
     /// has stays as it is.
-    pub async fn link_work_package(&self, key: &str, actor: &Uuid, link: &Link) -> WorkResult<()> {
+    pub async fn link_work_package(
+        &self,
+        key: &str,
+        actor: impl Into<By<'_>>,
+        link: &Link,
+    ) -> WorkResult<()> {
+        let actor = actor.into();
         let mut tx = self.work_tx().await?;
         let package = lock(&mut tx, key).await?;
         add_link(&mut tx, &package, actor, link).await?;

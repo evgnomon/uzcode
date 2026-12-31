@@ -41,7 +41,7 @@ they said so:
 ```bash
 uz work approve WP-3 --sha 3f2a9c01b4d7  # exactly the body with that sha256; one --sha more for each part
 uz work answer WP-3 --option 2           # or the answer as text; without one, shows the question
-uz work accept WP-3                      # merges its pull requests, and it's done
+uz work accept WP-3                      # done; merges its pull requests still open
 uz work reopen WP-3 the tests are missing
 uz work drop WP-3
 uz work budget WP-3 --time 4h --tokens 5M    # `none` takes one away; 2h when nobody says
@@ -88,8 +88,10 @@ reads issues from, `--forge URL` is where it clones from. `--ephemeral`, set
 in those workspaces, lets it remove files without a yes.
 
 It pushes only the branch `wp-3`, as the forge account `uz-drive`, from
-checkouts of its own, and only to repositories the package names. Handing in
-links a pull request (`uz work show WP-3`), accepting merges it. When a merge
+checkouts of its own, and only to repositories the package names. The approval
+is the yes to merge: drive has the board open a pull request (`uz work show
+WP-3`) and merge it once its checks pass, then deploys and installs. A package
+whose body says a person looks first is merged by accepting it. When that merge
 conflicts, `uz work accept` says so: reopen the package with a word on it.
 
 In a workspace its keys are the Secret `workspace/drive`, which `vault-sync`

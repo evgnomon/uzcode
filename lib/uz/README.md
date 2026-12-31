@@ -859,13 +859,15 @@ uz work place WP-4 --part-of WP-3                # approved with WP-3, done befo
 uz work                                          # the board by project, and why each has its turn
 ```
 
-What drive made comes to you as a pull request. It works on a branch per
-package (`wp-3`), under a forge account of its own, `uz-drive`, and hands the
-package in with the pull request linked. Read it, then say what you think:
+Your approval is the only yes drive needs. It works on a branch per package
+(`wp-3`), under a forge account of its own, `uz-drive`, opens a pull request,
+merges it once its checks pass, puts it live, and shows you the result. No
+more "may I merge this?". Want to read one first? Say so in its brief, and
+that one waits for you:
 
 ```sh
 uz work show WP-3                       # its summary, its pull request, its commits
-uz work accept WP-3                     # merges it, and the package is done
+uz work accept WP-3                     # done; merges what still waited for you
 uz work reopen WP-3 'and a test for it' # another turn on the same branch
 ```
 

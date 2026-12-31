@@ -17,7 +17,11 @@
 //!   package's branch (`wp-7`) has commits the primary one hasn't gets a
 //!   pull request by `uz-drive`, linked to the package with the commit it
 //!   stood at.
-//! - **Accepting** ([`merge`]) merges them, as `uz-work`, before the package
+//! - **Merging** ([`merge_approved`]) is part of what a person approved: the
+//!   uz on the package asks, the API opens the pull requests, waits for no
+//!   one but their checks, and merges them as `uz-work`. So drive can put
+//!   its work live and prove it in the same turn.
+//! - **Accepting** ([`merge`]) merges what is still open, before the package
 //!   is done: one that can't be merged leaves it in review, and says why.
 //!   Only what was handed in goes: a branch that moved since is refused.
 //! - **Letting go** ([`release`]). Once no open package is there with a
@@ -38,7 +42,7 @@ use sqlx::{Postgres, Transaction};
 
 use crate::App;
 use crate::work::{
-    Event, EventKind, Link, LinkKind, State, WorkError, WorkPackage, WorkResult, is_repo,
+    By, Event, EventKind, Link, LinkKind, State, WorkError, WorkPackage, WorkResult, is_repo,
 };
 use crate::work_reflect::{Forge, Refused};
 
@@ -56,6 +60,9 @@ const PAGE: usize = 50;
 /// How often, a second apart, a merge is tried while Forgejo still works
 /// out whether it can be made.
 const TRIES: usize = 15;
+/// How often, a second apart, a commit without checks is looked at again: a
+/// new pull request's are there a moment after it.
+const SETTLE: usize = 5;
 
 /// The branch drive's work on `key` is on.
 pub fn branch(key: &str) -> String {
@@ -263,6 +270,75 @@ impl<'a> Accounts<'a> {
         }
         Ok(false)
     }
+
+    /// What the checks of commit `sha` of `repo` say against merging it into
+    /// `base`; `None` when nothing does. One that fails on `base` too is no
+    /// fault of this work, and a repository without checks has none to wait
+    /// for.
+    async fn unchecked(&self, repo: &str, base: &str, sha: &str) -> WorkResult<Option<String>> {
+        let mut seen = Value::Null;
+        for left in (0..SETTLE).rev() {
+            let path = format!("/repos/{repo}/commits/{sha}/status");
+            seen = self.get(&path).await?.unwrap_or_default();
+            if !statuses(&seen).is_empty() || left == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        let path = format!("/repos/{repo}/commits/{}/status", path_of(base));
+        let there = match statuses(&seen).iter().any(|(_, s)| !passed(s)) {
+            true => self.get(&path).await?.unwrap_or_default(),
+            false => Value::Null,
+        };
+        Ok(against(&seen, &there))
+    }
+}
+
+/// The checks of a commit, each with where it stands: `build / test`, less
+/// the event that set it off.
+fn statuses(seen: &Value) -> Vec<(&str, &str)> {
+    let list = seen["statuses"].as_array().into_iter().flatten();
+    list.map(|s| {
+        let name = text(&s["context"]);
+        let name = name.rsplit_once(" (").map_or(name, |(name, _)| name);
+        (name, text(&s["status"]))
+    })
+    .collect()
+}
+
+fn passed(status: &str) -> bool {
+    matches!(status, "success" | "warning" | "skipped")
+}
+
+/// What the checks `seen` on a commit say against merging it where those
+/// `there` are as they are.
+fn against(seen: &Value, there: &Value) -> Option<String> {
+    let there = statuses(there);
+    let (mut waits, mut fails) = (Vec::new(), Vec::new());
+    for (name, status) in statuses(seen) {
+        if status == "pending" {
+            waits.push(name);
+        } else if !passed(status)
+            && !there
+                .iter()
+                .any(|(n, s)| *n == name && matches!(*s, "failure" | "error"))
+        {
+            fails.push(name);
+        }
+    }
+    if !fails.is_empty() {
+        return Some(format!(
+            "these checks fail, and don't on the primary branch: {}. Mend them, push, and ask \
+             again",
+            fails.join(", ")
+        ));
+    }
+    (!waits.is_empty()).then(|| {
+        format!(
+            "these checks still run: {}. Wait for them, and ask again",
+            waits.join(", ")
+        )
+    })
 }
 
 fn text(value: &Value) -> &str {
@@ -575,9 +651,10 @@ pub async fn hand_in(app: &App, package: &WorkPackage, links: &[Link]) -> WorkRe
 fn describe(package: &WorkPackage, links: &[Link], console: &str) -> String {
     let key = &package.key;
     let mut out = format!(
-        "uz's work on [**{key}**]({console}/work?wp={key}).\n\nAccepting the package there \
-         merges this. Something missing? Send the package back with a word on it, and uz takes \
-         this branch up again.\n"
+        "uz's work on [**{key}**]({console}/work?wp={key}).\n\nuz merges this on the package's \
+         approval once its checks pass; if it's still open after that, accepting the package \
+         merges it. Something missing? Send the package back with a word on it, and uz takes \
+         it up again.\n"
     );
     let issues: Vec<&str> = links
         .iter()
@@ -625,22 +702,70 @@ async fn pulls(
 }
 
 /// Merges what `package`, in review, was handed in with, for `by`, who
-/// accepts it. All of it is looked at before the first is merged; one merged
-/// already, by hand or on a try before, is fine.
+/// accepts it.
 pub async fn merge(app: &App, package: &WorkPackage, by: &str) -> WorkResult<()> {
     let Some(accounts) = Accounts::of(app) else {
         return Ok(());
     };
+    let word = format!("Accepted-by: {by}");
+    bring_in(&accounts, app, package, &word, false).await?;
+    Ok(())
+}
+
+/// Merges the work of `package`, in progress, on the strength of its
+/// approval, for the uz on it (`by`): its pull requests are opened and linked
+/// as on handing in, and go in once their checks have passed. What was
+/// merged, as `owner/name#N`: nothing when the primary branches have it all.
+pub async fn merge_approved(
+    app: &App,
+    package: &WorkPackage,
+    by: By<'_>,
+) -> WorkResult<Vec<String>> {
+    let accounts = Accounts::of(app).ok_or_else(no_account)?;
     let key = &package.key;
     let links = app.store.work_package_links(key).await?;
-    let back = format!("Send {key} back with a word on it, and uz sees to it");
+    for link in &hand_in(app, package, &links).await? {
+        app.store.link_work_package(key, by, link).await?;
+    }
+    let word = format!(
+        "Merged-by: {DRIVE}\nApproved-sha: {}",
+        package.approved_sha.as_deref().unwrap_or_default()
+    );
+    let merged = bring_in(&accounts, app, package, &word, true).await?;
+    if !merged.is_empty() {
+        let said = format!("Merged on its approval: {}", merged.join(", "));
+        app.store.note_work_package(key, by, &said).await?;
+    }
+    Ok(merged)
+}
+
+/// Merges the open pull requests of `package`, with `word` on whose yes it
+/// was in the message, and with `checked` only once their checks passed. All
+/// of it is looked at before the first is merged; one merged already, by hand
+/// or on a try before, is fine.
+async fn bring_in(
+    accounts: &Accounts<'_>,
+    app: &App,
+    package: &WorkPackage,
+    word: &str,
+    checked: bool,
+) -> WorkResult<Vec<String>> {
+    let key = &package.key;
+    let links = app.store.work_package_links(key).await?;
+    let back = match checked {
+        true => format!(
+            "Bring the primary branch into {}, see to it there, push, and ask again",
+            branch(key)
+        ),
+        false => format!("Send {key} back with a word on it, and uz sees to it"),
+    };
     let clash = |what: &str, base: &str| {
         WorkError::Forge(format!(
             "{what} doesn't merge into {base} as that is now. {back}"
         ))
     };
     let (mut open, mut settled) = (Vec::new(), Vec::new());
-    for (repo, n, pull) in pulls(&accounts, app, package, &links).await? {
+    for (repo, n, pull) in pulls(accounts, app, package, &links).await? {
         if pull["merged"] == true {
             continue;
         }
@@ -648,7 +773,7 @@ pub async fn merge(app: &App, package: &WorkPackage, by: &str) -> WorkResult<()>
         // All of it came in with another package, one it's a part of: there
         // is nothing to merge, and the forge would never get round to it.
         let (base, head) = (text(&pull["base"]["ref"]), text(&pull["head"]["ref"]));
-        if ahead(&accounts, &repo, base, head).await? == Some(0) {
+        if ahead(accounts, &repo, base, head).await? == Some(0) {
             settled.push((repo, n));
             continue;
         }
@@ -672,8 +797,12 @@ pub async fn merge(app: &App, package: &WorkPackage, by: &str) -> WorkResult<()>
         if !accounts.mergeable(&repo, n).await? {
             return Err(clash(&what, base));
         }
+        if checked && let Some(why) = accounts.unchecked(&repo, base, &sha).await? {
+            return Err(WorkError::Forge(format!("{what} isn't merged yet: {why}")));
+        }
         open.push((repo, n, sha, base.to_string()));
     }
+    let mut merged = Vec::new();
     for (repo, n) in settled {
         accounts.shut(&repo, n).await?;
     }
@@ -683,7 +812,7 @@ pub async fn merge(app: &App, package: &WorkPackage, by: &str) -> WorkResult<()>
             "Do": if style.is_empty() { "merge" } else { &style },
             "head_commit_id": sha,
             "MergeTitleField": format!("{key}: {} (#{n})", package.title.replace(['\r', '\n'], " ")),
-            "MergeMessageField": format!("Work-Package: {key}\nAccepted-by: {by}"),
+            "MergeMessageField": format!("Work-Package: {key}\n{word}"),
             "delete_branch_after_merge": true,
         });
         let path = format!("/repos/{repo}/pulls/{n}/merge");
@@ -714,9 +843,10 @@ pub async fn merge(app: &App, package: &WorkPackage, by: &str) -> WorkResult<()>
                 }
             }
         }
-        tracing::info!("{key}: merged {repo}#{n} for {by}");
+        tracing::info!("{key}: merged {repo}#{n}, {}", word.replace('\n', ", "));
+        merged.push(format!("{repo}#{n}"));
     }
-    Ok(())
+    Ok(merged)
 }
 
 /// After `package` is closed: a pull request of one that was dropped is
@@ -1106,6 +1236,94 @@ pub(crate) mod tests {
             let (status, _) = real.call("drive", Method::GET, &see, Value::Null).await;
             assert_eq!(status, StatusCode::NOT_FOUND, "still in after the end");
         }
+    }
+
+    #[test]
+    fn a_check_that_fails_on_the_primary_branch_too_holds_nothing_up() {
+        let of = |list: &[(&str, &str)]| {
+            let list: Vec<Value> = list
+                .iter()
+                .map(|(name, status)| json!({"context": name, "status": status}))
+                .collect();
+            json!({"statuses": list})
+        };
+        let none = json!({});
+        assert_eq!(against(&none, &none), None);
+        let good = of(&[("ci / test (pull_request)", "success")]);
+        assert_eq!(against(&good, &none), None);
+        let bad = of(&[
+            ("ci / test (pull_request)", "failure"),
+            ("ci / lint (push)", "pending"),
+        ]);
+        let why = against(&bad, &none).unwrap();
+        assert!(why.contains("fail") && why.contains("ci / test"), "{why}");
+        // It fails there without this work: only the other one counts.
+        let there = of(&[("ci / test (push)", "failure")]);
+        let why = against(&bad, &there).unwrap();
+        assert!(why.contains("still run: ci / lint."), "{why}");
+        let there_too = of(&[("ci / test (push)", "error")]);
+        let bad = of(&[("ci / test (pull_request)", "failure")]);
+        assert_eq!(against(&bad, &there_too), None);
+    }
+
+    /// On the strength of the approval alone: held up by its checks and by
+    /// nobody, and more work after it goes the same way, in the same turn.
+    #[tokio::test]
+    async fn drive_has_its_work_merged_on_the_approval_once_checks_pass() {
+        let Some(real) = Real::find() else { return };
+        let Some(board) = Board::new(&real).await else {
+            return;
+        };
+        let org = org(&real).await;
+        let repo = real.repo(&org, "site", "main").await;
+        let package = board.taken(&repo, "Say hello.").await;
+        let granted = grant(&board.app, &package, None).await.unwrap();
+        let ask = || merge_approved(&board.app, &package, By::from(&board.drive));
+        // Nothing pushed, nothing to merge.
+        assert!(ask().await.unwrap().is_empty());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("work");
+        clone(&granted, &dir);
+        commit(&dir, "hello", "hello\n");
+        let to = format!("HEAD:refs/heads/{}", granted.branch);
+        done(git(&dir, &["push", "-q", "origin", &to]));
+        let before = real.tip(&repo, "main").await;
+        let path = format!(
+            "/repos/{repo}/statuses/{}",
+            real.tip(&repo, &granted.branch).await
+        );
+        for (state, says) in [("pending", "still run"), ("failure", "fail")] {
+            let check = json!({"state": state, "context": "ci / test (pull_request)"});
+            real.ok("boss", Method::POST, &path, check).await;
+            let held = ask().await.unwrap_err().to_string();
+            assert!(held.contains(says) && held.contains("ci / test"), "{held}");
+        }
+        assert_eq!(real.tip(&repo, "main").await, before, "main moved");
+        let check = json!({"state": "success", "context": "ci / test (pull_request)"});
+        real.ok("boss", Method::POST, &path, check).await;
+        assert_eq!(ask().await.unwrap(), [format!("{repo}#1")]);
+        let tip = real.tip(&repo, "main").await;
+        let path = format!("/repos/{repo}/git/commits/{tip}");
+        let seen = real.ok("boss", Method::GET, &path, Value::Null).await;
+        let message = text(&seen["commit"]["message"]);
+        let sha = format!("Approved-sha: {}", body_sha("Say hello."));
+        assert!(message.contains(&sha), "{message}");
+        assert!(ask().await.unwrap().is_empty(), "merged twice");
+
+        // What it finds once that's live, on the same branch again.
+        commit(&dir, "more", "more\n");
+        done(git(&dir, &["push", "-q", "origin", &to]));
+        assert_eq!(ask().await.unwrap(), [format!("{repo}#2")]);
+        let store = &board.app.store;
+        let log = store.work_package_events(&package.key).await.unwrap();
+        let said = format!("Merged on its approval: {repo}#2");
+        assert!(log.iter().any(|e| e.body == said), "{log:?}");
+
+        // Handed in and accepted, there's nothing left to merge.
+        let (handed, links) = board.hand_in(&package).await;
+        assert!(links.is_empty(), "{links:?}");
+        merge(&board.app, &handed, "ada").await.unwrap();
     }
 
     /// What can't be merged as it was handed in stays in review and says

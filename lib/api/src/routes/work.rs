@@ -33,9 +33,10 @@
 //!   any other);
 //! - pushing as drive's own forge account (`crate::work_forge`): whether
 //!   there is one, and for the package a uz is on, being let into a
-//!   repository it names: `work.run`. Handing in opens the pull requests,
-//!   and accepting merges them first: one that can't be merged is a 409,
-//!   and the package stays in review;
+//!   repository it names, and having its work merged on its approval, once
+//!   the checks pass: `work.run`. Handing in opens the pull requests that
+//!   aren't yet, and accepting merges those still open first: one that
+//!   can't be merged is a 409, and the package stays in review;
 //! - answering a parked decision, and commenting, which drive reads the
 //!   same way the next time it takes the package: `work.answer`;
 //!   accepting or reopening a review, which a comment on one does too:
@@ -92,6 +93,7 @@ pub fn routes(api: Api) -> Api {
         .post("/work/{key}/usage", iam::WORK_RUN, usage)
         .post("/work/{key}/over-budget", iam::WORK_RUN, over_budget)
         .post("/work/{key}/forge", iam::WORK_RUN, let_in)
+        .post("/work/{key}/merge", iam::WORK_RUN, merge)
         .post("/work/{key}/review", iam::WORK_RUN, review)
         .post("/work/{key}/events", iam::WORK_RUN, update)
         .post("/work/{key}/title", iam::WORK_RUN, retitle)
@@ -946,6 +948,29 @@ async fn let_in(
     ))
 }
 
+#[derive(Serialize)]
+struct MergedOut {
+    /// The pull requests merged now, `owner/name#N`.
+    merged: Vec<String>,
+}
+
+/// The work of the package drive is on, merged on its approval: that one
+/// was a person's yes to exactly this work, so nobody is asked again. A 409
+/// says what's in the way: a conflict, or checks that fail or still run.
+async fn merge(
+    State(app): State<Arc<App>>,
+    drive: Drive,
+    Path(key): Path<String>,
+) -> AppResult<Json<MergedOut>> {
+    let package = app
+        .store
+        .work_package_on(&key, drive.by(), "merged")
+        .await?;
+    let merged = work_forge::merge_approved(&app, &package, drive.by()).await?;
+    work_reflect::queue(&app, &drive.id, &package.key).await;
+    Ok(Json(MergedOut { merged }))
+}
+
 #[derive(Deserialize)]
 struct ReviewIn {
     summary: String,
@@ -1594,6 +1619,18 @@ mod tests {
             .await;
         let why = answer.body["detail"].as_str().unwrap();
         assert!(why.contains("no forge account"), "{why}");
+        let answer = b
+            .step(
+                "drive",
+                post.clone(),
+                &path("/merge"),
+                None,
+                iam::WORK_RUN,
+                StatusCode::CONFLICT,
+            )
+            .await;
+        let why = answer.body["detail"].as_str().unwrap();
+        assert!(why.contains("no forge account"), "{why}");
         let summary = json!({
             "summary": "added them",
             "links": [{"kind": "commit", "target": "uzcode/uzcode@bb9e5a17"}],
@@ -1912,6 +1949,7 @@ mod tests {
             ("/return", json!({"why": "stopped"})),
             ("/alive", json!({})),
             ("/forge", json!({})),
+            ("/merge", json!({})),
         ] {
             let refused = uz("dev-2", &path(tail), body.clone()).await;
             assert_eq!(
@@ -2304,11 +2342,22 @@ mod tests {
                     "git -c core.hooksPath=/dev/null push origin HEAD:trunk; echo forge $?"
                         .to_string(),
                     "git push -q origin wp-1; echo own $?".to_string(),
+                    "merge".to_string(),
+                    "git fetch -q && git show origin/trunk:hello && echo live $?".to_string(),
                 ];
                 let run = prompt
                     .contains("Work on the work package")
                     .then(|| steps.get(said));
                 let delta = match run.flatten() {
+                    Some(command) if command == "merge" => json!({
+                        "role": "assistant", "tool_calls": [{
+                            "index": 0, "id": format!("c{said}"), "type": "function",
+                            "function": {
+                                "name": "drive",
+                                "arguments": json!({"action": "merge"}).to_string(),
+                            },
+                        }],
+                    }),
                     Some(command) => json!({"role": "assistant", "tool_calls": [{
                         "index": 0, "id": format!("c{said}"), "type": "function",
                         "function": {
@@ -2344,8 +2393,9 @@ mod tests {
     }
 
     /// uz itself, driving on this API against a real forge: a package on a
-    /// scratch repository ends as a linked pull request, its primary branch
-    /// untouched until someone accepts it. It takes `make test-db`, `make
+    /// scratch repository arrives as a linked pull request and is merged on
+    /// its approval, in the same turn and with nobody asked, while the
+    /// primary branch takes no push. It takes `make test-db`, `make
     /// test-forge` and a built `uz` (UZCODE_AGENT_TEST_UZ).
     #[tokio::test]
     async fn uz_drives_a_package_to_a_pull_request_and_its_merge() {
@@ -2425,14 +2475,20 @@ mod tests {
         let path = format!("/work/WP-1/sessions/{session}");
         let session = b.call("owner", &Method::GET, &path, None).await.body;
         let session = session.to_string();
-        for said in ["hook 1", "forge 1", "own 0"] {
+        let merged = format!("merged {repo}#1");
+        for said in ["hook 1", "forge 1", "own 0", &merged, "live 0"] {
             assert!(session.contains(said), "{said}: {session}");
         }
         assert!(
             !session.contains(real.token("drive")),
             "the token is on the board"
         );
-        assert_eq!(real.tip(&repo, "trunk").await, before, "trunk moved");
+        assert_ne!(real.tip(&repo, "trunk").await, before, "not merged");
+        let events = b.events("WP-1").await;
+        assert!(
+            !events.iter().any(|e| e.kind == work::EventKind::Decision),
+            "someone was asked: {events:?}"
+        );
         // Its own setup is as it was.
         let now = std::fs::read_to_string(home.path().join(".gitconfig")).unwrap();
         assert_eq!(now, own);

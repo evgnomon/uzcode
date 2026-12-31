@@ -127,7 +127,7 @@ is.
 
 People act at the edges only: they approve a package into the backlog,
 answer its parked decisions, and accept its result. One approval covers
-the work inside the package, so drive runs at its own pace between those
+the work inside the package, merging, deploying and installing it included, so drive runs at its own pace between those
 edges. Accountability is per package, not per line: every commit drive
 makes names its package and the person who approved it (#229), and the
 package's log says who did what.
@@ -197,11 +197,22 @@ nobody was shown. Now a package arrives as a pull request:
   the first uz on a machine included: the user's checkouts, git config and
   logins stay as they are. The commits are still by whoever git says there,
   with the trailers: a sign-off is a person's.
-- **Handing in opens the pull request** (`POST /work/{key}/review`), by
-  `uz-drive`, in each repository where the branch has something new, or finds
-  the one that's open; the package links it, and the commit it was at.
-  **Accepting merges it** (`POST /work/{key}/accept`), in the repository's own
-  merge style, before the package is `done`. One that conflicts, was closed,
+- **The approval is the yes to merging** (`POST /work/{key}/merge`,
+  `work.run`, only by the uz on the package). The API opens the pull request
+  by `uz-drive` in each repository where the branch has something new, or
+  finds the one that's open, links it to the package with the commit it was
+  at, and merges it as `uz-work` in the repository's own merge style. It
+  holds back while a check runs, when one fails that doesn't fail on the
+  primary branch too, on a conflict, and when someone closed the pull
+  request: that's a no. The merge commit names the package and the
+  `Approved-sha`, and the package's log lists what was merged. So a package
+  whose proof is something live gets there in one turn. *Before this, a
+  person had to merge or say yes each time, on top of the approval, which
+  asked them the same thing twice.* A package that says a person looks first
+  isn't merged by drive.
+- **Handing in** (`POST /work/{key}/review`) opens the pull request for what
+  isn't merged yet, and **accepting merges it** (`POST /work/{key}/accept`)
+  before the package is `done`. One that conflicts, was closed,
   or has moved since it was handed in is a 409 that says so, and the package
   stays in `review`. Dropping a package closes its pull request.
 - **Two tokens**, in the Secret `console/forgejo-drive`. `uz-drive`'s goes to
@@ -493,7 +504,7 @@ dropped: from any state before done
   part of its input.
 - **`review`**: drive finished, with a summary, its pull requests, its
   commits and its session linked.
-- **`done`**: someone accepted it, which merged its pull requests. `review` can go back to `backlog`
+- **`done`**: someone accepted it, which merged the pull requests still open. `review` can go back to `backlog`
   with notes (a comment on it is enough), which become part of its input
   like an answer; drive takes
   it up again by priority, the way it does after an answer (#227: a
@@ -517,7 +528,7 @@ Permissions in IAM (ADR-0003's `area.action`), first cut:
 | `work.propose` | create and edit proposals, link packages, and put them in a project or under another; drafts from issues land here under the proposer's name |
 | `work.approve` | `proposal` → `backlog`, pinning the body, and the same for its parts; `dropped` |
 | `work.plan` | priority and order in the backlog, the needs of an approved package, a package's budget, and the limit for a day |
-| `work.run` | drive's own identity: `backlog` → `in_progress` by priority, `parked` (from `in_progress`, or from `backlog` ahead of its turn), `review`, appending updates, giving the package in progress a better title, proposing under its own name (#228), putting waiting proposals in plain words and packages in projects, adding a need and handing back the package it's on for it, saying it's still on a package, giving it back when its turn ends early, saying what its turn used and parking what's past its budget |
+| `work.run` | drive's own identity: `backlog` → `in_progress` by priority, `parked` (from `in_progress`, or from `backlog` ahead of its turn), `review`, appending updates, giving the package in progress a better title, proposing under its own name (#228), putting waiting proposals in plain words and packages in projects, adding a need and handing back the package it's on for it, saying it's still on a package, having its work merged on its approval, giving it back when its turn ends early, saying what its turn used and parking what's past its budget |
 | `work.answer` | answer a parked decision (`parked` → `backlog`), and comment on any package that isn't closed |
 | `work.accept` | `review` → `done`, or back to `backlog` with notes, which a comment by someone who also holds `work.answer` does too |
 
@@ -638,7 +649,7 @@ cluster with `forgejo_host` and keeps the token in console/forgejo-work.
 | Injected text in an issue reaches the prompt through a draft | Drafts are written by a tool-less model call and land in `proposal`; a person approves the result |
 | Drive's identity gets more than `work.run` | Its role holds `work.read` and `work.run` only; ADR-0004's no climbing; a test that the agent role can't approve, answer or accept (#220) |
 | A parked package is unparked by a Forgejo reply out of habit | `answered` stops reading comments (#227); only `/answer` with `work.answer` unparks |
-| Drive's work reaches the primary branch unseen | Its account can't push or merge there, which the forge holds to; only accepting the package merges |
+| Drive's work reaches the primary branch unapproved | Its account can't push or merge there, which the forge holds to; the API merges only the branch of a package a person approved, by pull request, once its checks pass, and the log and digest name each merge. One that should be read first says so in its body |
 | The log is rewritten after the fact | Events are append-only; no route updates or deletes them |
 | One approval covers too much | Keep packages small enough for one session, like issues today; drive parks what the package doesn't cover |
 | A package needs what no uz has, and waits in silence | The board names the package and the needs that are missing |
