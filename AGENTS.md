@@ -21,6 +21,7 @@ General rules for working in the uzcode project.
 * A flag always has three ways to be given: on the command line (`--no-shell`), as an environment variable (`UZ_NO_SHELL=1`), and in the user config (`no_shell: true` under `uz:` in `config.yaml`). The command line wins over the environment, the environment over the config.
 * Environment variables for flags always start with `UZ_`.
 * Read flags with `uz::flag::on` rather than looking at the arguments yourself, so all three ways work.
+* Never ask me for what uz can work out itself: `uz --drive` picks its own work (by priority, time in the queue, what's started), so no flag, number or name to tell it which project or package is next.
 
 # Docs, README and such:
 * use a friendly language in a friendly way, that means "here's something I made that might be useful for you", instead of acting like you're some big giant new startup coming to change the world.
