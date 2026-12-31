@@ -10,10 +10,14 @@ TEST_DB_PORT ?= 55433
 # The database tests run against it while `make test-db` is up, and skip
 # themselves when it isn't.
 export UZCODE_AGENT_TEST_DATABASE_URL ?= postgres://postgres:test@127.0.0.1:$(TEST_DB_PORT)/api
+TEST_FORGE_PORT ?= 55434
+# The same for the tests against a real Forgejo and `make test-forge`, which
+# writes down here where it is and who may do what there.
+export UZCODE_AGENT_TEST_FORGE ?= $(abspath ../../target/test-forge.json)
 
 include ../rust.mk
 
-.PHONY: run migrate migrate-status test-db test-db-stop push rollout deploy
+.PHONY: run migrate migrate-status test-db test-db-stop test-forge test-forge-stop push rollout deploy
 
 run:
 	@cargo run -p $(NAME)
@@ -30,6 +34,12 @@ test-db:
 
 test-db-stop:
 	@./scripts/test-db.sh stop
+
+test-forge:
+	@./scripts/test-forge.sh start $(TEST_FORGE_PORT) $(UZCODE_AGENT_TEST_FORGE)
+
+test-forge-stop:
+	@./scripts/test-forge.sh stop $(UZCODE_AGENT_TEST_FORGE)
 
 # Builds the latest push (origin/master) into an image and pushes it to the
 # cluster's registry; see scripts/deploy.sh.

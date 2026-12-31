@@ -29,6 +29,11 @@
 //!   `X-Uz-Worker`: the package says which one took it, and while it's in
 //!   progress only that one parks it, titles it or hands it in (a 409 for
 //!   any other);
+//! - pushing as drive's own forge account (`crate::work_forge`): whether
+//!   there is one, and for the package a uz is on, being let into a
+//!   repository it names: `work.run`. Handing in opens the pull requests,
+//!   and accepting merges them first: one that can't be merged is a 409,
+//!   and the package stays in review;
 //! - answering a parked decision, and commenting, which drive reads the
 //!   same way the next time it takes the package: `work.answer`;
 //!   accepting or reopening a review, which a comment on one does too:
@@ -61,7 +66,7 @@ use crate::work::{
     needs::{self, Worker},
     projects::{Place, Project},
 };
-use crate::work_reflect;
+use crate::{work_forge, work_reflect};
 
 pub fn routes(api: Api) -> Api {
     api.get("/work", "work.read", list)
@@ -70,6 +75,7 @@ pub fn routes(api: Api) -> Api {
         .post("/work/next", iam::WORK_RUN, next)
         .post("/work/proposals", iam::WORK_RUN, suggest)
         .get("/work/stats", "work.read", stats)
+        .get("/work/forge", iam::WORK_RUN, forge)
         .get("/work/{key}", "work.read", show)
         .patch("/work/{key}", "work.propose", edit)
         .post("/work/{key}/approve", "work.approve", approve)
@@ -77,6 +83,7 @@ pub fn routes(api: Api) -> Api {
         .post("/work/{key}/plan", "work.plan", plan)
         .post("/work/{key}/park", iam::WORK_RUN, park)
         .post("/work/{key}/needs", iam::WORK_RUN, need)
+        .post("/work/{key}/forge", iam::WORK_RUN, let_in)
         .post("/work/{key}/review", iam::WORK_RUN, review)
         .post("/work/{key}/events", iam::WORK_RUN, update)
         .post("/work/{key}/title", iam::WORK_RUN, retitle)
@@ -616,7 +623,9 @@ async fn drop(
     let action = Action::Drop {
         reason: input.reason,
     };
-    advance(&app, &client, &key, action).await
+    let package = advance(&app, &client, &key, action).await?;
+    work_forge::release(&app, &package).await;
+    Ok(package)
 }
 
 #[derive(Deserialize)]
@@ -757,6 +766,43 @@ impl LinkIn {
     }
 }
 
+#[derive(Serialize)]
+struct ForgeOut {
+    /// Drive has an account of its own to push with.
+    ready: bool,
+}
+
+/// Whether drive can push from here at all: a uz asks before it takes a
+/// package.
+async fn forge(State(app): State<Arc<App>>) -> Json<ForgeOut> {
+    Json(ForgeOut {
+        ready: work_forge::ready(&app),
+    })
+}
+
+#[derive(Default, Deserialize)]
+struct LetInIn {
+    /// Without one, the package's own.
+    repo: Option<String>,
+}
+
+/// Drive's account let into a repository the package names, for the uz
+/// that's on it, with what it pushes there with.
+async fn let_in(
+    State(app): State<Arc<App>>,
+    drive: Drive,
+    Path(key): Path<String>,
+    Json(input): Json<LetInIn>,
+) -> AppResult<Json<work_forge::Granted>> {
+    let package = app
+        .store
+        .work_package_on(&key, drive.by(), "worked on")
+        .await?;
+    Ok(Json(
+        work_forge::grant(&app, &package, input.repo.as_deref()).await?,
+    ))
+}
+
 #[derive(Deserialize)]
 struct ReviewIn {
     summary: String,
@@ -765,18 +811,25 @@ struct ReviewIn {
     links: Vec<LinkIn>,
 }
 
-/// Drive handing the package in, with its summary and what it made.
+/// Drive handing the package in, with its summary and what it made: its
+/// branch becomes a pull request in each repository it has work in.
 async fn review(
     State(app): State<Arc<App>>,
     drive: Drive,
     Path(key): Path<String>,
     Json(input): Json<ReviewIn>,
 ) -> AppResult<Json<WorkPackage>> {
-    let links = input
+    let mut links = input
         .links
         .iter()
         .map(LinkIn::checked)
         .collect::<Result<Vec<_>, _>>()?;
+    let package = app
+        .store
+        .work_package_on(&key, drive.by(), "handed in")
+        .await?;
+    let linked = app.store.work_package_links(&key).await?;
+    links.extend(work_forge::hand_in(&app, &package, &linked).await?);
     let package = app
         .store
         .review_work_package(&key, drive.by(), &input.summary, &links)
@@ -892,12 +945,22 @@ async fn comment(
     Ok(Json(package))
 }
 
+/// The package done, and its pull requests merged with it: first those, so
+/// what's done is on the primary branch.
 async fn accept(
     State(app): State<Arc<App>>,
     client: Client,
     Path(key): Path<String>,
 ) -> AppResult<Json<WorkPackage>> {
-    advance(&app, &client, &key, Action::Accept).await
+    let package = app.store.work_package(&key).await?;
+    if package.state == work::State::Review {
+        let by = client.0.username.clone().or(client.0.email.clone());
+        let by = by.unwrap_or_else(|| client.0.user_id.to_string());
+        work_forge::merge(&app, &package, &by).await?;
+    }
+    let package = advance(&app, &client, &key, Action::Accept).await?;
+    work_forge::release(&app, &package).await;
+    Ok(package)
 }
 
 #[derive(Deserialize)]
@@ -1370,6 +1433,24 @@ mod tests {
 
         // Handed in with what it made, reopened, handed in, accepted.
         b.call("drive", &post, "/work/next", None).await;
+        // This board has no account on a forge: nothing to push with, and
+        // nothing to merge.
+        let answer = b
+            .step("drive", get.clone(), "/work/forge", None, iam::WORK_RUN, ok)
+            .await;
+        assert_eq!(answer.body["ready"], false);
+        let answer = b
+            .step(
+                "drive",
+                post.clone(),
+                &path("/forge"),
+                Some(json!({})),
+                iam::WORK_RUN,
+                StatusCode::CONFLICT,
+            )
+            .await;
+        let why = answer.body["detail"].as_str().unwrap();
+        assert!(why.contains("no forge account"), "{why}");
         let summary = json!({
             "summary": "added them",
             "links": [{"kind": "commit", "target": "uzcode/uzcode@bb9e5a17"}],
@@ -1600,6 +1681,7 @@ mod tests {
             ("/review", json!({"summary": "done"})),
             ("/park", json!({"question": "which?"})),
             ("/title", json!({"title": "Better"})),
+            ("/forge", json!({})),
         ] {
             let refused = uz("dev-2", &path(tail), body.clone()).await;
             assert_eq!(
