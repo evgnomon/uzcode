@@ -15,7 +15,9 @@ use crate::configure::vars::Vars;
 use crate::kube::groups::{self, Groups, Purpose, groups_from_config};
 use crate::kube::remote::{kubectl, kubectl_json};
 use crate::kube::roles::envoy_gateway::{self, CLASS, Exposure, STAFF_PORT, Site, envoys};
-use crate::kube::roles::{clusterlean, console, forgejo, iam, mail, registry, rustfs, vaultwarden};
+use crate::kube::roles::{
+    clusterlean, console, forgejo, iam, mail, registry, rustfs, static_site, vaultwarden,
+};
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::StreamExt;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -82,6 +84,10 @@ impl Targets {
         let services = [services.as_slice(), &[&selector]].concat();
         let services = kubectl_json(context, &services).await?;
         let gateways = kubectl_json(context, &["get", "gateways", "-A"]).await?;
+        let namespaces = kubectl_json(context, &["get", "namespaces"]).await?;
+        let configmaps = [&["get"], &static_site::CONFIGMAPS[..]].concat();
+        let configmaps = kubectl_json(context, &configmaps).await?;
+        let sites = static_site::found(&namespaces, &configmaps);
         let config = kubectl(
             context,
             &[
@@ -106,15 +112,16 @@ impl Targets {
         }
         Ok(Targets {
             context: context.to_string(),
-            names: with_gateways(site_names(vars)?, &gateways),
+            names: with_gateways(site_names(vars, &sites)?, &gateways),
             addresses,
             mesh: mesh_addresses(&groups),
         })
     }
 }
 
-/// Every name in the kube roles' [`Site`]s, for the roles that are set up.
-pub fn site_names(vars: &Vars) -> Result<Vec<Name>> {
+/// Every name in the kube roles' [`Site`]s, for the roles that are set up,
+/// and those of the static `sites`.
+pub fn site_names(vars: &Vars, sites: &[static_site::Found]) -> Result<Vec<Name>> {
     let mut names = Vec::new();
     // A role without its host is off, and its site has no name.
     let mut add = |site: Site| {
@@ -149,6 +156,12 @@ pub fn site_names(vars: &Vars) -> Result<Vec<Name>> {
     add(registry::Settings::load(vars)?.site());
     add(rustfs::Settings::load(vars)?.site());
     add(vaultwarden::Settings::load(vars)?.site());
+    // One whose settings can't be read still has its Gateway, if it ran.
+    for site in sites {
+        if let Ok(site) = static_site::Settings::read(site) {
+            add(site.site());
+        }
+    }
     names.sort_by(|a, b| a.name.cmp(&b.name));
     names.dedup_by(|a, b| a.name == b.name);
     Ok(names)
@@ -862,7 +875,14 @@ mod tests {
             // Set up, and with no site of its own.
             "obs_enabled": true,
         }));
-        let names = site_names(&vars).unwrap();
+        let pages = static_site::Found {
+            namespace: "example-org".into(),
+            data: Some(BTreeMap::from([
+                ("host".into(), "example.org".into()),
+                ("image".into(), "pages:1".into()),
+            ])),
+        };
+        let names = site_names(&vars, &[pages]).unwrap();
         let said: Vec<(&str, &str, &str)> = names
             .iter()
             .map(|n| {
@@ -877,17 +897,19 @@ mod tests {
                 ("api.old.example", "console/api", "staff"),
                 ("app.example", "console/console", "public"),
                 ("company.example", "clusterlean/web", "public"),
+                ("example.org", "example-org/web", "public"),
                 ("id.example", "iam/iam", "staff"),
                 ("old.example", "console/console", "public"),
                 ("vault.example", "vaultwarden/vaultwarden", "public"),
                 ("www.company.example", "clusterlean/web", "public"),
+                ("www.example.org", "example-org/web", "public"),
             ]
         );
     }
 
     #[test]
     fn a_cluster_with_nothing_set_up_has_no_names() {
-        assert_eq!(site_names(&vars(json!({}))).unwrap(), []);
+        assert_eq!(site_names(&vars(json!({})), &[]).unwrap(), []);
     }
 
     #[test]

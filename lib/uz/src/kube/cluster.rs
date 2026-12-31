@@ -5,6 +5,7 @@
 //! read with kubectl from the context it targets: the counterpart of the
 //! machine [`Facts`](crate::configure::facts::Facts).
 
+use crate::kube::roles::static_site;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -65,6 +66,8 @@ pub struct Cluster {
     pub claims: Vec<Claim>,
     /// The IngressClasses there are, `traefik` while k3s's Traefik runs.
     pub ingress_classes: Vec<String>,
+    /// The sites that are only pages, and their settings.
+    pub static_sites: Vec<static_site::Found>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -140,7 +143,17 @@ impl Cluster {
             }
             kubectl(&args).with_context(|| format!("reading the {kind} of context {context}"))
         };
+        let namespaces = serde_json::from_str(&get("namespaces", false)?)?;
+        let configmaps = [
+            &["--context", &context, "get"],
+            &static_site::CONFIGMAPS[..],
+            &["-o", "json"],
+        ]
+        .concat();
+        let configmaps = kubectl(&configmaps)
+            .with_context(|| format!("reading the static sites of context {context}"))?;
         Ok(Cluster {
+            static_sites: static_site::found(&namespaces, &serde_json::from_str(&configmaps)?),
             nodes: parse_nodes(&get("nodes", false)?)?,
             storage_classes: parse_storage_classes(&get("storageclasses", false)?)?,
             claims: parse_claims(&get("persistentvolumeclaims", true)?)?,

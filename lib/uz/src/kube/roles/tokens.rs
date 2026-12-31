@@ -20,6 +20,7 @@ use crate::configure::ctx::Ctx;
 use crate::configure::engine::{Outcome, Plan, Task};
 use crate::kube::cluster::Cluster;
 use crate::kube::get_json;
+use crate::kube::roles::static_site::Found;
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -265,8 +266,8 @@ pub struct Findings {
     pub problems: Vec<String>,
 }
 
-/// What [`check`] finds in the cluster's pods.
-pub fn findings(pods: &Value) -> Findings {
+/// What [`check`] finds in the cluster's pods, `sites`' among them.
+pub fn findings(pods: &Value, sites: &[Found]) -> Findings {
     let mut found = Findings::default();
     let mut allowed = BTreeSet::new();
     let mut elsewhere = BTreeSet::new();
@@ -285,7 +286,7 @@ pub fn findings(pods: &Value) -> Findings {
         let workload = workload(pod);
         if may_mount(ns, &workload) {
             allowed.insert(format!("{ns}/{workload}"));
-        } else if CHECKED.contains(&ns) {
+        } else if CHECKED.contains(&ns) || sites.iter().any(|s| s.namespace == ns) {
             let name = pod["metadata"]["name"].as_str().unwrap_or_default();
             found.problems.push(format!(
                 "{ns}/{name} ({workload}) holds an API token, and isn't on tokens::MAY_MOUNT"
@@ -313,7 +314,7 @@ pub fn findings(pods: &Value) -> Findings {
 }
 
 /// The tasks that start the roles' pods.
-pub const AFTER: [&str; 22] = [
+pub const AFTER: [&str; 23] = [
     "envoy_gateway/install*",
     "hcloud_csi/install*",
     "forgejo/install*",
@@ -323,6 +324,7 @@ pub const AFTER: [&str; 22] = [
     "console/install*",
     "iam/install*",
     "clusterlean/install*",
+    "static_site/install*",
     "vaultwarden/install*",
     "vault_sync/install*",
     "mail/install*",
@@ -355,7 +357,7 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>) {
 
 async fn check(ctx: &Ctx, cluster: &Cluster) -> Result<Outcome> {
     let pods = get_json(ctx, cluster, &["get", "pods", "-A"]).await?;
-    let found = findings(&pods);
+    let found = findings(&pods, &cluster.static_sites);
     for note in &found.notes {
         ctx.note(note);
     }
@@ -404,12 +406,18 @@ mod tests {
             pod("mail", ("ReplicaSet", "stalwart-5cfc8f7c9b"), None),
             pod("evgnomon", ("ReplicaSet", "web-updater-1"), Some("")),
         ]});
-        let found = findings(&pods);
+        let found = findings(&pods, &[]);
         assert_eq!(found.problems.len(), 2, "{:?}", found.problems);
         assert!(found.problems[0].starts_with("obs/vlsingle-684694658d-x (Deployment/vlsingle)"));
         assert!(found.problems[1].contains("(StatefulSet/console-db)"));
         assert!(found.notes[0].starts_with("2 pod(s) without"));
         assert!(found.notes[2].contains("evgnomon/Deployment/web-updater"));
+        // Unless that namespace is a static site's.
+        let site = Found {
+            namespace: "evgnomon".into(),
+            data: None,
+        };
+        assert_eq!(findings(&pods, &[site]).problems.len(), 3);
     }
 
     #[test]
