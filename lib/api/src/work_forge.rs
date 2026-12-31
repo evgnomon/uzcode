@@ -770,7 +770,7 @@ async fn let_go(app: &App, package: &WorkPackage) -> anyhow::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::path::Path;
     use std::process::Command;
     use std::sync::Arc;
@@ -834,14 +834,14 @@ mod tests {
 
     /// The throwaway Forgejo of `make test-forge`; without one, the tests
     /// that take it are skipped.
-    struct Real {
-        url: String,
+    pub(crate) struct Real {
+        pub url: String,
         tokens: Value,
         http: reqwest::Client,
     }
 
     impl Real {
-        fn find() -> Option<Real> {
+        pub(crate) fn find() -> Option<Real> {
             let file = std::env::var("UZCODE_AGENT_TEST_FORGE").ok()?;
             let Ok(text) = std::fs::read_to_string(&file) else {
                 eprintln!("skipped, no test forge: make test-forge starts one");
@@ -856,12 +856,12 @@ mod tests {
             })
         }
 
-        fn token(&self, who: &str) -> &str {
+        pub(crate) fn token(&self, who: &str) -> &str {
             text(&self.tokens[who])
         }
 
         /// A call as `who`: its status, and what came back.
-        async fn call(
+        pub(crate) async fn call(
             &self,
             who: &str,
             method: Method,
@@ -876,7 +876,7 @@ mod tests {
             (status, answer.json().await.unwrap_or_default())
         }
 
-        async fn ok(&self, who: &str, method: Method, path: &str, body: Value) -> Value {
+        pub(crate) async fn ok(&self, who: &str, method: Method, path: &str, body: Value) -> Value {
             let (status, answer) = self.call(who, method, path, body).await;
             assert!(status.is_success(), "{path}: {status} {answer}");
             answer
@@ -884,7 +884,7 @@ mod tests {
 
         /// A repository of `org` whose primary branch is `base`; `ann` may
         /// write to it.
-        async fn repo(&self, org: &str, name: &str, base: &str) -> String {
+        pub(crate) async fn repo(&self, org: &str, name: &str, base: &str) -> String {
             let new = json!({"name": name, "auto_init": true, "default_branch": base,
                              "private": true});
             let path = format!("/orgs/{org}/repos");
@@ -895,13 +895,13 @@ mod tests {
             format!("{org}/{name}")
         }
 
-        async fn tip(&self, repo: &str, branch: &str) -> String {
+        pub(crate) async fn tip(&self, repo: &str, branch: &str) -> String {
             let path = format!("/repos/{repo}/branches/{branch}");
             let seen = self.ok("boss", Method::GET, &path, Value::Null).await;
             text(&seen["commit"]["id"]).to_string()
         }
 
-        async fn app(&self) -> Option<TestApp> {
+        pub(crate) async fn app(&self) -> Option<TestApp> {
             crate::testing::app(|s| {
                 s.forgejo_url = Some(self.url.clone());
                 s.forgejo_drive_token = Some(self.token("drive").into());
@@ -1015,7 +1015,7 @@ mod tests {
     }
 
     /// An organization of this test's own.
-    async fn org(real: &Real) -> String {
+    pub(crate) async fn org(real: &Real) -> String {
         let org = format!("t{}", &Uuid::new_v4().simple().to_string()[..12]);
         let new = json!({"username": org});
         real.ok("boss", Method::POST, "/orgs", new).await;

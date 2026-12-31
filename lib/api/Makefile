@@ -14,6 +14,8 @@ TEST_FORGE_PORT ?= 55434
 # The same for the tests against a real Forgejo and `make test-forge`, which
 # writes down here where it is and who may do what there.
 export UZCODE_AGENT_TEST_FORGE ?= $(abspath ../../target/test-forge.json)
+# And the one that has uz drive a package on that forge, a built uz.
+export UZCODE_AGENT_TEST_UZ ?= $(abspath ../../target/fast/uz)
 
 include ../rust.mk
 

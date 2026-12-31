@@ -258,7 +258,9 @@ fn print_usage() {
     println!("Each tests what it has (tools, clusters, secrets, OS and architecture) and gets");
     println!("only packages that need no more; `--drive-has hw:yubikey` names a device on it.");
     println!("`--ephemeral` (set in those workspaces) says it runs on a machine that's made");
-    println!("new each time: pushing to main and removing files there need no yes.");
+    println!("new each time: removing files there needs no yes.");
+    println!("What it makes comes as a pull request by its own forge account, linked to the");
+    println!("package; `uz work accept` merges it. Nothing else of drive's gets to main.");
     println!("Every flag can also be set as UZ_<FLAG> (UZ_NO_SHELL=1) or under `uz:` in");
     println!("config.yaml (no_shell: true); the command line wins, then the environment.");
     println!("Running uzcode yourself? --uzcode-site, --uzcode-api, --uzcode-repo,");
