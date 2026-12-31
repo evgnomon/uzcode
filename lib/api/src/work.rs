@@ -38,7 +38,9 @@
 //! Who may make which move (`work.*`, #220) is the routes' to check
 //! (#221); this module only refuses moves no one may make.
 //!
-//! Drive takes the project with the highest score first ([`projects`]).
+//! Drive takes the project with the highest score first ([`projects`]). Each
+//! package has a budget, past which it's parked, and a day may have a limit
+//! ([`budgets`]).
 //!
 //! The board is one table on the main database (`schema::WORK_PACKAGES`
 //! is whole-space): its columns and `next` are scans by state and
@@ -58,6 +60,7 @@ use crate::error::AppError;
 use crate::schema;
 use crate::store::{self, Store};
 
+pub mod budgets;
 pub mod needs;
 pub mod projects;
 
@@ -469,6 +472,8 @@ pub enum WorkError {
     },
     #[error("{key}'s body isn't the one you were shown: its sha256 is {now} now")]
     Changed { key: String, now: String },
+    #[error("{0} has some of its budget left")]
+    WithinBudget(String),
     #[error("{0}")]
     Invalid(String),
     #[error(transparent)]
@@ -489,6 +494,7 @@ impl From<WorkError> for AppError {
             | WorkError::Blocked { .. }
             | WorkError::Elsewhere { .. }
             | WorkError::Unread { .. }
+            | WorkError::WithinBudget(_)
             | WorkError::Changed { .. } => StatusCode::CONFLICT,
             WorkError::Invalid(_) => StatusCode::BAD_REQUEST,
             WorkError::Other(err) => return err.into(),
@@ -532,13 +538,29 @@ pub struct WorkPackage {
     /// The uz that took it last, by the name it gave itself: while it's in
     /// progress, the one on it. `None` for one that gave no name.
     pub worker: Option<String>,
+    /// What it may use before drive parks it ([`budgets`]): working time in
+    /// milliseconds, tokens, or both.
+    pub budget_ms: Option<i64>,
+    pub budget_tokens: Option<i64>,
+    /// What all its turns used together.
+    pub used_ms: i64,
+    pub used_tokens: i64,
+    /// What's left of the budget it's on; less than nothing when a turn ran
+    /// past it.
+    pub left_ms: Option<i64>,
+    pub left_tokens: Option<i64>,
+    /// [`budgets::ASKED`] or [`budgets::SPLIT`] once it went past its budget.
+    pub over_budget: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
 
 const PACKAGE: &str = "id, key, title, auto_title, body, repo, needs, state, priority, created_by, \
                        approved_by, approved_at, approved_sha, drafted_with, worker, created_at, \
-                       updated_at, 'P-' || project_id AS project, 'WP-' || part_of AS part_of";
+                       updated_at, 'P-' || project_id AS project, 'WP-' || part_of AS part_of, \
+                       budget_ms, budget_tokens, used_ms, used_tokens, over_budget, \
+                       budget_ms - (used_ms - budget_from_ms) AS left_ms, \
+                       budget_tokens - (used_tokens - budget_from_tokens) AS left_tokens";
 
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow, Serialize)]
 pub struct Event {
@@ -684,6 +706,8 @@ pub struct NewPackage<'a> {
     /// Where it belongs. In no project and part of nothing, it goes in the
     /// project of the first package it links to.
     pub place: projects::Place<'a>,
+    /// What it may use; two hours of working time without one.
+    pub budget: Option<budgets::Budget>,
 }
 
 /// What an edit changes; `None` keeps it.
@@ -1043,6 +1067,7 @@ async fn apply(
                     ..NewEvent::note(EventKind::Transition, &body)
                 };
                 log(tx, part.id, actor, event, now).await?;
+                budgets::moved(tx, &part, action).await?;
             }
         }
         Action::Start { .. } => {
@@ -1061,6 +1086,7 @@ async fn apply(
         }
         _ => {}
     }
+    budgets::moved(tx, package, action).await?;
     if !matches!(action, Action::Approve { .. }) {
         set_state(tx, package, to, now).await?;
     }
@@ -1137,14 +1163,15 @@ impl Store {
             None => None,
         };
         let needs = needs::checked(new.needs)?;
+        let budget = new.budget.unwrap_or_default().of_package()?;
         check_words(new.body)?;
         let now = Utc::now();
         let mut tx = self.work_tx().await?;
         let package: WorkPackage = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "INSERT INTO work_packages
                  (title, auto_title, body, repo, state, priority, created_by, drafted_with,
-                  created_at, updated_at, needs)
-             VALUES ($1, $2, $3, $4, 'proposal', $5, $6, $7, $8, $8, $9)
+                  created_at, updated_at, needs, budget_ms, budget_tokens)
+             VALUES ($1, $2, $3, $4, 'proposal', $5, $6, $7, $8, $8, $9, $10, $11)
              RETURNING {PACKAGE}"
         )))
         .bind(title)
@@ -1156,6 +1183,8 @@ impl Store {
         .bind(drafted_with)
         .bind(now)
         .bind(needs)
+        .bind(budget.ms)
+        .bind(budget.tokens)
         .fetch_one(&mut *tx)
         .await?;
         let event = NewEvent {
@@ -1246,6 +1275,7 @@ impl Store {
     /// One whose body doesn't match its approval (changed behind the
     /// store's back) goes back to `proposal` instead, like an edit would
     /// have sent it, and the next one is taken.
+    /// On a day that reached its limit ([`budgets`]) there's none.
     pub async fn next_work_package(
         &self,
         actor: impl Into<By<'_>>,
@@ -1256,6 +1286,9 @@ impl Store {
         let has = needs::understood(has);
         if let Some(name) = actor.worker {
             self.saw_worker(name, machine, &has).await?;
+        }
+        if self.work_day().await?.paused {
+            return Ok(None);
         }
         let board = self.work_board().await?;
         let mut ready: Vec<(i64, &projects::Project, &WorkPackage)> = board

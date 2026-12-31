@@ -621,6 +621,13 @@ mod tests {
             project: None,
             part_of: None,
             worker: None,
+            budget_ms: Some(1),
+            budget_tokens: None,
+            used_ms: 0,
+            used_tokens: 0,
+            left_ms: Some(1),
+            left_tokens: None,
+            over_budget: None,
             created_at: now,
             updated_at: now,
         };
