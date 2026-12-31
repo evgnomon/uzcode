@@ -160,9 +160,10 @@ impl Runner {
             .header("x-api-key", &self.key)
             // Which uz is calling: they're all uz-drive to the API.
             .header("x-uz-worker", &self.worker)
-            // The forge takes its time to work out a merge.
+            // Forgejo takes over a minute to merge into a big repository,
+            // and a package may have work in a few.
             .timeout(Duration::from_secs(match path.ends_with("/merge") {
-                true => 180,
+                true => 900,
                 false => 30,
             }));
         if let Some(body) = body {
