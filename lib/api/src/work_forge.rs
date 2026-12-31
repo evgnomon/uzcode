@@ -60,6 +60,9 @@ const PAGE: usize = 50;
 /// How often, a second apart, a merge is tried while Forgejo still works
 /// out whether it can be made.
 const TRIES: usize = 15;
+/// The same when drive asks: nobody looks on, and a busy forge needs a
+/// while for a big repository.
+const PATIENT_TRIES: usize = 120;
 /// How often, a second apart, a commit without checks is looked at again: a
 /// new pull request's are there a moment after it.
 const SETTLE: usize = 5;
@@ -260,8 +263,8 @@ impl<'a> Accounts<'a> {
 
     /// Waits for the forge to have worked out whether pull request `n` of
     /// `repo` can be merged; whether it can.
-    async fn mergeable(&self, repo: &str, n: u64) -> WorkResult<bool> {
-        for _ in 0..TRIES {
+    async fn mergeable(&self, repo: &str, n: u64, tries: usize) -> WorkResult<bool> {
+        for _ in 0..tries {
             let pull = self.get(&format!("/repos/{repo}/pulls/{n}")).await?;
             if pull.is_some_and(|p| p["mergeable"] == true) {
                 return Ok(true);
@@ -752,6 +755,7 @@ async fn bring_in(
 ) -> WorkResult<Vec<String>> {
     let key = &package.key;
     let links = app.store.work_package_links(key).await?;
+    let tries = if checked { PATIENT_TRIES } else { TRIES };
     let back = match checked {
         true => format!(
             "Bring the primary branch into {}, see to it there, push, and ask again",
@@ -794,7 +798,7 @@ async fn bring_in(
                 &sha[..sha.len().min(10)]
             )));
         }
-        if !accounts.mergeable(&repo, n).await? {
+        if !accounts.mergeable(&repo, n, tries).await? {
             return Err(clash(&what, base));
         }
         if checked && let Some(why) = accounts.unchecked(&repo, base, &sha).await? {
@@ -813,10 +817,13 @@ async fn bring_in(
             "head_commit_id": sha,
             "MergeTitleField": format!("{key}: {} (#{n})", package.title.replace(['\r', '\n'], " ")),
             "MergeMessageField": format!("Work-Package: {key}\n{word}"),
-            "delete_branch_after_merge": true,
+            // The forge deletes it a moment later, and with it what drive
+            // pushed there meanwhile: while drive is at it, the branch goes
+            // with the package ([`let_go`]).
+            "delete_branch_after_merge": !checked,
         });
         let path = format!("/repos/{repo}/pulls/{n}/merge");
-        for left in (0..TRIES).rev() {
+        for left in (0..tries).rev() {
             match accounts.keeper.call(Method::POST, &path, Some(&how)).await {
                 Ok(_) => break,
                 // It still works out whether the merge can be made.
@@ -868,6 +875,17 @@ async fn let_go(app: &App, package: &WorkPackage) -> anyhow::Result<()> {
         for (repo, n, pull) in pulls(&accounts, app, package, &links).await? {
             if pull["state"] == "open" {
                 accounts.shut(&repo, n).await?;
+            }
+        }
+    }
+    if package.state == State::Done {
+        // Merged, all of it: the branch has done its work.
+        let head = branch(&package.key);
+        for repo in repos(app, package).await? {
+            let base = text(&accounts.repo(&repo).await?["default_branch"]).to_string();
+            if ahead(&accounts, &repo, &base, &head).await? == Some(0) {
+                let path = format!("/repos/{repo}/branches/{}", path_of(&head));
+                found(accounts.keeper.call(Method::DELETE, &path, None).await)?;
             }
         }
     }
@@ -1324,6 +1342,10 @@ pub(crate) mod tests {
         let (handed, links) = board.hand_in(&package).await;
         assert!(links.is_empty(), "{links:?}");
         merge(&board.app, &handed, "ada").await.unwrap();
+        board.close(&handed.key, Action::Accept).await;
+        let path = format!("/repos/{repo}/branches/{}", granted.branch);
+        let (status, _) = real.call("boss", Method::GET, &path, Value::Null).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "the branch is still there");
     }
 
     /// What can't be merged as it was handed in stays in review and says
