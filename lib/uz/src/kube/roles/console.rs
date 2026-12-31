@@ -117,7 +117,11 @@
 //! their linked issues how they move (#224): the role makes the Forgejo
 //! account `uz-work` they label and comment as, a site admin so it reaches
 //! every repo's issues, with one token that may touch issues only
-//! (`write:issue`), kept in console/forgejo-work for the API.
+//! (`write:issue`), kept in console/forgejo-work for the API. And it makes
+//! the one drive works under, `uz-drive`, which sees and writes nothing by
+//! itself: the API lets it into the repositories a package names, and
+//! merges what's accepted, with a second token of `uz-work`'s for
+//! repositories. Both are kept in console/forgejo-drive.
 
 use crate::configure::ctx::Ctx;
 use crate::configure::engine::{Outcome, Plan, Task};
@@ -208,6 +212,11 @@ const IAM_CLIENT_SECRET: &str = "iam-client";
 /// its token is kept in.
 const WORK_ACCOUNT: &str = "uz-work";
 const FORGEJO_SECRET: &str = "forgejo-work";
+/// Drive's own Forgejo account: `iam::DRIVE_USERNAME`, as the API has it.
+const DRIVE_ACCOUNT: &str = "uz-drive";
+/// The tokens drive's own Forgejo account works with: its own (`token`), and
+/// the one that lets it in and merges what's accepted (`merge`).
+const FORGEJO_DRIVE_SECRET: &str = "forgejo-drive";
 const PORT: u16 = 8080;
 const DB_PORT: u16 = 5432;
 
@@ -660,6 +669,10 @@ impl Settings {
             );
             env.push(json!({"name": "UZCODE_AGENT_FORGEJO_TOKEN",
                             "valueFrom": secret(FORGEJO_SECRET, "token", true)}));
+            for (name, key) in [("DRIVE", "token"), ("MERGE", "merge")] {
+                env.push(json!({"name": format!("UZCODE_AGENT_FORGEJO_{name}_TOKEN"),
+                                "valueFrom": secret(FORGEJO_DRIVE_SECRET, key, true)}));
+            }
         }
         if self.repo != Repo::default() {
             env.push(json!({"name": "UZCODE_AGENT_REPO_URL", "value": self.repo.url()}));
@@ -1005,6 +1018,21 @@ pub fn tasks(
     let (c, s) = (cluster.clone(), settings.clone());
     plan.add(
         Task::new(
+            "console/forgejo-drive",
+            "Keep the Forgejo account drive works under (uz-drive), let in only where a package says, its tokens in console/forgejo-drive",
+        )
+        .tags(&["console"])
+        .after(["console/forgejo-work"])
+        .when(
+            settings.forgejo_host.is_some(),
+            "forgejo_host is not set; drive has no account to work under",
+        )
+        .run(move |ctx| async move { forgejo_drive(&ctx, &c, &s).await }),
+    );
+
+    let (c, s) = (cluster.clone(), settings.clone());
+    plan.add(
+        Task::new(
             "console/pull-secret",
             "Keep the login to the cluster's registry in console/registry",
         )
@@ -1069,6 +1097,7 @@ pub fn tasks(
             "console/smtp",
             "console/iam-client",
             "console/forgejo-work",
+            "console/forgejo-drive",
             "console/pull-secret",
             "console/links",
             // cert-manager asks Let's Encrypt as soon as the Gateway is
@@ -1351,55 +1380,115 @@ async fn forgejo_work(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outc
     let Some(host) = s.forgejo_host.as_deref() else {
         return Ok(Outcome::Ok);
     };
-    let found = kubectl(ctx, cluster)
-        .args([
-            "-n",
-            NAMESPACE,
-            "get",
-            "secret",
-            FORGEJO_SECRET,
-            "-o",
-            "name",
-        ])
-        .any_code()
-        .read_only()
-        .output()
-        .await?;
-    if found.success() {
+    if has_secret(ctx, cluster, FORGEJO_SECRET).await? {
         return Ok(Outcome::Ok);
     }
     if ctx.check() {
         return Ok(Outcome::Changed);
     }
-    let users = forgejo::forgejo(ctx, cluster, &["admin", "user", "list"], true).await?;
-    if !forgejo::usernames(&users).iter().any(|u| u == WORK_ACCOUNT) {
-        let email = format!("{WORK_ACCOUNT}@{host}");
-        forgejo::forgejo(
-            ctx,
-            cluster,
-            &[
-                "admin",
-                "user",
-                "create",
-                "--username",
-                WORK_ACCOUNT,
-                "--email",
-                &email,
-                "--random-password",
-                "--admin",
-                "--must-change-password=false",
-            ],
-            false,
-        )
-        .await?;
-        ctx.log(&format!("made the Forgejo account {WORK_ACCOUNT}"));
+    forgejo_account(ctx, cluster, host, WORK_ACCOUNT, "--admin").await?;
+    let token = forgejo_token(ctx, cluster, WORK_ACCOUNT, "write:issue").await?;
+    create_secret(ctx, cluster, FORGEJO_SECRET, json!({"token": token})).await?;
+    Ok(Outcome::Changed)
+}
+
+/// Drive's own Forgejo account, made once: `uz-drive`, which sees only what
+/// it's let into (`--restricted`) and has no room for a repository or a fork
+/// of its own. The API lets it into the repositories a package names, as
+/// `uz-work`, with a token for repositories that the API alone has; both
+/// tokens are kept in console/forgejo-drive.
+async fn forgejo_drive(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
+    let Some(host) = s.forgejo_host.as_deref() else {
+        return Ok(Outcome::Ok);
+    };
+    if has_secret(ctx, cluster, FORGEJO_DRIVE_SECRET).await? {
+        return Ok(Outcome::Ok);
     }
+    if ctx.check() {
+        return Ok(Outcome::Changed);
+    }
+    forgejo_account(ctx, cluster, host, WORK_ACCOUNT, "--admin").await?;
+    forgejo_account(ctx, cluster, host, DRIVE_ACCOUNT, "--restricted").await?;
+    forgejo::no_room(ctx, cluster, host, DRIVE_ACCOUNT).await?;
+    let drive = forgejo_token(ctx, cluster, DRIVE_ACCOUNT, "write:repository").await?;
+    let merge = forgejo_token(ctx, cluster, WORK_ACCOUNT, "write:repository").await?;
+    let tokens = json!({"token": drive, "merge": merge});
+    create_secret(ctx, cluster, FORGEJO_DRIVE_SECRET, tokens).await?;
+    Ok(Outcome::Changed)
+}
+
+/// Whether the console's namespace has the secret `name`.
+async fn has_secret(ctx: &Ctx, cluster: &Cluster, name: &str) -> Result<bool> {
+    let found = kubectl(ctx, cluster)
+        .args(["-n", NAMESPACE, "get", "secret", name, "-o", "name"])
+        .any_code()
+        .read_only()
+        .output()
+        .await?;
+    Ok(found.success())
+}
+
+/// Makes the secret `name` in the console's namespace. What it holds goes
+/// to kubectl's stdin, so it's never logged.
+async fn create_secret(ctx: &Ctx, cluster: &Cluster, name: &str, data: Value) -> Result<()> {
+    let secret = json!({
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": {"name": name, "namespace": NAMESPACE},
+        "stringData": data,
+    });
+    kubectl(ctx, cluster)
+        .args(["create", "-f", "-"])
+        .stdin(secret.to_string())
+        .output()
+        .await?;
+    Ok(())
+}
+
+/// Makes the Forgejo account `name`, a program's, unless it's there; `kind`
+/// is the flag that says what it may do.
+async fn forgejo_account(
+    ctx: &Ctx,
+    cluster: &Cluster,
+    host: &str,
+    name: &str,
+    kind: &str,
+) -> Result<()> {
+    let users = forgejo::forgejo(ctx, cluster, &["admin", "user", "list"], true).await?;
+    if forgejo::usernames(&users).iter().any(|u| u == name) {
+        return Ok(());
+    }
+    let email = format!("{name}@{host}");
+    forgejo::forgejo(
+        ctx,
+        cluster,
+        &[
+            "admin",
+            "user",
+            "create",
+            "--username",
+            name,
+            "--email",
+            &email,
+            "--random-password",
+            kind,
+            "--must-change-password=false",
+        ],
+        false,
+    )
+    .await?;
+    ctx.log(&format!("made the Forgejo account {name}"));
+    Ok(())
+}
+
+/// A new token of the Forgejo account `name` that may do `scopes`.
+async fn forgejo_token(ctx: &Ctx, cluster: &Cluster, name: &str, scopes: &str) -> Result<String> {
     // Token names are one per account: a new one each time it's made.
     let made = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
+        .map(|d| d.as_nanos())
         .unwrap_or_default();
-    let name = format!("api-{made}");
+    let label = format!("api-{made}");
     let out = forgejo::forgejo(
         ctx,
         cluster,
@@ -1408,30 +1497,20 @@ async fn forgejo_work(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outc
             "user",
             "generate-access-token",
             "--username",
-            WORK_ACCOUNT,
+            name,
             "--token-name",
-            &name,
+            &label,
             "--scopes",
-            "write:issue",
+            scopes,
             "--raw",
         ],
         false,
     )
     .await?;
     let token = out.lines().rev().map(str::trim).find(|l| !l.is_empty());
-    let token = token.ok_or_else(|| anyhow::anyhow!("forgejo printed no access token"))?;
-    let secret = json!({
-        "apiVersion": "v1",
-        "kind": "Secret",
-        "metadata": {"name": FORGEJO_SECRET, "namespace": NAMESPACE},
-        "stringData": {"token": token},
-    });
-    kubectl(ctx, cluster)
-        .args(["create", "-f", "-"])
-        .stdin(secret.to_string())
-        .output()
-        .await?;
-    Ok(Outcome::Changed)
+    token
+        .map(str::to_string)
+        .ok_or_else(|| anyhow::anyhow!("forgejo printed no access token"))
 }
 
 /// Copies the registry's login into console/registry, as the
@@ -2706,6 +2785,12 @@ mod tests {
         assert_eq!(token["key"], "token");
         // Until it's made, the API runs without it.
         assert_eq!(token["optional"], true);
+        for (name, key) in [("DRIVE", "token"), ("MERGE", "merge")] {
+            let token = &get(&format!("UZCODE_AGENT_FORGEJO_{name}_TOKEN"))["valueFrom"];
+            assert_eq!(token["secretKeyRef"]["name"], FORGEJO_DRIVE_SECRET);
+            assert_eq!(token["secretKeyRef"]["key"], key);
+            assert_eq!(token["secretKeyRef"]["optional"], true);
+        }
     }
 
     #[test]

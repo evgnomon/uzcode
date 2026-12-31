@@ -13,23 +13,41 @@
 //!   issue; `post-commit` notes the commit. Each hook then runs the repo's
 //!   own, and every other hook name is only the repo's own, so nothing a
 //!   repo hooks is lost. It is in code, not left to the model.
+//! - Pushes. They go as drive's own forge account, whatever the machine's
+//!   user is signed in as, and only to the package's branch. In the same
+//!   environment, git's credential for the forge comes from a file of uz's
+//!   own, readable by this user alone, outside every repository and gone
+//!   when the turn is over; the `pre-push` hook refuses any other way to the
+//!   forge or any other branch there, and `prepare-commit-msg` a commit with
+//!   the token in it. The user's own git config, credentials and checkouts
+//!   stay as they are.
 //! - After the turn, the commits it noted that carry the package's
 //!   trailer and are on a remote are linked to the package, with the
 //!   session as exported (each tool output cut short) and an update saying
 //!   what ran (`POST /work/{key}/sessions`). `uz work show` names them,
 //!   and `uz work session` reads the session back.
 
+use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 
-use super::packages::who;
+use super::packages::{Way, branch, who};
+
+/// Drive's account on the forge.
+pub(super) const LOGIN: &str = "uz-drive";
 
 /// The trailers of the package the turn is on, one `Key: value` a line;
 /// `None` between package turns.
 static TRAILERS: Mutex<Option<String>> = Mutex::new(None);
+
+/// Where the turn's work goes: the forge, and the package's branch there.
+static GOES: Mutex<Option<(String, String)>> = Mutex::new(None);
+
+/// What git pushes with, once the board let drive in.
+static TOKEN: Mutex<Option<String>> = Mutex::new(None);
 
 /// The model the turn runs on, for `Agent: uz <model>`.
 static AGENT: Mutex<String> = Mutex::new(String::new());
@@ -38,6 +56,10 @@ static AGENT: Mutex<String> = Mutex::new(String::new());
 const TRAILERS_VAR: &str = "UZ_TRACE_TRAILERS";
 const COMMITS_VAR: &str = "UZ_TRACE_COMMITS";
 const HOOKS_VAR: &str = "UZ_TRACE_HOOKS";
+const FORGE_VAR: &str = "UZ_TRACE_FORGE";
+const BRANCH_VAR: &str = "UZ_TRACE_BRANCH";
+/// The file the token is in; empty or missing until drive is let in.
+const TOKEN_VAR: &str = "UZ_TRACE_TOKEN";
 
 /// The most of one tool output a session keeps.
 const OUTPUT_CHARS: usize = 2000;
@@ -77,9 +99,12 @@ fn trailers(package: &Value, agent: &str) -> String {
     lines.join("\n")
 }
 
-/// A turn on `package` starts: its commits carry its trailers, and the
-/// ones it makes are noted afresh.
-pub(super) fn begin(package: &Value) {
+/// A turn on `package` starts: its commits carry its trailers, the ones it
+/// makes are noted afresh, and what it pushes to `forge` goes to its branch.
+pub(super) fn begin(package: &Value, forge: &str) {
+    let key = package["key"].as_str().unwrap_or_default();
+    forget();
+    *GOES.lock().unwrap_or_else(|e| e.into_inner()) = Some((forge.to_string(), branch(key)));
     if let Some(file) = commits_file() {
         let _ = std::fs::create_dir_all(file.parent().unwrap_or(Path::new("/")));
         let _ = std::fs::write(&file, "");
@@ -87,9 +112,51 @@ pub(super) fn begin(package: &Value) {
     *TRAILERS.lock().unwrap_or_else(|e| e.into_inner()) = Some(trailers(package, &agent()));
 }
 
-/// The turn on a package is over: no trailers from here on.
+/// The turn on a package is over: no trailers from here on, and nothing to
+/// push with.
 pub(super) fn end() {
     *TRAILERS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *GOES.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    forget();
+}
+
+fn forget() {
+    *TOKEN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    if let Some(file) = token_file() {
+        let _ = std::fs::remove_file(file);
+    }
+}
+
+/// The board let drive in: git pushes with what it gave from here on.
+pub(super) fn let_in(way: &Way) -> Result<()> {
+    let token = way.token.trim();
+    if token.is_empty() || token.contains(char::is_whitespace) {
+        bail!("the board gave no token to push with");
+    }
+    *GOES.lock().unwrap_or_else(|e| e.into_inner()) = Some((way.forge.clone(), way.branch.clone()));
+    let file = token_file().context("no state directory to keep it in")?;
+    write_token(&file, token).with_context(|| format!("writing {}", file.display()))?;
+    *TOKEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(token.to_string());
+    Ok(())
+}
+
+/// Writes the token where only this user reads it.
+fn write_token(file: &Path, token: &str) -> std::io::Result<()> {
+    let dir = file.parent().unwrap_or(Path::new("/"));
+    std::fs::create_dir_all(dir)?;
+    // Made for its owner alone, and in place at once.
+    let mut new = tempfile::NamedTempFile::new_in(dir)?;
+    std::io::Write::write_all(&mut new, token.as_bytes())?;
+    new.persist(file)?;
+    Ok(())
+}
+
+/// `text` without the token, for what goes on the board.
+pub(super) fn hide(text: &str) -> String {
+    match &*TOKEN.lock().unwrap_or_else(|e| e.into_inner()) {
+        Some(token) => text.replace(token.as_str(), "***"),
+        None => text.to_string(),
+    }
 }
 
 fn trailers_now() -> Option<String> {
@@ -114,6 +181,13 @@ fn commits_file() -> Option<PathBuf> {
         d.join("drive-trace")
             .join(format!("{}.commits", std::process::id()))
     })
+}
+
+/// Where the token of this uz's turn is. Named by its seat, so one that was
+/// cut off leaves none behind once it's back.
+fn token_file() -> Option<PathBuf> {
+    let name = format!("{}.token", super::seat().nth);
+    super::super::state_dir().map(|d| d.join("drive-trace").join(name))
 }
 
 /// Where uz's hooks live.
@@ -150,7 +224,8 @@ const HOOKS: &[&str] = &[
 /// The one script every hook name runs.
 const HOOK: &str = r#"#!/bin/sh
 # uz --drive (uzcode/uzcode#229): a commit on a work package carries its
-# trailers and is noted for the package. Every hook then runs the repo's own.
+# trailers and is noted for the package, and a push to the forge goes as
+# drive, to the package's branch. Every hook then runs the repo's own.
 name=${0##*/}
 n=${GIT_CONFIG_COUNT:-1}
 own=$(GIT_CONFIG_COUNT=$((n - 1)) git config --type=path --get core.hooksPath 2>/dev/null) ||
@@ -162,6 +237,11 @@ run_own() {
 }
 case $name in
 prepare-commit-msg)
+    if [ -n "$UZ_TRACE_TOKEN" ] && [ -s "$UZ_TRACE_TOKEN" ] &&
+        git diff --cached --text | grep -qF -f "$UZ_TRACE_TOKEN"; then
+        echo "uz: this commit has drive's token for the forge in it; take it out" >&2
+        exit 1
+    fi
     run_own "$@" || exit
     [ -n "$UZ_TRACE_TRAILERS" ] || exit 0
     printf '%s\n' "$UZ_TRACE_TRAILERS" | while IFS= read -r trailer; do
@@ -174,6 +254,28 @@ post-commit)
     [ -z "$UZ_TRACE_COMMITS" ] ||
         printf '%s\t%s\n' "$(git rev-parse --show-toplevel)" "$(git rev-parse HEAD)" >>"$UZ_TRACE_COMMITS"
     run_own "$@"
+    ;;
+pre-push)
+    refs=$(cat)
+    host=${UZ_TRACE_FORGE#*://}
+    case $2 in
+    # A repository on this machine.
+    /* | ./* | ../* | file:*) ;;
+    "${UZ_TRACE_FORGE:-none}"/*)
+        printf '%s\n' "$refs" | while read -r _ _ ref _; do
+            [ -z "$ref" ] || [ "$ref" = "refs/heads/$UZ_TRACE_BRANCH" ] || {
+                echo "uz: drive pushes to $UZ_TRACE_BRANCH there, not to $ref: handing in the package opens a pull request from it" >&2
+                exit 1
+            }
+        done || exit
+        ;;
+    *"${host:-none}"[:/]*)
+        echo "uz: drive pushes as its own account, to $UZ_TRACE_FORGE/<owner>/<name>.git, not to $2" >&2
+        exit 1
+        ;;
+    esac
+    printf '%s' "${refs:+$refs
+}" | run_own "$@"
     ;;
 *)
     [ -n "$own" ] && [ -x "$own/$name" ] || exit 0
@@ -205,17 +307,55 @@ fn hooks() -> Option<&'static Path> {
         .as_deref()
 }
 
+/// What a package turn's commands get.
+struct Turn<'a> {
+    trailers: String,
+    hooks: &'a Path,
+    commits: PathBuf,
+    token: PathBuf,
+    forge: String,
+    branch: String,
+}
+
+/// git's answer when it asks who to push as.
+const CREDENTIAL: &str = "!f() { [ \"$1\" = get ] && [ -s \"$UZ_TRACE_TOKEN\" ] || return 0; \
+     printf 'username=uz-drive\\npassword=%s\\n' \"$(cat \"$UZ_TRACE_TOKEN\")\"; }; f";
+
+/// The git settings of a package turn. An empty value drops what the user's
+/// own config says before it. The hooks go last: they look for the repo's
+/// own in what's left without the last one.
+fn settings(turn: &Turn) -> [(String, OsString); 4] {
+    let forge = &turn.forge;
+    [
+        (format!("http.{forge}.extraHeader"), "".into()),
+        (format!("credential.{forge}.helper"), "".into()),
+        (format!("credential.{forge}.helper"), CREDENTIAL.into()),
+        ("core.hooksPath".into(), turn.hooks.as_os_str().to_owned()),
+    ]
+}
+
 /// Sets a command's environment for the package turn, if one is on: git
-/// runs uz's hooks with the trailers; between package turns, what it set
-/// goes back to uz's own.
+/// runs uz's hooks with the trailers, and pushes as drive; between package
+/// turns, what it set goes back to uz's own.
 pub(super) fn env(env: &mut Vec<(OsString, OsString)>) {
-    let on = trailers_now().and_then(|t| Some((t, hooks()?, commits_file()?)));
+    let goes = GOES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let on = trailers_now().and_then(|trailers| {
+        let (forge, branch) = goes?;
+        Some(Turn {
+            trailers,
+            hooks: hooks()?,
+            commits: commits_file()?,
+            token: token_file()?,
+            forge,
+            branch,
+        })
+    });
     env_in(env, on, |k| std::env::var_os(k));
 }
 
 fn env_in(
     env: &mut Vec<(OsString, OsString)>,
-    on: Option<(String, &Path, PathBuf)>,
+    on: Option<Turn>,
     own: impl Fn(&str) -> Option<OsString>,
 ) {
     let set = |env: &mut Vec<(OsString, OsString)>, key: &str, value: Option<OsString>| {
@@ -224,31 +364,59 @@ fn env_in(
             env.push((key.into(), value));
         }
     };
-    // uz's entry goes after the ones uz itself was started with.
+    // uz's entries go after the ones uz itself was started with.
     let base: usize = own("GIT_CONFIG_COUNT")
         .and_then(|n| n.to_str()?.parse().ok())
         .unwrap_or(0);
-    let (key, value) = (
-        format!("GIT_CONFIG_KEY_{base}"),
-        format!("GIT_CONFIG_VALUE_{base}"),
-    );
+    let at = |i: usize| {
+        (
+            format!("GIT_CONFIG_KEY_{}", base + i),
+            format!("GIT_CONFIG_VALUE_{}", base + i),
+        )
+    };
     match on {
-        Some((trailers, hooks, commits)) => {
-            set(env, "GIT_CONFIG_COUNT", Some((base + 1).to_string().into()));
-            set(env, &key, Some("core.hooksPath".into()));
-            set(env, &value, Some(hooks.as_os_str().to_owned()));
-            set(env, HOOKS_VAR, Some(hooks.as_os_str().to_owned()));
-            set(env, TRAILERS_VAR, Some(trailers.into()));
-            set(env, COMMITS_VAR, Some(commits.into_os_string()));
+        Some(turn) => {
+            let settings = settings(&turn);
+            let count = base + settings.len();
+            set(env, "GIT_CONFIG_COUNT", Some(count.to_string().into()));
+            for (i, (name, to)) in settings.into_iter().enumerate() {
+                let (key, value) = at(i);
+                set(env, &key, Some(name.into()));
+                set(env, &value, Some(to));
+            }
+            for (var, to) in [
+                (HOOKS_VAR, turn.hooks.as_os_str().to_owned()),
+                (TRAILERS_VAR, turn.trailers.into()),
+                (COMMITS_VAR, turn.commits.into_os_string()),
+                (FORGE_VAR, turn.forge.into()),
+                (BRANCH_VAR, turn.branch.into()),
+                (TOKEN_VAR, turn.token.into_os_string()),
+            ] {
+                set(env, var, Some(to));
+            }
         }
         None => {
-            let ours = env.iter().any(|(k, _)| k == HOOKS_VAR);
+            let get = |key: &str| env.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+            let ours = get(HOOKS_VAR).is_some();
+            let count: usize = get("GIT_CONFIG_COUNT")
+                .and_then(|n| n.to_str()?.parse().ok())
+                .unwrap_or(0);
             if ours {
                 set(env, "GIT_CONFIG_COUNT", own("GIT_CONFIG_COUNT"));
-                set(env, &key, own(&key));
-                set(env, &value, own(&value));
+                for i in 0..count.saturating_sub(base) {
+                    let (key, value) = at(i);
+                    set(env, &key, own(&key));
+                    set(env, &value, own(&value));
+                }
             }
-            for var in [HOOKS_VAR, TRAILERS_VAR, COMMITS_VAR] {
+            for var in [
+                HOOKS_VAR,
+                TRAILERS_VAR,
+                COMMITS_VAR,
+                FORGE_VAR,
+                BRANCH_VAR,
+                TOKEN_VAR,
+            ] {
                 set(env, var, own(var));
             }
         }
@@ -432,6 +600,9 @@ fn cut_outputs(export: &Value, max: usize) -> Value {
 /// The session `export` as it's attached: each tool output cut to
 /// [`OUTPUT_CHARS`], shorter still while it weighs over [`EXPORT_BYTES`].
 pub(super) fn export(export: &Value) -> Value {
+    // Nothing the turn saw of its token goes on the board.
+    let hidden = serde_json::from_str(&hide(&export.to_string()));
+    let export = &hidden.unwrap_or_else(|_| export.clone());
     for max in [OUTPUT_CHARS, 200, 0] {
         let cut = cut_outputs(export, max);
         if cut.to_string().len() <= EXPORT_BYTES {
@@ -510,7 +681,7 @@ pub(super) fn ran(export: &Value, made: &[Made]) -> String {
     if !kept.is_empty() {
         out += &format!("committed, not pushed: {}\n", kept.join(", "));
     }
-    out.trim_end().to_string()
+    hide(out.trim_end())
 }
 
 #[cfg(test)]
@@ -545,7 +716,16 @@ mod tests {
                 .map(|(_, v)| v.to_string_lossy().into_owned())
         };
         let hooks = Path::new("/state/drive-hooks");
-        let on = || Some(("Work-Package: WP-1".into(), hooks, PathBuf::from("/c")));
+        let on = || {
+            Some(Turn {
+                trailers: "Work-Package: WP-1".into(),
+                hooks,
+                commits: "/c".into(),
+                token: "/t".into(),
+                forge: "https://git.example.com".into(),
+                branch: "wp-1".into(),
+            })
+        };
         // Started with one entry of its own, uz's goes second.
         let own = |k: &str| match k {
             "GIT_CONFIG_COUNT" => Some(OsString::from("1")),
@@ -559,22 +739,33 @@ mod tests {
             ("GIT_CONFIG_VALUE_0".into(), "me".into()),
         ];
         env_in(&mut env, on(), own);
-        assert_eq!(get(&env, "GIT_CONFIG_COUNT").as_deref(), Some("2"));
+        assert_eq!(get(&env, "GIT_CONFIG_COUNT").as_deref(), Some("5"));
         assert_eq!(
-            get(&env, "GIT_CONFIG_KEY_1").as_deref(),
+            get(&env, "GIT_CONFIG_KEY_2").as_deref(),
+            Some("credential.https://git.example.com.helper")
+        );
+        assert_eq!(get(&env, "GIT_CONFIG_VALUE_2").as_deref(), Some(""));
+        // Last, so that the hooks find the repo's own without it.
+        assert_eq!(
+            get(&env, "GIT_CONFIG_KEY_4").as_deref(),
             Some("core.hooksPath")
         );
         assert_eq!(
-            get(&env, "GIT_CONFIG_VALUE_1").as_deref(),
+            get(&env, "GIT_CONFIG_VALUE_4").as_deref(),
             Some("/state/drive-hooks")
         );
+        assert_eq!(get(&env, BRANCH_VAR).as_deref(), Some("wp-1"));
         assert_eq!(
             get(&env, TRAILERS_VAR).as_deref(),
             Some("Work-Package: WP-1")
         );
         env_in(&mut env, None, own);
         assert_eq!(get(&env, "GIT_CONFIG_COUNT").as_deref(), Some("1"));
-        assert_eq!(get(&env, "GIT_CONFIG_KEY_1"), None);
+        for i in 1..5 {
+            assert_eq!(get(&env, &format!("GIT_CONFIG_KEY_{i}")), None);
+            assert_eq!(get(&env, &format!("GIT_CONFIG_VALUE_{i}")), None);
+        }
+        assert_eq!(get(&env, TOKEN_VAR), None);
         assert_eq!(get(&env, "GIT_CONFIG_VALUE_0").as_deref(), Some("me"));
         assert_eq!(get(&env, TRAILERS_VAR), None);
         assert_eq!(get(&env, HOOKS_VAR), None);
@@ -598,6 +789,8 @@ mod tests {
             let out = Command::new("git")
                 .current_dir(&repo)
                 .args(args)
+                // Run by a uz that drives, the test has that one's.
+                .env_remove(TRAILERS_VAR)
                 .envs(env.iter().copied())
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
                 .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -667,6 +860,121 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    /// A push to the forge goes as drive and to the package's branch only;
+    /// what goes elsewhere is no business of the hook's.
+    #[test]
+    fn a_push_to_the_forge_goes_to_the_packages_branch_as_drive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hooks = tmp.path().join("hooks");
+        assert!(write_hooks(&hooks));
+        let push = |url: &str, to: &str| {
+            use std::io::Write;
+            let mut hook = Command::new("sh")
+                .arg(hooks.join("pre-push"))
+                .args(["origin", url])
+                .current_dir(tmp.path())
+                .env(FORGE_VAR, "https://git.example.com")
+                .env(BRANCH_VAR, "wp-7")
+                .env(HOOKS_VAR, &hooks)
+                .stdin(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let line = format!("refs/heads/x 1111 {to} 0000\n");
+            let mut stdin = hook.stdin.take().unwrap();
+            stdin.write_all(line.as_bytes()).unwrap();
+            drop(stdin);
+            hook.wait().unwrap().success()
+        };
+        let forge = "https://git.example.com/a/b.git";
+        assert!(push(forge, "refs/heads/wp-7"));
+        for to in ["main", "master", "trunk", "wp-70"] {
+            assert!(!push(forge, &format!("refs/heads/{to}")), "{to}");
+        }
+        assert!(!push(forge, "refs/tags/v1"));
+        for url in [
+            "https://ada:hunter2@git.example.com/a/b.git",
+            "git@git.example.com:a/b.git",
+            "ssh://git@git.example.com:2222/a/b.git",
+        ] {
+            assert!(!push(url, "refs/heads/wp-7"), "{url}");
+        }
+        for url in ["/src/git.example.com/a/b", "https://github.com/a/b.git"] {
+            assert!(push(url, "refs/heads/other"), "{url}");
+        }
+    }
+
+    /// git asks drive's file, not the user's own helper, and the token goes
+    /// in no commit.
+    #[test]
+    fn git_has_drives_token_and_no_commit_gets_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, hooks) = (tmp.path().join("repo"), tmp.path().join("hooks"));
+        std::fs::create_dir_all(&repo).unwrap();
+        assert!(write_hooks(&hooks));
+        let token = tmp.path().join("trace/1.token");
+        write_token(&token, "s3cr3tt0k3n").unwrap();
+        let mode = std::fs::metadata(&token).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "{mode:o}");
+        let global = tmp.path().join("gitconfig");
+        std::fs::write(
+            &global,
+            "[user]\nname = a\nemail = a@b\n[credential]\n\
+             helper = \"!f() { echo username=ada; echo password=hunter2; }; f\"\n",
+        )
+        .unwrap();
+        let mut env = Vec::new();
+        let turn = Turn {
+            trailers: "Work-Package: WP-7".into(),
+            hooks: &hooks,
+            commits: tmp.path().join("commits"),
+            token,
+            forge: "https://git.example.com".into(),
+            branch: "wp-7".into(),
+        };
+        env_in(&mut env, Some(turn), |_| None);
+        let run = |args: &[&str], stdin: &str| {
+            use std::io::Write;
+            let mut git = Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .envs(env.iter().cloned())
+                .env("GIT_CONFIG_GLOBAL", &global)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut to = git.stdin.take().unwrap();
+            to.write_all(stdin.as_bytes()).unwrap();
+            drop(to);
+            let out = git.wait_with_output().unwrap();
+            (
+                out.status.success(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+            )
+        };
+        assert!(run(&["init", "-q"], "").0);
+        let ask = |host: &str| {
+            let asked = format!("protocol=https\nhost={host}\n\n");
+            run(&["credential", "fill"], &asked).1
+        };
+        let forge = ask("git.example.com");
+        let login = format!("username={LOGIN}\npassword=s3cr3tt0k3n");
+        assert!(forge.contains(&login), "{forge}");
+        // Anywhere else, the user's own answers as ever.
+        assert!(ask("github.com").contains("username=ada"));
+
+        std::fs::write(repo.join("notes"), "it is s3cr3tt0k3n\n").unwrap();
+        assert!(run(&["add", "notes"], "").0);
+        assert!(!run(&["commit", "-q", "--no-verify", "-m", "notes"], "").0);
+        std::fs::write(repo.join("notes"), "it is a secret\n").unwrap();
+        assert!(run(&["add", "notes"], "").0);
+        assert!(run(&["commit", "-q", "-m", "notes"], "").0);
+    }
+
     /// WP-48's first commit was only in one pod's checkout: what isn't on a
     /// remote is seen, whichever turn made it, and what is names its branch.
     #[test]
@@ -679,6 +987,7 @@ mod tests {
                 .current_dir(dir)
                 .args(["-c", "user.name=a", "-c", "user.email=a@b"])
                 .args(args)
+                .env_remove("GIT_CONFIG_COUNT")
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .output()

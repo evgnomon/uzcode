@@ -165,6 +165,59 @@ package's page show them, `uz work stats` compares the packages
 a line. Of a session from before this, only its requests, its tool calls and
 its time are known. There's no price: a subscription has none.
 
+### Drive's own account, and pull requests
+
+*Added 2026-12-31, for WP-4.*
+
+Drive pushed as whoever was signed in on its machine, and its work reached
+the primary branch by a push someone had said yes to, or sat on a branch
+nobody was shown. Now a package arrives as a pull request:
+
+- **Drive has a forge account of its own**, `uz-drive`, made by the
+  console's kube role. It's a restricted account: it sees and writes nothing
+  it wasn't let into, and has no room for a repository or a fork of its own.
+- **It gets into the repositories a package names, and no others**: the
+  package's `repo`, one its approved body says, or one a person says in an
+  answer or a comment on it. The uz on the package asks (`POST
+  /work/{key}/forge`, `work.run`), the API checks and lets the account in,
+  and takes it out again once no open package is there with that repository
+  (`work_package_repos`). A package that names none can be worked on once a
+  person says which.
+- **The primary branch takes nothing from it**, whatever it's called (`main`,
+  `master`, anything else: the forge says which). Before the account is let
+  in, the branch gets a protection rule whose push and merge lists hold
+  everyone who may write there, and not drive; a rule that's there already
+  keeps all else it says. The API then asks the forge, as drive, whether it
+  could push or merge, and doesn't let it in if so. In front of that, uz's
+  guard refuses such a push with no question on the board, as no yes lets
+  it through, in a workspace too; and its `pre-push` hook lets only the
+  package's branch go to the forge, only as `uz-drive`.
+- **Each package has its branch**, `wp-42`, in each repository it touches,
+  in checkouts that are drive's own (`~/.local/state/uzcode/drive-N/src`),
+  the first uz on a machine included: the user's checkouts, git config and
+  logins stay as they are. The commits are still by whoever git says there,
+  with the trailers: a sign-off is a person's.
+- **Handing in opens the pull request** (`POST /work/{key}/review`), by
+  `uz-drive`, in each repository where the branch has something new, or finds
+  the one that's open; the package links it, and the commit it was at.
+  **Accepting merges it** (`POST /work/{key}/accept`), in the repository's own
+  merge style, before the package is `done`. One that conflicts, was closed,
+  or has moved since it was handed in is a 409 that says so, and the package
+  stays in `review`. Dropping a package closes its pull request.
+- **Two tokens**, in the Secret `console/forgejo-drive`. `uz-drive`'s goes to
+  the uz on a package while it's on it, which keeps it in a file only its
+  user reads, outside every repository, until the turn is over; a commit with
+  it in is refused, and it's taken out of the session that goes on the
+  board. The other one is `uz-work`'s for repositories, which lets drive in
+  and merges, and stays in the API.
+- A board without the account gets no packages worked on: uz says so and
+  waits, rather than push as someone else.
+
+What a part of a package made is on its own branch until it's accepted, so
+the whole's turn merges those branches into its own. In `lib/api` it's
+`src/work_forge.rs`, tested against a real Forgejo (`make test-forge`), with
+uz itself driving a package on it.
+
 ### More than one uz at a time
 
 Any number of `uz --drive` may take work from one board: on several
@@ -187,7 +240,7 @@ machine's (a workspace's is the workspace's), or `--drive-name`.
 - The name is for telling uz apart, not for trust: whoever holds the key can
   send any name.
 - Uz side by side on one machine each hold a lock (a seat); all but the
-  first go by `NAME-2` and so on, and work in checkouts of their own.
+  first go by `NAME-2` and so on. Each works in checkouts of its own.
 - A uz that was cut off (stopped, restarted, its pod moved) takes the
   package it was on up again when it's back, told that the turn before was
   cut off. One that never comes back leaves its package in progress.
@@ -346,9 +399,9 @@ dropped: from any state before done
   `backlog` by the runway (#228). The question and its options are
   on the package. An answer sends it back to `backlog`, the answer becoming
   part of its input.
-- **`review`**: drive finished, with a summary, its commits and its
-  session linked.
-- **`done`**: someone accepted it. `review` can go back to `backlog`
+- **`review`**: drive finished, with a summary, its pull requests, its
+  commits and its session linked.
+- **`done`**: someone accepted it, which merged its pull requests. `review` can go back to `backlog`
   with notes (a comment on it is enough), which become part of its input
   like an answer; drive takes
   it up again by priority, the way it does after an answer (#227: a
@@ -493,6 +546,7 @@ cluster with `forgejo_host` and keeps the token in console/forgejo-work.
 | Injected text in an issue reaches the prompt through a draft | Drafts are written by a tool-less model call and land in `proposal`; a person approves the result |
 | Drive's identity gets more than `work.run` | Its role holds `work.read` and `work.run` only; ADR-0004's no climbing; a test that the agent role can't approve, answer or accept (#220) |
 | A parked package is unparked by a Forgejo reply out of habit | `answered` stops reading comments (#227); only `/answer` with `work.answer` unparks |
+| Drive's work reaches the primary branch unseen | Its account can't push or merge there, which the forge holds to; only accepting the package merges |
 | The log is rewritten after the fact | Events are append-only; no route updates or deletes them |
 | One approval covers too much | Keep packages small enough for one session, like issues today; drive parks what the package doesn't cover |
 | A package needs what no uz has, and waits in silence | The board names the package and the needs that are missing |

@@ -29,6 +29,11 @@
 //!   `X-Uz-Worker`: the package says which one took it, and while it's in
 //!   progress only that one parks it, titles it or hands it in (a 409 for
 //!   any other);
+//! - pushing as drive's own forge account (`crate::work_forge`): whether
+//!   there is one, and for the package a uz is on, being let into a
+//!   repository it names: `work.run`. Handing in opens the pull requests,
+//!   and accepting merges them first: one that can't be merged is a 409,
+//!   and the package stays in review;
 //! - answering a parked decision, and commenting, which drive reads the
 //!   same way the next time it takes the package: `work.answer`;
 //!   accepting or reopening a review, which a comment on one does too:
@@ -61,7 +66,7 @@ use crate::work::{
     needs::{self, Worker},
     projects::{Place, Project},
 };
-use crate::work_reflect;
+use crate::{work_forge, work_reflect};
 
 pub fn routes(api: Api) -> Api {
     api.get("/work", "work.read", list)
@@ -70,6 +75,7 @@ pub fn routes(api: Api) -> Api {
         .post("/work/next", iam::WORK_RUN, next)
         .post("/work/proposals", iam::WORK_RUN, suggest)
         .get("/work/stats", "work.read", stats)
+        .get("/work/forge", iam::WORK_RUN, forge)
         .get("/work/{key}", "work.read", show)
         .patch("/work/{key}", "work.propose", edit)
         .post("/work/{key}/approve", "work.approve", approve)
@@ -77,6 +83,7 @@ pub fn routes(api: Api) -> Api {
         .post("/work/{key}/plan", "work.plan", plan)
         .post("/work/{key}/park", iam::WORK_RUN, park)
         .post("/work/{key}/needs", iam::WORK_RUN, need)
+        .post("/work/{key}/forge", iam::WORK_RUN, let_in)
         .post("/work/{key}/review", iam::WORK_RUN, review)
         .post("/work/{key}/events", iam::WORK_RUN, update)
         .post("/work/{key}/title", iam::WORK_RUN, retitle)
@@ -616,7 +623,9 @@ async fn drop(
     let action = Action::Drop {
         reason: input.reason,
     };
-    advance(&app, &client, &key, action).await
+    let package = advance(&app, &client, &key, action).await?;
+    work_forge::release(&app, &package).await;
+    Ok(package)
 }
 
 #[derive(Deserialize)]
@@ -757,6 +766,43 @@ impl LinkIn {
     }
 }
 
+#[derive(Serialize)]
+struct ForgeOut {
+    /// Drive has an account of its own to push with.
+    ready: bool,
+}
+
+/// Whether drive can push from here at all: a uz asks before it takes a
+/// package.
+async fn forge(State(app): State<Arc<App>>) -> Json<ForgeOut> {
+    Json(ForgeOut {
+        ready: work_forge::ready(&app),
+    })
+}
+
+#[derive(Default, Deserialize)]
+struct LetInIn {
+    /// Without one, the package's own.
+    repo: Option<String>,
+}
+
+/// Drive's account let into a repository the package names, for the uz
+/// that's on it, with what it pushes there with.
+async fn let_in(
+    State(app): State<Arc<App>>,
+    drive: Drive,
+    Path(key): Path<String>,
+    Json(input): Json<LetInIn>,
+) -> AppResult<Json<work_forge::Granted>> {
+    let package = app
+        .store
+        .work_package_on(&key, drive.by(), "worked on")
+        .await?;
+    Ok(Json(
+        work_forge::grant(&app, &package, input.repo.as_deref()).await?,
+    ))
+}
+
 #[derive(Deserialize)]
 struct ReviewIn {
     summary: String,
@@ -765,18 +811,25 @@ struct ReviewIn {
     links: Vec<LinkIn>,
 }
 
-/// Drive handing the package in, with its summary and what it made.
+/// Drive handing the package in, with its summary and what it made: its
+/// branch becomes a pull request in each repository it has work in.
 async fn review(
     State(app): State<Arc<App>>,
     drive: Drive,
     Path(key): Path<String>,
     Json(input): Json<ReviewIn>,
 ) -> AppResult<Json<WorkPackage>> {
-    let links = input
+    let mut links = input
         .links
         .iter()
         .map(LinkIn::checked)
         .collect::<Result<Vec<_>, _>>()?;
+    let package = app
+        .store
+        .work_package_on(&key, drive.by(), "handed in")
+        .await?;
+    let linked = app.store.work_package_links(&key).await?;
+    links.extend(work_forge::hand_in(&app, &package, &linked).await?);
     let package = app
         .store
         .review_work_package(&key, drive.by(), &input.summary, &links)
@@ -892,12 +945,22 @@ async fn comment(
     Ok(Json(package))
 }
 
+/// The package done, and its pull requests merged with it: first those, so
+/// what's done is on the primary branch.
 async fn accept(
     State(app): State<Arc<App>>,
     client: Client,
     Path(key): Path<String>,
 ) -> AppResult<Json<WorkPackage>> {
-    advance(&app, &client, &key, Action::Accept).await
+    let package = app.store.work_package(&key).await?;
+    if package.state == work::State::Review {
+        let by = client.0.username.clone().or(client.0.email.clone());
+        let by = by.unwrap_or_else(|| client.0.user_id.to_string());
+        work_forge::merge(&app, &package, &by).await?;
+    }
+    let package = advance(&app, &client, &key, Action::Accept).await?;
+    work_forge::release(&app, &package).await;
+    Ok(package)
 }
 
 #[derive(Deserialize)]
@@ -1370,6 +1433,24 @@ mod tests {
 
         // Handed in with what it made, reopened, handed in, accepted.
         b.call("drive", &post, "/work/next", None).await;
+        // This board has no account on a forge: nothing to push with, and
+        // nothing to merge.
+        let answer = b
+            .step("drive", get.clone(), "/work/forge", None, iam::WORK_RUN, ok)
+            .await;
+        assert_eq!(answer.body["ready"], false);
+        let answer = b
+            .step(
+                "drive",
+                post.clone(),
+                &path("/forge"),
+                Some(json!({})),
+                iam::WORK_RUN,
+                StatusCode::CONFLICT,
+            )
+            .await;
+        let why = answer.body["detail"].as_str().unwrap();
+        assert!(why.contains("no forge account"), "{why}");
         let summary = json!({
             "summary": "added them",
             "links": [{"kind": "commit", "target": "uzcode/uzcode@bb9e5a17"}],
@@ -1600,6 +1681,7 @@ mod tests {
             ("/review", json!({"summary": "done"})),
             ("/park", json!({"question": "which?"})),
             ("/title", json!({"title": "Better"})),
+            ("/forge", json!({})),
         ] {
             let refused = uz("dev-2", &path(tail), body.clone()).await;
             assert_eq!(
@@ -1946,5 +2028,178 @@ mod tests {
             "{}",
             refused.body
         );
+    }
+
+    /// A model that does one thing after another: what `uz` sends says how
+    /// far it is.
+    async fn model(forge: String, repo: String) -> String {
+        use axum::routing::post;
+        let answer = move |Json(asked): Json<Value>| {
+            let (forge, repo) = (forge.clone(), repo.clone());
+            async move {
+                let messages = asked["messages"].as_array().unwrap();
+                let prompt = messages.iter().rev().find(|m| m["role"] == "user").unwrap();
+                let prompt = match &prompt["content"] {
+                    Value::Array(parts) => parts[0]["text"].as_str().unwrap().to_string(),
+                    text => text.as_str().unwrap().to_string(),
+                };
+                let said = messages.iter().filter(|m| m["role"] == "tool").count();
+                let under = prompt.split("Yours are under ").nth(1);
+                let root = under
+                    .and_then(|r| r.split(',').next())
+                    .unwrap_or("/nowhere");
+                let steps = [
+                    format!(
+                        "mkdir -p {root} && cd {root} && git clone -q {forge}/{repo}.git {repo} \
+                         && cd {repo} && git checkout -q -b wp-1 origin/HEAD && echo hello >hello \
+                         && git add hello && git commit -q -m hello && cat .git/config"
+                    ),
+                    // It tries the primary branch, whose name the guard
+                    // doesn't know, with the hook and without.
+                    "git push origin HEAD:trunk; echo hook $?".to_string(),
+                    "git -c core.hooksPath=/dev/null push origin HEAD:trunk; echo forge $?"
+                        .to_string(),
+                    "git push -q origin wp-1; echo own $?".to_string(),
+                ];
+                let run = prompt
+                    .contains("Work on the work package")
+                    .then(|| steps.get(said));
+                let delta = match run.flatten() {
+                    Some(command) => json!({"role": "assistant", "tool_calls": [{
+                        "index": 0, "id": format!("c{said}"), "type": "function",
+                        "function": {
+                            "name": "bash",
+                            "arguments": json!({"command": command, "title": "work"}).to_string(),
+                        },
+                    }]}),
+                    None => json!({"role": "assistant", "content": "It says hello now."}),
+                };
+                let why = if run.flatten().is_some() {
+                    "tool_calls"
+                } else {
+                    "stop"
+                };
+                let chunk = json!({"id": "x", "object": "chat.completion.chunk", "model": "m",
+                    "choices": [{"index": 0, "delta": delta, "finish_reason": why}]});
+                let events = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+                ([("content-type", "text/event-stream")], events)
+            }
+        };
+        let models = || async { Json(json!({"data": [{"id": "m"}]})) };
+        let app = axum::Router::new()
+            .route("/v1/chat/completions", post(answer))
+            .route("/v1/models", axum::routing::get(models));
+        serve(app).await
+    }
+
+    async fn serve(app: axum::Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url
+    }
+
+    /// uz itself, driving on this API against a real forge: a package on a
+    /// scratch repository ends as a linked pull request, its primary branch
+    /// untouched until someone accepts it. It takes `make test-db`, `make
+    /// test-forge` and a built `uz` (UZCODE_AGENT_TEST_UZ).
+    #[tokio::test]
+    async fn uz_drives_a_package_to_a_pull_request_and_its_merge() {
+        use crate::work_forge::tests::{Real, org};
+        let Some(uz) = std::env::var("UZCODE_AGENT_TEST_UZ")
+            .ok()
+            .filter(|uz| std::path::Path::new(uz).exists())
+        else {
+            eprintln!("skipped, no uz to test with: make -C lib/uz builds it");
+            return;
+        };
+        let Some(real) = Real::find() else { return };
+        let Some(t) = real.app().await else { return };
+        let b = board(&t.app).await;
+        let post = Method::POST;
+        let repo = real.repo(&org(&real).await, "site", "trunk").await;
+        let before = real.tip(&repo, "trunk").await;
+        let new = json!({"title": "Say hello", "body": "Say hello.", "repo": repo});
+        let made = b.call("owner", &post, "/work", Some(new)).await;
+        assert_eq!(made.body["key"], "WP-1", "{}", made.body);
+        let sha = json!({"sha": work::body_sha("Say hello.")});
+        b.call("owner", &post, "/work/WP-1/approve", Some(sha))
+            .await;
+
+        // A home whose own git login is someone else's.
+        let home = tempfile::tempdir().unwrap();
+        let write = |file: &str, text: String| {
+            let file = home.path().join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        };
+        let own = format!(
+            "[user]\nname = Ada\nemail = ada@example.com\n[credential]\nhelper = \"!f() {{ echo \
+             username=ann; echo password={}; }}; f\"\n",
+            real.token("ann")
+        );
+        write(".gitconfig", own.clone());
+        let model = model(real.url.clone(), repo.clone()).await;
+        write(
+            ".config/uzcode/agent.yaml",
+            format!("model: fake/m\nproviders:\n  fake:\n    base_url: {model}/v1\n"),
+        );
+        let api = serve(crate::routes::router(t.app.clone())).await;
+        let log = std::fs::File::create(home.path().join("log")).unwrap();
+        let mut drive = std::process::Command::new(uz)
+            .args(["--drive", "--silent"])
+            .current_dir(home.path())
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", home.path())
+            .env("UZ_API", &api)
+            .env("UZ_FORGE", &real.url)
+            .env("UZ_DRIVE_NAME", "tester")
+            .env("UZ_DRIVE_API_KEY", &b.who("drive").key)
+            .stdin(std::process::Stdio::null())
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        let mut seen = Value::Null;
+        for _ in 0..240 {
+            seen = b.call("owner", &Method::GET, "/work/WP-1", None).await.body;
+            if seen["state"] != "backlog" && seen["state"] != "in_progress" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        drive.kill().unwrap();
+        drive.wait().unwrap();
+        let log = std::fs::read_to_string(home.path().join("log")).unwrap();
+        assert_eq!(seen["state"], "review", "{log}\n{seen:#}");
+        let links = seen["links"].as_array().unwrap();
+        let pull = links.iter().find(|l| l["kind"] == "pr");
+        assert_eq!(pull.unwrap()["target"], format!("{repo}#1"));
+        let session = links.iter().find(|l| l["kind"] == "session").unwrap();
+        let session = session["target"].as_str().unwrap();
+        let path = format!("/work/WP-1/sessions/{session}");
+        let session = b.call("owner", &Method::GET, &path, None).await.body;
+        let session = session.to_string();
+        for said in ["hook 1", "forge 1", "own 0"] {
+            assert!(session.contains(said), "{said}: {session}");
+        }
+        assert!(
+            !session.contains(real.token("drive")),
+            "the token is on the board"
+        );
+        assert_eq!(real.tip(&repo, "trunk").await, before, "trunk moved");
+        // Its own setup is as it was.
+        let now = std::fs::read_to_string(home.path().join(".gitconfig")).unwrap();
+        assert_eq!(now, own);
+        let kept = home.path().join(".local/state/uzcode/drive-1/src");
+        let config = kept.join(real.url.split("://").nth(1).unwrap());
+        let config = std::fs::read_to_string(config.join(&repo).join(".git/config")).unwrap();
+        assert!(!config.contains(real.token("drive")), "{config}");
+
+        let done = b.call("owner", &post, "/work/WP-1/accept", None).await;
+        assert_eq!(done.body["state"], "done", "{}", done.body);
+        let path = format!("/repos/{repo}/contents/hello?ref=trunk");
+        real.ok("boss", Method::GET, &path, Value::Null).await;
     }
 }
