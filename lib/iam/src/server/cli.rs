@@ -171,6 +171,7 @@ fn login_at(iam: &Iam) -> Login {
         client_id: CLIENT_ID.into(),
         keep_as: iam.name.clone(),
         passkey: true,
+        keyring: false,
         tool: "uz iam".into(),
     }
 }
