@@ -374,7 +374,7 @@ async def main():
         want = {"WP-2": "on it: platinum · gone silent, last heard of 12 min ago", "WP-3": "on it: dev-1 · heard of 2 min ago"}
         check("the board says which uz went silent", await until(workers, want) == want, str(await workers()))
         await goto("/work?wp=WP-2")
-        check("so does its page", await until(said("header [data-testid=life]"), "· gone silent, last heard of 12 min ago") == "· gone silent, last heard of 12 min ago")
+        check("so does its page", await until(said("header [data-testid=worker]"), want["WP-2"]) == want["WP-2"])
 
         # A package that needs what no running uz has says so, until a
         # person changes what it needs.
