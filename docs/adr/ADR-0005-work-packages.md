@@ -202,11 +202,13 @@ nobody was shown. Now a package arrives as a pull request:
   by `uz-drive` in each repository where the branch has something new, or
   finds the one that's open, links it to the package with the commit it was
   at, and merges it as `uz-work` in the repository's own merge style. It
-  holds back while a check runs, when one fails that doesn't fail on the
-  primary branch too, on a conflict, and when someone closed the pull
-  request: that's a no. The merge commit names the package and the
-  `Approved-sha`, and the package's log lists what was merged. So a package
-  whose proof is something live gets there in one turn. *Before this, a
+  holds back while a check runs or, in a repository with workflows, none is
+  listed yet (for ten minutes after a push: then none is for that branch),
+  when one fails that doesn't fail on the primary branch too, on a conflict,
+  and when someone closed the pull request: that's a no. The merge commit
+  names the package and the `Approved-sha`, and the package's log lists what
+  was merged. So a package whose proof is something live gets there in one
+  turn. *Before this, a
   person had to merge or say yes each time, on top of the approval, which
   asked them the same thing twice.* A package that says a person looks first
   isn't merged by drive.
@@ -224,7 +226,10 @@ nobody was shown. Now a package arrives as a pull request:
 - A board without the account gets no packages worked on: uz says so and
   waits, rather than push as someone else.
 - **Seen live** on 2026-12-31, with WP-4 in uzcode/uzcode itself: `uz-drive`
-  pushed these lines to `wp-4`, not to `master`, for a pull request.
+  pushed to `wp-4` and opened #309, and `uz-work` merged it into `master` on
+  the approval, with nobody asked. It also went in seconds before the forge
+  had listed its checks, over a minute after the push, so none had run: since
+  then a merge waits for them to turn up.
 
 What a part of a package made is on its own branch until it's accepted, so
 the whole's turn merges those branches into its own. In `lib/api` it's
