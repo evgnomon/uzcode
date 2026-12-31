@@ -223,7 +223,7 @@ pub static NO_SUBAGENTS: AtomicBool = AtomicBool::new(false);
 /// [`drive`].
 pub use drive::{
     DRIVE, EPHEMERAL, SILENT, drive_child, drive_has_problem, drive_jobs, drive_many, forge_token,
-    read_issue,
+    read_issue, rewrite,
 };
 
 /// Whether subagents are on: the `task` tool, and compaction on a faster model.
