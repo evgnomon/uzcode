@@ -22,6 +22,19 @@
 //! 3. While the shell is open, the API trades the session for a fresh
 //!    token (`"do": "refresh"`), with no new touch.
 //!
+//! Someone's own machine (`uz kube login`, #153) gets its tokens without a
+//! passkey, for two things together, so neither one alone is enough:
+//!
+//! 1. an access token of their login at IAM, made out to the client in
+//!    [`Machines`], which the signer checks against IAM's own keys (read
+//!    from IAM, never from the API that carries the token here);
+//! 2. a signature by a key of that machine's, one of [`Machines`], on a
+//!    challenge the signer issued (`"do": "nonce"`) and on that token
+//!    ([`machine_message`]).
+//!
+//! There's no session for it: each token takes both anew (`"do": "login"`),
+//! so taking either away shuts the machine out within [`TOKEN_SECONDS`].
+//!
 //! The key is made on a controller and kept in the kube-system Secret
 //! [`SECRET`], so every controller signs with the same one. The API server
 //! reads its public half from the signer on its own controller
@@ -30,6 +43,7 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -51,6 +65,11 @@ pub const SECRET: &str = "uzcode-signer";
 /// the user config.
 pub const PASSKEYS_SECRET: &str = "uzcode-admin-passkeys";
 pub const PASSKEYS_KEY: &str = "passkeys.json";
+/// The Secret in [`NAMESPACE`] with the machines `uz kube login` works on
+/// ([`Machines`] as JSON under [`MACHINES_KEY`]). `uz kube login` adds a
+/// machine to it, once, with an admin's access from before.
+pub const MACHINES_SECRET: &str = "uzcode-admin-machines";
+pub const MACHINES_KEY: &str = "machines.json";
 pub const NAMESPACE: &str = "kube-system";
 /// On [`SECRET`]: when a token of the signer's first worked against the
 /// API server. From then on the API server takes admin tokens from the
@@ -148,6 +167,62 @@ fn public_key(spki: &str) -> Result<VerifyingKey> {
     VerifyingKey::from_public_key_der(&der).map_err(|e| err!("its public key isn't P-256: {e}"))
 }
 
+/// The machines whose key, with a login at IAM, gets an admin token, as
+/// `uz kube login` keeps them (`uz::kube::login` has the same shape).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Machines {
+    /// IAM's address, what its tokens say issued them:
+    /// `https://iam.clusterlean.com`.
+    pub iam: String,
+    /// The client a login's token has to be made out to: `uz-kube`.
+    pub client_id: String,
+    #[serde(default)]
+    pub machines: Vec<Machine>,
+}
+
+/// One machine of an admin's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Machine {
+    /// What it's called: its host name.
+    pub name: String,
+    /// Its public key: P-256, SubjectPublicKeyInfo DER in base64url.
+    pub public_key: String,
+    /// The account it logs in: IAM's id for them, a token's `sub`.
+    pub admin: String,
+}
+
+impl Machines {
+    pub fn validate(&self) -> Result<()> {
+        let host = self.iam.strip_prefix("https://").unwrap_or_default();
+        if host.is_empty() || host.contains(['/', '?', '#', '@']) {
+            bail!(
+                "machines: iam {:?} should be an https:// address with no path",
+                self.iam
+            );
+        }
+        if self.client_id.is_empty() {
+            bail!("machines: no client_id");
+        }
+        for m in &self.machines {
+            public_key(&m.public_key).with_ctx(|| format!("machine {:?}", m.name))?;
+            if m.name.is_empty() || m.admin.is_empty() {
+                bail!("machine {:?} needs a name and an admin", m.name);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What a machine's key signs to log in: the signer's challenge and the
+/// token it comes with, so neither a signature nor a token is good with
+/// another. `uz::kube::login` makes the same.
+pub fn machine_message(challenge: &str, access_token: &str) -> String {
+    format!(
+        "uzcode kube login v1\n{challenge}\n{}",
+        URL_SAFE_NO_PAD.encode(Sha256::digest(access_token))
+    )
+}
+
 /// What the kube module points the API server at, written by the signer
 /// module once it serves its keys.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,6 +257,8 @@ pub struct Signer {
     key: SigningKey,
     kid: String,
     passkeys: Passkeys,
+    machines: Machines,
+    /// Each challenge waiting, and when it runs out.
     challenges: HashMap<String, i64>,
     proven: bool,
 }
@@ -197,6 +274,7 @@ impl Signer {
             key,
             kid,
             passkeys,
+            machines: Machines::default(),
             challenges: HashMap::new(),
             proven: false,
         })
@@ -245,19 +323,106 @@ impl Signer {
         }
     }
 
-    /// An admin token for `admin`, who touched their passkey at
+    /// An admin token for `admin`, who proved who they are with `amr` at
     /// `auth_time`, good until `exp`.
-    fn token(&self, admin: &str, auth_time: i64, now: i64, exp: i64) -> String {
+    fn token(&self, admin: &str, amr: &[&str], auth_time: i64, now: i64, exp: i64) -> String {
         self.sign_jwt(&json!({
             "iss": ISSUER,
             "sub": admin,
             "aud": CLIENT_ID,
             "groups": ["owner"],
-            "amr": ["webauthn"],
+            "amr": amr,
             "auth_time": auth_time,
             "iat": now,
             "nbf": now - 30,
             "exp": exp,
+        }))
+    }
+
+    /// A new challenge, and when it runs out.
+    fn issue(&mut self, now: i64) -> Result<(String, i64)> {
+        self.challenges.retain(|_, expires| *expires > now);
+        if self.challenges.len() >= MAX_CHALLENGES {
+            bail!("Too many logins are waiting; try again in a couple of minutes.");
+        }
+        let mut nonce = [0u8; 32];
+        OsRng.fill_bytes(&mut nonce);
+        let challenge = URL_SAFE_NO_PAD.encode(nonce);
+        let expires_at = now + CHALLENGE_SECONDS;
+        self.challenges.insert(challenge.clone(), expires_at);
+        Ok((challenge, expires_at))
+    }
+
+    /// A challenge for a machine's key to sign ([`machine_message`]), good
+    /// for [`CHALLENGE_SECONDS`] and once.
+    pub fn nonce(&mut self, now: i64) -> Result<Value> {
+        if self.machines.machines.is_empty() {
+            bail!(
+                "This cluster knows no machine yet: `uz kube login` adds the one it runs on, \
+                 once, while kubectl still gets in there some other way."
+            );
+        }
+        let (challenge, expires_at) = self.issue(now)?;
+        Ok(json!({"challenge": challenge, "expires_at": expires_at}))
+    }
+
+    /// An admin token for a login at IAM on one of the admins' machines:
+    /// `access_token` checks with `iam_key` (IAM's own, for its `kid`) and
+    /// is a live one made out to [`Machines::client_id`], and `signature`
+    /// is the key's of the machine called `machine`, which is that same
+    /// person's, on [`machine_message`]. It uses the challenge up.
+    pub fn login(&mut self, ask: &Value, iam_key: &VerifyingKey, now: i64) -> Result<Value> {
+        let text = |name: &str| ask[name].as_str().unwrap_or_default();
+        let (challenge, access_token) = (text("challenge"), text("access_token"));
+        // Used up whether or not the rest checks out.
+        match self.challenges.remove(challenge) {
+            Some(expires) if expires > now => {}
+            _ => bail!(
+                "That login's challenge isn't one this controller issued, or it ran out or was \
+                 used; try again."
+            ),
+        }
+        let name = text("machine");
+        let machine = self
+            .machines
+            .machines
+            .iter()
+            .find(|m| m.name == name)
+            .ok_or_else(|| err!("{name:?} isn't one of this cluster's admins' machines."))?;
+        let signature = URL_SAFE_NO_PAD
+            .decode(text("signature"))
+            .ok()
+            .and_then(|s| Signature::from_slice(&s).ok())
+            .ok_or_else(|| err!("The machine's signature isn't ES256."))?;
+        public_key(&machine.public_key)?
+            .verify(
+                machine_message(challenge, access_token).as_bytes(),
+                &signature,
+            )
+            .map_err(|_| err!("{name}'s signature doesn't check out."))?;
+
+        let claims = verify_with(iam_key, access_token)
+            .ok_or_else(|| err!("The login's token isn't IAM's."))?;
+        let says =
+            |claim: &str, what: &str| claims.get(claim).and_then(Value::as_str) == Some(what);
+        if !says("iss", &self.machines.iam)
+            || !says("aud", &self.machines.client_id)
+            || !says("token_use", "access")
+        {
+            bail!("The login's token isn't one IAM made for `uz kube login`.");
+        }
+        if claims.get("exp").and_then(Value::as_i64).unwrap_or(0) <= now {
+            bail!("The login's token ran out; try again.");
+        }
+        if !says("sub", &machine.admin) {
+            bail!("{name} is another admin's machine than the one who logged in.");
+        }
+        let expires_at = now + TOKEN_SECONDS;
+        let amr = ["pwd", "swk"];
+        Ok(json!({
+            "token": self.token(&machine.admin, &amr, now, now, expires_at),
+            "expires_at": expires_at,
+            "admin": machine.admin,
         }))
     }
 
@@ -271,15 +436,7 @@ impl Signer {
                  uzcode.ai (Account, Admin passkeys); the cluster takes it in from the user config."
             );
         }
-        self.challenges.retain(|_, expires| *expires > now);
-        if self.challenges.len() >= MAX_CHALLENGES {
-            bail!("Too many passkey challenges are waiting; try again in a couple of minutes.");
-        }
-        let mut nonce = [0u8; 32];
-        OsRng.fill_bytes(&mut nonce);
-        let challenge = URL_SAFE_NO_PAD.encode(nonce);
-        let expires_at = now + CHALLENGE_SECONDS;
-        self.challenges.insert(challenge.clone(), expires_at);
+        let (challenge, expires_at) = self.issue(now)?;
         let allow: Vec<&str> = self
             .passkeys
             .passkeys
@@ -368,7 +525,7 @@ impl Signer {
             "exp": session_expires_at,
         }));
         Ok(json!({
-            "token": self.token(&passkey.admin, now, now, expires_at),
+            "token": self.token(&passkey.admin, &["webauthn"], now, now, expires_at),
             "expires_at": expires_at,
             "session": session,
             "session_expires_at": session_expires_at,
@@ -397,10 +554,104 @@ impl Signer {
         let auth_time = claims["auth_time"].as_i64().unwrap_or(now);
         let expires_at = (now + TOKEN_SECONDS).min(exp);
         Ok(json!({
-            "token": self.token(sub, auth_time, now, expires_at),
+            "token": self.token(sub, &["webauthn"], auth_time, now, expires_at),
             "expires_at": expires_at,
         }))
     }
+}
+
+fn jwt_part(part: &str) -> Option<Value> {
+    serde_json::from_slice(&URL_SAFE_NO_PAD.decode(part).ok()?).ok()
+}
+
+/// The key a JWT says it's signed with, if it's an ES256 one.
+fn kid(token: &str) -> Option<String> {
+    let header = jwt_part(token.split('.').next()?)?;
+    (header["alg"] == "ES256").then(|| header["kid"].as_str().unwrap_or_default().to_string())
+}
+
+/// The claims of the ES256 JWT `token` when `key` signed it. Whether they
+/// hold (`exp`, `aud`, `iss`) is the caller's to check.
+fn verify_with(key: &VerifyingKey, token: &str) -> Option<Map<String, Value>> {
+    kid(token)?;
+    let (input, signature) = token.rsplit_once('.')?;
+    let (_, payload) = input.split_once('.')?;
+    let signature = Signature::from_slice(&URL_SAFE_NO_PAD.decode(signature).ok()?).ok()?;
+    key.verify(input.as_bytes(), &signature).ok()?;
+    match jwt_part(payload)? {
+        Value::Object(claims) => Some(claims),
+        _ => None,
+    }
+}
+
+/// The P-256 key a JWK holds.
+fn jwk_key(jwk: &Value) -> Option<VerifyingKey> {
+    if jwk["kty"] != "EC" || jwk["crv"] != "P-256" {
+        return None;
+    }
+    let coordinate = |name: &str| -> Option<p256::FieldBytes> {
+        let bytes = URL_SAFE_NO_PAD.decode(jwk[name].as_str()?).ok()?;
+        (bytes.len() == 32).then(|| *p256::FieldBytes::from_slice(&bytes))
+    };
+    let point =
+        p256::EncodedPoint::from_affine_coordinates(&coordinate("x")?, &coordinate("y")?, false);
+    VerifyingKey::from_encoded_point(&point).ok()
+}
+
+/// IAM's keys, as this controller last read them.
+struct IamKeys {
+    iam: String,
+    read: Instant,
+    keys: Vec<(String, VerifyingKey)>,
+}
+
+/// How long IAM's keys are kept, and how soon a token with a key we don't
+/// know may have them read again.
+const IAM_KEYS_FOR: Duration = Duration::from_secs(3600);
+const IAM_KEYS_AGAIN_AFTER: Duration = Duration::from_secs(30);
+
+static IAM_KEYS: Mutex<Option<IamKeys>> = Mutex::new(None);
+
+/// The key `access_token` says it's signed with, from the keys the IAM at
+/// `iam` publishes over HTTPS.
+fn iam_key(iam: &str, access_token: &str) -> Result<VerifyingKey> {
+    let kid = kid(access_token).ok_or_else(|| err!("The login's token isn't IAM's."))?;
+    let unknown = || err!("The login's token is signed with a key IAM doesn't publish.");
+    let find =
+        |keys: &[(String, VerifyingKey)]| keys.iter().find(|(k, _)| *k == kid).map(|(_, key)| *key);
+    let mut kept = IAM_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(have) = kept.as_ref().filter(|k| k.iam == iam) {
+        match find(&have.keys) {
+            Some(key) if have.read.elapsed() < IAM_KEYS_FOR => return Ok(key),
+            None if have.read.elapsed() < IAM_KEYS_AGAIN_AFTER => return Err(unknown()),
+            _ => {}
+        }
+    }
+    crate::tls::install();
+    let jwks: Value = reqwest::blocking::Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
+        .build()
+        .ctx("an HTTPS client")?
+        .get(format!("{iam}/oauth/jwks"))
+        .send()
+        .and_then(|answer| answer.error_for_status())
+        .and_then(|answer| answer.json())
+        .with_ctx(|| format!("read the keys of {iam}"))?;
+    let keys: Vec<(String, VerifyingKey)> = jwks["keys"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|jwk| Some((jwk["kid"].as_str()?.to_string(), jwk_key(jwk)?)))
+        .collect();
+    let found = find(&keys);
+    *kept = Some(IamKeys {
+        iam: iam.to_string(),
+        read: Instant::now(),
+        keys,
+    });
+    found.ok_or_else(unknown)
 }
 
 /// The OpenID Connect discovery document the API server reads.
@@ -422,17 +673,21 @@ fn signer() -> std::sync::MutexGuard<'static, Option<Signer>> {
     SIGNER.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Sign with the key `pkcs8` for `passkeys` from now on. The challenges
-/// waiting stay when the key is the same. Says whether anything changed.
-pub fn install(pkcs8: &[u8], passkeys: Passkeys, proven: bool) -> Result<bool> {
+/// Sign with the key `pkcs8` for `passkeys` and `machines` from now on. The
+/// challenges waiting stay when the key is the same. Says whether anything
+/// changed.
+pub fn install(pkcs8: &[u8], passkeys: Passkeys, machines: Machines, proven: bool) -> Result<bool> {
     let mut next = Signer::new(pkcs8, passkeys)?;
+    next.machines = machines;
     next.proven = proven;
     let mut current = signer();
     if let Some(old) = current.as_mut()
         && old.kid == next.kid
     {
-        let changed = old.passkeys != next.passkeys || old.proven != proven;
+        let changed =
+            old.passkeys != next.passkeys || old.machines != next.machines || old.proven != proven;
         old.passkeys = next.passkeys;
+        old.machines = next.machines;
         old.proven = proven;
         return Ok(changed);
     }
@@ -454,20 +709,39 @@ fn now() -> i64 {
 
 /// Do what a `{"type": "signer"}` message from the API asks: `"do"` is
 /// `challenge`, `sign` (with an `assertion`) or `refresh` (with a
-/// `session`). The answer, or why not.
+/// `session`) for a passkey; `nonce` and `login` (with the `challenge`, the
+/// `machine`, its `signature` and the `access_token`) for a machine. The
+/// answer, or why not. A `login` may ask IAM for its keys first, so it can
+/// take seconds.
 pub fn handle(message: &Value) -> Result<Value> {
-    let mut guard = signer();
-    let Some(signer) = guard.as_mut() else {
-        bail!(
+    let down = || {
+        err!(
             "This controller's token signer isn't up yet (its uzcode daemon is too old, or the \
              controllers group has no oidc); try again in a minute."
-        );
+        )
     };
+    // Read before the signer is held: IAM may be slow to answer.
+    let iam_key = if message["do"] == "login" {
+        let iam = signer().as_ref().ok_or_else(down)?.machines.iam.clone();
+        if iam.is_empty() {
+            bail!("This cluster knows no machine yet.");
+        }
+        let token = message["access_token"].as_str().unwrap_or_default();
+        Some(iam_key(&iam, token)?)
+    } else {
+        None
+    };
+    let mut guard = signer();
+    let signer = guard.as_mut().ok_or_else(down)?;
     let now = now();
     match message["do"].as_str().unwrap_or_default() {
         "challenge" => signer.challenge(now),
-        "sign" => {
-            let signed = signer.sign(&message["assertion"], now)?;
+        "nonce" => signer.nonce(now),
+        act @ ("sign" | "login") => {
+            let signed = match (act, &iam_key) {
+                ("login", Some(key)) => signer.login(message, key, now)?,
+                _ => signer.sign(&message["assertion"], now)?,
+            };
             if !signer.proven {
                 let token = signed["token"].as_str().unwrap_or_default().to_string();
                 std::thread::spawn(move || prove(&token));
@@ -604,6 +878,165 @@ mod tests {
                 "signature": URL_SAFE_NO_PAD.encode(signature.as_bytes()),
             })
         }
+    }
+
+    /// IAM and one machine of ada's, as `uz kube login` has them.
+    struct Laptop {
+        iam: SigningKey,
+        key: SigningKey,
+    }
+
+    impl Laptop {
+        fn new() -> Laptop {
+            Laptop {
+                iam: SigningKey::random(&mut OsRng),
+                key: SigningKey::random(&mut OsRng),
+            }
+        }
+
+        fn signer(&self) -> Signer {
+            use p256::pkcs8::EncodePublicKey;
+            let spki = self.key.verifying_key().to_public_key_der().unwrap();
+            let mut signer = Signer::new(&new_key().unwrap(), Passkeys::default()).unwrap();
+            assert!(signer.nonce(0).is_err(), "no machine yet");
+            signer.machines = Machines {
+                iam: "https://iam.example".into(),
+                client_id: "uz-kube".into(),
+                machines: vec![Machine {
+                    name: "laptop".into(),
+                    public_key: URL_SAFE_NO_PAD.encode(spki.as_bytes()),
+                    admin: "ada".into(),
+                }],
+            };
+            signer.machines.validate().unwrap();
+            signer
+        }
+
+        /// IAM's access token for ada, with `change` made to its claims.
+        fn token(&self, change: impl Fn(&mut Value)) -> String {
+            let mut claims = json!({
+                "iss": "https://iam.example", "aud": "uz-kube", "sub": "ada",
+                "token_use": "access", "exp": 2_000,
+            });
+            change(&mut claims);
+            let input = format!(
+                "{}.{}",
+                URL_SAFE_NO_PAD.encode(json!({"alg": "ES256", "kid": "k"}).to_string()),
+                URL_SAFE_NO_PAD.encode(claims.to_string())
+            );
+            let signature: Signature = self.iam.sign(input.as_bytes());
+            format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature.to_bytes()))
+        }
+
+        fn ask(&self, challenge: &str, token: &str) -> Value {
+            let signature: Signature = self.key.sign(machine_message(challenge, token).as_bytes());
+            json!({
+                "do": "login", "machine": "laptop", "challenge": challenge,
+                "access_token": token,
+                "signature": URL_SAFE_NO_PAD.encode(signature.to_bytes()),
+            })
+        }
+    }
+
+    fn nonce_of(signer: &mut Signer, now: i64) -> String {
+        signer.nonce(now).unwrap()["challenge"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn a_login_at_iam_on_an_admins_machine_is_a_token() {
+        let laptop = Laptop::new();
+        let iam = *laptop.iam.verifying_key();
+        let mut signer = laptop.signer();
+        let token = laptop.token(|_| {});
+        let ask = laptop.ask(&nonce_of(&mut signer, 1_000), &token);
+        let signed = signer.login(&ask, &iam, 1_001).unwrap();
+        let claims = signer.verify(signed["token"].as_str().unwrap()).unwrap();
+        assert_eq!(claims["iss"], ISSUER);
+        assert_eq!(claims["sub"], "ada");
+        assert_eq!(claims["aud"], CLIENT_ID);
+        assert_eq!(claims["exp"], 1_001 + TOKEN_SECONDS);
+        assert!(
+            signed.get("session").is_none(),
+            "each token takes both anew"
+        );
+        // Once only.
+        assert!(signer.login(&ask, &iam, 1_002).is_err());
+        // Nor late.
+        let ask = laptop.ask(&nonce_of(&mut signer, 1_000), &token);
+        assert!(signer.login(&ask, &iam, 1_000 + CHALLENGE_SECONDS).is_err());
+    }
+
+    #[test]
+    fn neither_the_login_nor_the_machine_is_enough() {
+        let laptop = Laptop::new();
+        let iam = *laptop.iam.verifying_key();
+        let mut signer = laptop.signer();
+        let good = laptop.token(|_| {});
+
+        // The mailbox: a real login, with no key or another machine's.
+        let other = Laptop::new();
+        let nonce = nonce_of(&mut signer, 1_000);
+        assert!(
+            signer
+                .login(&other.ask(&nonce, &good), &iam, 1_001)
+                .is_err()
+        );
+        let mut ask = laptop.ask(&nonce_of(&mut signer, 1_000), &good);
+        ask["machine"] = json!("phone");
+        assert!(signer.login(&ask, &iam, 1_001).is_err());
+
+        // The machine: its key, with no login of IAM's, or one that isn't
+        // for this, isn't live, or is someone else's.
+        let bad = [
+            other.token(|_| {}),
+            laptop.token(|c| c["aud"] = json!("uz-work")),
+            laptop.token(|c| c["iss"] = json!("https://iam.other")),
+            laptop.token(|c| c["token_use"] = json!("id")),
+            laptop.token(|c| c["sub"] = json!("bob")),
+            laptop.token(|c| c["exp"] = json!(1_000)),
+            String::new(),
+        ];
+        for token in bad {
+            let nonce = nonce_of(&mut signer, 1_000);
+            let ask = laptop.ask(&nonce, &token);
+            assert!(signer.login(&ask, &iam, 1_001).is_err(), "{token}");
+        }
+
+        // A signature made for one token isn't good with another.
+        let nonce = nonce_of(&mut signer, 1_000);
+        let mut ask = laptop.ask(&nonce, &good);
+        ask["access_token"] = json!(laptop.token(|c| c["exp"] = json!(3_000)));
+        assert!(signer.login(&ask, &iam, 1_001).is_err());
+
+        // The machine taken off the list is out.
+        let ask = laptop.ask(&nonce_of(&mut signer, 1_000), &good);
+        signer.machines.machines.clear();
+        assert!(signer.login(&ask, &iam, 1_001).is_err());
+    }
+
+    /// `uz::kube::login` has the same test: both sides make the same.
+    #[test]
+    fn what_a_machine_signs() {
+        assert_eq!(
+            machine_message("c", "t"),
+            "uzcode kube login v1\nc\n47mKTaMaEn1L3m5DAz9muidMqw636xxw7EFAK_YnPdg"
+        );
+    }
+
+    #[test]
+    fn iams_keys_are_read_as_it_publishes_them() {
+        let key = SigningKey::random(&mut OsRng);
+        let mut signer =
+            Signer::new(key.to_pkcs8_der().unwrap().as_bytes(), Passkeys::default()).unwrap();
+        let jwks = signer.jwks();
+        assert_eq!(jwk_key(&jwks["keys"][0]), Some(*key.verifying_key()));
+        assert_eq!(jwk_key(&json!({"kty": "RSA"})), None);
+        signer.machines.iam = "http://iam.example".into();
+        signer.machines.client_id = "uz-kube".into();
+        assert!(signer.machines.validate().is_err(), "https only");
     }
 
     fn signer(authenticator: &Authenticator) -> Signer {

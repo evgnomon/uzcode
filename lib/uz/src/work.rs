@@ -228,6 +228,7 @@ impl Board {
                 client_id: at.client,
                 keep_as,
                 passkey: false,
+                keyring: false,
                 tool: "uz work".into(),
             },
             http: reqwest::Client::new(),

@@ -11,6 +11,8 @@
 //!   the key is made on the controllers and never leaves them;
 //! - takes the admins' passkeys from [`signer::PASSKEYS_SECRET`], which
 //!   `uz kube passkeys apply` writes from the user config;
+//! - takes the admins' machines from [`signer::MACHINES_SECRET`], which
+//!   `uz kube login` adds the one it runs on to (#153);
 //! - serves the signer's keys to the API server on this host, on the
 //!   loopback's [`signer::PORT`] over TLS, with a certificate made here;
 //! - writes [`signer::LOCAL_PATH`], which has the kube module point the
@@ -31,7 +33,7 @@ use serde_json::{Value, json};
 use crate::daemon::{Module, host};
 use crate::error::{Context, Result};
 use crate::kube::{self, Settings};
-use crate::signer::{self, Local, Passkeys};
+use crate::signer::{self, Local, Machines, Passkeys};
 
 #[derive(Default)]
 pub struct Signer {
@@ -69,10 +71,11 @@ impl Module for Signer {
             }
         };
         let passkeys = passkeys()?;
-        let count = passkeys.passkeys.len();
-        if signer::install(&key, passkeys, proven)? {
+        let machines = machines()?;
+        let (count, on) = (passkeys.passkeys.len(), machines.machines.len());
+        if signer::install(&key, passkeys, machines, proven)? {
             eprintln!(
-                "signer: signing admin tokens for {count} passkey(s){}",
+                "signer: signing admin tokens for {count} passkey(s) and {on} machine(s){}",
                 if proven {
                     ""
                 } else {
@@ -181,6 +184,20 @@ fn passkeys() -> Result<Passkeys> {
         .with_ctx(|| format!("read {}/{}", signer::PASSKEYS_SECRET, signer::PASSKEYS_KEY))?;
     passkeys.validate()?;
     Ok(passkeys)
+}
+
+/// The admins' machines, none until `uz kube login` added one.
+fn machines() -> Result<Machines> {
+    let Some(found) = secret(signer::MACHINES_SECRET)? else {
+        return Ok(Machines::default());
+    };
+    let Some(json) = data(&found, signer::MACHINES_KEY) else {
+        return Ok(Machines::default());
+    };
+    let machines: Machines = serde_json::from_slice(&json)
+        .with_ctx(|| format!("read {}/{}", signer::MACHINES_SECRET, signer::MACHINES_KEY))?;
+    machines.validate()?;
+    Ok(machines)
 }
 
 /// The certificate (DER) the keys are served with, and its key (PKCS#8

@@ -20,6 +20,7 @@ pub mod groups;
 pub mod heal;
 pub mod join;
 pub mod kit;
+pub mod login;
 pub mod oci;
 pub mod outsider;
 pub mod probe;

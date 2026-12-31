@@ -526,6 +526,29 @@ vault's pod with your kubeconfig, past your edge and your DNS. Open the
 certificate is one uz makes for localhost, so the browser asks once whether to go
 on. For `bw`, set `NODE_EXTRA_CA_CERTS` to the file it names.
 
+## kubectl, with no key lying on your disk
+
+A kubeconfig with an admin certificate is the whole cluster in one file, in every
+backup of your laptop too, and k3s can't take a certificate back. `uz kube login`
+gives kubectl a token good for 15 minutes instead:
+
+```bash
+uz kube login                                # once per machine: adds it, logs you in, tries it
+uz kube context add core-login --from core   # a context that logs in this way
+uz kube context add core --replace           # or in the old one's place; its certificate goes
+uz kube login --machines                     # who may log in
+uz kube login --remove old-laptop            # out within 15 minutes
+```
+
+It takes two things together: your login at IAM, and a key this machine made and
+keeps in its keyring. Someone in your mailbox has only the first, and someone with
+your disk has only the second, locked. The browser opens once, then again only when a
+machine wasn't used for 30 days. With nobody at a terminal it never opens: kubectl
+says what's missing and stops.
+
+The controllers sign the tokens, so this needs the cluster, IAM and uzcode.ai's API
+to be up. Keep a way in for the day they aren't: `uz kube kit access`, just below.
+
 ## A recovery kit, for the day the cluster is gone
 
 Your snapshots and backups are safe outside the cluster. The keys to them, and

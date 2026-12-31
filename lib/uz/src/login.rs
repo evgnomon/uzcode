@@ -6,7 +6,9 @@
 //! secret, PKCE, RFC 8252). The browser opens IAM's login and comes back
 //! to a one-off listener on the loopback address; the code is swapped for
 //! tokens, kept in `~/.cache/uzcode/iam/<name>.json` (0600) and refreshed
-//! from there, so the browser only opens again once IAM won't refresh.
+//! from there, so the browser only opens again once IAM won't refresh. A
+//! login that's worth more than that, `uz kube login`'s (#153), keeps them
+//! in the desktop's keyring instead ([`Login::keyring`]).
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -20,6 +22,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use crate::secret::PasswordStore;
 
 /// How long the browser has to come back.
 const LOGIN_WAIT: Duration = Duration::from_secs(300);
@@ -36,6 +40,8 @@ pub struct Login {
     pub keep_as: String,
     /// Ask IAM for a passkey touch (`acr_values=phr`).
     pub passkey: bool,
+    /// Keep the tokens in the desktop's keyring, never in a file.
+    pub keyring: bool,
     /// The command logging in, for the page the browser lands on.
     pub tool: String,
 }
@@ -156,6 +162,10 @@ impl Login {
 
     /// The tokens kept, if there are any.
     pub fn load(&self) -> Option<Kept> {
+        if self.keyring {
+            let kept = PasswordStore::Keyring.get(&self.keep_as).ok()??;
+            return serde_json::from_slice(&kept).ok();
+        }
         let text = std::fs::read_to_string(self.kept_path().ok()?).ok()?;
         serde_json::from_str(&text).ok()
     }
@@ -163,6 +173,10 @@ impl Login {
     fn keep(&self, kept: &Kept) -> Result<()> {
         use std::io::Write;
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        if self.keyring {
+            let text = zeroize::Zeroizing::new(serde_json::to_vec(kept)?);
+            return PasswordStore::Keyring.put(&self.keep_as, &text);
+        }
         let path = self.kept_path()?;
         if let Some(dir) = path.parent() {
             std::fs::DirBuilder::new()
@@ -184,6 +198,11 @@ impl Login {
 
     /// Forgets the kept tokens; whether there were any.
     pub fn forget(&self) -> Result<bool> {
+        if self.keyring {
+            let had = PasswordStore::Keyring.has(&self.keep_as)?;
+            PasswordStore::Keyring.delete(&self.keep_as)?;
+            return Ok(had);
+        }
         match std::fs::remove_file(self.kept_path()?) {
             Ok(()) => Ok(true),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -292,6 +311,10 @@ impl Login {
             .send()
             .await
             .context("refreshing the token at IAM")?;
+        // IAM being down says nothing of the login: try again later.
+        if answer.status().is_server_error() {
+            bail!("IAM can't refresh the login just now ({})", answer.status());
+        }
         if !answer.status().is_success() {
             return Ok(None);
         }
@@ -302,15 +325,20 @@ impl Login {
 
     /// A live token: the kept one, refreshed, or a new login.
     pub async fn token(&self, http: &reqwest::Client) -> Result<Kept> {
-        if let Some(kept) = self.load() {
-            if kept.expires_at > Utc::now() {
-                return Ok(kept);
-            }
-            if let Some(kept) = self.refresh(http, &kept).await? {
-                return Ok(kept);
-            }
+        match self.kept_token(http).await? {
+            Some(kept) => Ok(kept),
+            None => self.login(http).await,
         }
-        self.login(http).await
+    }
+
+    /// The kept token, refreshed when it ran out; `None` when it takes a
+    /// login.
+    pub async fn kept_token(&self, http: &reqwest::Client) -> Result<Option<Kept>> {
+        match self.load() {
+            Some(kept) if kept.expires_at > Utc::now() => Ok(Some(kept)),
+            Some(kept) => self.refresh(http, &kept).await,
+            None => Ok(None),
+        }
     }
 }
 

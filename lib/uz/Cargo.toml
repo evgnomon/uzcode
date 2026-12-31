@@ -162,6 +162,14 @@ name = "uz-kube-vault"
 path = "src/bin/uz-kube-vault.rs"
 
 [[bin]]
+name = "uz-kube-login"
+path = "src/bin/uz-kube-login.rs"
+
+[[bin]]
+name = "uz-kube-context"
+path = "src/bin/uz-kube-context.rs"
+
+[[bin]]
 name = "uz-kube-restore"
 path = "src/bin/uz-kube-restore.rs"
 

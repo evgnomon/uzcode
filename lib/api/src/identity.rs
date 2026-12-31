@@ -76,7 +76,7 @@ pub struct Identity {
     issuer: String,
     client_id: String,
     /// The public clients of programs on people's own machines whose
-    /// access tokens count as ours too (`uz-work`).
+    /// access tokens count as ours too (`uz-work`, `uz-kube`).
     cli_clients: Vec<String>,
     ttl: Duration,
     subjects: Mutex<HashMap<Uuid, (Instant, Option<Subject>)>>,

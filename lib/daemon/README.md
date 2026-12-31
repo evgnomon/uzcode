@@ -224,6 +224,14 @@ without another touch for up to 12 hours. Until the first of its tokens
 works against the API server, the API server takes tokens from the
 `oidc.issuer` you had too; from then on, only the signer's.
 
+kubectl on your own machine gets its tokens there too, with `uz kube
+login` and no passkey. The signer wants two things at once: your login at
+IAM, which it checks against IAM's own keys, and a signature by that
+machine's key on a challenge it issued just then. It knows the machines
+from the kube-system Secret `uzcode-admin-machines`, which `uz kube login`
+adds each one to, once. Take a machine off with `uz kube login --remove
+NAME`, and it's out within 15 minutes.
+
 ### The edge's logs
 
 The ingress nodes are where the internet knocks first, so nothing there

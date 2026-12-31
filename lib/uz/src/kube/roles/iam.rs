@@ -73,7 +73,9 @@
 //! secret, PKCE), back to the loopback address, for `iam.manage`, whose
 //! tokens manage only after a passkey touch (#186); and `uz-work`, the
 //! client of `uz work` (#222), the same but for `work.read`, whose access
-//! tokens the API takes.
+//! tokens the API takes; and `uz-kube`, the client of `uz kube login`
+//! (#153), for `shell.admin`, whose access tokens the controllers' signer
+//! takes too.
 
 use crate::configure::ctx::Ctx;
 use crate::configure::engine::{Outcome, Plan, Task};
@@ -644,6 +646,19 @@ pub fn tasks(
         }),
     );
 
+    let c = cluster.clone();
+    plan.add(
+        Task::new(
+            "iam/uz-kube-client",
+            "Keep uz kube login's client (public, back to the loopback address) in iam/oidc-clients",
+        )
+        .tags(&["iam"])
+        .after(["iam/namespace"])
+        .run(move |ctx| async move {
+            put_client(&ctx, &c, crate::kube::login::CLIENT_ID, uz_kube_client()).await
+        }),
+    );
+
     let (c, s) = (cluster.clone(), settings.clone());
     plan.add(
         Task::new(
@@ -1175,6 +1190,18 @@ fn uz_work_client() -> Value {
         "public": true,
         "redirect_uris": ["http://127.0.0.1/callback"],
         "permission": "work.read",
+    })
+}
+
+/// `uz kube login`'s client (#153): public, with no secret, back to the
+/// loopback address on any port, for whoever may open an admin shell. A
+/// token of its own isn't a way into the cluster: the controllers' signer
+/// wants the machine's key too.
+fn uz_kube_client() -> Value {
+    json!({
+        "public": true,
+        "redirect_uris": ["http://127.0.0.1/callback"],
+        "permission": "shell.admin",
     })
 }
 

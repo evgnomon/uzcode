@@ -120,6 +120,9 @@ The console (uzcode.ai) and its accounts:
   they move (#224): a `work:<state>` label and a comment per move, nothing read back. The
   console's kube role sets both on a cluster with `forgejo_host`, the token being the
   Forgejo account `uz-work`'s (`write:issue` only). Unset, nothing is told.
+- `UZCODE_AGENT_IAM_CLI_CLIENTS` (default `uz-work,uz-kube`) — the public clients of programs on
+  people's own machines whose access tokens count too: `uz work`'s and `uz kube login`'s. The
+  second asks `POST /kube/login`, which only carries it to the cluster's token signer.
 
 A missing database is made on start, so a new deployment needs nothing done by hand.
 

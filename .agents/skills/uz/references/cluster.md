@@ -47,6 +47,11 @@ uz kube disable w-2 --purge             # uninstall k3s and delete its data
 uz kube lock cp-1 cp-2 cp-3 [--from SRC]  # API for the nodes and the bastion only; nodes by role
 uz kube unlock cp-1 cp-2 cp-3           # the API open to anyone again: ask: true
 uz kube config [CONTEXT...]             # point kubectl at the API's Floating IP
+uz kube login                           # kubectl with no credential on disk: a login at IAM and this
+                                        # machine's key in the keyring; --machines, --remove NAME.
+                                        # The first run opens a browser, so it's the user's to run
+uz kube context add NAME [--from CTX] [--replace]  # a context that logs in that way; --replace takes
+                                        # the old one's certificate out: ask: true
 uz kube traefik off cp-1 cp-2 cp-3      # k3s's own Traefik off, so Envoy Gateway takes 80 and 443
                                         # (a cluster founded without hardening); `on` brings it back
 ```

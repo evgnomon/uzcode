@@ -17,6 +17,11 @@
 //!   session (`session`, 12 hours from the touch);
 //! - `refresh` with the `session`: a fresh token, no new touch.
 //!
+//! `uz kube login`, on an admin's own machine (#153), asks through
+//! [`login`]: `nonce` for a challenge, then `login` with the machine's
+//! signature on it and the IAM token it came with, for a token. The signer
+//! checks both itself; the API just needs to know whose cluster it is.
+//!
 //! The signer is the first connected controller of the bastion's cluster
 //! whose `signer` module is on, by host id, so a challenge and its
 //! assertion reach the same one. A cluster with none (a console-made one,
@@ -31,11 +36,12 @@ use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::App;
 use crate::error::{AppError, AppResult};
+use crate::extract::{Client, JsonBody};
 use crate::relay::{HostLink, Ticket};
 use crate::store::{GroupsRow, HostRow};
 
@@ -60,6 +66,31 @@ fn pick<'a>(controllers: &'a [GroupsRow], bastion: &str) -> AppResult<&'a Groups
     if clusters.is_empty() {
         clusters = controllers.iter().map(|c| c.cluster_id.as_str()).collect();
     }
+    pick_of(controllers, clusters, || {
+        format!("Can't tell which of your clusters {bastion} is the bastion of.")
+    })
+}
+
+/// The controller that signs for the cluster `cluster` (its id), or the
+/// user's only one when it's empty.
+fn pick_cluster<'a>(controllers: &'a [GroupsRow], cluster: &str) -> AppResult<&'a GroupsRow> {
+    let clusters = controllers
+        .iter()
+        .map(|c| c.cluster_id.as_str())
+        .filter(|id| cluster.is_empty() || *id == cluster)
+        .collect();
+    pick_of(controllers, clusters, || {
+        "You have more than one cluster: name the one to log in to.".into()
+    })
+}
+
+/// The first connected controller of the one cluster in `clusters`; with
+/// more than one, `which` says what can't be told.
+fn pick_of<'a>(
+    controllers: &'a [GroupsRow],
+    mut clusters: Vec<&str>,
+    which: impl Fn() -> String,
+) -> AppResult<&'a GroupsRow> {
     clusters.sort_unstable();
     clusters.dedup();
     let cluster = match clusters.as_slice() {
@@ -72,10 +103,7 @@ fn pick<'a>(controllers: &'a [GroupsRow], bastion: &str) -> AppResult<&'a Groups
             ));
         }
         _ => {
-            return Err(AppError::new(
-                StatusCode::CONFLICT,
-                format!("Can't tell which of your clusters {bastion} is the bastion of."),
-            ));
+            return Err(AppError::new(StatusCode::CONFLICT, which()));
         }
     };
     controllers
@@ -95,7 +123,16 @@ fn pick<'a>(controllers: &'a [GroupsRow], bastion: &str) -> AppResult<&'a Groups
 /// what that takes), for `user_id`; what it answered.
 pub async fn ask(app: &App, user_id: Uuid, bastion: &HostRow, message: Value) -> AppResult<Value> {
     let controllers = app.store.signers_of(&user_id).await?;
-    let signer = pick(&controllers, &bastion.name)?;
+    ask_signer(app, user_id, pick(&controllers, &bastion.name)?, message).await
+}
+
+/// Ask the signer on the controller `signer` of `user_id`'s.
+async fn ask_signer(
+    app: &App,
+    user_id: Uuid,
+    signer: &GroupsRow,
+    message: Value,
+) -> AppResult<Value> {
     if let Some(link) = app.relay.link(&signer.id) {
         return ask_here(app, &link, user_id, message).await;
     }
@@ -133,6 +170,51 @@ pub async fn ask(app: &App, user_id: Uuid, bastion: &HostRow, message: Value) ->
         missing: None,
         touch: false,
     })
+}
+
+#[derive(Deserialize)]
+pub struct LoginIn {
+    /// The cluster's id; the user's only one when left out.
+    #[serde(default)]
+    cluster: String,
+    /// What proves the login; without it, the answer is a challenge.
+    login: Option<Proof>,
+}
+
+/// What the signer checks for a machine's login.
+#[derive(Deserialize)]
+pub struct Proof {
+    /// The signer's challenge.
+    challenge: String,
+    /// What the machine is called.
+    machine: String,
+    /// Its key's signature on the challenge and the token.
+    signature: String,
+    /// The access token of the login at IAM.
+    access_token: String,
+}
+
+/// `uz kube login` (#153): a challenge of the caller's cluster's signer, or
+/// with a [`Proof`] on one, a kubectl token.
+pub async fn login(
+    State(app): State<Arc<App>>,
+    Client(client, _): Client,
+    JsonBody(given): JsonBody<LoginIn>,
+) -> AppResult<Json<Value>> {
+    let message = match given.login {
+        None => json!({"do": "nonce"}),
+        Some(proof) => json!({
+            "do": "login",
+            "challenge": proof.challenge,
+            "machine": proof.machine,
+            "signature": proof.signature,
+            "access_token": proof.access_token,
+        }),
+    };
+    let controllers = app.store.signers_of(&client.user_id).await?;
+    let signer = pick_cluster(&controllers, &given.cluster)?;
+    let answer = ask_signer(&app, client.user_id, signer, message).await?;
+    Ok(Json(answer))
 }
 
 fn gone() -> AppError {
@@ -227,5 +309,10 @@ mod tests {
         );
         assert!(pick(&[], &bastion("b1")).is_err());
         assert!(pick(&rows[..1], &bastion("b1")).is_err());
+        // `uz kube login` names the cluster, or has only one.
+        assert_eq!(pick_cluster(&rows, "k1").unwrap().id, Uuid::from_u128(2));
+        assert_eq!(pick_cluster(&rows[..3], "").unwrap().id, Uuid::from_u128(2));
+        assert!(pick_cluster(&rows, "").is_err());
+        assert!(pick_cluster(&rows, "k3").is_err());
     }
 }

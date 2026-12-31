@@ -96,6 +96,12 @@ starts it, and keeps it running.
                               API's Floating IP when the controllers'
                               group has one, else the one ssh reaches
                               HOST by)
+  login                       log kubectl in with no credential on disk:
+                              your login at IAM and a key in this
+                              machine's keyring, both. `uz kube login -h`
+  context add NAME            a kubeconfig context that logs in that way:
+                              only the server, its CA and the command.
+                              `uz kube context -h`
   config [CONTEXT...]         point kubectl at the cluster's API Floating
                               IP (#112), which a healthy controller holds
                               and which stays put as controllers are
@@ -257,8 +263,8 @@ fn run(args: &[String]) -> Result<()> {
             println!("{USAGE}");
             Ok(())
         }
-        // sync, logs, usage, group, snapshot, kit, restore, egress, exposure,
-        // outsider and volume answer -h themselves.
+        // sync, logs, usage, group, snapshot, kit, login, context, restore,
+        // egress, exposure, outsider and volume answer -h themselves.
         "enable" | "connect" | "config" | "status" | "disable" | "lock" | "unlock" | "remove"
         | "replace" | "traefik"
             if wants_help(rest) =>
@@ -285,6 +291,8 @@ fn run(args: &[String]) -> Result<()> {
         "snapshot" => hand_over("uz-kube-snapshot", rest),
         "vault" => hand_over("uz-kube-vault", rest),
         "kit" => hand_over("uz-kube-kit", rest),
+        "login" => hand_over("uz-kube-login", rest),
+        "context" => hand_over("uz-kube-context", rest),
         "restore" => hand_over("uz-kube-restore", rest),
         "egress" => hand_over("uz-kube-egress", rest),
         "exposure" => hand_over("uz-kube-exposure", rest),

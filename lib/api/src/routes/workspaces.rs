@@ -92,6 +92,7 @@ pub fn routes(api: Api) -> Api {
         .get("/hosts/connect", Need::Public, connect)
         .post("/hosts/{host_id}/shell", "shell.admin", admin_ticket)
         .post("/hosts/signer", Need::Public, crate::signer::relayed)
+        .post("/kube/login", "shell.admin", crate::signer::login)
 }
 
 /// A workspace name `uz ws` takes: a DNS label once `ws-` is in front.
@@ -1607,6 +1608,12 @@ mod tests {
                         done["result"] =
                             json!({"challenge": "c1", "rp_id": "localhost", "allow": ["k"]});
                     }
+                    (Some("signer"), Some("nonce")) => {
+                        done["result"] = json!({"challenge": "n1", "expires_at": 1});
+                    }
+                    (Some("signer"), Some("login")) if ask["machine"] == "laptop" => {
+                        done["result"] = json!({"token": "T2", "expires_at": 2, "admin": "ada"});
+                    }
                     (Some("signer"), Some("sign")) if ask["assertion"]["id"] == "k" => {
                         done["result"] = json!({"token": "T1", "session": "S1"});
                     }
@@ -1718,6 +1725,40 @@ mod tests {
             other => panic!("wanted the output, got {other:?}"),
         }
 
+        // `uz kube login` (#153): a challenge, then a token, both the
+        // signer's; the API only carries them, and nothing else.
+        let ask = |body: Value| {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/kube/login")
+                .header("x-api-key", &key)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap();
+            let b = b.clone();
+            async move { testing::request_app(&b, request).await }
+        };
+        let nonce = ask(json!({})).await;
+        assert_eq!(nonce.status, StatusCode::OK, "{}", nonce.body);
+        assert_eq!(nonce.body["challenge"], "n1");
+        let proof = |machine: &str| {
+            json!({"login": {"challenge": "n1", "machine": machine, "signature": "s",
+                             "access_token": "t"}})
+        };
+        let login = ask(proof("laptop")).await;
+        assert_eq!(login.status, StatusCode::OK, "{}", login.body);
+        assert_eq!(login.body["token"], "T2");
+        let carried = asked.lock().unwrap().last().unwrap().clone();
+        assert_eq!(
+            (&carried["do"], &carried["challenge"], &carried["signature"]),
+            (&json!("login"), &json!("n1"), &json!("s"))
+        );
+        assert_eq!(carried["access_token"], "t");
+        let refused = ask(proof("phone")).await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+        let other = ask(json!({"cluster": "k2"})).await;
+        assert_eq!(other.status, StatusCode::CONFLICT, "{}", other.body);
+
         // Owning the bastion isn't enough: a ticket made while the account
         // held shell.admin opens nothing once it doesn't (#167).
         let issued = call(format!("/hosts/{}/shell", bastion.id)).await;
@@ -1734,6 +1775,8 @@ mod tests {
             other => panic!("wanted a 403, got {:?}", other.map(|_| ())),
         }
         let refused = call(format!("/hosts/{}/shell", bastion.id)).await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+        let refused = ask(json!({})).await;
         assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
     }
 

@@ -41,7 +41,7 @@
 //! On a controller it carries the admins' token signer's work too
 //! ([`crate::signer`], #152): `{"type": "signer", "request": 9, "do":
 //! "challenge"}` (or `"sign"` with an `"assertion"`, `"refresh"` with a
-//! `"session"`), answered `{"type": "done", "request": 9, "result": {...}}`.
+//! `"session"`, `"nonce"`, `"login"`), answered `{"type": "done", "request": 9, "result": {...}}`.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -266,6 +266,8 @@ enum Up {
         request: u32,
         error: Option<String>,
     },
+    /// What the signer said to an ask, ready to send.
+    Signed(Value),
 }
 
 /// What the console may have done to a workspace.
@@ -1366,6 +1368,7 @@ fn carry_shells(
                     }
                     Message::Text(done.to_string().into())
                 }
+                Up::Signed(done) => Message::Text(done.to_string().into()),
             };
             socket.send(message).ctx("relay")?;
         }
@@ -1387,10 +1390,18 @@ fn from_api(sessions: &mut HashMap<u32, Session>, up: &Sender<Up>, text: &str) -
         let request = message["request"]
             .as_u64()
             .and_then(|n| u32::try_from(n).ok())?;
-        return Some(match crate::signer::handle(&message) {
+        let answer = move |message: &Value| match crate::signer::handle(message) {
             Ok(result) => json!({"type": "done", "request": request, "result": result}),
             Err(e) => json!({"type": "done", "request": request, "error": e.to_string()}),
-        });
+        };
+        // A machine's login may read IAM's keys first (#153): the shells
+        // carry on meanwhile.
+        if message["do"] == "login" {
+            let up = up.clone();
+            std::thread::spawn(move || up.send(Up::Signed(answer(&message))));
+            return None;
+        }
+        return Some(answer(&message));
     }
     if message["type"] == "group" {
         let request = message["request"]
