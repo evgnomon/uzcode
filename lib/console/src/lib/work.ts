@@ -8,6 +8,7 @@
 // so the tests can read it too.
 
 import { ago } from "./hosts.js";
+import type { Budgeted, WorkDay } from "./work-budget.js";
 import type { SessionStats } from "./work-stats.js";
 
 /** Where a package is; the board's columns, in this order. */
@@ -30,7 +31,7 @@ export const STATE_TEXT: Record<WorkState, { label: string; hint: string }> = {
 export const stateColour = (state: WorkState) => `var(--wp-${state})`;
 
 /** A package as GET /work lists it. */
-export type WorkPackage = {
+export type WorkPackage = Budgeted & {
   id: number;
   /** `WP-<id>`. */
   key: string;
@@ -126,12 +127,13 @@ export type WorkDetail = WorkPackage & {
   parts?: WorkPackage[];
 };
 
-/** GET /work: the packages and their projects, first to go first; and by key what each waits for: other packages, and needs no running uz has. */
+/** GET /work: the packages and their projects, first to go first; by key what each waits for: other packages, and needs no running uz has; and what today used. */
 export type WorkBoard = {
   packages: WorkPackage[];
   projects?: WorkProject[];
   blocked_by?: Record<string, string[]>;
   waits_for?: Record<string, string[]>;
+  day?: WorkDay;
 };
 
 /** The most words a proposal has, as the API has it. */

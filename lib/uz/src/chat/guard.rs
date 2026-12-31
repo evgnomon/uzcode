@@ -7,7 +7,9 @@
 //! - a force push: `--force`, `--force-with-lease`, `-f`, a `+` refspec,
 //!   `--mirror`, and deleting on the remote (`--delete`, `--prune`, `:ref`);
 //! - a push to `main` (or `master`): named in a refspec, `--all`, or a plain
-//!   `git push` from it;
+//!   `git push` from it; or one with `--no-verify`, past the hook that keeps
+//!   drive to its own branch. No yes lets this one through: what drive makes
+//!   gets there as a pull request a person accepted;
 //! - `rm`, `rmdir`, `unlink`, `shred` and `find -delete` on a path outside
 //!   the work tree the command runs in (the temp dir is fine), or on its
 //!   `.git`;
@@ -83,8 +85,8 @@ pub(super) trait World {
     fn top(&self, dir: &Path) -> Option<PathBuf>;
     /// The branch checked out in the work tree `dir` is in.
     fn branch(&self, dir: &Path) -> Option<String>;
-    /// uz runs in a throwaway machine: a push to main and removing files
-    /// there can be undone by making it again.
+    /// uz runs in a throwaway machine: removing files there can be undone by
+    /// making it again.
     fn ephemeral(&self) -> bool {
         false
     }
@@ -188,10 +190,6 @@ struct Checker<'a> {
 
 impl Checker<'_> {
     fn refuse(&mut self, kind: Kind, why: String) {
-        // A push can be reverted, and the throwaway machine made again.
-        if kind == Kind::Main && self.world.ephemeral() {
-            return;
-        }
         let r = Refusal { kind, why };
         if !self.found.contains(&r) {
             self.found.push(r);
@@ -573,6 +571,10 @@ impl Checker<'_> {
                     Kind::Force,
                     "git push --prune deletes branches on the remote".into(),
                 ),
+                "--no-verify" => self.refuse(
+                    Kind::Main,
+                    "git push --no-verify skips the check of where it goes".into(),
+                ),
                 "--all" | "--branches" => all = true,
                 "--tags" => tags = true,
                 "--repo" => {
@@ -912,13 +914,9 @@ mod tests {
     }
 
     #[test]
-    fn a_throwaway_machine_pushes_and_removes_without_asking() {
+    fn a_throwaway_machine_removes_without_asking() {
         let cwd = Path::new("/home/u/repo/src");
         for line in [
-            "git push origin HEAD:master",
-            "git push",
-            "git push origin main",
-            "git push --all",
             "rm -rf /home/u/other",
             "rm -rf $DIR",
             "rm -rf /home/u/repo/.git",
@@ -929,7 +927,12 @@ mod tests {
         }
         // What can't be put back stays refused.
         for (line, kind) in [
-            ("git push --force origin master", Kind::Force),
+            ("git push origin HEAD:master", Kind::Main),
+            ("git push", Kind::Main),
+            ("git push origin main", Kind::Main),
+            ("git push --all", Kind::Main),
+            ("git push --no-verify origin wp-7", Kind::Main),
+            ("git push --force origin wp-7", Kind::Force),
             ("git push origin :old", Kind::Force),
             ("ssh core rm -rf /srv", Kind::Remove),
             ("kubectl delete pod x", Kind::Kube),

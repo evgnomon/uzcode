@@ -884,6 +884,11 @@ async fn run(
             drive::suggesting(false);
             let trail = session.trail();
             match went {
+                _ if drive::over_budget() => {
+                    // What it left running would go on using the machine.
+                    stop_jobs();
+                    drive.out_of_budget(trail).await;
+                }
                 Went::Through => drive.turn_over(&session.last_reply(), trail).await,
                 Went::Stopped => drive.stopped(trail, None).await,
                 Went::Failed(err) => drive.stopped(trail, Some(&err)).await,
@@ -1060,12 +1065,21 @@ async fn send_line(
         // watcher to take keys from it or leave it in cbreak.
         () = escape(), if command.is_none() => (Ok(()), true),
         () = ctrl_c => (Ok(()), true),
+        () = drive::past_budget() => (Ok(()), true),
     };
     BUSY.store(false, Ordering::Relaxed);
     if stopped {
         out::text_end();
-        note!("stopped");
-        session.stopped();
+        match drive::over_budget() {
+            true => session.stopped_by(
+                "uz, as the package's budget is used up",
+                "uz stopped you there: the package's budget is used up.",
+            ),
+            false => {
+                note!("stopped");
+                session.stopped();
+            }
+        }
     }
     let went = match &done {
         _ if stopped => Went::Stopped,
@@ -4306,9 +4320,18 @@ impl Session {
                         where the prompt was sent]", dir.display())}));
     }
 
-    /// After Esc: the command bash was waiting on is stopped, and the model
-    /// is told the tool calls it was left with were stopped.
+    /// After Esc, see [`Session::stopped_by`].
     fn stopped(&mut self) {
+        self.stopped_by(
+            "the user pressed Esc",
+            "I pressed Esc and stopped you there.",
+        );
+    }
+
+    /// The turn was stopped halfway: the command bash was waiting on is
+    /// stopped, and the model is told by whom, for the tool calls it was left
+    /// with and as the last word.
+    fn stopped_by(&mut self, who: &str, last: &str) {
         if let Some(job) = self.waiting.take().and_then(|id| self.jobs.remove(&id)) {
             signal_group(job.group, libc::SIGKILL);
             GROUPS.lock().unwrap().remove(&job.group);
@@ -4326,12 +4349,11 @@ impl Session {
                 self.messages.push(json!({
                     "role": "tool",
                     "tool_call_id": call["id"],
-                    "content": "stopped: the user pressed Esc",
+                    "content": format!("stopped: {who}"),
                 }));
             }
         }
-        self.messages
-            .push(json!({"role": "user", "content": "I pressed Esc and stopped you there."}));
+        self.messages.push(json!({"role": "user", "content": last}));
     }
 
     /// Ok to go ahead; an error tells the model the user said no. Only

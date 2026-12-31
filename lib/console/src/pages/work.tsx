@@ -24,6 +24,7 @@ import { get, post, useMe } from "@/lib/api";
 import { postsOnCtrlEnter } from "@/lib/keys";
 import { Link, navigate, useLocation } from "@/lib/router";
 import { cn } from "@/lib/utils";
+import { amounts, dayText, parseTime, parseTokens, typedTime, typedTokens, usedText, type Budget, type WorkDay } from "@/lib/work-budget";
 import { Sessions } from "@/pages/work-stats";
 import {
   byProject,
@@ -161,6 +162,7 @@ function Board({ permissions, byState }: { permissions?: string[]; byState: bool
   const [projects, setProjects] = useState<WorkProject[]>([]);
   const [blocked, setBlocked] = useState<Record<string, string[]>>({});
   const [waits, setWaits] = useState<Record<string, string[]>>({});
+  const [day, setDay] = useState<WorkDay | null>(null);
   const [error, setError] = useState<ReactNode>("");
   /** Why the last move didn't happen; it stays until the next one. */
   const [refusal, setRefusal] = useState<ReactNode>("");
@@ -187,6 +189,7 @@ function Board({ permissions, byState }: { permissions?: string[]; byState: bool
         setProjects(l.projects ?? []);
         setBlocked(l.blocked_by ?? {});
         setWaits(l.waits_for ?? {});
+        setDay(l.day ?? null);
         setError("");
       })
       .catch((err: Error) => latest() && setError(problem(err)));
@@ -316,6 +319,7 @@ function Board({ permissions, byState }: { permissions?: string[]; byState: bool
       </div>
       {error ? <ErrorNote>{error}</ErrorNote> : null}
       {refusal ? <Refusal>{refusal}</Refusal> : null}
+      {day ? <Today day={day} canPlan={canPlan} onChanged={again} /> : null}
       {canPropose ? (
         proposing ? (
           <ProposeForm repos={repos} projects={projects.filter((p) => p.key && !p.closed).map((p) => p.title)} onCancel={() => setProposing(false)} />
@@ -953,6 +957,11 @@ function PackageView({ wp, permissions, onChanged }: { wp: WorkDetail; permissio
             </a>
           ) : null}
           <span>priority {wp.priority}</span>
+          {usedText(wp) ? (
+            <span data-testid="used" title="Working time and tokens of all its turns. Past its budget drive parks it and asks how to go on.">
+              {usedText(wp)}
+            </span>
+          ) : null}
           <Needs needs={wp.needs} waits={wp.waits_for} />
           <span title={new Date(wp.created_at).toLocaleString()}>
             proposed by {who(wp.created_by)} {when(wp.created_at)}
@@ -1005,6 +1014,7 @@ function PackageView({ wp, permissions, onChanged }: { wp: WorkDetail; permissio
         <div className="mb-6 flex flex-wrap items-start gap-6">
           {may.plan ? <Plan wp={wp} onChanged={onChanged} /> : null}
           {may.plan ? <PlanNeeds wp={wp} onChanged={onChanged} /> : null}
+          {may.plan && usedText(wp) ? <PlanBudget wp={wp} onChanged={onChanged} /> : null}
           {may.drop ? <Drop wp={wp} onChanged={onChanged} /> : null}
         </div>
       ) : null}
@@ -1351,6 +1361,96 @@ function PlanNeeds({ wp, onChanged }: { wp: WorkDetail; onChanged: () => void })
   );
 }
 
+/** Two boxes for working time and tokens, `set` with what they say; `needed`: one of them at least. */
+function BudgetForm({ label, hint, now, needed, busy, error, onSet }: { label: string; hint: string; now: Budget; needed: boolean; busy: boolean; error: ReactNode; onSet: (to: Budget) => void }) {
+  const [time, setTime] = useState(typedTime(now.ms));
+  const [count, setCount] = useState(typedTokens(now.tokens));
+  useEffect(() => {
+    setTime(typedTime(now.ms));
+    setCount(typedTokens(now.tokens));
+  }, [now.ms, now.tokens]);
+  const ms = parseTime(time);
+  const tokens = parseTokens(count);
+  const to = ms === undefined || tokens === undefined || (needed && ms === null && tokens === null) ? null : { ms, tokens };
+  const same = to?.ms === now.ms && to?.tokens === now.tokens;
+  return (
+    <form
+      aria-label={label}
+      className="text-xs"
+      onKeyDown={postsOnCtrlEnter}
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (to && !same) onSet(to);
+      }}
+    >
+      <p className="text-muted-foreground">{hint}</p>
+      <div className="mt-1 flex gap-2">
+        <Input aria-label="Working time" value={time} onChange={(e) => setTime(e.target.value)} placeholder="time: 2h" aria-invalid={ms === undefined} className="h-8 w-28 font-mono" />
+        <Input aria-label="Tokens" value={count} onChange={(e) => setCount(e.target.value)} placeholder="tokens: 5M" aria-invalid={tokens === undefined} className="h-8 w-28 font-mono" />
+        <Button type="submit" size="sm" variant="outline" disabled={busy || !to || same}>
+          Set
+        </Button>
+      </div>
+      {to ? null : <p className="mt-1 text-failed">Time like 2h or 1h30m, tokens like 5M or 500k{needed ? "; one of them at least" : ""}.</p>}
+      {error ? <ErrorNote>{error}</ErrorNote> : null}
+    </form>
+  );
+}
+
+/** What it may use before drive parks it; the approval stands, as this changes for how long and not what. */
+function PlanBudget({ wp, onChanged }: { wp: WorkDetail; onChanged: () => void }) {
+  const { busy, error, act } = useAct(onChanged);
+  return (
+    <BudgetForm
+      label="Budget"
+      hint="Budget (parked once either is used up)"
+      now={{ ms: wp.budget_ms ?? null, tokens: wp.budget_tokens ?? null }}
+      needed
+      busy={busy}
+      error={error}
+      onSet={(budget) => void act(() => post(path(wp, "plan"), { budget }))}
+    />
+  );
+}
+
+/** What all packages used today, and the limit for a day, if there's one. */
+function Today({ day, canPlan, onChanged }: { day: WorkDay; canPlan: boolean; onChanged: () => void }) {
+  const [open, setOpen] = useState(false);
+  const { busy, error, act } = useAct((ok) => {
+    if (ok) setOpen(false);
+    onChanged();
+  });
+  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  return (
+    <div className="mb-4 text-xs text-muted-foreground" data-testid="today">
+      <span>Today: {dayText(day)}.</span>{" "}
+      {day.paused ? (
+        <span className="text-foreground">
+          The day's limit of {amounts(day.limit_ms, day.limit_tokens, " or ")} is reached: new packages wait until {new Date(day.ends_at).toLocaleString()}.
+        </span>
+      ) : null}
+      {canPlan && !open ? (
+        <Button type="button" size="xs" variant="ghost" className="font-normal" onClick={() => setOpen(true)}>
+          Daily limit…
+        </Button>
+      ) : null}
+      {canPlan && open ? (
+        <div className="mt-2">
+          <BudgetForm
+            label="Daily limit"
+            hint={`What all packages may use in a day, from midnight in ${zone}. Past it drive takes no new one; leave a box empty for no limit.`}
+            now={{ ms: day.limit_ms, tokens: day.limit_tokens }}
+            needed={false}
+            busy={busy}
+            error={error}
+            onSet={(limit) => void act(() => post("/work/limits", { ...limit, zone }))}
+          />
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 function Drop({ wp, onChanged }: { wp: WorkDetail; onChanged: () => void }) {
   const [open, setOpen] = useState(false);
   if (!open)
@@ -1467,7 +1567,7 @@ function Review({ wp, onChanged }: { wp: WorkDetail; onChanged: () => void }) {
           <Button size="sm" variant="outline" disabled={busy} onClick={() => setReopening(true)}>
             Reopen…
           </Button>
-          <span className="text-xs text-muted-foreground">Look at its commits and session below first.</span>
+          <span className="text-xs text-muted-foreground">Accepting merges its pull request. Look at that and the session below first.</span>
         </div>
       )}
     </section>

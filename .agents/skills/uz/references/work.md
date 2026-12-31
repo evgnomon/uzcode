@@ -26,6 +26,8 @@ uz work draft uzcode/uzcode#225 --dry-run  # a model writes proposals from issue
 uz work edit -h                          # a new title or body; a new body clears the approval
 uz work plan WP-3 10                     # priority, higher first
 uz work needs WP-3 --add secret:cloudflare   # who can take it; the approval stands
+uz work budget WP-3                      # what it may use before it's parked, and what it used
+uz work limit                            # what today used, and the limit for a day
 uz work comment WP-3 mind the docs too   # drive reads it the next time it takes WP-3
 uz work link WP-3 issue uzcode/uzcode#222    # issue, pr, commit, session, blocks or relates
 uz work uz                               # which uz ask for work, and what each has
@@ -39,10 +41,15 @@ they said so:
 ```bash
 uz work approve WP-3 --sha 3f2a9c01b4d7  # exactly the body with that sha256; one --sha more for each part
 uz work answer WP-3 --option 2           # or the answer as text; without one, shows the question
-uz work accept WP-3                      # the review is done
+uz work accept WP-3                      # merges its pull requests, and it's done
 uz work reopen WP-3 the tests are missing
 uz work drop WP-3
+uz work budget WP-3 --time 4h --tokens 5M    # `none` takes one away; 2h when nobody says
+uz work limit --time 8h                  # past it no new package until midnight
 ```
+
+A package past its budget is parked, its work on its branch (`wp-3`), and
+asks for the same budget again (option 1) or to split the rest (option 2).
 
 Without `--sha`, `approve` prints the body and its sha256, and approves
 nothing from the agent, as there is no terminal to ask on. Show the user that
@@ -78,7 +85,12 @@ uz --drive -j 4                          # four of them, silent (keeps running)
 `--drive-name NAME` is what the board calls it, `--drive-has hw:yubikey` names
 a device it can't find by itself, `--drive-repo` is where `uz work draft`
 reads issues from, `--forge URL` is where it clones from. `--ephemeral`, set
-in those workspaces, lets it push to main and remove files without a yes.
+in those workspaces, lets it remove files without a yes.
+
+It pushes only the branch `wp-3`, as the forge account `uz-drive`, from
+checkouts of its own, and only to repositories the package names. Handing in
+links a pull request (`uz work show WP-3`), accepting merges it. When a merge
+conflicts, `uz work accept` says so: reopen the package with a word on it.
 
 In a workspace its keys are the Secret `workspace/drive`, which `vault-sync`
 makes from the item `drive` in the vault, and the rest (author, email, model)

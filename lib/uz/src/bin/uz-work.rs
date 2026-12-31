@@ -89,6 +89,13 @@ enum Command {
         /// The package it's a part of: approved with it, and done before it.
         #[arg(long, value_name = "KEY")]
         part_of: Option<String>,
+        /// The working time it may use before it's parked, like 2h, 90m or
+        /// 1h30m (takes work.plan) [default: 2h, or none with --tokens].
+        #[arg(long, value_name = "TIME")]
+        time: Option<String>,
+        /// The tokens it may use, like 5M or 500k (takes work.plan).
+        #[arg(long, value_name = "N")]
+        tokens: Option<String>,
     },
     /// Draft proposals from Forgejo issues: a model with no tools reads
     /// them and their comments and writes one or more proposals, linked
@@ -183,6 +190,34 @@ enum Command {
         #[arg(long, value_name = "NEEDS", value_delimiter = ',')]
         remove: Vec<String>,
     },
+    /// What a package may use before uz parks it and asks how to go on, and
+    /// what it used so far: working time, tokens or both, whichever is gone
+    /// first. --time and --tokens change it (that takes work.plan).
+    Budget {
+        key: String,
+        /// Working time, like 2h, 90m or 1h30m; `none` for tokens only.
+        #[arg(long, value_name = "TIME")]
+        time: Option<String>,
+        /// Tokens as uz work stats counts them, like 5M or 500k; `none` for
+        /// time only.
+        #[arg(long, value_name = "N")]
+        tokens: Option<String>,
+    },
+    /// What all packages together may use in a day, and what today used.
+    /// Once it's reached uz takes no new package until midnight; what runs
+    /// is finished. --time and --tokens change it (that takes work.plan).
+    Limit {
+        /// Working time, like 8h; `none` for no limit on it.
+        #[arg(long, value_name = "TIME")]
+        time: Option<String>,
+        /// Tokens, like 50M; `none` for no limit on them.
+        #[arg(long, value_name = "N")]
+        tokens: Option<String>,
+        /// Where a day begins and ends, like Europe/Berlin [default: this
+        /// machine's time zone].
+        #[arg(long, value_name = "ZONE")]
+        zone: Option<String>,
+    },
     /// The uz that ask for work: which run, what each has, and what only
     /// one machine has, with the open packages that need it.
     Uz,
@@ -196,7 +231,8 @@ enum Command {
         #[arg(long, value_name = "N", conflicts_with = "text")]
         option: Option<usize>,
     },
-    /// Accept what drive handed in for review: done.
+    /// Accept what drive handed in for review: its pull requests are merged,
+    /// and it's done.
     Accept { key: String },
     /// Send a review back to drive, with notes on what's left.
     Reopen {
@@ -276,6 +312,8 @@ const EXAMPLES: &str = "Examples:
   uz work place WP-4 --part-of WP-3         approved with WP-3, and done before it
   uz work rewrite --dry-run                 the waiting proposals in plain words, by result
   uz work needs WP-3 --add kube:core        only a uz that reaches core takes it
+  uz work budget WP-3 --time 4h             parked once it worked that long; 2h when nobody says
+  uz work limit --time 8h --tokens 50M      no new package today past that
   uz work uz                                which uz ask for work, and what each has
   uz work answer WP-3 --option 2
   uz work accept WP-3
@@ -355,9 +393,11 @@ async fn run(cli: Cli) -> Result<()> {
             let list = work::list_text(&answer);
             match state.as_deref() {
                 // Any other state leaves out the packages uz are on.
-                None | Some("in_progress") => {
-                    format!("{list}\n{}", work::at_work_text(&answer))
-                }
+                None | Some("in_progress") => format!(
+                    "{list}\n{}{}",
+                    work::at_work_text(&answer),
+                    work::budget::day_text(&answer)
+                ),
                 Some(_) => list,
             }
         }
@@ -371,7 +411,16 @@ async fn run(cli: Cli) -> Result<()> {
             priority,
             project,
             part_of,
+            time,
+            tokens,
         } => {
+            let budget = match (&time, &tokens) {
+                (None, None) => Value::Null,
+                (time, tokens) => work::budget::changed(
+                    (&Value::Null, &Value::Null),
+                    (time.as_deref(), tokens.as_deref()),
+                )?,
+            };
             let needs = work::needs_of(&needs)?;
             let repo = uz::flag::value(repo, "--repo");
             let body = body_of(body, body_file)?.unwrap_or_default();
@@ -382,6 +431,7 @@ async fn run(cli: Cli) -> Result<()> {
                 .propose(json!({
                     "title": title, "body": body, "repo": repo, "needs": needs,
                     "priority": priority, "project": project, "part_of": part_of,
+                    "budget": budget,
                 }))
                 .await?;
             format!(
@@ -491,6 +541,36 @@ async fn run(cli: Cli) -> Result<()> {
                 };
             }
             work::needs_text(&package)
+        }
+        Command::Budget { key, time, tokens } => {
+            let mut package = board.show(&key).await?;
+            if time.is_some() || tokens.is_some() {
+                let budget = work::budget::changed(
+                    (&package["budget_ms"], &package["budget_tokens"]),
+                    (time.as_deref(), tokens.as_deref()),
+                )?;
+                package = board.post(&key, "plan", json!({"budget": budget})).await?;
+            }
+            work::budget::budget_text(&package)?
+        }
+        Command::Limit { time, tokens, zone } => {
+            let mut answer = board.list(None).await?;
+            if time.is_some() || tokens.is_some() || zone.is_some() {
+                let day = &answer["day"];
+                let mut limit = work::budget::changed(
+                    (&day["limit_ms"], &day["limit_tokens"]),
+                    (time.as_deref(), tokens.as_deref()),
+                )?;
+                limit["zone"] = json!(zone.or_else(work::budget::zone));
+                let day = board
+                    .call(reqwest::Method::POST, "/work/limits", Some(limit))
+                    .await?;
+                answer = json!({"day": day});
+            }
+            match work::budget::day_text(&answer) {
+                none if none.is_empty() => bail!("this board has no daily limit yet"),
+                said => said,
+            }
         }
         Command::Uz => work::workers_text(&board.list(None).await?),
         Command::Answer { key, text, option } => {

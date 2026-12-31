@@ -54,3 +54,4 @@ uuid = { workspace = true, features = ["v4", "serde"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
+tempfile.workspace = true

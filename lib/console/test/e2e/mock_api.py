@@ -99,7 +99,9 @@ def package(n, title, state, priority, body="", drafted_with=None, repo="uzcode/
     key = f"WP-{n}"
     packages[key] = {"id": n, "key": key, "title": title, "body": body or f"Do {title}.", "repo": repo,
                      "state": state, "priority": priority, "created_by": ME, "approved_by": None, "approved_at": None,
-                     "approved_sha": None, "drafted_with": drafted_with, "project": None, "part_of": None, "created_at": AT, "updated_at": AT}
+                     "approved_sha": None, "drafted_with": drafted_with, "project": None, "part_of": None, "created_at": AT, "updated_at": AT,
+                     "budget_ms": 7_200_000, "budget_tokens": None, "used_ms": 4_320_000, "used_tokens": 23_400_000,
+                     "left_ms": 2_880_000, "left_tokens": None, "over_budget": None}
     events[key] = [event(key, "transition", ME, packages[key]["body"], None, state)]
     links[key] = []
     return packages[key]
@@ -233,8 +235,20 @@ async def refuse(request):
     return web.Response(status=204)
 
 
+# What today used, and the limit for a day.
+today = {"day": "2026-12-31", "used_ms": 11_100_000, "used_tokens": 60_200_000, "limit_ms": None, "limit_tokens": None,
+         "paused": False, "ends_at": "2027-01-01T00:00:00Z", "zone": "UTC"}
+
+
+async def limit_day(request):
+    body = await request.json()
+    log.append(f"limit {body['ms']} {body['tokens']} {bool(body['zone'])}")
+    today.update(limit_ms=body["ms"], limit_tokens=body["tokens"], paused=today["used_ms"] >= (body["ms"] or 1e15))
+    return web.json_response(today)
+
+
 async def work_list(_):
-    return web.json_response({"packages": sorted(packages.values(), key=lambda p: (-p["priority"], p["id"])),
+    return web.json_response({"day": today, "packages": sorted(packages.values(), key=lambda p: (-p["priority"], p["id"])),
                               "workers": [], "waits_for": waits, "projects": in_projects(),
                               "blocked_by": {key: [p["key"] for p in by] for key in packages if (by := blockers_of(key))}})
 
@@ -280,6 +294,10 @@ async def work_move(request):
         log.append(f"needs {key} {' '.join(body['needs'])}")
         p["needs"] = body["needs"]
         waits.pop(key, None)
+    elif act == "plan" and "budget" in body:
+        budget = body["budget"]
+        log.append(f"budget {key} {budget['ms']} {budget['tokens']}")
+        p.update(budget_ms=budget["ms"], budget_tokens=budget["tokens"])
     elif act == "plan":
         log.append(f"plan {key} {body['priority']}")
         p["priority"] = body["priority"]
@@ -417,6 +435,7 @@ app.router.add_post("/workspaces/{host}/{ws}", make)
 app.router.add_get("/workspaces/shell", shell)
 app.router.add_get("/work", work_list)
 app.router.add_post("/work", work_propose)
+app.router.add_post("/work/limits", limit_day)
 app.router.add_get("/work/{key}", work_show)
 app.router.add_post("/work/{key}/{act:approve|plan|answer|comments|accept|reopen|drop}", work_move)
 app.router.add_get("/_log", get_log)
