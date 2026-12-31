@@ -459,6 +459,9 @@ address with the same allow-list, so your kubeconfig works as it is, and the
 autoscaler brings back the other controllers and your groups. Nodes that
 can't find their way back in three minutes are replaced too.
 
+On a small test cluster (three controllers and a worker), `kubectl` worked
+again after two minutes, and every node was back after thirteen.
+
 It needs your [recovery kit](#a-recovery-kit-for-the-day-the-cluster-is-gone) (`uz kube kit`), which
 holds the cluster's token and the snapshots' read key, and your passphrase or
 the offline key to open it. While any controller is still there it refuses,

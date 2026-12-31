@@ -187,6 +187,10 @@ its provider says is on, silent or not. Nodes that joined through the lost
 controllers know no other, and more than half the nodes missing at once looks
 like a network fault to the autoscaler, so the restore deletes the Nodes that
 aren't back in 3 minutes and the autoscaler replaces them.
+`lib/uz/scripts/restore-test.py` tests it on a cluster it makes for that,
+three controllers and a worker at Hetzner with a bucket of their own. On
+2026-12-31, with every controller deleted, the API answered on its old address
+after 1m 59s, and all three controllers and the worker were back after 12m 54s.
 
 The snapshots (#103) are k3s's own: every controller takes one every hour
 and uploads it to a bucket in UpCloud's object storage (europe-1, off
