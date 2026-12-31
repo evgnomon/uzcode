@@ -195,7 +195,11 @@ async fn callback(
     else {
         return Ok(failed(&format!(
             "{} didn't vouch for that login.",
-            settings.iam_url.split("://").nth(1).unwrap_or(&settings.iam_url)
+            settings
+                .iam_url
+                .split("://")
+                .nth(1)
+                .unwrap_or(&settings.iam_url)
         )));
     };
     app.store

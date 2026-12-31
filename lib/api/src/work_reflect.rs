@@ -618,6 +618,8 @@ mod tests {
             approved_at: None,
             approved_sha: None,
             drafted_with: None,
+            project: None,
+            part_of: None,
             worker: None,
             created_at: now,
             updated_at: now,
@@ -721,7 +723,14 @@ mod tests {
 
         let sha = body_sha("do it");
         store
-            .advance_work_package(key, &person, &Action::Approve { sha })
+            .advance_work_package(
+                key,
+                &person,
+                &Action::Approve {
+                    sha,
+                    parts: Default::default(),
+                },
+            )
             .await
             .unwrap();
         store

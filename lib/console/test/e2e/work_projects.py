@@ -1,0 +1,105 @@
+# License-Identifier: HGL
+# Copyright (C) The uzcode Authors (see AUTHORS)
+"""
+Drives headless Chromium over CDP through the work packages by the result
+they're for, against mock_api.py and the console served on :8080
+(scripts/e2e.sh runs all three): a project with why it's next, a part under
+its whole, a blocked package's page that starts with its blockers, a blocker
+approved from there, a package approved with its part in one go, and a
+proposal of more than 120 words refused. The columns are work_board.py's.
+"""
+import asyncio
+import hashlib
+import json
+import sys
+
+from browser import browser, check, failures, log, logged, until
+
+URL = "http://localhost:8080/work"
+BODY = "Line one.\nLine two, with ünïcode."
+
+
+async def main():
+    async with browser(URL, 9337) as (cdp, http):
+        has = lambda s: (lambda: cdp.js(f"document.body.innerText.includes({json.dumps(s)})"))
+        exists = lambda sel: (lambda: cdp.js(f"!!document.querySelector({json.dumps(sel)})"))
+        said = lambda sel: (lambda: cdp.js(f"document.querySelector({json.dumps(sel)})?.innerText ?? null"))
+        button = lambda text, within="document": cdp.js(
+            f"(() => {{ const b = [...({within}).querySelectorAll('button')].find(b => b.innerText.trim() === {json.dumps(text)}); b?.click(); return !!b; }})()"
+        )
+        fill = lambda sel, text: cdp.js(
+            f"(() => {{ const t = document.querySelector({json.dumps(sel)}); if (!t) return false;"
+            f" Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(t, {json.dumps(text)});"
+            " t.dispatchEvent(new Event('input', { bubbles: true })); return true; })()"
+        )
+        form = 'form[aria-label="Propose a package"]'
+        sha = hashlib.sha256(BODY.encode()).hexdigest()
+
+        async def goto(path):
+            await cdp("Page.navigate", url=f"http://localhost:8080{path}")
+            await asyncio.sleep(0.3)
+
+        async def at_mock(route, body=None):
+            async with http.post(f"http://localhost:8000/{route}", json=body) as r:
+                check(f"the mock takes {route}", r.status == 204)
+
+        await at_mock("_permissions", ["work.read", "work.propose", "work.approve", "work.plan", "work.answer", "work.accept"])
+
+        # The board by result: the project, why it's next, and a part under
+        # its whole.
+        await at_mock("_board")
+        await at_mock("_group", {"project": ["WP-1", "WP-2", "WP-3"], "part_of": {"WP-3": "WP-2"}, "blocks": {"WP-1": "WP-2"}})
+        await goto("/work")
+        project = lambda: cdp.js("(() => { const p = document.querySelector('[data-project]'); return p && [p.dataset.project, p.querySelector('h2')?.innerText, p.querySelector('[data-testid=why]').innerText]; })()")
+        want = ["P-1", "P-1Pages load fast", "score 7: priority 5, 2 days waited"]
+        check("the board goes by result, and says why", await until(project, want) == want, str(await project()))
+        rows = lambda: cdp.js("[...document.querySelectorAll('[data-project=P-1] [data-package]')].map(p => p.dataset.package)")
+        check("a part is under its whole", await rows() == ["WP-1", "WP-2", "WP-3"], str(await rows()))
+        check("what waits says for which", await until(said("[data-package=WP-2] [data-testid=blocked]"), "after WP-1, WP-3") == "after WP-1, WP-3")
+        check("the finished ones wait until asked for", not await exists("[data-package=WP-6]")() and await button("The 1 finished ones"))
+        check("then they show", await until(exists("[data-package=WP-6]"), True))
+        check("a package moves from here too", await exists("[data-package=WP-1] [data-move-to]")())
+
+        # A blocked package's page starts with its blockers, and a blocker is
+        # approved right there.
+        await goto("/work?wp=WP-2")
+        first = lambda: cdp.js("document.querySelector('article')?.firstElementChild?.getAttribute('aria-label')")
+        check("a blocked package's page starts with its blockers", await until(first, "Waits for") == "Waits for")
+        blocker = "document.querySelector('[data-blocker=WP-1]')"
+        check("with what the blocker asks", await until(said("[data-blocker=WP-1] [data-testid=body]"), BODY) == BODY)
+        ready = f"[...{blocker}.querySelectorAll('button')].some(b => b.innerText.trim() === 'Approve' && !b.disabled)"
+        await until(lambda: cdp.js(ready), True)
+        check("the blocker has its button there", await button("Approve", blocker))
+        check("which approves it", await button("Approve WP-1 as it reads", blocker))
+        check("the blocker, by the body shown", await logged(http, f"approve WP-1 {sha}"), str(await log(http)))
+        check("without leaving the page", await until(exists("article[data-package=WP-2] [data-blocker=WP-1][data-state=backlog]"), True))
+        check("an approved one says drive takes it", await until(has("It's approved: drive takes it when it's its turn."), True))
+
+        # Approving a package approves its parts, each as it reads.
+        await at_mock("_board")
+        await at_mock("_group", {"part_of": {"WP-1": "WP-8"}})
+        async with http.post("http://localhost:8000/work", json={"title": "The whole", "body": "All of it.", "repo": None}):
+            pass
+        await goto("/work?wp=WP-8")
+        approval = "document.querySelector('article > section[aria-label=Body]')"
+        check("the part is there to read before approving", await until(lambda: cdp.js(f"{approval}?.innerText.includes('Line two, with ünïcode.')"), True))
+        ready = f"[...{approval}.querySelectorAll('button')].some(b => b.innerText.trim() === 'Approve' && !b.disabled)"
+        await until(lambda: cdp.js(ready), True)
+        await button("Approve", approval)
+        check("one yes is for both", await button("Approve WP-8 and its part as they read", approval))
+        check("the part's sha256 goes along", await logged(http, f"with WP-1 {sha}"), str(await log(http)))
+        check("both are approved", await until(exists("[data-package=WP-8][data-state=backlog] [data-blocker=WP-1][data-state=backlog]"), True))
+
+        # A proposal is 120 words at most.
+        await goto("/work")
+        await until(lambda: button("Propose a package"), True)
+        await until(exists(form), True)
+        await fill(f"{form} textarea", "word " * 121)
+        check("the words are counted", await until(said(f"{form} [data-testid=words]"), "121 of 120 words") == "121 of 120 words")
+        await button("Propose it", f"document.querySelector({json.dumps(form)})")
+        check("too many aren't proposed", await until(has("Say it in 120 words"), True))
+        await at_mock("_board")
+    sys.exit(1 if failures else 0)
+
+
+asyncio.run(main())

@@ -10,7 +10,8 @@ into the forge, accepting another, proposing a package, and none of the buttons 
 account that may only read. Then (#259) each move again by dragging a card
 to another column, a refused one, one from the "Move to" menu by keyboard,
 what a body names as links,
-and a comment that reopens a review.
+and a comment that reopens a review. The board by result is
+work_projects.py's.
 """
 import asyncio
 import hashlib
@@ -19,7 +20,9 @@ import sys
 
 from browser import browser, check, failures, log, logged, until
 
-URL = "http://localhost:8080/work"
+# The columns, which most of this drives; /work alone has them by result.
+COLUMNS = "/work?view=state"
+URL = f"http://localhost:8080{COLUMNS}"
 BODY = "Line one.\nLine two, with ünïcode."
 
 
@@ -125,7 +128,7 @@ async def main():
         check("the log says who accepted it", await until(has("t accepted it"), True))
 
         # Proposing: a form, then the new package's page.
-        await goto("/work")
+        await goto(COLUMNS)
         check("Propose opens a form", await until(lambda: button("Propose a package"), True))
         form = 'form[aria-label="Propose a package"]'
         await until(exists(form), True)
@@ -144,7 +147,7 @@ async def main():
         check("on to its page", await until(exists("[data-package=WP-8][data-state=proposal]"), True))
 
         # The prompt alone will do.
-        await goto("/work")
+        await goto(COLUMNS)
         await until(lambda: button("Propose a package"), True)
         await until(exists(form), True)
         await cdp.js(
@@ -164,7 +167,7 @@ async def main():
         check("the package still shows", await until(exists("[data-package=WP-8]"), True))
         buttons = lambda: cdp.js("[...document.querySelectorAll('article button')].map(b => b.innerText.trim()).filter(Boolean)")
         check("but no Approve, Drop or priority", await buttons() == [], str(await buttons()))
-        await goto("/work")
+        await goto(COLUMNS)
         await until(lambda: column("backlog"), ["WP-3", "WP-2", "WP-1", "WP-4", "WP-5"])
         check("no dragging", not await cdp.js("!!document.querySelector('[data-package][draggable=true]')"))
         check("no reordering and no moving", not await cdp.js("!!document.querySelector('[aria-label^=\"Move \"]')"))
@@ -184,7 +187,7 @@ async def main():
         await cdp("Emulation.setDeviceMetricsOverride", width=1900, height=1000, deviceScaleFactor=1, mobile=False)
         await at_mock("_permissions", ["work.read", "work.propose", "work.approve", "work.plan", "work.answer", "work.accept"])
         await at_mock("_board")
-        await goto("/work")
+        await goto(COLUMNS)
         await until(lambda: column("backlog"), ["WP-2", "WP-3"])
 
         async def middle(sel, down=0.5):
@@ -199,6 +202,8 @@ async def main():
 
         async def drag(key, sel, down=0.5, lights=None):
             """Drags `key`'s card, by its title, onto `sel`."""
+            # No card can be picked up while a move is still on its way.
+            await until(lambda: cdp.js(f"document.querySelector({json.dumps(card(key))})?.draggable ?? false"), True)
             data = await cdp.pick_up(*await middle(f"{card(key)} a"))
             if lights is not None:
                 got = await until(takes, lights)
@@ -334,7 +339,7 @@ async def main():
         # Several uz at work: each card says which one is on it.
         await at_mock("_board")
         await at_mock("_take", {"WP-2": "platinum", "WP-3": "dev-1"})
-        await goto("/work")
+        await goto(COLUMNS)
         workers = lambda: cdp.js(
             "Object.fromEntries([...document.querySelectorAll('[data-column] [data-testid=worker]')].map(w => [w.closest('[data-package]').dataset.package, w.innerText]))"
         )
@@ -348,7 +353,7 @@ async def main():
         # person changes what it needs.
         await at_mock("_board")
         await at_mock("_need", {"WP-3": ["secret:cloudflare"]})
-        await goto("/work")
+        await goto(COLUMNS)
         waits = "needs secret:cloudflare · no running uz has secret:cloudflare"
         check("a card says what no uz has", await until(said("[data-package=WP-3] [data-testid=needs]"), waits) == waits)
         await goto("/work?wp=WP-3")

@@ -82,6 +82,13 @@ enum Command {
         /// Where it goes in the backlog, higher first (takes work.plan).
         #[arg(long, default_value_t = 0, allow_negative_numbers = true)]
         priority: i32,
+        /// The result it's for: a project's key, or the result in a few
+        /// words, which makes a new one.
+        #[arg(long)]
+        project: Option<String>,
+        /// The package it's a part of: approved with it, and done before it.
+        #[arg(long, value_name = "KEY")]
+        part_of: Option<String>,
     },
     /// Draft proposals from Forgejo issues: a model with no tools reads
     /// them and their comments and writes one or more proposals, linked
@@ -117,16 +124,48 @@ enum Command {
         #[arg(long, value_name = "FILE")]
         body_file: Option<String>,
     },
+    /// Put a package in a project, the packages for one result, or make it a
+    /// part of another. An approval stands; an empty name takes it out.
+    Place {
+        key: String,
+        /// A project's key (P-3), or the result in a few words, which makes
+        /// a new one.
+        #[arg(long, required_unless_present = "part_of")]
+        project: Option<String>,
+        /// The package it's a part of, whose project it's then in.
+        #[arg(long, value_name = "KEY")]
+        part_of: Option<String>,
+    },
+    /// Put the waiting proposals in plain words, 120 at most, and the open
+    /// packages in projects by result: a model with no tools reads them, and
+    /// uz-drive writes it on the board (takes drive's API key). What someone
+    /// approved keeps its words, and the old ones stay in the log.
+    Rewrite {
+        /// Only these [default: every proposal that's too long, and every
+        /// open package in no project].
+        keys: Vec<String>,
+        /// The model to write with, a name or an alias as `uz agent model`
+        /// takes it [default: UZ_DRAFT_MODEL, else draft_model: in
+        /// config.yaml, else the model uz agent starts on].
+        #[arg(long = "draft-model", visible_alias = "model", value_name = "MODEL")]
+        model: Option<String>,
+        /// Print what it would write, and write nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Show the body and its sha256, and approve exactly that into the
-    /// backlog: asks on a terminal, else takes --sha.
+    /// backlog, and its parts with it: asks on a terminal, else takes --sha.
     Approve {
         key: String,
         /// The sha256 of the body you read (its first 12 hex digits do):
-        /// approves only if the body is still that one.
+        /// approves only if the body is still that one. Once more for each
+        /// part that's approved with it.
         #[arg(long)]
-        sha: Option<String>,
+        sha: Vec<String>,
     },
-    /// Set a package's priority in the backlog, higher first.
+    /// Set a package's priority, higher first. uz takes the project with the
+    /// highest score: its highest priority, a point for each day it waited,
+    /// and 2 once it's started.
     Plan {
         key: String,
         #[arg(allow_negative_numbers = true)]
@@ -233,6 +272,9 @@ const EXAMPLES: &str = "Examples:
   uz work approve WP-3                      shows the body and its sha256, then asks
   uz work approve WP-3 --sha 3f2a9c01b4d7   approves only that body
   uz work plan WP-3 10
+  uz work place WP-3 --project 'Pages load fast'   the packages for one result go together
+  uz work place WP-4 --part-of WP-3         approved with WP-3, and done before it
+  uz work rewrite --dry-run                 the waiting proposals in plain words, by result
   uz work needs WP-3 --add kube:core        only a uz that reaches core takes it
   uz work uz                                which uz ask for work, and what each has
   uz work answer WP-3 --option 2
@@ -327,6 +369,8 @@ async fn run(cli: Cli) -> Result<()> {
             body_file,
             needs,
             priority,
+            project,
+            part_of,
         } => {
             let needs = work::needs_of(&needs)?;
             let repo = uz::flag::value(repo, "--repo");
@@ -337,7 +381,7 @@ async fn run(cli: Cli) -> Result<()> {
             let made = board
                 .propose(json!({
                     "title": title, "body": body, "repo": repo, "needs": needs,
-                    "priority": priority,
+                    "priority": priority, "project": project, "part_of": part_of,
                 }))
                 .await?;
             format!(
@@ -375,26 +419,47 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Approve { key, sha } => {
             let package = board.show(&key).await?;
             print!("{}", work::approve_text(&package));
-            let body = package["body"].as_str().unwrap_or_default();
-            let sha = match sha {
-                Some(given) => work::approve_sha(body, &given)?,
-                None if std::io::stdin().is_terminal() => {
-                    let sha = work::body_sha(body);
-                    let key = package["key"].as_str().unwrap_or("it");
-                    if !confirm(&format!(
-                        "Approve {key} with the body above (sha256 {})?",
-                        &sha[..12]
-                    ))? {
-                        bail!("not approved");
-                    }
-                    sha
+            let parts = work::proposed_parts(&package).len();
+            let given = Some(sha.as_slice()).filter(|s| !s.is_empty());
+            let approval = work::approval(&package, given)?;
+            if given.is_none() {
+                let key = package["key"].as_str().unwrap_or("it");
+                let it = match parts {
+                    0 => format!("{key} with the body above"),
+                    1 => format!("{key} and its part, as above"),
+                    n => format!("{key} and its {n} parts, as above"),
+                };
+                if !std::io::stdin().is_terminal() {
+                    let mut shas = vec![approval["sha"].as_str().unwrap_or_default()];
+                    let parts = approval["parts"].as_object().into_iter().flatten();
+                    shas.extend(parts.filter_map(|(_, sha)| sha.as_str()));
+                    bail!(
+                        "nobody here to ask: approve {it} with --sha {}",
+                        shas.join(" --sha ")
+                    );
                 }
-                None => bail!(
-                    "nobody here to ask: approve the body above with --sha {}",
-                    work::body_sha(body)
-                ),
-            };
-            work::moved_text(&board.post(&key, "approve", json!({"sha": sha})).await?)
+                if !confirm(&format!("Approve {it}?"))? {
+                    bail!("not approved");
+                }
+            }
+            work::moved_text(&board.post(&key, "approve", approval).await?)
+        }
+        Command::Place {
+            key,
+            project,
+            part_of,
+        } => {
+            let place = json!({"project": project, "part_of": part_of});
+            board.edit(&key, place).await?;
+            work::place_text(&board.show(&key).await?)
+        }
+        Command::Rewrite {
+            keys,
+            model,
+            dry_run,
+        } => {
+            let model = uz::flag::value(model, "--draft-model");
+            uz::chat::rewrite(&keys, model.as_deref(), dry_run).await?
         }
         Command::Plan { key, priority } => {
             let package = board
@@ -629,13 +694,13 @@ async fn draft(
             .collect::<Vec<_>>()
             .join(", ")
     );
-    let written = uz::chat::text_only(
-        draft::SYSTEM,
+    let (drafts, written) = work::ask(
+        &draft::system(),
         &draft::prompt(&threads, &marker),
         model.as_deref(),
+        |reply| draft::parse(reply, &threads, repo.as_deref()),
     )
     .await?;
-    let drafts = draft::parse(&written.text, &threads, repo.as_deref())?;
     let drafted_with = format!("{} ({})", written.model, written.provider);
     if dry_run {
         return Ok(format!(

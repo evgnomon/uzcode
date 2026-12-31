@@ -47,6 +47,9 @@ import {
   sha256,
   textPieces,
   WORK_STATES,
+  byProject,
+  proposedParts,
+  words,
   workerOf,
   workHref,
   type WorkEvent,
@@ -468,6 +471,24 @@ test("what only staff do is on the API's staff port, unless it runs without the 
   assert.equal(staffUrl("https://api.uzcode.ai/"), "https://api.uzcode.ai:8443");
   assert.equal(staffUrl("http://localhost:8000"), "http://localhost:8000");
   assert.equal(staffUrl("https://api.example:9000"), "https://api.example:9000");
+});
+
+test("the board by result has each package's parts under it, and the projects as they come", () => {
+  const wp = (id: number, part_of: string | null = null, state = "backlog") => ({ id, key: `WP-${id}`, state, part_of }) as WorkPackage;
+  const packages = [wp(1), wp(2), wp(3, "WP-1"), wp(4, "WP-3"), wp(5, "WP-9")];
+  const project = (key: string | null, keys: string[]) => ({ key, title: "", why: "", packages: keys, closed: false });
+  const seen = byProject(packages, [project("P-2", ["WP-5"]), project("P-1", ["WP-4", "WP-1", "WP-2", "WP-3"]), project(null, ["WP-7"])]);
+  assert.deepEqual(
+    seen.map((g) => [g.project.key, g.rows.map((r) => [r.wp.key, r.depth])]),
+    [
+      ["P-2", [["WP-5", 0]]],
+      ["P-1", [["WP-1", 0], ["WP-3", 1], ["WP-4", 2], ["WP-2", 0]]],
+    ],
+  );
+  assert.deepEqual(proposedParts({ parts: [wp(3, "WP-1", "proposal"), wp(4)] }).map((p) => p.key), ["WP-3"]);
+  assert.deepEqual(proposedParts({}), []);
+  assert.equal(words("  One two\n\nthree "), 3);
+  assert.equal(words(""), 0);
 });
 
 test("the board's columns go by priority, then age, and a package's moves by permission and state", () => {

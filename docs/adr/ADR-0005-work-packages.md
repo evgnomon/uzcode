@@ -111,8 +111,8 @@ approved, and of the other proposals only their keys, since nobody
 approved their words. The run's **digest** goes in the log of every
 package it names, not on Forgejo. The "what next" turn, with the user at
 the terminal, suggests from the board what waits on them, and does it
-with `uz work`, as them. The order of the work is the board's priority:
-there are no milestones to pick from.
+with `uz work`, as them. The order of the work is the board's (see
+"Projects, and which one goes first"): there are no milestones to pick from.
 
 A package needs only its body. `repo` is optional: without one, the turn
 works out from the body where the work is done, writes that in the
@@ -225,7 +225,8 @@ uz only packages whose needs it meets.
   `hw:` is declared, with `--drive-has` (`UZ_DRIVE_HAS`, `drive_has:`),
   since there's no general way to test for it.
 - **`next` matches**: the caller sends what it has, and gets the first
-  package by priority whose needs are all in it. At the same priority the
+  package (by its project's score, then by priority) whose needs are all in
+  it. At the same priority the
   one with more needs goes first, so a uz that can do much isn't on what
   any other could do. A uz that sends nothing gets only packages that need
   nothing.
@@ -268,6 +269,52 @@ a kubeconfig, on nodes meant for that, not by saying it has it.
 Work that needs little and a step that needs much (write the text, deploy
 it) are better as two packages, the first blocking the second.
 
+### Projects, and which one goes first
+
+*Added 2026-12-31, for WP-95.*
+
+The board was one list, and drive took the highest priority in it, then the
+oldest. Sixty proposals in a row told nobody which of them lead to the same
+thing, and drive went from one piece of work to another without finishing
+any result.
+
+- **A project is the packages for one result** (`P-3`, "The website stays up
+  when a server dies"). It's only that name: it has no body, nobody approves
+  it, nothing of it reaches a prompt, and it's finished when its packages
+  are. Naming the same result again is the same project. A proposal that
+  names none goes in the project of the first package it links to.
+- **A package can be part of another one** (`part_of`), in the same project.
+  The whole goes once its parts are handed in: it doesn't wait for each to be
+  accepted, so one approval carries the work to its end. A part that's still
+  a proposal, in the backlog, in progress or parked holds it up.
+- **Approving a package approves its parts that are still proposals**, and
+  theirs. Whoever approves is shown each body and sends the sha256 of each;
+  the API refuses the whole approval when a part is new or changed since. So
+  every body that runs is still one a person was shown. A part added later
+  waits for a yes of its own: else drive, which may propose, could have its
+  own words approved.
+- **Drive takes the project with the highest score**: the highest priority
+  among its approved, open packages, plus a whole day's point for each day
+  the first of those has waited since its approval, plus 2 once drive took
+  any package in it. What's begun gets finished, and nothing waits forever
+  behind a high priority. A package in no project counts as one of its own,
+  with its parts. Inside the project it goes by priority, then by most
+  needs, then by age. The score comes from one place
+  (`lib/api/src/work/projects.rs`), for `next` and for the board, which says
+  it in words; the package's log keeps why it was taken.
+- **A proposal is 120 words at most**, which the API holds everyone to:
+  what's wrong today, what's true after, what must not happen, and how it
+  shows. Whoever approves it should be able to judge it at a glance; how
+  it's made is for the turn that does it.
+- **Drive may rewrite what nobody approved** (`POST /work/{key}/rewrite`,
+  `work.run`): the title and body of a proposal, and where it belongs. Of an
+  approved package it sets only the project. The words before stay in the
+  log, and only a person drops a proposal. The rewriting is done by
+  `uz work rewrite`, with a model that has no tools, as for drafts: nobody
+  approved those words, so no turn with a shell reads them.
+- **A blocked package's page starts with what it waits for**, each with its
+  text and the buttons that settle it.
+
 ### Many to many
 
 An issue can become several packages, and a package can cover several
@@ -292,9 +339,9 @@ dropped: from any state before done
 
 - **`proposal`**: a draft. Anyone with `work.propose` writes and edits it.
 - **`backlog`**: approved. The approval pins the body by its sha256,
-  with who approved it and when. Ordered by priority.
-- **`in_progress`**: drive took it (`next`: the top backlog package with
-  nothing blocking it).
+  with who approved it and when, and its parts with it.
+- **`in_progress`**: drive took it (`next`: from the project with the
+  highest score, its first backlog package with nothing blocking it).
 - **`parked`**: drive needs an answer, on its turn or asked ahead from
   `backlog` by the runway (#228). The question and its options are
   on the package. An answer sends it back to `backlog`, the answer becoming
@@ -322,10 +369,10 @@ Permissions in IAM (ADR-0003's `area.action`), first cut:
 | Permission | Allows |
 |---|---|
 | `work.read` | see packages, their log and links |
-| `work.propose` | create and edit proposals, and link packages; drafts from issues land here under the proposer's name |
-| `work.approve` | `proposal` → `backlog`, pinning the body; `dropped` |
+| `work.propose` | create and edit proposals, link packages, and put them in a project or under another; drafts from issues land here under the proposer's name |
+| `work.approve` | `proposal` → `backlog`, pinning the body, and the same for its parts; `dropped` |
 | `work.plan` | priority and order in the backlog, and the needs of an approved package |
-| `work.run` | drive's own identity: `backlog` → `in_progress` by priority, `parked` (from `in_progress`, or from `backlog` ahead of its turn), `review`, appending updates, giving the package in progress a better title, proposing under its own name (#228), adding a need and handing back the package it's on for it |
+| `work.run` | drive's own identity: `backlog` → `in_progress` by priority, `parked` (from `in_progress`, or from `backlog` ahead of its turn), `review`, appending updates, giving the package in progress a better title, proposing under its own name (#228), putting waiting proposals in plain words and packages in projects, adding a need and handing back the package it's on for it |
 | `work.answer` | answer a parked decision (`parked` → `backlog`), and comment on any package that isn't closed |
 | `work.accept` | `review` → `done`, or back to `backlog` with notes, which a comment by someone who also holds `work.answer` does too |
 
@@ -387,8 +434,8 @@ cluster with `forgejo_host` and keeps the token in console/forgejo-work.
 
 ### Where the code lives
 
-- **`lib/api`**: the tables (`work_packages`, `work_package_events`,
-  `work_package_links`, `work_package_sessions`) and the store with the state machine (#219), the
+- **`lib/api`**: the tables (`work_packages`, `work_projects`,
+  `work_package_events`, `work_package_links`, `work_package_sessions`) and the store with the state machine (#219), the
   routes under `/work` (#221), and the Forgejo reflection as a resumable
   task (`lib/api/src/tasks.rs`).
 - **`lib/iam`**: the `work.*` permissions and their roles (#220).

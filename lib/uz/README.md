@@ -833,7 +833,9 @@ uz work answer WP-3 --option 2
 uz work accept WP-3
 ```
 
-The brief is all it needs. Leave out the title and the package goes by its
+Keep the brief to 120 words, which is all the board takes: what's wrong
+today, what's true once it's done, what must not happen, and how you'll see it
+works. uz works out the rest, and you can say yes or no at a glance. Leave out the title and the package goes by its
 first line until drive gives it a better one; leave out the repository and
 drive works it out from the brief and the checkouts in the directory it was
 started in, cloning from your forge what isn't there yet.
@@ -845,6 +847,29 @@ Nobody at the terminal? `uz work approve WP-3 --sha <sha256>` approves only
 if the body is still the one you read. The API is `--api` (`UZ_API`,
 `api:`), else `api.<console_host>` of your cluster; IAM is `--iam-host`,
 else its `iam_host`.
+
+Several packages for one result? Give them its name, and they're a project.
+Big one? Make the others part of it: you read them all and say yes once, and
+it goes when its parts are done:
+
+```sh
+uz work propose --body-file index.md --project 'Pages load fast'
+uz work place WP-3 --project 'Pages load fast'   # the same project
+uz work place WP-4 --part-of WP-3                # approved with WP-3, done before it
+uz work                                          # the board by project, and why each has its turn
+```
+
+You don't have to tell uz what's next. It takes the project with the highest
+score: its highest priority, a point for each day it's been waiting, and 2
+more once it's started, so what's begun gets finished. The board says so in
+words, `score 9: priority 4, 3 days waited, +2 as it's started`. And when a
+package waits for another one, its page starts with that one and the button
+that gets it going.
+
+A board full of long, technical proposals? `uz work rewrite` has a model put
+them in plain words and sort them by result, and `--dry-run` shows you first.
+It touches nothing you've approved, and the log keeps what each one said
+before.
 
 Curious what went on in there? Ask what a package's sessions took:
 
@@ -969,7 +994,7 @@ uz work draft '#225' --repo uzcode/uzcode --dry-run  # just print them
 The model gets the issues and their comments and nothing else: no tools,
 text in and text out, so whatever someone wrote in an issue can't make it
 do anything. The proposals land under your name (it takes `work.propose`),
-marked with the model that drafted them, and wait for someone with
+marked with the model that drafted them, 120 words at most like any other, and wait for someone with
 `work.approve` to read them like any other. The issues are read with your
 own forge token (forgejo-cli's); the model is the one `uz agent` starts on,
 or `--model` (`UZ_DRAFT_MODEL`, `draft_model:`).

@@ -23,7 +23,9 @@
 //! state, in the same transaction as the move; nothing updates or deletes
 //! an event (the database refuses it too). The approval pins the body by
 //! its sha256: approving takes the sha the approver was shown and refuses
-//! if the body is no longer that, and editing an approved body sends the
+//! if the body is no longer that. It approves the package's parts
+//! ([`projects`]) that are still proposals too, each pinned by the sha256 of
+//! the body the approver was shown with it. Editing an approved body sends the
 //! package back to `proposal` with the approval cleared, so what runs is
 //! always what was approved.
 //!
@@ -36,10 +38,13 @@
 //! Who may make which move (`work.*`, #220) is the routes' to check
 //! (#221); this module only refuses moves no one may make.
 //!
+//! Drive takes the project with the highest score first ([`projects`]).
+//!
 //! The board is one table on the main database (`schema::WORK_PACKAGES`
 //! is whole-space): its columns and `next` are scans by state and
 //! priority, which no key could address.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use axum::http::StatusCode;
@@ -54,6 +59,7 @@ use crate::schema;
 use crate::store::{self, Store};
 
 pub mod needs;
+pub mod projects;
 
 /// Where a package is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -271,11 +277,17 @@ decode_as_name!(State, EventKind, LinkKind, Relation);
 pub enum Action {
     /// `proposal` → `backlog`, pinning the body: `sha` is the sha256 of
     /// the body the approver was shown, and a body that changed since is
-    /// refused.
-    Approve { sha: String },
+    /// refused. Its parts that are still proposals go with it, `parts` the
+    /// sha256 of each one's body by key: one that isn't in it, or changed,
+    /// has the whole approval refused, so nothing is approved unread.
+    Approve {
+        sha: String,
+        parts: BTreeMap<String, String>,
+    },
     /// `backlog` → `in_progress`, unless a package that isn't closed
-    /// blocks it. Drive takes packages with [`Store::next_work_package`].
-    Start,
+    /// blocks it, or a part of it isn't handed in. Drive takes packages with
+    /// [`Store::next_work_package`], `why` saying what put this one first.
+    Start { why: String },
     /// `in_progress` → `parked`: drive needs an answer. Or `backlog` →
     /// `parked`: drive's runway asks a coming package's question before
     /// it gets there (#228), so the answer is in by then.
@@ -306,7 +318,7 @@ impl Action {
         use State::*;
         match (self, from) {
             (Action::Approve { .. }, Proposal) => Some(Backlog),
-            (Action::Start, Backlog) => Some(InProgress),
+            (Action::Start { .. }, Backlog) => Some(InProgress),
             (Action::Park { .. }, InProgress | Backlog) => Some(Parked),
             (Action::Answer { .. }, Parked) => Some(Backlog),
             (Action::Finish { .. }, InProgress) => Some(Review),
@@ -322,7 +334,7 @@ impl Action {
     pub fn verb(&self) -> &'static str {
         match self {
             Action::Approve { .. } => "approved",
-            Action::Start => "started",
+            Action::Start { .. } => "started",
             Action::Park { .. } => "parked",
             Action::Answer { .. } => "answered",
             Action::Finish { .. } => "finished",
@@ -336,8 +348,9 @@ impl Action {
     /// The event it writes: its kind, body and options.
     fn event(&self) -> (EventKind, &str, Option<&[String]>) {
         match self {
-            Action::Approve { sha } => (EventKind::Transition, sha, None),
-            Action::Start | Action::Accept => (EventKind::Transition, "", None),
+            Action::Approve { sha, .. } => (EventKind::Transition, sha, None),
+            Action::Start { why } => (EventKind::Transition, why, None),
+            Action::Accept => (EventKind::Transition, "", None),
             Action::Park { question, options } => {
                 (EventKind::Decision, question, Some(options.as_slice()))
             }
@@ -443,6 +456,11 @@ pub enum WorkError {
     },
     #[error("{key} is blocked by {by}, which isn't done yet")]
     Blocked { key: String, by: String },
+    #[error(
+        "approving {key} approves its parts too, and {part} isn't as you were shown it: read \
+         {key} again"
+    )]
+    Unread { key: String, part: String },
     #[error("{key} is with another uz, {worker}, so it can't be {action} by this one")]
     Elsewhere {
         key: String,
@@ -470,6 +488,7 @@ impl From<WorkError> for AppError {
             WorkError::Refused { .. }
             | WorkError::Blocked { .. }
             | WorkError::Elsewhere { .. }
+            | WorkError::Unread { .. }
             | WorkError::Changed { .. } => StatusCode::CONFLICT,
             WorkError::Invalid(_) => StatusCode::BAD_REQUEST,
             WorkError::Other(err) => return err.into(),
@@ -506,6 +525,10 @@ pub struct WorkPackage {
     /// so its approver knows its words came from issue text; `None` for
     /// one a person wrote.
     pub drafted_with: Option<String>,
+    /// The project it's in, `P-<id>` ([`projects`]).
+    pub project: Option<String>,
+    /// The package it's part of, `WP-<id>`.
+    pub part_of: Option<String>,
     /// The uz that took it last, by the name it gave itself: while it's in
     /// progress, the one on it. `None` for one that gave no name.
     pub worker: Option<String>,
@@ -515,7 +538,7 @@ pub struct WorkPackage {
 
 const PACKAGE: &str = "id, key, title, auto_title, body, repo, needs, state, priority, created_by, \
                        approved_by, approved_at, approved_sha, drafted_with, worker, created_at, \
-                       updated_at";
+                       updated_at, 'P-' || project_id AS project, 'WP-' || part_of AS part_of";
 
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow, Serialize)]
 pub struct Event {
@@ -658,6 +681,9 @@ pub struct NewPackage<'a> {
     pub drafted_with: Option<&'a str>,
     /// What it links to from the start, made in the same transaction.
     pub links: &'a [Link],
+    /// Where it belongs. In no project and part of nothing, it goes in the
+    /// project of the first package it links to.
+    pub place: projects::Place<'a>,
 }
 
 /// What an edit changes; `None` keeps it.
@@ -674,6 +700,31 @@ fn check_title(title: &str) -> WorkResult<&str> {
     let title = title.trim();
     if title.is_empty() {
         return Err(WorkError::Invalid("a work package needs a title".into()));
+    }
+    Ok(title)
+}
+
+/// The most words a proposal's body has: what whoever approves it reads.
+pub const PROPOSAL_WORDS: usize = 120;
+
+fn check_words(body: &str) -> WorkResult<()> {
+    let words = body.split_whitespace().count();
+    if words > PROPOSAL_WORDS {
+        return Err(WorkError::Invalid(format!(
+            "a proposal is {PROPOSAL_WORDS} plain words at most, and this is {words}: say what \
+             is different once it's done and how that shows, and leave out how it's made"
+        )));
+    }
+    Ok(())
+}
+
+/// A title drive gives: one line of [`TITLE_CHARS`] at most.
+fn check_drive_title(title: &str) -> WorkResult<&str> {
+    let title = check_title(title)?;
+    if title.chars().count() > TITLE_CHARS || title.contains(char::is_control) {
+        return Err(WorkError::Invalid(format!(
+            "a title is one line of {TITLE_CHARS} characters at most"
+        )));
     }
     Ok(title)
 }
@@ -715,6 +766,21 @@ fn title_from(body: &str) -> Option<String> {
         chars += long;
     }
     Some(title)
+}
+
+async fn set_body(
+    tx: &mut Tx,
+    package: &WorkPackage,
+    body: &str,
+    now: DateTime<Utc>,
+) -> WorkResult<()> {
+    sqlx::query("UPDATE work_packages SET body = $2, updated_at = $3 WHERE id = $1")
+        .bind(package.id)
+        .bind(body)
+        .bind(now)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
 }
 
 /// Gives `package` a title, by `actor`, with a line in its log; `auto`
@@ -826,17 +892,35 @@ async fn set_state(
     Ok(())
 }
 
-/// A package that isn't closed and blocks `package`, by key.
-async fn blocker(tx: &mut Tx, package: i64) -> WorkResult<Option<String>> {
-    Ok(sqlx::query_scalar(
-        "SELECT b.key FROM work_package_links l JOIN work_packages b ON b.id = l.package_id
-         WHERE l.kind = 'package' AND l.relation = 'blocks' AND l.target_package_id = $1
-           AND b.state NOT IN ('done', 'dropped')
-         ORDER BY b.id LIMIT 1",
+/// Approves `package`, locked in `tx`, by `actor`, if its body is still the
+/// one with `sha`. With the move: a proposal is never approved, a package in
+/// the backlog always.
+async fn pin(
+    tx: &mut Tx,
+    package: &WorkPackage,
+    actor: By<'_>,
+    sha: &str,
+    now: DateTime<Utc>,
+) -> WorkResult<()> {
+    let body = body_sha(&package.body);
+    if !sha.trim().eq_ignore_ascii_case(&body) {
+        return Err(WorkError::Changed {
+            key: package.key.clone(),
+            now: body,
+        });
+    }
+    sqlx::query(
+        "UPDATE work_packages SET state = 'backlog', approved_by = $2, approved_at = $3,
+             approved_sha = $4, updated_at = $3
+         WHERE id = $1",
     )
-    .bind(package)
-    .fetch_optional(&mut **tx)
-    .await?)
+    .bind(package.id)
+    .bind(actor.id)
+    .bind(now)
+    .bind(&body)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 /// Back to `proposal` with the approval cleared, saying why in an `edit`
@@ -939,31 +1023,31 @@ async fn apply(
     }
     let now = Utc::now();
     match action {
-        Action::Approve { sha } => {
-            let body = body_sha(&package.body);
-            if !sha.trim().eq_ignore_ascii_case(&body) {
-                return Err(WorkError::Changed {
+        Action::Approve { sha, parts } => {
+            pin(tx, package, actor, sha, now).await?;
+            for part in projects::proposed_parts(tx, package.id).await? {
+                let unread = || WorkError::Unread {
                     key: package.key.clone(),
-                    now: body,
-                });
+                    part: part.key.clone(),
+                };
+                let sha = parts.get(&part.key).ok_or_else(unread)?;
+                pin(tx, &part, actor, sha, now)
+                    .await
+                    .map_err(|err| match err {
+                        WorkError::Changed { .. } => unread(),
+                        err => err,
+                    })?;
+                let body = format!("{}, with {}", body_sha(&part.body), package.key);
+                let event = NewEvent {
+                    moved: Some((Some(part.state), to)),
+                    ..NewEvent::note(EventKind::Transition, &body)
+                };
+                log(tx, part.id, actor, event, now).await?;
             }
-            // With the move: a proposal is never approved, a package in
-            // the backlog always.
-            sqlx::query(
-                "UPDATE work_packages SET state = $2, approved_by = $3, approved_at = $4,
-                     approved_sha = $5, updated_at = $4
-                 WHERE id = $1",
-            )
-            .bind(package.id)
-            .bind(to.as_str())
-            .bind(actor.id)
-            .bind(now)
-            .bind(&body)
-            .execute(&mut **tx)
-            .await?;
         }
-        Action::Start => {
-            if let Some(by) = blocker(tx, package.id).await? {
+        Action::Start { .. } => {
+            let blockers = projects::blockers(tx, Some(package.id)).await?;
+            if let Some((_, by)) = blockers.into_iter().next() {
                 return Err(WorkError::Blocked {
                     key: package.key.clone(),
                     by,
@@ -1053,6 +1137,7 @@ impl Store {
             None => None,
         };
         let needs = needs::checked(new.needs)?;
+        check_words(new.body)?;
         let now = Utc::now();
         let mut tx = self.work_tx().await?;
         let package: WorkPackage = sqlx::query_as(sqlx::AssertSqlSafe(format!(
@@ -1081,8 +1166,21 @@ impl Store {
         for link in new.links {
             add_link(&mut tx, &package, actor, link).await?;
         }
-        tx.commit().await?;
-        Ok(package)
+        let mut place = new.place;
+        let from: Option<String> = match new.links.iter().find(|l| l.kind == LinkKind::Package) {
+            Some(link) if place.is_empty() => {
+                sqlx::query_scalar("SELECT 'P-' || project_id FROM work_packages WHERE id = $1")
+                    .bind(package_id(&link.target))
+                    .fetch_one(&mut *tx)
+                    .await?
+            }
+            _ => None,
+        };
+        if from.is_some() {
+            place.project = from.as_deref();
+        }
+        projects::place(&mut tx, &package, actor, place).await?;
+        self.commit_and_read(tx, &package.key).await
     }
 
     pub async fn work_package(&self, key: &str) -> WorkResult<WorkPackage> {
@@ -1137,13 +1235,14 @@ impl Store {
         self.commit_and_read(tx, &package.key).await
     }
 
-    /// Drive taking its next package: the backlog's first by priority with
-    /// nothing blocking it and all it needs in what the uz that asked
-    /// `has`, now `in_progress` with that uz, on `machine`, as its
-    /// `worker`; `None` when there's none. At one priority the package that
-    /// needs more goes first, so a uz that can do much isn't on what any
-    /// other could do. Any number of them may ask at once: each gets a
-    /// package of its own.
+    /// Drive taking its next package, now `in_progress` with the uz that
+    /// asked, on `machine`, as its `worker`; `None` when there's none. It's
+    /// from the project with the highest score ([`projects`]) that has one in
+    /// the backlog with nothing blocking it and all it needs in what that uz
+    /// `has`: there the first by priority, and at one priority the one that
+    /// needs more, so a uz that can do much isn't on what any other could do.
+    /// The log says what put it first. Any number of uz may ask at once: each
+    /// gets a package of its own.
     /// One whose body doesn't match its approval (changed behind the
     /// store's back) goes back to `proposal` instead, like an edit would
     /// have sent it, and the next one is taken.
@@ -1158,23 +1257,40 @@ impl Store {
         if let Some(name) = actor.worker {
             self.saw_worker(name, machine, &has).await?;
         }
-        loop {
+        let board = self.work_board().await?;
+        let mut ready: Vec<(i64, &projects::Project, &WorkPackage)> = board
+            .packages
+            .iter()
+            .filter(|p| p.state == State::Backlog && !board.blocked_by.contains_key(&p.key))
+            .filter(|p| p.needs.iter().all(|n| has.contains(n)))
+            .filter_map(|p| {
+                let project = board.project_of(&p.key)?;
+                Some((project.score?.score, project, p))
+            })
+            .collect();
+        ready.sort_by_key(|(score, _, p)| {
+            use std::cmp::Reverse;
+            (
+                Reverse(*score),
+                Reverse(p.priority),
+                Reverse(p.needs.len()),
+                p.id,
+            )
+        });
+        for (_, project, p) in ready {
             let mut tx = self.work_tx().await?;
+            // As it is now: another uz may have it, or a person moved it.
             let package: Option<WorkPackage> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-                "SELECT {PACKAGE} FROM work_packages p WHERE state = 'backlog'
-                   AND needs <@ $1
-                   AND NOT EXISTS (
-                       SELECT 1 FROM work_package_links l JOIN work_packages b ON b.id = l.package_id
-                       WHERE l.kind = 'package' AND l.relation = 'blocks'
-                         AND l.target_package_id = p.id AND b.state NOT IN ('done', 'dropped'))
-                 ORDER BY priority DESC, cardinality(needs) DESC, id LIMIT 1
-                 FOR UPDATE OF p SKIP LOCKED"
+                "SELECT {PACKAGE} FROM work_packages
+                 WHERE id = $1 AND state = 'backlog' AND needs <@ $2
+                 FOR UPDATE SKIP LOCKED"
             )))
+            .bind(p.id)
             .bind(&has)
             .fetch_optional(&mut *tx)
             .await?;
             let Some(package) = package else {
-                return Ok(None);
+                continue;
             };
             if package.approved_sha.as_deref() != Some(body_sha(&package.body).as_str()) {
                 let why = "the body doesn't match the sha256 it was approved with, so it needs \
@@ -1183,9 +1299,17 @@ impl Store {
                 tx.commit().await?;
                 continue;
             }
-            apply(&mut tx, &package, actor, &Action::Start).await?;
-            return self.commit_and_read(tx, &package.key).await.map(Some);
+            let why = match &project.key {
+                Some(key) => format!("{key} {}, {}", project.title, project.why),
+                None => project.why.clone(),
+            };
+            match apply(&mut tx, &package, actor, &Action::Start { why }).await {
+                Ok(()) => return self.commit_and_read(tx, &package.key).await.map(Some),
+                Err(WorkError::Blocked { .. }) => continue,
+                Err(err) => return Err(err),
+            }
         }
+        Ok(None)
     }
 
     /// Change `key`'s title or body, by `actor`. Only a proposal, or an
@@ -1220,6 +1344,9 @@ impl Store {
             }
             needs::change(&mut tx, &package, actor, &needs::checked(needs)?, "").await?;
         }
+        if let Some(body) = body {
+            check_words(body)?;
+        }
         let now = Utc::now();
         if let Some(title) = title {
             set_title(&mut tx, &package, actor, title, false, now).await?;
@@ -1229,12 +1356,7 @@ impl Store {
             set_title(&mut tx, &package, actor, &title, true, now).await?;
         }
         if let Some(body) = body {
-            sqlx::query("UPDATE work_packages SET body = $2, updated_at = $3 WHERE id = $1")
-                .bind(package.id)
-                .bind(body)
-                .bind(now)
-                .execute(&mut *tx)
-                .await?;
+            set_body(&mut tx, &package, body, now).await?;
             if to == package.state {
                 log(
                     &mut tx,
@@ -1261,12 +1383,7 @@ impl Store {
         title: &str,
     ) -> WorkResult<WorkPackage> {
         let actor = actor.into();
-        let title = check_title(title)?;
-        if title.chars().count() > TITLE_CHARS || title.contains(char::is_control) {
-            return Err(WorkError::Invalid(format!(
-                "a title is one line of {TITLE_CHARS} characters at most"
-            )));
-        }
+        let title = check_drive_title(title)?;
         let mut tx = self.work_tx().await?;
         let package = lock(&mut tx, key).await?;
         if package.state != State::InProgress {
@@ -1655,11 +1772,25 @@ async fn add_link(
 mod tests {
     use super::*;
 
+    fn start() -> Action {
+        Action::Start { why: String::new() }
+    }
+
+    fn approval(sha: String) -> Action {
+        Action::Approve {
+            sha,
+            parts: BTreeMap::new(),
+        }
+    }
+
     /// One of each action, saying something.
     fn actions() -> Vec<Action> {
         vec![
-            Action::Approve { sha: String::new() },
-            Action::Start,
+            Action::Approve {
+                sha: String::new(),
+                parts: BTreeMap::new(),
+            },
+            start(),
             Action::Park {
                 question: "which way?".into(),
                 options: vec!["left".into(), "right".into()],
@@ -1688,7 +1819,7 @@ mod tests {
         use State::*;
         let to: &[(State, State)] = match action {
             Action::Approve { .. } => &[(Proposal, Backlog)],
-            Action::Start => &[(Backlog, InProgress)],
+            Action::Start { .. } => &[(Backlog, InProgress)],
             Action::Park { .. } => &[(InProgress, Parked), (Backlog, Parked)],
             Action::Answer { .. } => &[(Parked, Backlog)],
             Action::Finish { .. } => &[(InProgress, Review)],
@@ -1826,7 +1957,7 @@ mod tests {
         let body = store.work_package(key).await.unwrap().body;
         let sha = body_sha(&body);
         store
-            .advance_work_package(key, by, &Action::Approve { sha })
+            .advance_work_package(key, by, &approval(sha))
             .await
             .unwrap()
     }
@@ -1840,9 +1971,9 @@ mod tests {
         let key = package.key.as_str();
         let path: Vec<(Action, &Uuid)> = match state {
             State::Proposal | State::Backlog => vec![],
-            State::InProgress => vec![(Action::Start, drive)],
+            State::InProgress => vec![(start(), drive)],
             State::Parked => vec![
-                (Action::Start, drive),
+                (start(), drive),
                 (
                     Action::Park {
                         question: "which way?".into(),
@@ -1852,7 +1983,7 @@ mod tests {
                 ),
             ],
             State::Review | State::Done => vec![
-                (Action::Start, drive),
+                (start(), drive),
                 (
                     Action::Finish {
                         summary: "did it".into(),
@@ -1899,6 +2030,7 @@ mod tests {
                 let key = package.key.as_str();
                 let action = match action {
                     Action::Approve { .. } => Action::Approve {
+                        parts: BTreeMap::new(),
                         sha: body_sha(&package.body),
                     },
                     action => action,
@@ -1979,7 +2111,7 @@ mod tests {
         // Approving what one wasn't shown is refused.
         let shown = body_sha("something else");
         let err = store
-            .advance_work_package(key, &approver, &Action::Approve { sha: shown })
+            .advance_work_package(key, &approver, &approval(shown))
             .await
             .unwrap_err();
         assert!(matches!(err, WorkError::Changed { .. }), "{err}");
@@ -2235,7 +2367,7 @@ mod tests {
             .await
             .unwrap();
         let err = store
-            .advance_work_package(blocked, &drive, &Action::Start)
+            .advance_work_package(blocked, &drive, &start())
             .await
             .unwrap_err();
         assert!(

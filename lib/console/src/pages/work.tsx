@@ -2,10 +2,12 @@
 // Copyright (C) The uzcode Authors (see AUTHORS)
 
 // Work packages (ADR-0005): what uz drive works on, and who said so. The
-// board has a column per state, each ordered by priority, the first to go
+// board has them by the result they're for, the project uz takes next first,
+// with the score that says why; or, asked for, a column per state, each ordered by priority, the first to go
 // first; a card dragged to another column, or sent there from its "Move to"
 // menu, makes the move between them, asking first for what it needs said.
-// A package's page (/work?wp=WP-N) has its body, its approval, its log with
+// A package's page (/work?wp=WP-N) starts with what it waits for and the
+// buttons that settle that; then it has its body, its parts, its approval, its log with
 // who made each move, and its links into the forge. What you can do shows
 // only when you hold its permission: approve, drop, reorder, answer a parked
 // decision, accept or reopen a review, propose. The API decides all of it
@@ -23,7 +25,9 @@ import { Link, navigate, useLocation } from "@/lib/router";
 import { cn } from "@/lib/utils";
 import { Sessions } from "@/pages/work-stats";
 import {
+  byProject,
   columns,
+  COLUMNS_HREF,
   droppedAt,
   eventText,
   FORGE,
@@ -38,6 +42,8 @@ import {
   packageKey,
   parseNeeds,
   personName,
+  PROPOSAL_WORDS,
+  proposedParts,
   REORDERED,
   reorder,
   sha256,
@@ -46,12 +52,14 @@ import {
   textPieces,
   workerOf,
   workHref,
+  words,
   WORK_STATES,
   type MoveAct,
   type WorkBoard,
   type WorkDetail,
   type WorkEvent,
   type WorkPackage,
+  type WorkProject,
   type WorkState,
 } from "@/lib/work";
 
@@ -87,7 +95,7 @@ export function Work() {
   const key = packageKey(query);
   return (
     <Section>
-      <div className={cn("wrap", key ? "max-w-[1400px]" : "max-w-[1800px]")}>{key ? <PackagePage key={key} pkey={key} permissions={me.permissions} /> : <Board permissions={me.permissions} />}</div>
+      <div className={cn("wrap", key ? "max-w-[1400px]" : "max-w-[1800px]")}>{key ? <PackagePage key={key} pkey={key} permissions={me.permissions} /> : <Board permissions={me.permissions} byState={query.get("view") === "state"} />}</div>
     </Section>
   );
 }
@@ -119,8 +127,10 @@ type Moving = {
   refused?: boolean;
 };
 
-function Board({ permissions }: { permissions?: string[] }) {
+function Board({ permissions, byState }: { permissions?: string[]; byState: boolean }) {
   const [packages, setPackages] = useState<WorkPackage[] | null>(null);
+  const [projects, setProjects] = useState<WorkProject[]>([]);
+  const [blocked, setBlocked] = useState<Record<string, string[]>>({});
   const [waits, setWaits] = useState<Record<string, string[]>>({});
   const [error, setError] = useState<ReactNode>("");
   /** Why the last move didn't happen; it stays until the next one. */
@@ -145,6 +155,8 @@ function Board({ permissions }: { permissions?: string[] }) {
       .then((l) => {
         if (!latest()) return;
         setPackages(l.packages);
+        setProjects(l.projects ?? []);
+        setBlocked(l.blocked_by ?? {});
         setWaits(l.waits_for ?? {});
         setError("");
       })
@@ -152,10 +164,11 @@ function Board({ permissions }: { permissions?: string[] }) {
   }, [tick]);
 
   // A package being moved shows where it's going, until the API says no.
-  const cols = useMemo(
-    () => columns((packages ?? []).map((p) => (moving && !moving.refused && p.key === moving.wp.key ? { ...p, state: moving.to } : p))),
+  const shown = useMemo(
+    () => (packages ?? []).map((p) => (moving && !moving.refused && p.key === moving.wp.key ? { ...p, state: moving.to } : p)),
     [packages, moving],
   );
+  const cols = useMemo(() => columns(shown), [shown]);
   const repos = useMemo(() => [...new Set((packages ?? []).flatMap((p) => p.repo ?? []))], [packages]);
 
   const pickUp = (p: WorkPackage) => {
@@ -256,15 +269,27 @@ function Board({ permissions }: { permissions?: string[] }) {
       <div className="mb-6 flex flex-wrap items-baseline justify-between gap-3">
         <h1 className="text-xl">Work packages</h1>
         <p className="max-w-[70ch] text-xs text-muted-foreground">
-          What drive works on: approved into the backlog, taken by priority, parked when it needs an answer, handed in for review. Each running
-          uz takes one package at a time, and a card says which one is on it. Drag a card to move it, or use its menu; every move names who made it. This page looks again every ten seconds.
+          {byState
+            ? "Drag a card to another column to move it, or use its menu; every move names who made it."
+            : "What drive works on, by the result it's for. It takes the project with the highest score first: its highest priority, a point for each day it has waited, and 2 more once it's started."}{" "}
+          Each running uz takes one package at a time. This page looks again every ten seconds.
         </p>
+        <nav aria-label="View" className="flex gap-3 text-xs">
+          {[
+            { text: "By result", href: workHref(), on: !byState },
+            { text: "By state", href: COLUMNS_HREF, on: byState },
+          ].map((v) => (
+            <Link key={v.href} href={v.href} aria-current={v.on ? "page" : undefined} className={v.on ? "text-foreground" : "text-muted-foreground hover:underline"}>
+              {v.text}
+            </Link>
+          ))}
+        </nav>
       </div>
       {error ? <ErrorNote>{error}</ErrorNote> : null}
       {refusal ? <Refusal>{refusal}</Refusal> : null}
       {canPropose ? (
         proposing ? (
-          <ProposeForm repos={repos} onCancel={() => setProposing(false)} />
+          <ProposeForm repos={repos} projects={projects.filter((p) => p.key && !p.closed).map((p) => p.title)} onCancel={() => setProposing(false)} />
         ) : (
           <Button size="sm" variant="outline" className="mb-4 gap-2" onClick={() => setProposing(true)}>
             <Plus />
@@ -273,7 +298,10 @@ function Board({ permissions }: { permissions?: string[] }) {
         )
       ) : null}
       {packages === null && !error ? <p className="text-muted-foreground">Loading the board…</p> : null}
-      {packages !== null ? (
+      {packages !== null && !byState ? (
+        <Projects packages={shown} projects={projects} blocked={blocked} waits={waits} permissions={permissions} onMove={(p, to) => void move(p, to)} />
+      ) : null}
+      {packages !== null && byState ? (
         <div className="-mx-4 overflow-x-auto px-4 pb-2">
           <div className="grid auto-cols-[minmax(15rem,1fr)] grid-flow-col gap-3" aria-label="The board">
             {WORK_STATES.map((s) => (
@@ -311,6 +339,91 @@ function Board({ permissions }: { permissions?: string[] }) {
         />
       ) : null}
     </>
+  );
+}
+
+/** The board by result: each project with why it goes when it does, and its packages; the finished ones when asked for. */
+function Projects({
+  packages,
+  projects,
+  blocked,
+  waits,
+  permissions,
+  onMove,
+}: {
+  packages: WorkPackage[];
+  projects: WorkProject[];
+  /** The packages each waits for, by key. */
+  blocked: Record<string, string[]>;
+  waits: Record<string, string[]>;
+  permissions?: string[];
+  onMove: (p: WorkPackage, to: WorkState) => void;
+}) {
+  const [finished, setFinished] = useState(false);
+  const all = useMemo(() => byProject(packages, projects), [packages, projects]);
+  const closed = all.filter((g) => g.project.closed).length;
+  return (
+    <div className="max-w-[1100px]">
+      {all.length === 0 ? <p className="text-sm text-muted-foreground">No packages yet.</p> : null}
+      <ol className="space-y-4" aria-label="Projects">
+        {all
+          .filter((g) => finished || !g.project.closed)
+          .map(({ project, rows }) => {
+            const done = rows.filter((r) => r.wp.state === "done").length;
+            return (
+              <li key={project.key ?? project.packages[0]} data-project={project.key ?? project.packages[0]} className="rounded-lg border bg-card">
+                <header className="flex flex-wrap items-baseline gap-x-3 gap-y-1 border-b px-4 py-2">
+                  {project.key ? (
+                    <h2 className="text-base">
+                      <span className="mr-2 font-mono text-xs text-muted-foreground">{project.key}</span>
+                      {project.title}
+                    </h2>
+                  ) : null}
+                  <p className="text-xs text-muted-foreground" data-testid="why">
+                    {project.why}
+                  </p>
+                  {rows.length > 1 ? (
+                    <p className="ml-auto text-xs text-muted-foreground">
+                      {done} of {rows.length} done
+                    </p>
+                  ) : null}
+                </header>
+                <ul className="divide-y">
+                  {rows.map(({ wp, depth }) => (
+                    <li key={wp.key} data-package={wp.key} data-state={wp.state} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2 text-sm" style={{ paddingLeft: `${1 + depth * 1.5}rem` }}>
+                      <Pill state={STATE_LOOK[wp.state]}>{STATE_TEXT[wp.state].label}</Pill>
+                      <Link href={workHref(wp.key)} className="min-w-0 hover:underline">
+                        <span className="mr-2 font-mono text-xs text-muted-foreground">{wp.key}</span>
+                        {wp.title}
+                      </Link>
+                      {workerOf(wp) ? (
+                        <span className="text-xs text-muted-foreground" data-testid="worker" title={onIt(wp)}>
+                          {wp.state === "in_progress" ? "on it: " : "by "}
+                          <span className="font-mono text-foreground">{workerOf(wp)}</span>
+                        </span>
+                      ) : null}
+                      {blocked[wp.key] ? (
+                        <span className="text-xs text-muted-foreground" data-testid="blocked">
+                          after {blocked[wp.key]!.join(", ")}
+                        </span>
+                      ) : null}
+                      <Needs needs={waits[wp.key] ? wp.needs : []} waits={waits[wp.key]} className="text-xs text-muted-foreground" />
+                      <span className="ml-auto">
+                        <MoveMenu wp={wp} permissions={permissions} onMove={(to) => onMove(wp, to)} />
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </li>
+            );
+          })}
+      </ol>
+      {closed > 0 ? (
+        <button type="button" onClick={() => setFinished(!finished)} className="mt-4 text-xs text-muted-foreground hover:underline">
+          {finished ? "Hide the finished ones" : `The ${closed} finished ones`}
+        </button>
+      ) : null}
+    </div>
   );
 }
 
@@ -482,22 +595,23 @@ function MoveDialog({
 
 /** The body, its sha256, and the button that approves that body and no other. */
 function ApproveForm({ wp, onChanged, onCancel }: { wp: WorkDetail; onChanged: (ok: boolean) => void; onCancel: () => void }) {
-  const sha = useSha(wp.body);
+  const approval = useApproval(wp);
   const { busy, error, act } = useAct(onChanged);
   return (
     <>
       {error ? <ErrorNote>{error}</ErrorNote> : null}
       <Drafted wp={wp} />
       <Body wp={wp} className="max-h-[50dvh] overflow-y-auto rounded-md border bg-background" />
+      <PartsRead wp={wp} />
       <p className="mt-3 text-xs text-muted-foreground">
         Approving pins this body under your name; drive runs what you read here. Its sha256:{" "}
         <code className="break-all" data-testid="sha">
-          {sha}
+          {approval?.sha}
         </code>
       </p>
       <div className="mt-3 flex gap-2">
-        <Button size="sm" disabled={busy || !sha} onClick={() => void act(() => post(path(wp, "approve"), { sha }))}>
-          Approve {wp.key} as it reads
+        <Button size="sm" disabled={busy || !approval} onClick={() => void act(() => post(path(wp, "approve"), approval))}>
+          {approveText(wp)}
         </Button>
         <Button size="sm" variant="ghost" onClick={onCancel}>
           Cancel
@@ -668,7 +782,9 @@ function Column({
   );
 }
 
-function ProposeForm({ repos, onCancel }: { repos: string[]; onCancel: () => void }) {
+function ProposeForm({ repos, projects, onCancel }: { repos: string[]; projects: string[]; onCancel: () => void }) {
+  const [project, setProject] = useState("");
+  // The key of one there is would do too; people know it by its result.
   const [title, setTitle] = useState("");
   const [repo, setRepo] = useState("");
   const [body, setBody] = useState("");
@@ -676,14 +792,16 @@ function ProposeForm({ repos, onCancel }: { repos: string[]; onCancel: () => voi
   const [more, setMore] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<ReactNode>("");
+  const long = words(body) > PROPOSAL_WORDS;
   const submit = async (e: FormEvent) => {
     e.preventDefault();
+    if (long) return setError(`Say it in ${PROPOSAL_WORDS} words: what is different once it's done, and how that shows. Drive works out the rest.`);
     if (!title.trim() && !body.trim()) return setError("Say what drive is to do: the prompt is all a package needs.");
     if (repo.trim() && !isRepo(repo)) return setError("The repository is owner/name on the forge, e.g. uzcode/uzcode.");
     setBusy(true);
     setError("");
     try {
-      const made = await post<WorkPackage>("/work", { title: title.trim() || null, repo: repo.trim() || null, body });
+      const made = await post<WorkPackage>("/work", { title: title.trim() || null, repo: repo.trim() || null, body, project: project.trim() || null });
       navigate(workHref(made.key));
     } catch (err) {
       setError(problem(err));
@@ -695,8 +813,11 @@ function ProposeForm({ repos, onCancel }: { repos: string[]; onCancel: () => voi
       <h2 className="text-base">Propose a package</h2>
       {error ? <ErrorNote>{error}</ErrorNote> : null}
       <label className="block text-xs text-muted-foreground">
-        The prompt: what drive is to do, and what done means
+        The prompt: what is wrong today, what is true after, what must not happen, and how it shows
         <textarea value={body} onChange={(e) => setBody(e.target.value)} rows={8} className={cn(TEXTAREA, "mt-1")} />
+        <span data-testid="words" className={cn("mt-1 block", long && "text-failed")}>
+          {words(body)} of {PROPOSAL_WORDS} words
+        </span>
       </label>
       {more ? (
         <>
@@ -710,6 +831,15 @@ function ProposeForm({ repos, onCancel }: { repos: string[]; onCancel: () => voi
             <datalist id="work-repos">
               {repos.map((r) => (
                 <option key={r} value={r} />
+              ))}
+            </datalist>
+          </label>
+          <label className="block text-xs text-muted-foreground">
+            The result it's for (optional: packages with the same one form a project)
+            <Input value={project} onChange={(e) => setProject(e.target.value)} placeholder="Pages load fast" list="work-projects" className="mt-1" />
+            <datalist id="work-projects">
+              {projects.map((p) => (
+                <option key={p} value={p} />
               ))}
             </datalist>
           </label>
@@ -767,6 +897,7 @@ function PackageView({ wp, permissions, onChanged }: { wp: WorkDetail; permissio
   const summary = wp.state === "review" ? lastOf(wp.events, "summary") : null;
   return (
     <article aria-label={wp.key} data-package={wp.key} data-state={wp.state}>
+      <Blockers wp={wp} permissions={permissions} onChanged={onChanged} />
       <header className="mb-4">
         <h1 className="mb-2 text-xl">
           <span className="mr-3 font-mono text-base text-muted-foreground">{wp.key}</span>
@@ -791,6 +922,26 @@ function PackageView({ wp, permissions, onChanged }: { wp: WorkDetail; permissio
             proposed by {who(wp.created_by)} {when(wp.created_at)}
           </span>
         </div>
+        {wp.part_of || wp.in_project?.key ? (
+          <p className="mt-2 text-xs text-muted-foreground" data-testid="belongs">
+            {wp.part_of ? (
+              <>
+                Part of{" "}
+                <Link href={workHref(wp.part_of)} className="font-mono text-primary-text hover:underline">
+                  {wp.part_of}
+                </Link>
+                {wp.in_project?.key ? ", for " : ""}
+              </>
+            ) : (
+              "For "
+            )}
+            {wp.in_project?.key ? (
+              <>
+                <span className="text-foreground">{wp.in_project.title}</span> ({wp.in_project.why})
+              </>
+            ) : null}
+          </p>
+        ) : null}
       </header>
 
       <Drafted wp={wp} />
@@ -822,12 +973,148 @@ function PackageView({ wp, permissions, onChanged }: { wp: WorkDetail; permissio
         </div>
       ) : null}
 
+      <Parts wp={wp} />
       <Sessions sessions={wp.sessions ?? []} />
       <Links wp={wp} />
       <Log wp={wp} who={who} />
       {may.comment ? <Comment wp={wp} reopens={may.accept} onChanged={onChanged} /> : null}
     </article>
   );
+}
+
+/** What a package waits for, first on its page: each with what settles it right there. */
+function Blockers({ wp, permissions, onChanged }: { wp: WorkDetail; permissions?: string[]; onChanged: () => void }) {
+  const blockers = wp.blockers ?? [];
+  if (blockers.length === 0 || wp.state === "in_progress" || wp.state === "review") return null;
+  return (
+    <section aria-label="Waits for" className="mb-6 rounded-lg border border-drift bg-muted/30 p-4">
+      <h2 className="mb-3 text-base">
+        {wp.key} waits for {blockers.length === 1 ? "this one" : `these ${blockers.length}`}
+      </h2>
+      <div className="space-y-3">
+        {blockers.map((b) => (
+          <Blocker key={b.key} of={b} permissions={permissions} onChanged={onChanged} />
+        ))}
+      </div>
+    </section>
+  );
+}
+
+/** What there is to say about a blocker that takes nothing from a person. */
+const GOES_BY_ITSELF: Partial<Record<WorkState, string>> = {
+  backlog: "It's approved: drive takes it when it's its turn.",
+  in_progress: "Drive is on it.",
+};
+
+function Blocker({ of, permissions, onChanged }: { of: WorkPackage; permissions?: string[]; onChanged: () => void }) {
+  const [b, setB] = useState<WorkDetail | null>(null);
+  const [error, setError] = useState<ReactNode>("");
+  const [tick, setTick] = useState(0);
+  useLooking(() => {
+    get<WorkDetail>(`/work/${encodeURIComponent(of.key)}`)
+      .then((d) => {
+        setB(d);
+        setError("");
+      })
+      .catch((err: Error) => setError(problem(err)));
+  }, [of.key, tick]);
+  const changed = () => {
+    setTick((n) => n + 1);
+    onChanged();
+  };
+  const state = b?.state ?? of.state;
+  const may = moves(state, permissions);
+  const decision = b && state === "parked" ? lastOf(b.events, "decision") : null;
+  const summary = b && state === "review" ? lastOf(b.events, "summary") : null;
+  const waits = b?.blockers ?? [];
+  return (
+    <div data-blocker={of.key} data-state={state} className="rounded-md border bg-card p-3">
+      <h3 className="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
+        <Pill state={STATE_LOOK[state]}>{STATE_TEXT[state].label}</Pill>
+        <Link href={workHref(of.key)} className="hover:underline">
+          <span className="mr-2 font-mono text-xs text-muted-foreground">{of.key}</span>
+          {b?.title ?? of.title}
+        </Link>
+      </h3>
+      {error ? <ErrorNote>{error}</ErrorNote> : null}
+      {waits.length > 0 ? (
+        <p className="mb-2 text-xs text-muted-foreground">
+          It waits itself for{" "}
+          {waits.map((w, i) => (
+            <span key={w.key}>
+              {i > 0 ? ", " : ""}
+              <Link href={workHref(w.key)} className="font-mono text-primary-text hover:underline">
+                {w.key}
+              </Link>
+            </span>
+          ))}
+          .
+        </p>
+      ) : null}
+      {GOES_BY_ITSELF[state] ? <p className="text-xs text-muted-foreground">{GOES_BY_ITSELF[state]}</p> : null}
+      {b && state === "proposal" ? (
+        <>
+          <Drafted wp={b} />
+          <Body wp={b} className="px-0 py-0 pb-3" />
+          <Approval wp={b} who={(id) => personName(b.people, id)} canApprove={may.approve} onChanged={changed} />
+        </>
+      ) : null}
+      {decision ? <Question decision={decision} repo={b!.repo} /> : null}
+      {decision && may.answer ? <Answer wp={b!} decision={decision} onChanged={changed} /> : null}
+      {summary ? (
+        <p className="mb-3 text-sm whitespace-pre-wrap">
+          <Named text={summary.body} repo={b!.repo} />
+        </p>
+      ) : null}
+      {b && may.accept ? <Review wp={b} onChanged={changed} /> : null}
+    </div>
+  );
+}
+
+/** A package's parts, each with where it is. */
+function Parts({ wp }: { wp: WorkDetail }) {
+  const parts = wp.parts ?? [];
+  if (parts.length === 0) return null;
+  return (
+    <section aria-label="Parts" className="mb-6">
+      <h2 className="mb-2 text-sm">Its parts</h2>
+      <ul className="space-y-1 text-sm">
+        {parts.map((p) => (
+          <li key={p.key} data-part={p.key} className="flex flex-wrap items-center gap-x-3">
+            <Pill state={STATE_LOOK[p.state]}>{STATE_TEXT[p.state].label}</Pill>
+            <Link href={workHref(p.key)} className="hover:underline">
+              <span className="mr-2 font-mono text-xs text-muted-foreground">{p.key}</span>
+              {p.title}
+            </Link>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+/** The parts approving a package approves with it, to read first. */
+function PartsRead({ wp }: { wp: WorkDetail }) {
+  return proposedParts(wp).map((p) => (
+    <section key={p.key} aria-label={`${p.key}, approved with it`} className="mt-3 rounded-md border bg-background text-foreground">
+      <h3 className="border-b px-4 py-2 text-sm">
+        <span className="mr-2 font-mono text-xs text-muted-foreground">{p.key}</span>
+        {p.title}
+        <span className="ml-2 text-xs text-muted-foreground">approved with it</span>
+      </h3>
+      <Drafted wp={p} />
+      <div className="px-4 py-3 text-sm whitespace-pre-wrap">
+        <Named text={p.body} repo={p.repo} />
+      </div>
+    </section>
+  ));
+}
+
+/** What the button that approves a package says it approves. */
+function approveText(wp: WorkDetail): string {
+  const parts = proposedParts(wp).length;
+  if (parts === 0) return `Approve ${wp.key} as it reads`;
+  return `Approve ${wp.key} and its ${parts === 1 ? "part" : `${parts} parts`} as they read`;
 }
 
 /** The prompt itself. */
@@ -897,25 +1184,31 @@ function useAct(onChanged: (ok: boolean) => void) {
 
 const path = (wp: Pick<WorkPackage, "key">, action: string) => `/work/${encodeURIComponent(wp.key)}/${action}`;
 
-/** The sha256 of `body`, "" until it's known. */
-function useSha(body: string): string {
-  const [sha, setSha] = useState({ of: "", is: "" });
+/** What approving `wp` sends: the sha256 of its body as shown, and of each part's that goes with it; null until they're known. */
+function useApproval(wp: WorkDetail): { sha: string; parts: Record<string, string> } | null {
+  const [known, setKnown] = useState<{ of: string; sha: string; parts: Record<string, string> } | null>(null);
+  const parts = proposedParts(wp);
+  const of = JSON.stringify([wp.body, ...parts.map((p) => [p.key, p.body])]);
   useEffect(() => {
     let live = true;
-    sha256(body).then((is) => live && setSha({ of: body, is }), () => live && setSha({ of: body, is: "" }));
+    Promise.all([sha256(wp.body), ...parts.map((p) => sha256(p.body))]).then(
+      ([sha, ...shas]) => live && setKnown({ of, sha: sha!, parts: Object.fromEntries(parts.map((p, i) => [p.key, shas[i]!])) }),
+      () => live && setKnown(null),
+    );
     return () => {
       live = false;
     };
-  }, [body]);
-  return sha.of === body ? sha.is : "";
+  }, [of]);
+  return known?.of === of ? { sha: known.sha, parts: known.parts } : null;
 }
 
 function Approval({ wp, who, canApprove, onChanged }: { wp: WorkDetail; who: (id: string | null) => string; canApprove: boolean; onChanged: () => void }) {
-  const sha = useSha(wp.body);
+  const approval = useApproval(wp);
+  const sha = approval?.sha ?? "";
   const [sure, setSure] = useState(false);
   const { busy, error, act } = useAct(onChanged);
   // What was shown is what's approved: the sha of the body on the page.
-  const approve = () => act(() => post(path(wp, "approve"), { sha }));
+  const approve = () => act(() => post(path(wp, "approve"), approval));
   return (
     <div className="border-t px-4 py-3 text-xs" data-testid="approval">
       {wp.approved_by ? (
@@ -938,6 +1231,7 @@ function Approval({ wp, who, canApprove, onChanged }: { wp: WorkDetail; who: (id
           <ErrorNote>{error}</ErrorNote>
         </div>
       ) : null}
+      {canApprove ? <PartsRead wp={wp} /> : null}
       {canApprove ? (
         <div className="mt-2 flex flex-wrap items-center gap-3">
           <Button
@@ -947,7 +1241,7 @@ function Approval({ wp, who, canApprove, onChanged }: { wp: WorkDetail; who: (id
             onClick={() => (sure ? void approve().then(() => setSure(false)) : setSure(true))}
             onBlur={() => setSure(false)}
           >
-            {sure ? `Approve ${wp.key} as it reads` : "Approve"}
+            {sure ? approveText(wp) : "Approve"}
           </Button>
           <span className="text-muted-foreground">
             Approving pins this body (sha256 <code>{sha.slice(0, 12)}</code>) under your name; drive runs what you read here.

@@ -63,6 +63,7 @@ mock() {
     python3 test/e2e/split_panes.py
     python3 test/e2e/workspace_power.py
     python3 test/e2e/admin_shell.py
+    python3 test/e2e/work_projects.py
     python3 test/e2e/work_board.py
     python3 test/e2e/membership.py
 }
@@ -81,8 +82,10 @@ journey() {
     db="uz-console-e2e-$$"
     podman run -d --rm --name "$db" -e POSTGRES_PASSWORD=test -e POSTGRES_DB=api \
         -p 127.0.0.1::5432 docker.io/library/postgres:17-alpine >/dev/null
+    # Over TCP: the one that only makes the database first answers on its
+    # socket alone, and stops before the real one starts.
     for _ in $(seq 60); do
-        podman exec "$db" pg_isready -U postgres -q 2>/dev/null && break
+        podman exec "$db" pg_isready -h 127.0.0.1 -U postgres -q 2>/dev/null && break
         sleep 0.5
     done
     local port

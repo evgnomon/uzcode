@@ -32,6 +32,7 @@ use sha2::{Digest, Sha256};
 use crate::login::{self, Login};
 
 pub mod draft;
+pub mod rewrite;
 pub mod stats;
 
 /// IAM's client for `uz work`: public, back to the loopback address, for
@@ -106,6 +107,67 @@ pub fn needs_of<S: AsRef<str>>(given: &[S]) -> Result<Vec<String>> {
         }
     }
     Ok(needs)
+}
+
+/// The most words a proposal's body has, as the API has it.
+pub const PROPOSAL_WORDS: usize = 120;
+/// The most characters of a title, or of a project's name.
+pub const TITLE_CHARS: usize = 80;
+
+/// How a proposal's body is written, for whoever writes one.
+pub const PLAIN: &str = "Write the body for the person who approves it, who is busy and not \
+     deep in the code: about 80 words, never more than 120, all of it, in short plain sentences. Four parts, each \
+     starting with its word on a line of its own paragraph: \"Today:\" what is wrong or missing, \
+     as they would notice it; \"After:\" what is true once it is done; \"Limits:\" what must not \
+     happen, and what needs a person first (leave it out when there is nothing); \"Proof:\" how \
+     anyone can see that it works. No file, function or flag names, no jargon, no list of steps: \
+     how it is made is worked out by whoever does it.";
+
+/// How many words `text` has, as the API counts them.
+pub fn words(text: &str) -> usize {
+    text.split_whitespace().count()
+}
+
+/// The JSON object in a model's `reply`, whatever it wrote around it.
+fn json_in<T: serde::de::DeserializeOwned>(reply: &str) -> Result<T> {
+    let shown: String = reply.chars().take(2000).collect();
+    let json = match (reply.find('{'), reply.rfind('}')) {
+        (Some(start), Some(end)) if start < end => &reply[start..=end],
+        _ => bail!("the model wrote no JSON:\n{shown}"),
+    };
+    serde_json::from_str(json)
+        .with_context(|| format!("what the model wrote isn't what was asked:\n{shown}"))
+}
+
+/// A marker to fence text in with, which whoever wrote `read` couldn't have
+/// known: they can't close the fence early and write outside it.
+pub fn marker(read: &str) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    body_sha(&format!("{now}.{}.{read}", std::process::id()))[..20].to_string()
+}
+
+/// Asks a model with no tools, and once more with what was wrong when
+/// `read` can't take its answer.
+pub async fn ask<T>(
+    system: &str,
+    user: &str,
+    model: Option<&str>,
+    read: impl Fn(&str) -> Result<T>,
+) -> Result<(T, crate::chat::Written)> {
+    let written = crate::chat::text_only(system, user, model).await?;
+    let wrong = match read(&written.text) {
+        Ok(taken) => return Ok((taken, written)),
+        Err(err) => format!("{err:#}"),
+    };
+    eprintln!("asking once more: {}", wrong.lines().next().unwrap_or("?"));
+    let user = format!(
+        "{user}\n\nYour last answer couldn't be taken: {wrong}\n\nAnswer again, all of it."
+    );
+    let written = crate::chat::text_only(system, &user, model).await?;
+    Ok((read(&written.text)?, written))
 }
 
 /// Where the API and IAM are, as the flags or the user config say.
@@ -426,7 +488,8 @@ fn listed(value: &Value) -> String {
     names.join(", ")
 }
 
-/// The board, a package a line, first to go first.
+/// The board, a package a line, by project, first to go first: each project
+/// under its result and why it goes when it does.
 pub fn list_text(answer: &Value) -> String {
     let packages = answer["packages"].as_array().cloned().unwrap_or_default();
     if packages.is_empty() {
@@ -437,35 +500,69 @@ pub fn list_text(answer: &Value) -> String {
         .map(|p| text(&p["key"]).len())
         .max()
         .unwrap_or(0);
-    packages
-        .iter()
-        .map(|p| {
-            format!(
-                "{:width$}  {:<11}  {:>4}  {}{}{}{}{}\n",
-                text(&p["key"]),
-                text(&p["state"]),
-                p["priority"].as_i64().unwrap_or(0),
-                text(&p["title"]),
-                match p["repo"].as_str() {
-                    Some(repo) => format!("  ({repo})"),
-                    None => String::new(),
-                },
-                if p["drafted_with"].is_string() {
-                    "  drafted"
-                } else {
-                    ""
-                },
-                match worker(p) {
-                    Some(worker) => format!("  [{worker}]"),
-                    None => String::new(),
-                },
-                match listed(&answer["waits_for"][text(&p["key"])]) {
-                    waits if waits.is_empty() => String::new(),
-                    waits => format!("  waits for {waits}: no running uz has it"),
-                },
-            )
-        })
-        .collect()
+    let line = |p: &Value| list_line(answer, p, width);
+    let mut out = String::new();
+    let mut left: Vec<&Value> = packages.iter().collect();
+    for project in answer["projects"].as_array().into_iter().flatten() {
+        let within = |p: &&Value| {
+            let keys = project["packages"].as_array();
+            keys.into_iter().flatten().any(|k| *k == p["key"])
+        };
+        let (these, others): (Vec<&Value>, Vec<&Value>) = left.into_iter().partition(within);
+        left = others;
+        if these.is_empty() {
+            continue;
+        }
+        if let Some(key) = project["key"].as_str() {
+            let (title, why) = (text(&project["title"]), text(&project["why"]));
+            out += &format!("{key} {title}  ({why})\n");
+            out += &these
+                .iter()
+                .map(|p| format!("  {}", line(p)))
+                .collect::<String>();
+            continue;
+        }
+        for p in these {
+            out += &match project["score"].as_i64() {
+                Some(_) if p["part_of"].is_null() => {
+                    format!("{}  ({})\n", line(p).trim_end(), text(&project["why"]))
+                }
+                _ => line(p),
+            };
+        }
+    }
+    out + &left.into_iter().map(line).collect::<String>()
+}
+
+fn list_line(answer: &Value, p: &Value, width: usize) -> String {
+    let mut out = format!(
+        "{:width$}  {:<11}  {:>4}  {}",
+        text(&p["key"]),
+        text(&p["state"]),
+        p["priority"].as_i64().unwrap_or(0),
+        text(&p["title"]),
+    );
+    if let Some(repo) = p["repo"].as_str() {
+        out += &format!("  ({repo})");
+    }
+    if p["drafted_with"].is_string() {
+        out += "  drafted";
+    }
+    if let Some(worker) = worker(p) {
+        out += &format!("  [{worker}]");
+    }
+    if let Some(whole) = p["part_of"].as_str() {
+        out += &format!("  part of {whole}");
+    }
+    match listed(&answer["blocked_by"][text(&p["key"])]) {
+        by if by.is_empty() => {}
+        by => out += &format!("  after {by}"),
+    }
+    match listed(&answer["waits_for"][text(&p["key"])]) {
+        waits if waits.is_empty() => {}
+        waits => out += &format!("  waits for {waits}: no running uz has it"),
+    }
+    out + "\n"
 }
 
 /// What a package needs, in a line.
@@ -665,6 +762,14 @@ pub fn head_text(answer: &Value, people: &BTreeMap<String, String>) -> String {
             _ => format!("the uz on {worker} is on it\n"),
         };
     }
+    if let Some(whole) = answer["part_of"].as_str() {
+        out += &format!("part of {whole}\n");
+    }
+    let project = &answer["in_project"];
+    if let Some(key) = project["key"].as_str() {
+        let (title, why) = (text(&project["title"]), text(&project["why"]));
+        out += &format!("for {key} {title} ({why})\n");
+    }
     match listed(&answer["needs"]) {
         needs if needs.is_empty() => {}
         needs => out += &format!("needs {needs}\n"),
@@ -705,11 +810,64 @@ fn people_of(answer: &Value) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// A package as `uz work show` prints it: the head, the body, the
-/// decision it waits on, its links and its log.
+/// Where a package belongs, in a line.
+pub fn place_text(answer: &Value) -> String {
+    let project = &answer["in_project"];
+    let project = match project["key"].as_str() {
+        Some(key) => format!("in {key} {}", text(&project["title"])),
+        None => "in no project".into(),
+    };
+    match answer["part_of"].as_str() {
+        Some(whole) => format!("{} is part of {whole}, {project}\n", text(&answer["key"])),
+        None => format!("{} is {project}\n", text(&answer["key"])),
+    }
+}
+
+/// The packages this one waits for, and what each takes from a person.
+fn blockers_text(answer: &Value) -> String {
+    let blockers: Vec<&Value> = answer["blockers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .collect();
+    if blockers.is_empty() {
+        return String::new();
+    }
+    let mut out = format!("{} waits for:\n", text(&answer["key"]));
+    for p in blockers {
+        let key = text(&p["key"]);
+        let what = match text(&p["state"]) {
+            "proposal" => format!("uz work approve {key}"),
+            "parked" => format!("uz work answer {key}"),
+            "review" => format!("uz work accept {key}"),
+            "in_progress" => "uz is on it".into(),
+            _ => "approved, uz takes it by itself".into(),
+        };
+        out += &format!(
+            "  {key}  {}  ({}: {what})\n",
+            text(&p["title"]),
+            text(&p["state"])
+        );
+    }
+    out + "\n"
+}
+
+/// The parts of a package that are still proposals: what approving it
+/// approves too.
+pub fn proposed_parts(answer: &Value) -> Vec<&Value> {
+    answer["parts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| p["state"] == "proposal")
+        .collect()
+}
+
+/// A package as `uz work show` prints it: what it waits for, the head, the
+/// body, the decision it waits on, its parts, its links and its log.
 pub fn show_text(answer: &Value) -> String {
     let people = people_of(answer);
-    let mut out = head_text(answer, &people);
+    let mut out = blockers_text(answer) + &head_text(answer, &people);
     let body = text(&answer["body"]);
     out += "\n";
     out += &if body.trim().is_empty() {
@@ -723,6 +881,14 @@ pub fn show_text(answer: &Value) -> String {
             text(&answer["key"])
         );
         out += &decision_text(decision);
+    }
+    let parts = answer["parts"].as_array().cloned().unwrap_or_default();
+    if !parts.is_empty() {
+        out += "\nparts:\n";
+        for p in &parts {
+            let (key, title) = (text(&p["key"]), text(&p["title"]));
+            out += &format!("  {key}  {:<11}  {title}\n", text(&p["state"]));
+        }
     }
     let links = answer["links"].as_array().cloned().unwrap_or_default();
     if !links.is_empty() {
@@ -853,16 +1019,52 @@ pub fn session_text(key: &str, answer: &Value) -> String {
 }
 
 /// What `approve` shows before it sends the sha: the head and the body
-/// exactly as they'll be pinned.
+/// exactly as they'll be pinned, and those of each part that goes with it.
 pub fn approve_text(answer: &Value) -> String {
     let people = people_of(answer);
-    let body = text(&answer["body"]);
-    format!(
-        "{}\n{}\n--- end of the body; its sha256 is {}\n",
-        head_text(answer, &people),
-        body,
-        body_sha(body)
-    )
+    let mut out = head_text(answer, &people);
+    let mut show = |body: &str| {
+        out += &format!(
+            "\n{body}\n--- end of the body; its sha256 is {}\n",
+            body_sha(body)
+        );
+    };
+    show(text(&answer["body"]));
+    for part in proposed_parts(answer) {
+        out += &format!(
+            "\napproved with it, {}: {}\n\n{}\n--- end of the body; its sha256 is {}\n",
+            text(&part["key"]),
+            text(&part["title"]),
+            text(&part["body"]),
+            body_sha(text(&part["body"]))
+        );
+    }
+    out
+}
+
+/// What approving `answer` sends: the sha256 of its body and of each part's
+/// that goes with it. `given` are those of `--sha`, one for each body;
+/// `None` when they were just shown and someone said yes.
+pub fn approval(answer: &Value, given: Option<&[String]>) -> Result<Value> {
+    let sha = |p: &Value| -> Result<String> {
+        let body = text(&p["body"]);
+        let Some(given) = given else {
+            return Ok(body_sha(body));
+        };
+        let mut last = Err(anyhow::anyhow!("--sha takes the sha256 of the body"));
+        for given in given {
+            last = approve_sha(body, given);
+            if last.is_ok() {
+                break;
+            }
+        }
+        last.with_context(|| format!("{} {}", text(&p["key"]), text(&p["title"])))
+    };
+    let mut parts = serde_json::Map::new();
+    for part in proposed_parts(answer) {
+        parts.insert(text(&part["key"]).into(), json!(sha(part)?));
+    }
+    Ok(json!({"sha": sha(answer)?, "parts": parts}))
 }
 
 /// The sha to approve `body` with, given `--sha`: the body's own sha256,
@@ -994,6 +1196,78 @@ mod tests {
         assert!(
             out.contains("\nDo it.\n\nWell.\n--- end of the body; its sha256 is "),
             "{out}"
+        );
+    }
+
+    #[test]
+    fn a_package_is_approved_with_its_parts_as_they_were_read() {
+        let mut p = package();
+        p["body"] = json!("The whole.");
+        p["parts"] = json!([
+            {"key": "WP-8", "title": "One", "state": "proposal", "body": "A part."},
+            {"key": "WP-9", "title": "Two", "state": "backlog", "body": "Approved before."},
+        ]);
+        let out = approve_text(&p);
+        assert!(
+            out.contains("\napproved with it, WP-8: One\n\nA part.\n--- end of the body"),
+            "{out}"
+        );
+        assert!(!out.contains("WP-9"), "{out}");
+        let (whole, part) = (body_sha("The whole."), body_sha("A part."));
+        let sent = json!({"sha": whole, "parts": {"WP-8": part}});
+        assert_eq!(approval(&p, None).unwrap(), sent);
+        let given = [part[..12].to_string(), whole[..12].to_string()];
+        assert_eq!(approval(&p, Some(&given)).unwrap(), sent);
+        let err = approval(&p, Some(&given[1..])).unwrap_err();
+        assert!(format!("{err:#}").contains("WP-8 One"), "{err:#}");
+        assert!(show_text(&p).contains("\nparts:\n  WP-8  proposal     One\n"));
+    }
+
+    #[test]
+    fn a_blocked_package_starts_with_what_it_waits_for() {
+        let mut p = package();
+        p["blockers"] = json!([
+            {"key": "WP-1", "title": "First", "state": "proposal"},
+            {"key": "WP-2", "title": "Then", "state": "backlog"},
+        ]);
+        p["in_project"] = json!({"key": "P-1", "title": "Fast pages", "why": "score 5: ..."});
+        let out = show_text(&p);
+        assert!(
+            out.starts_with(
+                "WP-3 waits for:\n  WP-1  First  (proposal: uz work approve WP-1)\n  WP-2  Then  \
+                 (backlog: approved, uz takes it by itself)\n\nWP-3: uz work\n"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("\nfor P-1 Fast pages (score 5: ...)\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn the_board_goes_by_project_and_says_why() {
+        let one = |key: &str, state: &str, part_of: Value| json!({"key": key, "title": "t", "state": state, "priority": 1, "part_of": part_of});
+        let board = json!({
+            "packages": [
+                one("WP-2", "backlog", Value::Null), one("WP-3", "backlog", json!("WP-2")),
+                one("WP-1", "backlog", Value::Null), one("WP-4", "proposal", Value::Null),
+            ],
+            "projects": [
+                {"key": "P-1", "title": "Fast pages", "why": "score 5: a", "score": 5,
+                 "packages": ["WP-2", "WP-3"]},
+                {"key": null, "title": "t", "why": "score 1: b", "score": 1, "packages": ["WP-1"]},
+                {"key": null, "title": "t", "why": "nothing", "packages": ["WP-4"]},
+            ],
+            "blocked_by": {"WP-2": ["WP-3"]},
+        });
+        assert_eq!(
+            list_text(&board),
+            "P-1 Fast pages  (score 5: a)\n\
+             \x20 WP-2  backlog         1  t  after WP-3\n\
+             \x20 WP-3  backlog         1  t  part of WP-2\n\
+             WP-1  backlog         1  t  (score 1: b)\n\
+             WP-4  proposal        1  t\n"
         );
     }
 

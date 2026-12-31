@@ -44,7 +44,9 @@
 //!   its own name (`POST /work/proposals`): a proposal waits for a person's
 //!   approval, like anyone's. Then the run's digest goes in the log of
 //!   every package it names, and uz waits, looking at the board every 15
-//!   seconds. The order of the work is the board's: its priority.
+//!   seconds. The order of the work is the board's: the project with the
+//!   highest score first (its priority, the days it waited, and 2 more once
+//!   it's started), so what's begun gets finished.
 //! - It doesn't wait on the user while it runs. A turn on the board runs
 //!   alone: `ask_user` doesn't wait. What can be undone, the model decides
 //!   itself and writes in the package's log; what can't parks the package.
@@ -99,6 +101,7 @@ use std::time::Duration;
 
 use super::guard::{self, Kind, Refusal};
 use super::out;
+use crate::work::PLAIN;
 
 mod has;
 mod many;
@@ -1346,8 +1349,12 @@ async fn propose(args: &Value) -> Result<String> {
             json!({"kind": "forgejo_issue", "target": issue.as_str().unwrap_or_default().trim()}),
         );
     }
+    let place = |k: &str| Some(arg(k)).filter(|v| !v.is_empty());
     let made = packages::runner()?
-        .propose(&title, &body, repo, &needs, &links)
+        .propose(json!({
+            "title": title, "body": body, "repo": repo, "needs": needs, "links": links,
+            "project": place("project"), "part_of": place("part_of"),
+        }))
         .await?;
     let key = made["key"].as_str().unwrap_or_default().to_string();
     note(&format!("proposed {key} {}", cut(&one_line(&title), 100)));
@@ -1402,8 +1409,15 @@ pub(super) fn tool_spec() -> Value {
                             for needs, what's done and what's left"),
             "title": string("for title and propose, the package's title: one short line, 80 \
                              characters at most"),
-            "body": string("for propose, what to do and how it's checked: the prompt a turn \
-                            gets once a person approved it"),
+            "body": string(&format!(
+                "for propose, the prompt a turn gets once a person approved it. {}",
+                crate::work::PLAIN
+            )),
+            "project": string("for propose, the result it is for: the key of a project (P-3), or \
+                               a new result in a few plain words; without it, the project of the \
+                               first of packages"),
+            "part_of": string("for propose, the key of the package it is a part of: it goes in \
+                               that one's project, and that one waits for it"),
             "repo": string("for propose, owner/name of the repo the work is done in; left out only \
                             when it can't be told"),
             "packages": strings("for propose, the keys of the packages it comes from"),
@@ -1503,9 +1517,8 @@ fn board_suggest_prompt(when: &str, board: &str, known: &str) -> String {
          most likely want done next: what unblocks the most, what follows from what they \
          picked and turned down before, the open issues of the milestones they follow. Look \
          around if it helps, briefly. Then put it on the board: each pick (three at most, \
-         none the board has already) as a proposal with drive propose, its body the prompt \
-         a turn gets once approved (what to do, and how it's checked), with the packages and \
-         issues it comes from. A question only a person can answer goes on the package it's \
+         none the board has already) as a proposal with drive propose, with the project it's \
+         for, and the packages and issues it comes from. {PLAIN} A question only a person can answer goes on the package it's \
          about with drive park. Then end the turn with one short line naming what you put \
          on the board. When the user gives you a task at the terminal instead, do it."
     )
@@ -1805,6 +1818,108 @@ async fn missing_secrets() -> Option<String> {
         .filter(|l| l.starts_with("missing"))
         .collect();
     (!out.status.success() && !missing.is_empty()).then(|| missing.join("\n"))
+}
+
+/// Puts the waiting proposals in plain words and the open packages in
+/// projects, as uz-drive ([`crate::work::rewrite`]): `keys`, or with none
+/// every proposal that's too long and every package that's in no project.
+/// `dry` only says what it would write.
+pub async fn rewrite(keys: &[String], model: Option<&str>, dry: bool) -> Result<String> {
+    use crate::work::{self, rewrite as plain};
+    let key = |p: &Value| p["key"].as_str().unwrap_or_default().to_string();
+    let runner = packages::runner()?;
+    let mut board = runner.board().await?;
+    let keys = keys
+        .iter()
+        .map(|k| work::package_key(k))
+        .collect::<Result<BTreeSet<String>>>()?;
+    let picked = |p: &Value| keys.contains(&key(p));
+    let mut long: Vec<&Value> = plain::long(&board);
+    if !keys.is_empty() {
+        long = plain::open(&board);
+        long.retain(|p| p["state"] == "proposal" && picked(p));
+    }
+    let mut to: std::collections::BTreeMap<String, Value> = Default::default();
+    let mut left: Vec<String> = Vec::new();
+    let marker = work::marker(&board.to_string());
+    for some in long.chunks(plain::AT_ONCE) {
+        let mut some = some.to_vec();
+        let mut wrong: Vec<String> = Vec::new();
+        for _ in 0..plain::TRIES {
+            let asked: Vec<String> = some.iter().map(|p| key(p)).collect();
+            eprintln!("rewriting {}", asked.join(", "));
+            let mut user = plain::prompt(&some, &marker);
+            if !wrong.is_empty() {
+                user += &format!(
+                    "\nYour last answer couldn't be taken: {}\n",
+                    wrong.join("; ")
+                );
+            }
+            let written = super::text_only(&plain::system(), &user, model).await?;
+            let asked: Vec<&str> = asked.iter().map(String::as_str).collect();
+            let good;
+            (good, wrong) = plain::parse(&written.text, &asked);
+            for p in good {
+                some.retain(|s| key(s) != p.key);
+                to.insert(p.key, json!({"title": p.title, "body": p.body}));
+            }
+            if some.is_empty() {
+                break;
+            }
+        }
+        left.append(&mut wrong);
+    }
+    // Sorted by what they're called now.
+    for p in board["packages"].as_array_mut().into_iter().flatten() {
+        if let Some(new) = to.get(p["key"].as_str().unwrap_or_default()) {
+            p["title"] = new["title"].clone();
+        }
+    }
+    let mut lone = plain::alone(&board);
+    lone.retain(|p| keys.is_empty() || picked(p));
+    if !lone.is_empty() {
+        eprintln!("sorting {} packages into projects", lone.len());
+        let asked: Vec<String> = lone.iter().map(|p| key(p)).collect();
+        let asked: BTreeSet<&str> = asked.iter().map(String::as_str).collect();
+        let there: BTreeSet<&str> = board["projects"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|p| p["key"].is_string())
+            .filter_map(|p| p["title"].as_str())
+            .collect();
+        let (grouped, _) = work::ask(
+            plain::GROUP,
+            &plain::group_prompt(&board, &marker),
+            model,
+            |reply| plain::groups(reply, &asked, &there),
+        )
+        .await?;
+        for (key, project) in grouped {
+            to.entry(key).or_insert_with(|| json!({}))["project"] = json!(project);
+        }
+    }
+    let mut out = String::new();
+    for (key, to) in to {
+        if !dry {
+            runner.rewrite(&key, to.clone()).await?;
+        }
+        let said = |k: &str| to[k].as_str().unwrap_or_default().to_string();
+        out += &format!("{key} {}\n", said("title"));
+        if !said("project").is_empty() {
+            out += &format!("  for: {}\n", said("project"));
+        }
+        for line in said("body").lines().filter(|l| !l.trim().is_empty()) {
+            out += &format!("  {line}\n");
+        }
+    }
+    if !left.is_empty() {
+        out += &format!("\nNot rewritten: {}\n", left.join("; "));
+    }
+    if out.is_empty() {
+        out = "Nothing to do: every proposal is short, and every package has its place.\n".into();
+    }
+    Ok(out)
 }
 
 /// Issue `n` of `repo` and all its comments, as the forge has them: on
