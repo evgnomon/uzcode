@@ -16,7 +16,9 @@
 //! - `kubectl delete` and `helm uninstall`;
 //! - dropping data: `DROP`/`TRUNCATE`/`DELETE FROM` without `WHERE` to a
 //!   database client, `dropdb`, redis' `FLUSHALL`, `mkfs`, `wipefs`, `dd` to a
-//!   device, deleting buckets and volumes.
+//!   device, deleting buckets and volumes;
+//! - resetting the container system or removing all containers at once (see
+//!   [`containers`]).
 //!
 //! The command line is read the way bash would split it: at `;`, `&&`, `|`
 //! and newlines, into `$(...)`, `bash -c`, `eval`, `ssh` and `kubectl exec`,
@@ -24,8 +26,11 @@
 //! turns a refusal into a parked question on the issue.
 
 use regex::Regex;
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
+
+mod containers;
 
 /// What kind of step a refused command is; the user's yes on one is for
 /// that kind.
@@ -36,15 +41,17 @@ pub(super) enum Kind {
     Remove,
     Kube,
     Drop,
+    Containers,
 }
 
 impl Kind {
-    pub(super) const ALL: [Kind; 5] = [
+    pub(super) const ALL: [Kind; 6] = [
         Kind::Force,
         Kind::Main,
         Kind::Remove,
         Kind::Kube,
         Kind::Drop,
+        Kind::Containers,
     ];
 
     /// Its name in the mark on the issue.
@@ -55,6 +62,7 @@ impl Kind {
             Kind::Remove => "remove",
             Kind::Kube => "kube-delete",
             Kind::Drop => "drop-data",
+            Kind::Containers => "wipe-containers",
         }
     }
 
@@ -66,6 +74,7 @@ impl Kind {
             Kind::Remove => "removing files outside the work tree",
             Kind::Kube => "deleting from a cluster",
             Kind::Drop => "dropping data",
+            Kind::Containers => "wiping the machine's containers",
         }
     }
 }
@@ -134,16 +143,31 @@ impl World for Disk {
 
 /// Every reason to refuse `line`, run in `cwd`; none when it may run.
 pub(super) fn check(line: &str, cwd: &Path, world: &dyn World) -> Vec<Refusal> {
-    let mut c = Checker {
-        world,
-        cwd: Some(cwd.to_path_buf()),
-        remote: false,
-        sql: false,
-        found: Vec::new(),
-        depth: 0,
+    let read = |whole: bool| {
+        let mut c = Checker {
+            world,
+            cwd: Some(cwd.to_path_buf()),
+            remote: false,
+            sql: false,
+            whole,
+            values: HashMap::new(),
+            function: None,
+            step: None,
+            found: Vec::new(),
+            depth: 0,
+        };
+        c.line(line);
+        c.found
     };
-    c.line(line);
-    c.found
+    let mut found = read(false);
+    // What is done to the containers takes whole commands to see: which list
+    // goes into which removal, and what follows `--root $(mktemp -d)`.
+    found.extend(
+        read(true)
+            .into_iter()
+            .filter(|r| r.kind == Kind::Containers),
+    );
+    found
 }
 
 /// Wrappers that run the command after their own flags.
@@ -184,6 +208,15 @@ struct Checker<'a> {
     remote: bool,
     /// A database client is in the line.
     sql: bool,
+    /// It reads for the containers: `$(...)` stays in the words around it.
+    whole: bool,
+    /// What the line's variables hold, and its functions that hand their
+    /// arguments on (`p() { podman --root x "$@"; }`), for the containers.
+    values: HashMap<String, String>,
+    /// The function whose body it reads.
+    function: Option<String>,
+    /// What the last command does with the list of all containers.
+    step: Option<containers::Step>,
     found: Vec<Refusal>,
     depth: usize,
 }
@@ -196,17 +229,49 @@ impl Checker<'_> {
         }
     }
 
-    fn line(&mut self, line: &str) {
+    /// Reads a command line; whether it prints the list of all containers.
+    fn line(&mut self, line: &str) -> bool {
         // A command that builds itself deeper than this is refused whole.
         if self.depth > 8 {
             self.refuse(Kind::Drop, "it nests commands too deep to read".into());
-            return;
+            return false;
         }
         self.depth += 1;
         let outer = std::mem::take(&mut self.sql);
-        for words in commands(line) {
-            self.command(&words);
+        let cmds = commands(line, self.whole);
+        let mut steps = Vec::new();
+        let mut given = Vec::new();
+        for cmd in &cmds {
+            self.step = None;
+            self.command(&cmd.words);
+            steps.push(self.step.take());
+            let cwd = self.cwd.clone();
+            let mut list = false;
+            for inner in &cmd.inner {
+                list |= self.line(inner);
+            }
+            given.push(list);
+            if containers::shell(&cmd.words) {
+                self.line(&cmd.stdin);
+            }
+            self.cwd = cwd;
         }
+        let flow = containers::Flow::follow(&cmds, &steps, &given);
+        if flow.removes {
+            self.refuse(
+                Kind::Containers,
+                "it removes every container of a list of them all, other work's too; remove \
+                 yours by name"
+                    .into(),
+            );
+        }
+        // What a `bash -c` or `ssh` around this line does.
+        self.step = if flow.prints {
+            Some(containers::Step::Lists)
+        } else {
+            let removes = Some(containers::Step::Removes);
+            removes.filter(|_| steps.contains(&removes))
+        };
         if self.sql
             && let Some(m) = dropping().find(&line.to_lowercase())
         {
@@ -217,6 +282,7 @@ impl Checker<'_> {
         }
         self.sql |= outer;
         self.depth -= 1;
+        flow.prints
     }
 
     fn command(&mut self, words: &[String]) {
@@ -224,6 +290,24 @@ impl Checker<'_> {
         loop {
             let Some(first) = w.first() else { return };
             let name = base(first);
+            if self.whole {
+                if self.keep(w) {
+                    return;
+                }
+                if first.ends_with("()") && !first.contains('$') {
+                    w = &w[1..];
+                    continue;
+                }
+                if self.depth <= 8
+                    && let Some(mut words) = self.spelled(first)
+                {
+                    words.extend_from_slice(&w[1..]);
+                    self.depth += 1;
+                    self.command(&words);
+                    self.depth -= 1;
+                    return;
+                }
+            }
             if assignment(first) || KEYWORDS.contains(&name) {
                 w = &w[1..];
                 continue;
@@ -296,11 +380,28 @@ impl Checker<'_> {
                 "ssh" => {
                     let rest = skip_flags(&w[1..], SSH_VALUES);
                     if rest.len() > 1 {
-                        self.remote(|c| c.line(&rest[1..].join(" ")));
+                        self.remote(|c| {
+                            c.line(&rest[1..].join(" "));
+                        });
                     }
                     return;
                 }
-                "k3s" | "microk8s" if w.get(1).is_some_and(|a| a == "kubectl") => w = &w[1..],
+                "k3s" | "microk8s" if w.get(1).is_some_and(|a| a == "kubectl" || a == "crictl") => {
+                    w = &w[1..]
+                }
+                "podman" | "buildah" if self.whole && w.get(1).is_some_and(|a| a == "unshare") => {
+                    w = skip_flags(&w[2..], &[]);
+                    if w.first().is_some_and(|a| base(a) == "rm")
+                        && w[1..]
+                            .iter()
+                            .any(|a| a.contains("/containers") && self.outside(a).is_some())
+                    {
+                        self.refuse(
+                            Kind::Containers,
+                            "it removes the storage of every container".into(),
+                        );
+                    }
+                }
                 _ => break,
             }
         }
@@ -309,6 +410,10 @@ impl Checker<'_> {
         let args = &w[1..];
         if CLIENTS.contains(&name) {
             self.sql = true;
+        }
+        // A command in a variable uz can't follow may be podman.
+        if self.whole && (containers::tool(name) || first.starts_with('$')) {
+            self.container(name, w);
         }
         match name {
             "cd" | "pushd" => self.cd(args.first().map(String::as_str)),
@@ -368,6 +473,75 @@ impl Checker<'_> {
             }
             _ => {}
         }
+    }
+
+    /// Reads a container command, `w` with its name first.
+    fn container(&mut self, name: &str, w: &[String]) {
+        let handed = |a: &String| matches!(a.as_str(), "$@" | "${@}" | "$*");
+        if let Some(function) = &self.function
+            && let Some(at) = w.iter().position(handed)
+        {
+            self.values
+                .insert(format!("{function}()"), w[..at].join(" "));
+        }
+        let mut args = Vec::new();
+        for a in &w[1..] {
+            match self.spelled(a).filter(|_| a.starts_with('$')) {
+                Some(words) => args.extend(words),
+                None => args.push(a.clone()),
+            }
+        }
+        match containers::read(name, &args) {
+            containers::Found::Nothing => {}
+            containers::Found::Step(step) => self.step = Some(step),
+            containers::Found::Refused(why) => self.refuse(Kind::Containers, why),
+        }
+    }
+
+    /// Keeps what the assignments and functions at the start of `w` hold;
+    /// whether that is all it does.
+    fn keep(&mut self, w: &[String]) -> bool {
+        let Some(first) = w.first() else { return true };
+        if let Some((name, value)) = first.split_once('=')
+            && assignment(first)
+        {
+            let list = value.strip_prefix('(');
+            let value = match list {
+                Some(one) => [&[one.to_string()], &w[1..]].concat().join(" "),
+                None => value.to_string(),
+            };
+            self.values.insert(name.to_string(), value);
+            return list.is_some();
+        }
+        match first.as_str() {
+            "export" | "local" | "declare" | "readonly" | "typeset" => {
+                for i in 1..w.len() {
+                    if assignment(&w[i]) && self.keep(&w[i..]) {
+                        break;
+                    }
+                }
+                return true;
+            }
+            "}" => self.function = None,
+            _ => {
+                if let Some(name) = first.strip_suffix("()") {
+                    self.function = Some(name.to_string());
+                }
+            }
+        }
+        false
+    }
+
+    /// The words a variable or function stands for, when uz knows.
+    fn spelled(&self, word: &str) -> Option<Vec<String>> {
+        let (name, default) = containers::variable(word)?;
+        let value = self.values.get(&name).map(String::as_str);
+        let words: Vec<String> = value
+            .or(default)?
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+        (!words.is_empty()).then_some(words)
     }
 
     /// Runs `f` for a command on another host.
@@ -735,8 +909,10 @@ fn glob(pattern: &str, name: &str) -> bool {
 
 /// The simple commands of a command line, each its words with the quotes
 /// taken off: split at `;`, `&`, `|`, newlines, parentheses, `$(` and
-/// backquotes, with comments, redirections and heredoc bodies left out.
-fn commands(line: &str) -> Vec<Vec<String>> {
+/// backquotes, with comments, redirections and heredoc bodies left out. With
+/// `whole` a substitution doesn't split: its text goes in the command's
+/// `inner`, also from double quotes, and `$()` stays in the word.
+fn commands(line: &str, whole: bool) -> Vec<Simple> {
     let mut lex = Lexer::default();
     let chars: Vec<char> = line.chars().collect();
     let len = chars.len();
@@ -744,6 +920,11 @@ fn commands(line: &str) -> Vec<Vec<String>> {
     while i < len {
         let c = chars[i];
         let next = chars.get(i + 1).copied();
+        if whole && let Some((text, end)) = substitution(&chars, i) {
+            lex.substitute(text);
+            i = end;
+            continue;
+        }
         match c {
             '\'' => {
                 lex.started = true;
@@ -757,6 +938,11 @@ fn commands(line: &str) -> Vec<Vec<String>> {
                 lex.started = true;
                 i += 1;
                 while i < len && chars[i] != '"' {
+                    if whole && let Some((text, end)) = substitution(&chars, i) {
+                        lex.substitute(text);
+                        i = end;
+                        continue;
+                    }
                     if chars[i] == '\\' && i + 1 < len && "\"\\$`\n".contains(chars[i + 1]) {
                         i += 1;
                         if chars[i] != '\n' {
@@ -792,7 +978,7 @@ fn commands(line: &str) -> Vec<Vec<String>> {
             '\n' => {
                 lex.command();
                 // Heredoc bodies aren't commands: skip to their ends.
-                for delim in std::mem::take(&mut lex.heredocs) {
+                for (delim, of) in std::mem::take(&mut lex.heredocs) {
                     loop {
                         let start = i + 1;
                         if start >= len {
@@ -805,10 +991,31 @@ fn commands(line: &str) -> Vec<Vec<String>> {
                         if text.trim() == delim {
                             break;
                         }
+                        if let Some(cmd) = lex.out.get_mut(of) {
+                            cmd.stdin.push_str(&text);
+                            cmd.stdin.push('\n');
+                        }
                     }
                 }
             }
-            ';' | '&' | '|' | '(' | ')' | '`' => lex.command(),
+            // `x=(a b)`: the list is part of the assignment.
+            '(' if whole && lex.word.ends_with('=') => lex.word.push('('),
+            // `name() {`: the name of what follows.
+            '(' if whole && lex.started && next == Some(')') => {
+                lex.word.push_str("()");
+                i += 1;
+            }
+            '|' if next == Some('|') => {
+                lex.command();
+                i += 1;
+            }
+            '|' => {
+                lex.command();
+                if let Some(last) = lex.out.last_mut() {
+                    last.pipe = true;
+                }
+            }
+            ';' | '&' | '(' | ')' | '`' => lex.command(),
             '<' | '>' => {
                 // A number right before it is the descriptor, not a word.
                 if lex.started && lex.word.chars().all(|c| c.is_ascii_digit()) {
@@ -843,10 +1050,48 @@ fn commands(line: &str) -> Vec<Vec<String>> {
     lex.out
 }
 
+/// The text of the substitution that starts at `i`, `$(...)`, `<(...)` or in
+/// backquotes, and where the text after it starts.
+fn substitution(chars: &[char], i: usize) -> Option<(String, usize)> {
+    let tick = chars[i] == '`';
+    if !tick && !(matches!(chars[i], '$' | '<' | '>') && chars.get(i + 1) == Some(&'(')) {
+        return None;
+    }
+    let start = if tick { i + 1 } else { i + 2 };
+    let mut depth = 0;
+    let mut end = start;
+    while let Some(&c) = chars.get(end) {
+        match c {
+            '\\' => end += 1,
+            '`' if tick => break,
+            '(' => depth += 1,
+            ')' if !tick && depth == 0 => break,
+            ')' => depth -= 1,
+            _ => {}
+        }
+        end += 1;
+    }
+    let end = end.min(chars.len());
+    Some((chars[start..end].iter().collect(), end + 1))
+}
+
+/// One command of a command line.
+#[derive(Debug, Default)]
+struct Simple {
+    words: Vec<String>,
+    /// The text of the substitutions in it.
+    inner: Vec<String>,
+    /// The text of its heredocs.
+    stdin: String,
+    /// Its output goes to the next command.
+    pipe: bool,
+}
+
 #[derive(Default)]
 struct Lexer {
-    out: Vec<Vec<String>>,
+    out: Vec<Simple>,
     words: Vec<String>,
+    inner: Vec<String>,
     word: String,
     /// A word has begun, maybe an empty `""`.
     started: bool,
@@ -854,7 +1099,8 @@ struct Lexer {
     redirect: bool,
     /// The next word ends a heredoc.
     heredoc: bool,
-    heredocs: Vec<String>,
+    /// The words that end the heredocs begun, and which command each is for.
+    heredocs: Vec<(String, usize)>,
 }
 
 impl Lexer {
@@ -868,18 +1114,30 @@ impl Lexer {
             self.redirect = false;
         } else if self.heredoc {
             self.heredoc = false;
-            self.heredocs.push(word);
+            self.heredocs.push((word, self.out.len()));
         } else {
             self.words.push(word);
         }
+    }
+
+    fn substitute(&mut self, text: String) {
+        self.inner.push(text);
+        self.word.push_str("$()");
+        self.started = true;
     }
 
     fn command(&mut self) {
         self.end();
         self.redirect = false;
         let words = std::mem::take(&mut self.words);
-        if !words.is_empty() {
-            self.out.push(words);
+        let inner = std::mem::take(&mut self.inner);
+        if !words.is_empty() || !inner.is_empty() {
+            self.out.push(Simple {
+                words,
+                inner,
+                stdin: String::new(),
+                pipe: false,
+            });
         }
     }
 }
@@ -893,7 +1151,7 @@ mod tests {
     }
 
     /// The same machine, thrown away after the work.
-    struct Pod;
+    pub(super) struct Pod;
 
     impl World for Pod {
         fn home(&self) -> Option<PathBuf> {
@@ -971,7 +1229,7 @@ mod tests {
         k
     }
 
-    fn refused(line: &str, kind: Kind) {
+    pub(super) fn refused(line: &str, kind: Kind) {
         let got = kinds(line, "feature");
         assert!(
             got.contains(&kind),
@@ -979,7 +1237,7 @@ mod tests {
         );
     }
 
-    fn allowed(line: &str) {
+    pub(super) fn allowed(line: &str) {
         let got = check(
             line,
             Path::new("/home/u/repo/src"),
@@ -1199,10 +1457,34 @@ mod tests {
         }
     }
 
+    fn words(line: &str) -> Vec<Vec<String>> {
+        commands(line, false).into_iter().map(|c| c.words).collect()
+    }
+
+    #[test]
+    fn the_lexer_keeps_a_command_whole() {
+        let cmds = commands(
+            "a $(b \"$(c)\") d | e \"x $(f (g)) y\" || h `i`/j; k=($(l)); m < <(n)",
+            true,
+        );
+        let got: Vec<(String, String, bool)> = cmds
+            .iter()
+            .map(|c| (c.words.join(" "), c.inner.join(","), c.pipe))
+            .collect();
+        let want = [
+            ("a $() d", "b \"$(c)\"", true),
+            ("e x $() y", "f (g)", false),
+            ("h $()/j", "i", false),
+            ("k=($()", "l", false),
+            ("m", "n", false),
+        ];
+        assert_eq!(got, want.map(|(w, i, p)| (w.into(), i.into(), p)));
+    }
+
     #[test]
     fn the_lexer_splits_like_bash() {
         assert_eq!(
-            commands("a 'b c' \"d\\\"e\" f\\ g && h|i; j 2>&1 >out <in"),
+            words("a 'b c' \"d\\\"e\" f\\ g && h|i; j 2>&1 >out <in"),
             vec![
                 vec!["a", "b c", "d\"e", "f g"],
                 vec!["h"],
@@ -1211,11 +1493,11 @@ mod tests {
             ]
         );
         assert_eq!(
-            commands("x $(y z) `w`"),
+            words("x $(y z) `w`"),
             vec![vec!["x"], vec!["y", "z"], vec!["w"]]
         );
         assert_eq!(
-            commands("cat <<-EOF >f\n\trm -rf /\n\tEOF\nls"),
+            words("cat <<-EOF >f\n\trm -rf /\n\tEOF\nls"),
             vec![vec!["cat"], vec!["ls"]]
         );
     }
