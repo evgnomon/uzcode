@@ -7,7 +7,8 @@ ones, tickets, a fake shell on each socket that echoes and ends on
 `exit`, and a work package board with one package in each state that
 moves as it's told. GET /_log tells what it saw; POST /_permissions sets
 what the account holds, POST /_refuse has the next move refused with a
-reason, POST /_take has drive take packages, POST /_need has packages need
+reason, POST /_take has drive take packages, POST /_hear says when
+their uz were last heard of, POST /_need has packages need
 what no running uz has, POST /_group puts packages in a project, under one
 another and before one another, and POST /_board puts the
 board back as it was. POST /_membership sets the account's membership, and
@@ -15,6 +16,7 @@ the price Stripe would name (null: paying is off); IAM's membership page
 (lib/iam) is served here too, on that same account, and /_services stands
 for the page services are offered on.
 """
+import datetime
 import hashlib
 import itertools
 import json
@@ -196,6 +198,14 @@ async def take(request):
     for key, worker in (await request.json()).items():
         moved(key, "transition", DRIVE, "", "in_progress")
         packages[key]["worker"] = events[key][-1]["worker"] = worker
+    return web.Response(status=204)
+
+
+async def hear(request):
+    """When the uz on each package was last heard of, in minutes: {"WP-2": 1}; after five it's silent."""
+    for key, minutes in (await request.json()).items():
+        at = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=minutes)
+        packages[key].update(alive_at=at.isoformat(), silent=minutes > 5)
     return web.Response(status=204)
 
 
@@ -433,6 +443,7 @@ app.router.add_post("/_board", board_again)
 app.router.add_post("/_refuse", refuse)
 app.router.add_post("/_take", take)
 app.router.add_post("/_need", need)
+app.router.add_post("/_hear", hear)
 app.router.add_post("/_group", group)
 app.router.add_post("/_permissions", set_permissions)
 app.router.add_post("/_membership", set_membership)

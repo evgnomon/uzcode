@@ -169,8 +169,8 @@ pub fn drive_many(n: usize, args: &[String]) -> ExitCode {
     say(&format!("{n} uz on the board; Ctrl-C stops them"));
     for (key, nth) in seat::left(n) {
         say(&format!(
-            "{key} is still in progress with uz {nth} of this machine, which isn't among these: \
-             a higher -j takes it up again"
+            "uz {nth} of this machine was on {key}, and isn't among these: once the board \
+             hasn't heard of it for a while, any uz takes it"
         ));
     }
     // On this thread alone: the kernel ties the children to the thread that
@@ -216,9 +216,7 @@ async fn stops(tell: &watch::Sender<u8>) -> std::io::Error {
             _ = hup.recv() => {}
         }
         if *tell.borrow() == 0 {
-            say(
-                "stopping; what they're on stays in progress for the next start (again to not wait)",
-            );
+            say("stopping; what they're on goes back to the backlog (again to not wait)");
         }
         tell.send_modify(|times| *times = times.saturating_add(1));
     }

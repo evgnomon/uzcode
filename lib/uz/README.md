@@ -980,7 +980,14 @@ data:
 Changed it? `uz ws up dev-1 --drive` again takes it there. `uz --drive` on your own machine joins in just the same, two side by side
 as well; it goes by the machine's name, or `--drive-name` (`UZ_DRIVE_NAME`,
 `drive_name:`). One that's restarted in the middle of a package picks it up
-again.
+again, and a summary it couldn't hand in yet is handed in then.
+
+In progress means a uz is on it right now: each says so every minute, and
+`uz work show WP-3` and the console tell you when that was last. A turn that's
+stopped, fails or crashes puts its package back in the backlog with the reason,
+still approved, for that uz or any other to take. And when a uz is gone for
+good, the board notices after a quarter of an hour and does the same, so you
+never have to go looking for stuck ones.
 
 Want a few on your own machine without a terminal for each? Ask for as many
 as you like, up to 64:

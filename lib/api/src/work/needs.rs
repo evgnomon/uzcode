@@ -375,21 +375,27 @@ mod tests {
         let desk = list(&["kube:core", "tool:podman", "tool:cargo", "arch:amd64"]);
         // With as high a priority, what fewer can do goes first.
         let next = store
-            .next_work_package(by(&drive, "desk"), "desk", &desk)
+            .next_work_package(by(&drive, "desk"), "desk", &desk, None)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(next.key, keys[1]);
         // One that says nothing gets what needs nothing, and no more.
-        let next = store.next_work_package(&drive, "", &[]).await.unwrap();
+        let next = store
+            .next_work_package(&drive, "", &[], None)
+            .await
+            .unwrap();
         assert_eq!(next.unwrap().key, keys[0]);
         assert_eq!(
-            store.next_work_package(&drive, "", &[]).await.unwrap(),
+            store
+                .next_work_package(&drive, "", &[], None)
+                .await
+                .unwrap(),
             None
         );
         assert_eq!(
             store
-                .next_work_package(by(&drive, "desk"), "desk", &desk)
+                .next_work_package(by(&drive, "desk"), "desk", &desk, None)
                 .await
                 .unwrap(),
             None
@@ -405,7 +411,7 @@ mod tests {
         );
         let arm = list(&["arch:arm64"]);
         let next = store
-            .next_work_package(by(&drive, "arm"), "arm", &arm)
+            .next_work_package(by(&drive, "arm"), "arm", &arm, None)
             .await
             .unwrap();
         assert_eq!(next.unwrap().key, keys[2]);
@@ -430,7 +436,7 @@ mod tests {
         let pod_has = list(&["tool:git"]);
         let desk_has = list(&["tool:git", "kube:core"]);
         store
-            .next_work_package(pod, "pod", &pod_has)
+            .next_work_package(pod, "pod", &pod_has, None)
             .await
             .unwrap()
             .unwrap();
@@ -464,7 +470,10 @@ mod tests {
         assert!(event.body.contains("kube:core") && event.body.contains("origin/wp-1"));
 
         assert_eq!(
-            store.next_work_package(pod, "pod", &pod_has).await.unwrap(),
+            store
+                .next_work_package(pod, "pod", &pod_has, None)
+                .await
+                .unwrap(),
             None
         );
         // In the backlog a need is only added.
@@ -481,7 +490,7 @@ mod tests {
             .await
             .unwrap();
         let taken = store
-            .next_work_package(desk, "desk", &desk_has)
+            .next_work_package(desk, "desk", &desk_has, None)
             .await
             .unwrap()
             .unwrap();

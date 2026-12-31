@@ -11,8 +11,9 @@ repository there, as drive's own account:
 - a package with a one-minute budget ends up parked, with its numbers in the
   question and its unfinished work on the package's branch, and splitting the
   rest hands in what's done, as a pull request, and proposes what's left;
-- one whose uz is killed halfway keeps what it had used, and is parked by the
-  uz that takes it up again once both turns together are past the budget;
+- one whose uz is killed halfway keeps what it had used; the uz that comes
+  back puts it in the backlog with the reason, takes it up again, and parks it
+  once both turns together are past the budget;
 - on a day that's past its limit, nothing new is taken.
 
   budget-test.py
@@ -258,8 +259,13 @@ def main(tmp):
     package = board.call("GET", f"/work/{key}")
     had = package["used_ms"]
     check("a killed uz leaves what it had used on the board", had >= MINUTE and package["state"] == "in_progress", f"{had} {package['state']}")
+    check("which knew it was on it", package["alive_at"] and not package["silent"], package["alive_at"])
     uz = Uz(tmp, drive, forge)
-    package = board.until(key, lambda p: p["state"] != "in_progress", 240)
+    package = board.until(key, lambda p: p["state"] == "parked", 240)
+    moves = [(e["kind"], e["to_state"]) for e in package["events"] if e["to_state"]]
+    back = next((e["body"] for e in package["events"] if (e["kind"], e["to_state"]) == ("update", "backlog")), "")
+    check("back, uz gives the package back with the reason", "was cut off" in back, moves)
+    check("still approved, and takes it up again", moves[-3:] == [("update", "backlog"), ("transition", "in_progress"), ("decision", "parked")], moves)
     check("the next one is stopped by what both used", package["state"] == "parked" and package["over_budget"] == "asked", package["state"])
     check("which is the budget, not twice it", 2 * MINUTE <= package["used_ms"] < 2 * MINUTE + 15_000, package["used_ms"])
 

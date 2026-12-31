@@ -431,7 +431,8 @@ mod tests {
     }
 
     async fn next(store: &Store, drive: By<'_>) -> Option<String> {
-        let taken = store.next_work_package(drive, "dev", &[]).await.unwrap();
+        let next = store.next_work_package(drive, "dev", &[], None);
+        let taken = next.await.unwrap();
         taken.map(|p| p.key)
     }
 

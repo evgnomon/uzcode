@@ -991,7 +991,7 @@ pub(crate) mod tests {
                 .advance_work_package(&made.key, &self.person, &approve)
                 .await
                 .unwrap();
-            let next = store.next_work_package(&self.drive, "", &[]).await;
+            let next = store.next_work_package(&self.drive, "", &[], None).await;
             let next = next.unwrap().unwrap();
             assert_eq!(next.key, made.key);
             next
@@ -1155,7 +1155,7 @@ pub(crate) mod tests {
             .advance_work_package(&handed.key, &board.person, &Action::Reopen { notes })
             .await
             .unwrap();
-        let again = store.next_work_package(&board.drive, "", &[]).await;
+        let again = store.next_work_package(&board.drive, "", &[], None).await;
         let (handed, relinked) = board.hand_in(&again.unwrap().unwrap()).await;
         assert_eq!(relinked[0], links[0]);
 

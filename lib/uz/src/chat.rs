@@ -870,7 +870,7 @@ async fn run(
             if let Some(wait) = step.wait {
                 if !wait_or_stop(wait).await {
                     note!("stopped");
-                    drive.stopped(None).await;
+                    drive.stopped(None, None).await;
                 }
                 continue;
             }
@@ -883,14 +883,15 @@ async fn run(
             drive::set_alone(false);
             drive::suggesting(false);
             let trail = session.trail();
-            if drive::over_budget() {
-                // What it left running would go on using the machine.
-                stop_jobs();
-                drive.out_of_budget(trail).await;
-            } else if went {
-                drive.turn_over(&session.last_reply(), trail).await;
-            } else {
-                drive.stopped(trail).await;
+            match went {
+                _ if drive::over_budget() => {
+                    // What it left running would go on using the machine.
+                    stop_jobs();
+                    drive.out_of_budget(trail).await;
+                }
+                Went::Through => drive.turn_over(&session.last_reply(), trail).await,
+                Went::Stopped => drive.stopped(trail, None).await,
+                Went::Failed(err) => drive.stopped(trail, Some(&err)).await,
             }
             continue;
         }
@@ -996,7 +997,7 @@ async fn run(
         }
         let went = send_line(&mut session, line, command, &mut shown).await;
         // The user's own task is done: with `--drive`, uz comes with what next.
-        if went && command.is_none() {
+        if matches!(went, Went::Through) && command.is_none() {
             drive.after_task();
         }
     }
@@ -1017,6 +1018,15 @@ async fn wait_or_stop(wait: Duration) -> bool {
     waited
 }
 
+/// How a line sent to the model, or run, ended.
+enum Went {
+    Through,
+    /// Esc or Ctrl-C.
+    Stopped,
+    /// With the error it failed with.
+    Failed(String),
+}
+
 /// Sends a line: a prompt to the model, or `command` to run straight away;
 /// Esc or Ctrl-C stops it. Whether it went to the end without an error.
 async fn send_line(
@@ -1024,7 +1034,7 @@ async fn send_line(
     line: &str,
     command: Option<&str>,
     shown: &mut Option<String>,
-) -> bool {
+) -> Went {
     // The model the line goes to, printed when it is new; the same
     // again stays silent.
     if command.is_none() && shown.as_deref() != Some(session.models().as_str()) {
@@ -1071,7 +1081,11 @@ async fn send_line(
             }
         }
     }
-    let went = !stopped && done.is_ok();
+    let went = match &done {
+        _ if stopped => Went::Stopped,
+        Ok(()) => Went::Through,
+        Err(err) => Went::Failed(format!("{err:#}")),
+    };
     if let Err(err) = done {
         if headless::on() {
             headless::emit(json!({"type": "error", "text": format!("{err:#}")}));

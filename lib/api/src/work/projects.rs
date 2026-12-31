@@ -615,7 +615,10 @@ mod tests {
         assert_eq!(board.packages[0].key, urgent);
 
         let next = async || {
-            let next = store.next_work_package(&drive, "", &[]).await.unwrap();
+            let next = store
+                .next_work_package(&drive, "", &[], None)
+                .await
+                .unwrap();
             next.map(|p| p.key)
         };
         assert_eq!(next().await.as_ref(), Some(&urgent));
@@ -683,7 +686,7 @@ mod tests {
             let mut took = Vec::new();
             for _ in 0..50 {
                 let me = by(&drive, name);
-                match store.next_work_package(me, name, &[]).await.unwrap() {
+                match store.next_work_package(me, name, &[], None).await.unwrap() {
                     Some(package) => {
                         let key = package.key;
                         store.advance_work_package(&key, me, &finish).await.unwrap();
@@ -793,7 +796,11 @@ mod tests {
 
         // The deepest first, the whole once its parts are handed in.
         let mut order = Vec::new();
-        while let Some(next) = store.next_work_package(&drive, "", &[]).await.unwrap() {
+        while let Some(next) = store
+            .next_work_package(&drive, "", &[], None)
+            .await
+            .unwrap()
+        {
             let summary = "did it".into();
             store
                 .advance_work_package(&next.key, &drive, &Action::Finish { summary })

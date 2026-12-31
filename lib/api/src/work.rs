@@ -16,6 +16,7 @@
 //!    └─── editing an approved body (from backlog, parked)
 //!
 //! in_progress ──hand back, for a uz that has what it needs──▶ backlog
+//! in_progress ──return: the turn ended early, or its uz went silent──▶ backlog
 //! dropped: from any state before done
 //! ```
 //!
@@ -60,6 +61,7 @@ use crate::error::AppError;
 use crate::schema;
 use crate::store::{self, Store};
 
+pub mod alive;
 pub mod budgets;
 pub mod needs;
 pub mod projects;
@@ -305,6 +307,12 @@ pub enum Action {
     /// `in_progress` → `backlog`: the uz on it lacks what it needs, which
     /// [`Store::need_for_work_package`] adds to it in the same transaction.
     HandBack { note: String },
+    /// `in_progress` → `backlog`: the turn on it ended before its end, as
+    /// the uz on it says, `why` telling how.
+    Return { why: String },
+    /// `in_progress` → `backlog`: the uz on it went silent, so the board
+    /// takes it back ([`alive`]).
+    Lose { why: String },
     /// `review` → `done`.
     Accept,
     /// `review` → `backlog`, the notes becoming part of drive's input:
@@ -325,7 +333,9 @@ impl Action {
             (Action::Park { .. }, InProgress | Backlog) => Some(Parked),
             (Action::Answer { .. }, Parked) => Some(Backlog),
             (Action::Finish { .. }, InProgress) => Some(Review),
-            (Action::HandBack { .. }, InProgress) => Some(Backlog),
+            (Action::HandBack { .. } | Action::Return { .. } | Action::Lose { .. }, InProgress) => {
+                Some(Backlog)
+            }
             (Action::Accept, Review) => Some(Done),
             (Action::Reopen { .. }, Review) => Some(Backlog),
             (Action::Drop { .. }, from) if !from.is_closed() => Some(Dropped),
@@ -342,6 +352,7 @@ impl Action {
             Action::Answer { .. } => "answered",
             Action::Finish { .. } => "finished",
             Action::HandBack { .. } => "handed back",
+            Action::Return { .. } | Action::Lose { .. } => "returned",
             Action::Accept => "accepted",
             Action::Reopen { .. } => "reopened",
             Action::Drop { .. } => "dropped",
@@ -360,6 +371,8 @@ impl Action {
             Action::Answer { answer } => (EventKind::Answer, answer, None),
             Action::Finish { summary } => (EventKind::Summary, summary, None),
             Action::HandBack { note } => (EventKind::Transition, note, None),
+            // An update, unlike handing back: it counts as a turn.
+            Action::Return { why } | Action::Lose { why } => (EventKind::Update, why, None),
             Action::Reopen { notes } => (EventKind::Answer, notes, None),
             Action::Drop { reason } => (EventKind::Transition, reason, None),
         }
@@ -374,6 +387,9 @@ impl Action {
             Action::Answer { answer } if answer.trim().is_empty() => Some("the answer is empty"),
             Action::Finish { summary } if summary.trim().is_empty() => {
                 Some("finishing needs a summary")
+            }
+            Action::Return { why } | Action::Lose { why } if why.trim().is_empty() => {
+                Some("returning it needs the reason")
             }
             Action::Reopen { notes } if notes.trim().is_empty() => {
                 Some("reopening needs notes on what's left")
@@ -543,6 +559,10 @@ pub struct WorkPackage {
     /// The uz that took it last, by the name it gave itself: while it's in
     /// progress, the one on it. `None` for one that gave no name.
     pub worker: Option<String>,
+    /// When that uz last said it's on it ([`alive`]); `None` until it does.
+    pub alive_at: Option<DateTime<Utc>>,
+    /// In progress, and its uz hasn't said so for a while.
+    pub silent: bool,
     /// What it may use before drive parks it ([`budgets`]): working time in
     /// milliseconds, tokens, or both.
     pub budget_ms: Option<i64>,
@@ -560,9 +580,13 @@ pub struct WorkPackage {
     pub updated_at: DateTime<Utc>,
 }
 
+/// A uz says every minute that it's there, so five without a word is silent.
 const PACKAGE: &str = "id, key, title, auto_title, body, repo, needs, state, priority, created_by, \
-                       approved_by, approved_at, approved_sha, drafted_with, worker, created_at, \
-                       updated_at, 'P-' || project_id AS project, 'WP-' || part_of AS part_of, \
+                       approved_by, approved_at, approved_sha, drafted_with, worker, alive_at, \
+                       COALESCE(state = 'in_progress' \
+                           AND alive_at < now() - interval '5 minutes', FALSE) AS silent, \
+                       created_at, updated_at, 'P-' || project_id AS project, \
+                       'WP-' || part_of AS part_of, \
                        budget_ms, budget_tokens, used_ms, used_tokens, over_budget, \
                        budget_ms - (used_ms - budget_from_ms) AS left_ms, \
                        budget_tokens - (used_tokens - budget_from_tokens) AS left_tokens";
@@ -1043,7 +1067,10 @@ async fn apply(
     };
     if matches!(
         action,
-        Action::Park { .. } | Action::Finish { .. } | Action::HandBack { .. }
+        Action::Park { .. }
+            | Action::Finish { .. }
+            | Action::HandBack { .. }
+            | Action::Return { .. }
     ) {
         with_worker(package, actor, action.verb())?;
     }
@@ -1083,7 +1110,7 @@ async fn apply(
                     by,
                 });
             }
-            sqlx::query("UPDATE work_packages SET worker = $2 WHERE id = $1")
+            sqlx::query("UPDATE work_packages SET worker = $2, alive_at = NULL WHERE id = $1")
                 .bind(package.id)
                 .bind(actor.worker)
                 .execute(&mut **tx)
@@ -1295,6 +1322,8 @@ impl Store {
     /// the backlog with nothing blocking it and all it needs in what that uz
     /// `has`: there the first by priority, and at one priority the one that
     /// needs more, so a uz that can do much isn't on what any other could do.
+    /// `first` goes before all of those when it's ready: the package that uz
+    /// was on before, whose work so far is in its checkout.
     /// The log says what put it first. Any number of uz may ask at once: each
     /// gets a package of its own.
     /// One whose body doesn't match its approval (changed behind the
@@ -1306,6 +1335,7 @@ impl Store {
         actor: impl Into<By<'_>>,
         machine: &str,
         has: &[String],
+        first: Option<&str>,
     ) -> WorkResult<Option<WorkPackage>> {
         let actor = actor.into();
         let has = needs::understood(has);
@@ -1329,6 +1359,7 @@ impl Store {
         ready.sort_by_key(|(score, _, p)| {
             use std::cmp::Reverse;
             (
+                first != Some(p.key.as_str()),
                 Reverse(*score),
                 Reverse(p.priority),
                 Reverse(p.needs.len()),
@@ -1360,6 +1391,10 @@ impl Store {
             let why = match &project.key {
                 Some(key) => format!("{key} {}, {}", project.title, project.why),
                 None => project.why.clone(),
+            };
+            let why = match first == Some(package.key.as_str()) {
+                true => format!("this uz was on it before; {why}"),
+                false => why,
             };
             match apply(&mut tx, &package, actor, &Action::Start { why }).await {
                 Ok(()) => return self.commit_and_read(tx, &package.key).await.map(Some),
@@ -1881,7 +1916,9 @@ mod tests {
             Action::Park { .. } => &[(InProgress, Parked), (Backlog, Parked)],
             Action::Answer { .. } => &[(Parked, Backlog)],
             Action::Finish { .. } => &[(InProgress, Review)],
-            Action::HandBack { .. } => &[(InProgress, Backlog)],
+            Action::HandBack { .. } | Action::Return { .. } | Action::Lose { .. } => {
+                &[(InProgress, Backlog)]
+            }
             Action::Accept => &[(Review, Done)],
             Action::Reopen { .. } => &[(Review, Backlog)],
             Action::Drop { .. } => &[
@@ -2305,7 +2342,7 @@ mod tests {
         assert!(matches!(early, Err(WorkError::Refused { .. })));
         let approved = approve(store, key, &person).await;
         let taken = store
-            .next_work_package(&drive, "", &[])
+            .next_work_package(&drive, "", &[], None)
             .await
             .unwrap()
             .unwrap();
@@ -2442,7 +2479,7 @@ mod tests {
             .unwrap();
 
         let next = store
-            .next_work_package(&drive, "", &[])
+            .next_work_package(&drive, "", &[], None)
             .await
             .unwrap()
             .unwrap();
@@ -2462,13 +2499,16 @@ mod tests {
         assert_eq!(event.to_state, Some(State::Proposal));
 
         let next = store
-            .next_work_package(&drive, "", &[])
+            .next_work_package(&drive, "", &[], None)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(&next.key, low);
         assert_eq!(
-            store.next_work_package(&drive, "", &[]).await.unwrap(),
+            store
+                .next_work_package(&drive, "", &[], None)
+                .await
+                .unwrap(),
             None
         );
 
@@ -2481,7 +2521,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            store.next_work_package(&drive, "", &[]).await.unwrap(),
+            store
+                .next_work_package(&drive, "", &[], None)
+                .await
+                .unwrap(),
             None
         );
         store
@@ -2489,7 +2532,7 @@ mod tests {
             .await
             .unwrap();
         let next = store
-            .next_work_package(&drive, "", &[])
+            .next_work_package(&drive, "", &[], None)
             .await
             .unwrap()
             .unwrap();

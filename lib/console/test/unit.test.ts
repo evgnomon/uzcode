@@ -51,6 +51,7 @@ import {
   byProject,
   proposedParts,
   words,
+  lifeText,
   workerOf,
   workHref,
   type WorkEvent,
@@ -651,6 +652,17 @@ test("a package names the uz on it, or that handed it in", () => {
   assert.equal(workerOf({ state: "in_progress" }), null);
 });
 
+test("a package in progress says when its uz was last heard of, and when it went silent", () => {
+  const now = Date.parse("2026-12-31T12:00:00Z");
+  const life = (alive_at: string | null, silent = false) => lifeText({ state: "in_progress", alive_at, silent }, now);
+  assert.equal(life("2026-12-31T11:58:00Z"), "heard of 2 min ago");
+  assert.equal(life("2026-12-31T11:51:00Z", true), "gone silent, last heard of 9 min ago");
+  // One from before it could say so, and an API from before it.
+  assert.equal(life(null), null);
+  assert.equal(lifeText({ state: "in_progress" }, now), null);
+  assert.equal(lifeText({ state: "review", alive_at: "2026-12-31T11:58:00Z" }, now), null);
+});
+
 test("needs are kind:name, as the API keeps them", () => {
   assert.deepEqual(parseNeeds("Tool:podman, kube:core kube:core"), ["kube:core", "tool:podman"]);
   assert.deepEqual(parseNeeds("  "), []);
@@ -674,6 +686,8 @@ test("a package's links go to the forge, its log says who did what", async () =>
   assert.equal(eventText(ev("answer", "review", "in_progress")), "reopened it");
   assert.equal(eventText(ev("answer", "parked", "backlog")), "answered");
   assert.equal(eventText(ev("comment", null, null)), "commented");
+  assert.equal(eventText(ev("update", null, null)), "said");
+  assert.equal(eventText(ev("update", "in_progress", "backlog")), "put it back in the backlog");
   assert.equal(eventText(ev("edit", "backlog", "proposal")), "edited it, back to proposal");
   const log = [ev("decision", "in_progress", "parked"), ev("answer", "parked", "backlog"), { ...ev("decision", "in_progress", "parked"), id: 9 }];
   assert.equal(lastOf(log, "decision")?.id, 9);
