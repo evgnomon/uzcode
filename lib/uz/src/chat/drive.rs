@@ -46,8 +46,11 @@
 //!   account, which the board has let into the repositories the package
 //!   names (`/forge`) and which can't write to their primary branch. The
 //!   token is in the commands' reach only while the turn runs (see
-//!   [`trace`]). Handing in opens a pull request for each branch, linked to
-//!   the package, and accepting the package merges it: the board does both.
+//!   [`trace`]). `drive merge` has the board open a pull request for each
+//!   branch and merge it once its checks pass: the package's approval is the
+//!   yes to it, so a turn can put its work live and prove it. What isn't
+//!   merged by then gets its pull request on handing in, and accepting the
+//!   package merges it.
 //!   A board with no such account gets no work done on it.
 //! - Around the packages, turns of its own keep the run going
 //!   (uzcode/uzcode#228). A runway turn goes first when two or more
@@ -194,6 +197,10 @@ static GRANTED: Mutex<BTreeSet<Kind>> = Mutex::new(BTreeSet::new());
 /// The kinds refused this turn: one question goes up for each.
 static REFUSED: Mutex<BTreeSet<Kind>> = Mutex::new(BTreeSet::new());
 
+/// Removing files outside the work tree was refused this turn without a
+/// question: the next time puts it to a person.
+static WARNED: AtomicBool = AtomicBool::new(false);
+
 /// The turn was told of the changes nobody committed as it handed its
 /// package back: the second time, they're somebody else's.
 static UNCOMMITTED_SAID: AtomicBool = AtomicBool::new(false);
@@ -216,6 +223,8 @@ enum Did {
     Decided,
     Parked,
     Proposed,
+    /// Its work merged into the primary branch.
+    Merged,
     /// Left for a uz that has what the package needs.
     Left,
 }
@@ -1337,6 +1346,7 @@ fn set_package(key: Option<String>) {
     GRANTED.lock().unwrap_or_else(|e| e.into_inner()).clear();
     REFUSED.lock().unwrap_or_else(|e| e.into_inner()).clear();
     UNCOMMITTED_SAID.store(false, Ordering::Relaxed);
+    WARNED.store(false, Ordering::Relaxed);
     *PACKAGE.lock().unwrap_or_else(|e| e.into_inner()) = key;
 }
 
@@ -1373,10 +1383,9 @@ pub(super) async fn refuses(command: &str) -> Option<String> {
             format!("git push origin HEAD:refs/heads/{}", packages::branch(&key))
         });
         return Some(format!(
-            "refused in code: {}. The primary branch takes nothing from drive directly, and no \
-             yes on the board changes that. Push the work to its own branch instead ({branch}): \
-             handing in the package opens a pull request from it, and accepting the package \
-             merges that.",
+            "refused in code: {}. The primary branch takes nothing from drive directly. Push the \
+             work to its own branch instead ({branch}), then call drive merge: it opens the pull \
+             request and merges it, on the package's approval. Don't ask a person for it.",
             refusal.why
         ));
     }
@@ -1392,6 +1401,16 @@ pub(super) async fn refuses(command: &str) -> Option<String> {
              else take a way that doesn't need it."
         ));
     };
+    // Mostly a scratch file the work can do without: no question for that,
+    // until uz wants it a second time.
+    if refusal.kind == Kind::Remove && !WARNED.swap(true, Ordering::Relaxed) {
+        return Some(format!(
+            "{head} Leave it where it is and carry on: a scratch file needs no cleaning up, and \
+             one made under {} by its whole path can go. Nobody was asked. Only if the work \
+             itself can't be done without removing this, run it again, and uz asks a person.",
+            std::env::temp_dir().display()
+        ));
+    }
     let first = REFUSED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1585,6 +1604,10 @@ async fn digest(run: Run) {
             })
             .collect(),
     ));
+    let merged = mine(Did::Merged);
+    if !merged.is_empty() {
+        text.push_str(&section("Merged, on their approval", merged));
+    }
     text.push_str(&section(
         "Decided on its own (in their logs)",
         decided.clone(),
@@ -1754,12 +1777,45 @@ pub(super) async fn tool(args: &Value) -> Result<String> {
                 way.repo, way.login, way.branch, way.base, way.forge
             ))
         }
+        "merge" => merge().await,
         "propose" => propose(args).await,
         other => Err(anyhow!(
             "there is no drive action '{other}'; one of remember, decide, park, needs, title, \
-             repo, propose"
+             repo, merge, propose"
         )),
     }
+}
+
+/// `drive merge`: what's pushed of the package the turn is on, merged into
+/// the primary branches by the board. The package's approval is the yes to
+/// it, so nobody is asked.
+async fn merge() -> Result<String> {
+    let key = current_package().context("no turn on a package, so nothing to merge")?;
+    let runner = packages::runner()?;
+    let left = trace::left(&key, &checkouts_of(&runner.show(&key).await?, seat()));
+    if !left.unpushed.is_empty() {
+        bail!(
+            "nothing is merged yet: these commits aren't pushed: {}. git push origin {} first",
+            left.unpushed.join("; "),
+            packages::branch(&key)
+        );
+    }
+    let merged = runner.merge(&key).await?;
+    if merged.is_empty() {
+        return Ok(format!(
+            "nothing to merge: the primary branch has all that's pushed on {}",
+            packages::branch(&key)
+        ));
+    }
+    let merged = merged.join(", ");
+    note(&format!("{key} merged: {merged}"));
+    keep(&format!("merged {key}: {merged}"));
+    log(&key, Did::Merged, &merged);
+    Ok(format!(
+        "merged {merged}. git fetch origin has it on the primary branch; carry on with what \
+         comes after: deploy, install, and prove it. For another change, commit on top of \
+         origin/HEAD, push the branch and merge again"
+    ))
 }
 
 /// `drive decide` and `drive park` on a work package: a decision goes in
@@ -1876,13 +1932,18 @@ pub(super) fn tool_spec() -> Value {
                         coming packages that way). title gives the package the turn is on a better \
                         title. repo has drive's forge account let into another \
                         repository the package names (repo), so git can push its branch \
-                        there. propose makes a new package under uz's name \
+                        there. merge has the work pushed on the package's branch merged into \
+                        the primary branch, once its checks pass: the package's approval is the \
+                        yes to it, so never park to ask for a merge, a push, a deploy or an \
+                        install. propose makes a new package under uz's name \
                         (title, body, repo, and the packages and issues it comes from), which \
                         waits as a proposal until a person approves it: uz never approves.",
         "parameters": {"type": "object", "properties": {
             "action": {
                 "type": "string",
-                "enum": ["remember", "decide", "park", "needs", "title", "repo", "propose"],
+                "enum": [
+                    "remember", "decide", "park", "needs", "title", "repo", "merge", "propose",
+                ],
                 "description": "what to do",
             },
             "package": string("for decide, park and needs, the package's key (WP-7); without \

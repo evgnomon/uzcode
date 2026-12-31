@@ -160,7 +160,12 @@ impl Runner {
             .header("x-api-key", &self.key)
             // Which uz is calling: they're all uz-drive to the API.
             .header("x-uz-worker", &self.worker)
-            .timeout(Duration::from_secs(30));
+            // Forgejo takes over a minute to merge into a big repository,
+            // and a package may have work in a few.
+            .timeout(Duration::from_secs(match path.ends_with("/merge") {
+                true => 900,
+                false => 30,
+            }));
         if let Some(body) = body {
             request = request.json(&body);
         }
@@ -284,6 +289,18 @@ impl Runner {
         let way = self.call(Method::POST, &path, Some(json!({"repo": repo})));
         serde_json::from_value(way.await?.unwrap_or_default())
             .context("the board said nothing about how to push")
+    }
+
+    /// Has what's pushed of the package this uz is on merged, on its
+    /// approval; the pull requests that were.
+    pub(super) async fn merge(&self, key: &str) -> Result<Vec<String>> {
+        let path = format!("/work/{}/merge", package_key(key)?);
+        let answer = self.call(Method::POST, &path, Some(json!({}))).await?;
+        let merged = answer.unwrap_or_default();
+        let merged = merged["merged"].as_array().into_iter().flatten();
+        Ok(merged
+            .filter_map(|m| m.as_str().map(str::to_string))
+            .collect())
     }
 
     /// Writes drive's word in the package's log.
@@ -810,16 +827,23 @@ pub(super) fn prompt(
          origin/HEAD into it when that has moved), else a new one from the newest primary \
          branch, main or master or whatever it's called there (git checkout -b {branch} \
          origin/HEAD). You push as {login}, drive's own account on the forge, which can write \
-         only to repositories the package names, and there not to the primary branch: no yes \
-         on the board changes that. git has its token already: never look for it, print it or \
-         write it anywhere. When the work touches another repository the package names, drive \
-         repo lets you in there.\n\n\
-         Finish it so that a person can take it as it is: build, test, commit, push the branch \
-         (git push origin {branch}). Where a repository's own rules end a task with a push to \
-         the primary branch, this is what it means here. Don't open a pull request or merge \
-         one: once your turn ends, uz hands {key} in, which opens one from {branch} in each \
-         repository and links it, and accepting {key} merges it. What can only be done after \
-         that (a deploy of what's on the primary branch, say), name in your summary. uz adds \
+         only to repositories the package names, and there not to the primary branch: what \
+         gets there goes through drive merge. git has its token already: never look for it, \
+         print it or write it anywhere. When the work touches another repository the package \
+         names, drive repo lets you in there.\n\n\
+         Finish it all the way yourself: build, test, commit, push the branch (git push origin \
+         {branch}), then call drive merge. It opens a pull request from {branch} in each \
+         repository, and merges it once its checks pass. Where a repository's own rules end a \
+         task with a push to the primary branch, this is what it means here. After it, git \
+         fetch, then deploy, install and prove what the body or the repository's rules ask \
+         for, from the primary branch. The approval is the yes to all of that: merging, \
+         pushing, deploying and installing this package's work is never a question, not for \
+         drive park and not for your summary. When drive merge says what's in the way (a \
+         conflict, a check that fails or still runs), see to it and call it again. When the \
+         work needs that of another approved package that isn't merged yet, merge its branch \
+         into yours. Only when the body, or a person's word on the package, says that someone \
+         looks first or merges it themselves, leave the merge out: handing {key} in opens the \
+         pull request, and accepting {key} merges it. uz adds \
          the trailers to each commit itself (`Work-Package: {key}`, `Approved-by`, \
          `Approved-sha`, `Agent` and a `Refs` for each linked issue) and links the pushed ones \
          to {key}; a commit may close a linked issue with a Fixes line, once it's merged. Then \
@@ -843,7 +867,8 @@ const BOARD_ALONE: &str = "Nobody is at the terminal: the people who approve, an
      accept work with you through the board, when they come by, and have the last word. \
      ask_user doesn't wait for them, and nothing you run may wait on a terminal. uz can't \
      approve, answer, accept, edit or drop a package: what it proposes waits as a proposal \
-     until a person approves it.";
+     until a person approves it. Approving a package is the yes to merge, push, deploy and \
+     install its work: never ask for that, and never propose a package only to do it.";
 
 fn date(value: &Value) -> &str {
     text(value).get(..10).unwrap_or("?")
@@ -1245,6 +1270,8 @@ mod tests {
         assert!(out.contains("(git push origin wp-7)"), "{out}");
         assert!(out.contains("git checkout -b wp-7 origin/HEAD"), "{out}");
         assert!(out.contains("You push as uz-drive"), "{out}");
+        assert!(out.contains("then call drive merge"), "{out}");
+        assert!(out.contains("is never a question"), "{out}");
         assert!(out.contains("accepting WP-7 merges it"), "{out}");
     }
 

@@ -1567,7 +1567,7 @@ function Review({ wp, onChanged }: { wp: WorkDetail; onChanged: () => void }) {
           <Button size="sm" variant="outline" disabled={busy} onClick={() => setReopening(true)}>
             Reopen…
           </Button>
-          <span className="text-xs text-muted-foreground">Accepting merges its pull request. Look at that and the session below first.</span>
+          <span className="text-xs text-muted-foreground">A pull request that's still open is merged when you accept. Look at that and the session below first.</span>
         </div>
       )}
     </section>

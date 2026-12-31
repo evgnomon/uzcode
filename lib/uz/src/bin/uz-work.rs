@@ -231,8 +231,8 @@ enum Command {
         #[arg(long, value_name = "N", conflicts_with = "text")]
         option: Option<usize>,
     },
-    /// Accept what drive handed in for review: its pull requests are merged,
-    /// and it's done.
+    /// Accept what drive handed in for review: it's done, and a pull request
+    /// that's still open is merged.
     Accept { key: String },
     /// Send a review back to drive, with notes on what's left.
     Reopen {
