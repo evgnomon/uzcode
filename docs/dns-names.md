@@ -9,12 +9,10 @@ Every name has a line here saying what it's for. A name without one is a name
 to ask about. Which ending a new name gets is in
 [ADR-0007](adr/ADR-0007-uzcode-clusterlean-and-names.md), section 4.
 
-Compared on 2026-12-30 with `uz dns list <zone>`, which shows every record on
+Compared on 2026-12-31 with `uz dns list <zone>`, which shows every record on
 our name servers. The name servers' own records (`@` NS) aren't listed here.
 
-**Stays**: in use, and on the right ending. **Open**: from before the cluster,
-and nothing uses the name that we found, but something answers at its address,
-so it isn't removed yet.
+**Stays**: in use, and on the right ending.
 
 ## clusterlean.com
 
@@ -28,11 +26,9 @@ so it isn't removed yet.
 | `@` | MX, TXT (SPF) | Mail, on Microsoft 365, and who may send it | Stays |
 | `autodiscover` | CNAME | Microsoft 365: mail apps find their settings | Stays |
 | `enterpriseregistration`, `enterpriseenrollment` | CNAME | Microsoft 365: devices sign up | Stays |
-| `sip`, `lyncdiscover` | CNAME | Microsoft 365: Teams, once Skype. Microsoft's names behind them no longer resolve | Stays until said otherwise |
-| `_sip._tls`, `_sipfederationtls._tcp` | SRV | Microsoft 365: calls and chat with other companies | Stays |
+| `_sip._tls`, `_sipfederationtls._tcp` | SRV | Microsoft 365: calls and chat with other companies. The host `_sip._tls` names no longer resolves at Microsoft | Stays |
 | `mta`, `mlsend._domainkey` | CNAME, TXT | The mail sender (MailerSend): bounces and signatures | Stays |
-| `_dmarc` | TXT | What to do with forged mail. Reports go to `dmarc@clusterlean.com`, which Microsoft 365 turned away on 2026-12-30: that mailbox still has to be made | Stays |
-| `api`, `api.staging`, `na.staging`, `api.remote-env-setup`, `na.remote-env-setup`, `m1.de` | A | An older setup, at 138.201.220.215. A web server answers there, but its SSH keys aren't the ones we knew, and it isn't in our Hetzner Cloud project | Open: is that server ours? |
+| `_dmarc` | TXT | What to do with forged mail. Reports go to `dmarc@clusterlean.net`, on our own mail server | Stays |
 
 ## clusterlean.net
 
@@ -45,10 +41,10 @@ so it isn't removed yet.
 | `@` | MX, TXT (SPF) | Mail, on our own server, and who may send it | Stays |
 | `_imaps`, `_pop3s`, `_submission`, `_submissions`, `_jmap`, `_caldavs`, `_carddavs` (`._tcp`) | SRV | Mail apps find their settings | Stays |
 | `_dmarc`, `_smtp._tls` | TXT | What to do with forged mail, and where reports go | Stays |
+| `clusterlean.com._report._dmarc` | TXT | Lets clusterlean.com's DMARC reports come to `dmarc@clusterlean.net`, another address of `admin@` | Stays |
 | `v1-ed25519-20261010._domainkey`, `v1-rsa-20261010._domainkey` | TXT | Mail's signatures | Stays |
 | `out.mail` | A | The address our mail goes out from | Stays |
 | `shadow` | A | The bastion, a server of ours: `uz image push` and `pull` go through it | Stays |
-| `rasanak` | A | An older server, at 167.233.79.126. SSH answers there, but its keys aren't the ones we knew, and it isn't in our Hetzner Cloud project | Open: may it go? |
 
 ## clusterlean.org
 
@@ -59,11 +55,33 @@ so it isn't removed yet.
 
 ## Removed
 
-On 2026-12-30 (WP-51), because nothing used them and nothing answered:
+Each with its old record, so a name can be put back:
+`uz dns add <zone> <name> <type> <content>`. Every TTL was 3600.
 
-- clusterlean.com: `amplify`, `asuid.amplify` and `chat`. Two pointed at names
-  at hosting providers that no longer exist, which someone else could have
-  claimed.
-- clusterlean.net: `git` (git is on `.com`) and `worker-1.rasanak`.
+On 2026-12-30 (WP-51), because nothing used them and nothing answered. `amplify`
+and `chat` pointed at names at hosting providers that no longer exist, which
+someone else could have claimed:
 
-The old records are in the package's log.
+| Zone | Name | Old record |
+|---|---|---|
+| clusterlean.com | `amplify` | CNAME `amplify44.azurewebsites.net.` |
+| clusterlean.com | `asuid.amplify` | TXT `3B1573A3398AD32F6CDF4F6C1A32C98B9D3A37119F3457FD6D8A152EF5045E0E` |
+| clusterlean.com | `chat` | CNAME `rocketchat-vhsqu-u12445.vm.elestio.app.` |
+| clusterlean.net | `git` (git is on `.com`) | CNAME `clusterlean.net.` |
+| clusterlean.net | `worker-1.rasanak` | A `95.217.156.4` |
+
+On 2026-12-31 (WP-51). Something answers at these two addresses, but neither is
+in our Hetzner Cloud project or our UpCloud account, and nothing used the names.
+Whoever has the servers could have served pages under them:
+
+| Zone | Name | Old record |
+|---|---|---|
+| clusterlean.com | `api`, `api.staging`, `na.staging`, `api.remote-env-setup`, `na.remote-env-setup`, `m1.de` | A `138.201.220.215` |
+| clusterlean.net | `rasanak` | A `167.233.79.126` |
+
+And Microsoft 365's old names for Skype, which no longer resolve at Microsoft:
+
+| Zone | Name | Old record |
+|---|---|---|
+| clusterlean.com | `sip` | CNAME `sipdir.online.lync.com.` |
+| clusterlean.com | `lyncdiscover` | CNAME `webdir.online.lync.com.` |
