@@ -193,6 +193,8 @@ impl Store {
             "oauth_codes",
             "refresh_tokens",
             "email_codes",
+            "login_steps",
+            "authenticator_setups",
             "passkey_challenges",
             "spent_challenges",
         ] {

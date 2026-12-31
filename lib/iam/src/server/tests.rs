@@ -21,7 +21,9 @@ use super::config::Settings;
 use super::mail::{Mailer, Sent};
 use super::passkey::{self, soft::Authenticator};
 use super::store::Store;
-use super::{App, accounts, break_glass, captcha, command, first_owner, import, routes};
+use super::{
+    App, accounts, authenticator, break_glass, captcha, command, first_owner, import, routes,
+};
 
 const CALLBACK: &str = "https://git.example.com/user/oauth2/clusterlean/callback";
 const SECRET: &str = "forgejo-secret";
@@ -54,6 +56,8 @@ async fn fresh_database() -> Option<String> {
 struct TestApp {
     app: Arc<App>,
     mail: Arc<Mutex<Vec<Sent>>>,
+    /// The secret of each account's authenticator app, by email.
+    apps: Mutex<BTreeMap<String, Vec<u8>>>,
 }
 
 async fn app() -> Option<TestApp> {
@@ -99,6 +103,7 @@ async fn app_with(change: impl FnOnce(&mut Settings)) -> Option<TestApp> {
     settings.stripe = None;
     // An easy bot check, as a debug build hashes slowly.
     settings.captcha_max_number = 1000;
+    settings.app_required = true;
     change(&mut settings);
     let store = Store::connect(&settings.database_url).await.unwrap();
     store.migrate().await.unwrap();
@@ -113,16 +118,111 @@ async fn app_with(change: impl FnOnce(&mut Settings)) -> Option<TestApp> {
         http: reqwest::Client::new(),
         price: Default::default(),
     });
-    Some(TestApp { app, mail })
+    Some(TestApp {
+        app,
+        mail,
+        apps: Mutex::default(),
+    })
 }
 
 impl TestApp {
     fn last_code(&self, to: &str) -> String {
         let mail = self.mail.lock().unwrap();
-        let sent = mail.iter().rev().find(|m| m.to == to).expect("a mail");
+        let sent = mail
+            .iter()
+            .rev()
+            .find(|m| m.to == to && m.subject.contains(" is your "))
+            .expect("a mail with a code");
         sent.subject[..6].to_string()
     }
+
+    /// The mails `to` got with `says` in the subject.
+    fn mails(&self, to: &str, says: &str) -> usize {
+        let mail = self.mail.lock().unwrap();
+        mail.iter()
+            .filter(|m| m.to == to && m.subject.contains(says))
+            .count()
+    }
+
+    /// What the app of `email` shows `steps` codes from now.
+    fn shows(&self, email: &str, steps: i64) -> String {
+        let step = authenticator::step_of(chrono::Utc::now()) + steps;
+        authenticator::code_at(&self.apps.lock().unwrap()[email], step)
+    }
+
+    /// The code of `email`'s app now, one it hasn't used: the tests don't
+    /// wait half a minute for the next.
+    async fn app_code(&self, email: &str) -> String {
+        sqlx::query(
+            "UPDATE authenticators SET last_step = 0
+              WHERE user_id = (SELECT id FROM users WHERE email = $1)",
+        )
+        .bind(email)
+        .execute(&self.app.store.pool)
+        .await
+        .unwrap();
+        self.shows(email, 0)
+    }
 }
+
+/// Six digits that are none of the codes `email`'s app shows around now.
+fn wrong_code(t: &TestApp, email: &str) -> String {
+    let near: Vec<String> = (-2..=2).map(|n| t.shows(email, n)).collect();
+    (0..)
+        .map(|n| format!("{n:06}"))
+        .find(|c| !near.contains(c))
+        .unwrap()
+}
+
+/// Sets up an app at `base` (`/auth/app` in a login, `/account/app` on the
+/// account's page), begun with `code`; the answer to its first code.
+async fn set_up_app(
+    t: &TestApp,
+    browser: &mut Browser,
+    base: &str,
+    email: &str,
+    code: &str,
+) -> Answer {
+    let shown = browser
+        .post(&format!("{base}/setup"), json!({"code": code}))
+        .await;
+    assert_eq!(shown.status, StatusCode::OK, "{}", shown.body);
+    let secret = authenticator::secret_of(shown.body["secret"].as_str().unwrap());
+    t.apps.lock().unwrap().insert(email.into(), secret);
+    browser
+        .post(
+            &format!("{base}/confirm"),
+            json!({"code": t.shows(email, 0)}),
+        )
+        .await
+}
+
+/// The first step of a login: the password.
+async fn password(browser: &mut Browser, email: &str, password: &str) -> Answer {
+    browser
+        .post(
+            "/auth/email/login",
+            json!({"email": email, "password": password}),
+        )
+        .await
+}
+
+/// Logs in with the password and the app's code.
+async fn log_in(t: &TestApp, browser: &mut Browser, email: &str, with: &str) {
+    let answer = password(browser, email, with).await;
+    assert_eq!(answer.status, StatusCode::ACCEPTED, "{}", answer.body);
+    assert_eq!(answer.body["app"], true, "{}", answer.body);
+    let code = t.app_code(email).await;
+    let answer = browser.post(APP, json!({"code": code})).await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+}
+
+/// Whether `browser` is logged in.
+async fn logged_in(browser: &mut Browser) -> bool {
+    !browser.get("/account").await.body["user"].is_null()
+}
+
+const APP: &str = "/auth/app/verify";
 
 struct Answer {
     status: StatusCode,
@@ -223,7 +323,14 @@ async fn sign_up(t: &TestApp, browser: &mut Browser, username: &str, email: &str
     let answer = browser
         .post("/auth/email/verify", json!({"code": code}))
         .await;
-    assert_eq!(answer.status, StatusCode::CREATED, "{}", answer.body);
+    if t.app.settings.app_required {
+        assert_eq!(answer.status, StatusCode::ACCEPTED, "{}", answer.body);
+        assert_eq!(answer.body["setup"], true, "{}", answer.body);
+        let answer = set_up_app(t, browser, "/auth/app", email, "").await;
+        assert_eq!(answer.status, StatusCode::CREATED, "{}", answer.body);
+    } else {
+        assert_eq!(answer.status, StatusCode::CREATED, "{}", answer.body);
+    }
 }
 
 fn claims(token: &str) -> Value {
@@ -321,18 +428,7 @@ async fn a_sign_up_makes_an_identity_with_no_permissions() {
 
     // A log in elsewhere, then a reset that logs out everywhere.
     let mut other = Browser::new(&t);
-    let answer = other
-        .post(
-            "/auth/email/login",
-            json!({"email": "ada@example.com", "password": "0123456789"}),
-        )
-        .await;
-    assert_eq!(answer.status, StatusCode::ACCEPTED);
-    let code = t.last_code("ada@example.com");
-    let answer = other
-        .post("/auth/email/verify", json!({"code": code}))
-        .await;
-    assert_eq!(answer.status, StatusCode::OK);
+    log_in(&t, &mut other, "ada@example.com", "0123456789").await;
     let mut forgot = Browser::new(&t);
     forgot
         .post(
@@ -344,7 +440,11 @@ async fn a_sign_up_makes_an_identity_with_no_permissions() {
     let answer = forgot
         .post("/auth/email/verify", json!({"code": code}))
         .await;
-    assert_eq!(answer.status, StatusCode::OK);
+    assert_eq!(answer.status, StatusCode::ACCEPTED);
+    assert_eq!(answer.body["app"], true);
+    let code = t.app_code("ada@example.com").await;
+    let answer = forgot.post(APP, json!({"code": code})).await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
     assert_eq!(ada.get("/account").await.body["user"], Value::Null);
     assert_eq!(other.get("/account").await.body["user"], Value::Null);
     assert_eq!(forgot.get("/account").await.body["user"]["username"], "ada");
@@ -440,11 +540,13 @@ async fn signup_needs_a_solved_challenge() {
     refused(&answer, "a reused one");
     assert_eq!(t.mail.lock().unwrap().len(), 1, "no mail for a reused one");
 
-    // And the code it mailed finishes the sign up.
+    // And the code it mailed goes on with the sign up.
     let code = t.last_code("ada@example.com");
     let answer = browser
         .post("/auth/email/verify", json!({"code": code}))
         .await;
+    assert_eq!(answer.status, StatusCode::ACCEPTED, "{}", answer.body);
+    let answer = set_up_app(&t, &mut browser, "/auth/app", "ada@example.com", "").await;
     assert_eq!(answer.status, StatusCode::CREATED, "{}", answer.body);
     assert_eq!(
         browser.get("/account").await.body["user"]["username"],
@@ -534,8 +636,8 @@ async fn a_stranger_cannot_lock_the_owner_out() {
     let login = async |browser: &mut Browser| {
         let answer = post_from(browser, "/auth/email/login", "10.0.0.1", right.clone()).await;
         assert_eq!(answer.status, StatusCode::ACCEPTED, "{}", answer.body);
-        let code = t.last_code("ada@example.com");
-        let answer = post_from(browser, VERIFY, "10.0.0.1", json!({"code": code})).await;
+        let code = t.app_code("ada@example.com").await;
+        let answer = post_from(browser, APP, "10.0.0.1", json!({"code": code})).await;
         assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
     };
     login(&mut Browser::new(&t)).await;
@@ -557,7 +659,6 @@ async fn a_stranger_cannot_lock_the_owner_out() {
 
     // A reset for nobody: the same answer, no mail, no row, and its code
     // page says wrong as a live one would.
-    let mailed = t.mail.lock().unwrap().len();
     let mut nobody = Browser::new(&t);
     let answer = post_from(
         &mut nobody,
@@ -569,7 +670,7 @@ async fn a_stranger_cannot_lock_the_owner_out() {
     assert_eq!(answer.status, StatusCode::ACCEPTED, "{}", answer.body);
     assert_eq!(answer.body["email"], "nobody@example.com");
     assert!(nobody.cookies.contains_key("iam_otp"));
-    assert_eq!(t.mail.lock().unwrap().len(), mailed, "no mail");
+    assert_eq!(t.mails("nobody@example.com", ""), 0, "no mail");
     let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM email_codes WHERE email = $1")
         .bind("nobody@example.com")
         .fetch_one(&t.app.store.pool)
@@ -2070,11 +2171,27 @@ async fn a_user_sees_and_exports_what_is_held_on_them() {
     assert!(all["passkeys"][0]["public_key"].is_string(), "{all}");
     assert_eq!(all["sessions"].as_array().unwrap().len(), 1);
     assert_eq!(all["authorizations"][0]["client_id"], "console");
+    assert_eq!(all["authenticator"]["recovery_codes_left"], 10, "{all}");
+    assert_eq!(all["mail_code"], false);
     assert!(all["not_included"].is_string());
     // Nothing that would let anyone in.
     let text = all.to_string();
     for secret in ["password_hash", "token_hash", "code_hash", "$argon2"] {
         assert!(!text.contains(secret), "{secret} in {text}");
+    }
+    // The app's secret least of all, as it is or as it's kept.
+    let secret = t.apps.lock().unwrap()["ada@example.com"].clone();
+    let sealed: Vec<u8> = sqlx::query_scalar("SELECT secret FROM authenticators")
+        .fetch_one(&t.app.store.pool)
+        .await
+        .unwrap();
+    assert!(!sealed.windows(secret.len()).any(|w| w == secret));
+    for bytes in [&secret, &sealed] {
+        let base32 = data_encoding::BASE32_NOPAD.encode(bytes);
+        for shown in [STANDARD.encode(bytes), base32, format!("{bytes:?}")] {
+            assert!(!text.contains(&shown), "the app's secret in {text}");
+            assert!(!me.to_string().contains(&shown), "the app's secret in {me}");
+        }
     }
 
     // A site's token doesn't export, and nobody logged out does.
@@ -2120,16 +2237,9 @@ async fn deleting_an_account_takes_everything_and_needs_a_fresh_login() {
     let tokens = console_tokens(&t, &mut ada).await;
     // Logged in on a second browser too.
     let mut phone = Browser::new(&t);
-    phone
-        .post(
-            "/auth/email/login",
-            json!({"email": "ada@example.com", "password": "0123456789"}),
-        )
-        .await;
-    let code = t.last_code("ada@example.com");
-    phone
-        .post("/auth/email/verify", json!({"code": code}))
-        .await;
+    log_in(&t, &mut phone, "ada@example.com", "0123456789").await;
+    // And a login that waits for the app's code.
+    password(&mut Browser::new(&t), "ada@example.com", "0123456789").await;
     // Someone else, who stays.
     let mut bob = Browser::new(&t);
     sign_up(&t, &mut bob, "bob", "bob@example.com").await;
@@ -2170,7 +2280,15 @@ async fn deleting_an_account_takes_everything_and_needs_a_fresh_login() {
     assert_eq!(stale.status, StatusCode::FORBIDDEN, "{}", stale.body);
     assert_eq!(stale.body["passkey"], true);
     touch(&t, &mut ada, &mut key).await;
-    for table in ["sessions", "passkeys", "user_roles", "refresh_tokens"] {
+    for table in [
+        "sessions",
+        "passkeys",
+        "user_roles",
+        "refresh_tokens",
+        "authenticators",
+        "recovery_codes",
+        "login_steps",
+    ] {
         assert!(count(&t, table, id).await > 0, "{table}");
     }
 
@@ -2189,6 +2307,10 @@ async fn deleting_an_account_takes_everything_and_needs_a_fresh_login() {
         "user_roles",
         "refresh_tokens",
         "email_codes",
+        "authenticators",
+        "authenticator_setups",
+        "recovery_codes",
+        "login_steps",
     ] {
         assert_eq!(count(&t, table, id).await, 0, "{table}");
     }
@@ -2263,4 +2385,528 @@ async fn deleting_an_account_cancels_billing_first() {
     assert_eq!(gone.body["billing_cancelled"], true);
     assert_eq!(stripe.lock().unwrap().cancelled, vec!["sub_1".to_string()]);
     assert!(store.who(&id).await.unwrap().is_none());
+}
+
+/// A reset for `email` as far as its mailed code; the answer to that.
+async fn reset_by_mail(t: &TestApp, browser: &mut Browser, email: &str, new: &str) -> Answer {
+    let answer = browser
+        .post(
+            "/auth/email/reset",
+            json!({"email": email, "password": new}),
+        )
+        .await;
+    assert_eq!(answer.status, StatusCode::ACCEPTED, "{}", answer.body);
+    let code = t.last_code(email);
+    browser.post(VERIFY, json!({"code": code})).await
+}
+
+/// Makes an account as one from before there were apps.
+async fn without_app(t: &TestApp, email: &str) {
+    let id = user_id(t, email).await;
+    assert!(t.app.store.remove_authenticator(&id).await.unwrap());
+}
+
+/// Waits for `to` to have been mailed something with `says` in its subject:
+/// such mails go out beside the answer.
+async fn told(t: &TestApp, to: &str, says: &str) -> bool {
+    for _ in 0..100 {
+        if t.mails(to, says) > 0 {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    false
+}
+
+/// The password alone, the password with a mailed code, and a reset with
+/// only the mailed code: none is a session, and such a reset leaves the old
+/// password as it was (#300).
+#[tokio::test]
+async fn the_mailbox_and_the_password_arent_enough() {
+    let Some(t) = app().await else {
+        return;
+    };
+    const ADA: &str = "ada@example.com";
+    let mut ada = Browser::new(&t);
+    sign_up(&t, &mut ada, "ada", ADA).await;
+
+    // The password alone: nothing is mailed, and it opens nothing.
+    let codes = t.mails(ADA, " is your ");
+    let mut eve = Browser::new(&t);
+    let answer = password(&mut eve, ADA, "0123456789").await;
+    assert_eq!(answer.status, StatusCode::ACCEPTED);
+    assert_eq!(answer.body, json!({"app": true, "email": ADA}));
+    assert!(!eve.cookies.contains_key("iam_session"));
+    assert_eq!(t.mails(ADA, " is your "), codes, "no mailed code");
+    assert!(!logged_in(&mut eve).await);
+    let authorize = eve.get(&authorize_path()).await;
+    assert!(authorize.location().starts_with("/login"), "no code either");
+    // Nor can it set up an app of its own.
+    let answer = eve.post("/auth/app/setup", json!({})).await;
+    assert_eq!(answer.status, StatusCode::GONE, "{}", answer.body);
+
+    // The mailed code isn't one the app shows, whoever asked for it.
+    let mut eve = Browser::new(&t);
+    let answer = reset_by_mail(&t, &mut eve, ADA, "eve's password").await;
+    assert_eq!(answer.status, StatusCode::ACCEPTED, "{}", answer.body);
+    assert_eq!(answer.body["app"], true);
+    assert!(!logged_in(&mut eve).await);
+    // Every try fails, and after five it has to start again.
+    for _ in 0..5 {
+        let answer = eve.post(APP, json!({"code": wrong_code(&t, ADA)})).await;
+        assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{}", answer.body);
+    }
+    let answer = eve.post(APP, json!({"code": t.shows(ADA, 0)})).await;
+    assert_eq!(answer.status, StatusCode::GONE, "{}", answer.body);
+    assert!(!logged_in(&mut eve).await);
+
+    // The old password is still the one, and Ada is still logged in.
+    assert!(logged_in(&mut ada).await);
+    let answer = password(&mut Browser::new(&t), ADA, "eve's password").await;
+    assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
+    log_in(&t, &mut Browser::new(&t), ADA, "0123456789").await;
+
+    // The password and a mailed code, begun before Ada had her app.
+    without_app(&t, ADA).await;
+    let mut eve = Browser::new(&t);
+    let answer = password(&mut eve, ADA, "0123456789").await;
+    assert_eq!(answer.body["code"], true, "{}", answer.body);
+    let code = t.last_code(ADA);
+    sqlx::query(
+        "INSERT INTO authenticators (user_id, secret, last_step, set_up_at)
+         SELECT id, '\\x00', 0, now() FROM users WHERE email = $1",
+    )
+    .bind(ADA)
+    .execute(&t.app.store.pool)
+    .await
+    .unwrap();
+    let answer = eve.post(VERIFY, json!({"code": code})).await;
+    assert_eq!(answer.status, StatusCode::ACCEPTED, "{}", answer.body);
+    assert_eq!(answer.body["app"], true, "{}", answer.body);
+    assert!(!logged_in(&mut eve).await);
+}
+
+/// A code of the app works once, a recovery code too; wrong ones are
+/// limited per account, whichever login they come through.
+#[tokio::test]
+async fn codes_work_once_and_wrong_ones_are_limited() {
+    let Some(t) = app().await else {
+        return;
+    };
+    const ADA: &str = "ada@example.com";
+    let mut ada = Browser::new(&t);
+    sign_up(&t, &mut ada, "ada", ADA).await;
+    assert!(told(&t, ADA, "is set up").await);
+
+    // The app's.
+    let code = t.app_code(ADA).await;
+    let mut one = Browser::new(&t);
+    password(&mut one, ADA, "0123456789").await;
+    let answer = one.post(APP, json!({"code": code})).await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+    let mut two = Browser::new(&t);
+    password(&mut two, ADA, "0123456789").await;
+    let answer = two.post(APP, json!({"code": code})).await;
+    assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{}", answer.body);
+    assert!(
+        answer.body["detail"].as_str().unwrap().contains("used"),
+        "{}",
+        answer.body
+    );
+    assert!(!logged_in(&mut two).await);
+
+    // New recovery codes take a code: the session isn't enough.
+    let answer = ada.post("/account/app/recovery-codes", json!({})).await;
+    assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{}", answer.body);
+    let code = t.app_code(ADA).await;
+    let answer = ada
+        .post("/account/app/recovery-codes", json!({"code": code}))
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+    let codes: Vec<String> = serde_json::from_value(answer.body["recovery_codes"].clone()).unwrap();
+    assert_eq!(codes.len(), 10);
+    // Kept only as hashes.
+    let kept: Vec<String> = sqlx::query_scalar("SELECT code_hash FROM recovery_codes")
+        .fetch_all(&t.app.store.pool)
+        .await
+        .unwrap();
+    assert_eq!(kept.len(), 10);
+    for code in &codes {
+        let plain = code.replace('-', "");
+        assert!(!kept.iter().any(|k| k.contains(&plain)));
+        assert!(!kept.contains(&super::store::hash(&plain)), "keyed");
+    }
+
+    // A recovery code stands in for the app's, once.
+    let mut two = Browser::new(&t);
+    password(&mut two, ADA, "0123456789").await;
+    let answer = two.post(APP, json!({"code": codes[0]})).await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+    assert!(told(&t, ADA, "recovery code was used").await);
+    let me = two.get("/account").await.body;
+    assert_eq!(me["authenticator"]["recovery_codes_left"], 9, "{me}");
+    let mut three = Browser::new(&t);
+    password(&mut three, ADA, "0123456789").await;
+    let answer = three.post(APP, json!({"code": codes[0]})).await;
+    assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{}", answer.body);
+
+    // Three were wrong so far (one used code, one empty, one used recovery
+    // code); seven more and it's closed to the right one too.
+    for n in 0..7 {
+        let mut eve = Browser::new(&t);
+        password(&mut eve, ADA, "0123456789").await;
+        let answer = eve.post(APP, json!({"code": wrong_code(&t, ADA)})).await;
+        assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{n}");
+    }
+    let mut late = Browser::new(&t);
+    password(&mut late, ADA, "0123456789").await;
+    for code in [t.app_code(ADA).await, codes[1].clone()] {
+        let answer = late.post(APP, json!({"code": code})).await;
+        assert_eq!(answer.status, StatusCode::TOO_MANY_REQUESTS);
+    }
+    assert!(!logged_in(&mut late).await);
+    // Until the hour is over.
+    sqlx::query("UPDATE authenticators SET wrong_since = now() - interval '61 minutes'")
+        .execute(&t.app.store.pool)
+        .await
+        .unwrap();
+    log_in(&t, &mut Browser::new(&t), ADA, "0123456789").await;
+}
+
+/// A new account confirms its address and then has to set up its app; until
+/// then it has no session, and its next login brings it back there.
+#[tokio::test]
+async fn a_new_account_cant_go_on_without_an_app() {
+    let Some(t) = app().await else {
+        return;
+    };
+    const ADA: &str = "ada@example.com";
+    let mut ada = Browser::new(&t);
+    let altcha = solved(&mut ada).await;
+    ada.post(
+        "/auth/email/signup",
+        json!({"username": "ada", "email": ADA, "password": "0123456789", "altcha": altcha}),
+    )
+    .await;
+    let answer = ada.post(VERIFY, json!({"code": t.last_code(ADA)})).await;
+    assert_eq!(answer.status, StatusCode::ACCEPTED, "{}", answer.body);
+    assert_eq!(answer.body, json!({"setup": true, "email": ADA}));
+    assert!(!ada.cookies.contains_key("iam_session"));
+    assert!(!logged_in(&mut ada).await);
+    for path in ["/account/passkeys", "/account/export"] {
+        assert_eq!(ada.get(path).await.status, StatusCode::UNAUTHORIZED);
+    }
+    assert!(
+        ada.get(&authorize_path())
+            .await
+            .location()
+            .starts_with("/login")
+    );
+    // Its token isn't an app's code either.
+    let answer = ada.post(APP, json!({"code": "000000"})).await;
+    assert_eq!(answer.status, StatusCode::GONE);
+
+    // Left there, it logs in later: password, mailed code, and here again.
+    let mut later = Browser::new(&t);
+    let answer = password(&mut later, ADA, "0123456789").await;
+    assert_eq!(answer.body["code"], true, "{}", answer.body);
+    let answer = later.post(VERIFY, json!({"code": t.last_code(ADA)})).await;
+    assert_eq!(answer.body["setup"], true, "{}", answer.body);
+    assert!(!logged_in(&mut later).await);
+    // A wrong first code doesn't turn it on.
+    let shown = later.post("/auth/app/setup", json!({})).await;
+    assert_eq!(shown.headers[header::CACHE_CONTROL], "no-store");
+    assert!(shown.body["qr"]["path"].is_string());
+    let secret = authenticator::secret_of(shown.body["secret"].as_str().unwrap());
+    t.apps.lock().unwrap().insert(ADA.into(), secret);
+    let wrong = wrong_code(&t, ADA);
+    let answer = later
+        .post("/auth/app/confirm", json!({"code": wrong}))
+        .await;
+    assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
+    assert!(!logged_in(&mut later).await);
+    // The login left behind can't finish what this one began.
+    let answer = ada
+        .post("/auth/app/confirm", json!({"code": t.shows(ADA, 0)}))
+        .await;
+    assert_eq!(answer.status, StatusCode::GONE, "{}", answer.body);
+    // The right one does, shows ten recovery codes, and logs in.
+    let answer = later
+        .post("/auth/app/confirm", json!({"code": t.shows(ADA, 0)}))
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+    assert_eq!(answer.body["recovery_codes"].as_array().unwrap().len(), 10);
+    assert!(logged_in(&mut later).await);
+    // The code that proved it is used up, and the login left behind is over.
+    let mut again = Browser::new(&t);
+    password(&mut again, ADA, "0123456789").await;
+    let answer = again.post(APP, json!({"code": t.shows(ADA, -1)})).await;
+    assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{}", answer.body);
+    let answer = ada.post("/auth/app/setup", json!({})).await;
+    assert_eq!(answer.status, StatusCode::GONE);
+}
+
+/// The mailed code is off by default, asked for once the account turns it
+/// on, and never instead of the app's.
+#[tokio::test]
+async fn a_mailed_code_is_an_extra_step() {
+    let Some(t) = app().await else {
+        return;
+    };
+    const ADA: &str = "ada@example.com";
+    let mut ada = Browser::new(&t);
+    sign_up(&t, &mut ada, "ada", ADA).await;
+    let codes = t.mails(ADA, " is your ");
+    log_in(&t, &mut Browser::new(&t), ADA, "0123456789").await;
+    assert_eq!(t.mails(ADA, " is your "), codes, "no mailed code");
+
+    // It takes a code to change how the account logs in.
+    let answer = ada
+        .post("/account/app/mail-code", json!({"on": true, "code": "1"}))
+        .await;
+    assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
+    let code = t.app_code(ADA).await;
+    let answer = ada
+        .post("/account/app/mail-code", json!({"on": true, "code": code}))
+        .await;
+    assert_eq!(answer.body["mail_code"], true, "{}", answer.body);
+
+    let mut two = Browser::new(&t);
+    let answer = password(&mut two, ADA, "0123456789").await;
+    assert_eq!(answer.body["app"], true, "{}", answer.body);
+    let code = t.app_code(ADA).await;
+    let answer = two.post(APP, json!({"code": code})).await;
+    assert_eq!(answer.status, StatusCode::ACCEPTED, "{}", answer.body);
+    assert_eq!(answer.body["code"], true, "{}", answer.body);
+    assert!(!logged_in(&mut two).await);
+    let answer = two.post(VERIFY, json!({"code": t.last_code(ADA)})).await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+    assert!(logged_in(&mut two).await);
+
+    // And off again.
+    let code = t.app_code(ADA).await;
+    ada.post("/account/app/mail-code", json!({"on": false, "code": code}))
+        .await;
+    log_in(&t, &mut Browser::new(&t), ADA, "0123456789").await;
+}
+
+/// Another app takes a code of the one there is, and the old one works
+/// until the new one does.
+#[tokio::test]
+async fn an_app_is_replaced_only_with_a_code() {
+    let Some(t) = app().await else {
+        return;
+    };
+    const ADA: &str = "ada@example.com";
+    let mut ada = Browser::new(&t);
+    sign_up(&t, &mut ada, "ada", ADA).await;
+    let answer = ada.post("/account/app/setup", json!({})).await;
+    assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{}", answer.body);
+    // Nothing was begun, so there's nothing to finish.
+    let answer = ada
+        .post("/account/app/confirm", json!({"code": t.shows(ADA, 0)}))
+        .await;
+    assert_eq!(answer.status, StatusCode::GONE, "{}", answer.body);
+
+    // Begun and left: the old one still logs in.
+    let code = t.app_code(ADA).await;
+    let answer = ada.post("/account/app/setup", json!({"code": code})).await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+    let mut phone = Browser::new(&t);
+    log_in(&t, &mut phone, ADA, "0123456789").await;
+    // Another session can't finish it.
+    let theirs = authenticator::secret_of(answer.body["secret"].as_str().unwrap());
+    let first = authenticator::code_at(&theirs, authenticator::step_of(chrono::Utc::now()));
+    let answer = phone
+        .post("/account/app/confirm", json!({"code": first}))
+        .await;
+    assert_eq!(answer.status, StatusCode::GONE, "{}", answer.body);
+
+    let old = t.apps.lock().unwrap()[ADA].clone();
+    let code = t.app_code(ADA).await;
+    let answer = set_up_app(&t, &mut ada, "/account/app", ADA, &code).await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+    assert_eq!(answer.body["recovery_codes"].as_array().unwrap().len(), 10);
+    assert!(told(&t, ADA, "was replaced").await);
+    // Sessions there are stay; the old app's codes don't work.
+    assert!(logged_in(&mut phone).await);
+    let mut two = Browser::new(&t);
+    password(&mut two, ADA, "0123456789").await;
+    let stale = authenticator::code_at(&old, authenticator::step_of(chrono::Utc::now()));
+    let answer = two.post(APP, json!({"code": stale})).await;
+    assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
+    log_in(&t, &mut two, ADA, "0123456789").await;
+
+    // A token a site holds changes nothing here.
+    let tokens = console_tokens(&t, &mut ada).await;
+    let request = Request::post("/account/app/setup")
+        .header(
+            header::AUTHORIZATION,
+            format!("Bearer {}", tokens["access_token"].as_str().unwrap()),
+        )
+        .body(Body::from(
+            json!({"code": t.app_code(ADA).await}).to_string(),
+        ))
+        .unwrap();
+    assert_eq!(
+        request_app(&t.app, request).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+/// An account from before apps sets one up at its next login or reset; one
+/// with staff powers not after a reset, unless the break-glass way lets it.
+#[tokio::test]
+async fn accounts_from_before_set_up_an_app() {
+    let Some(t) = app().await else {
+        return;
+    };
+    const ADA: &str = "ada@example.com";
+    const BOB: &str = "bob@example.com";
+    let mut ada = Browser::new(&t);
+    sign_up(&t, &mut ada, "ada", ADA).await;
+    let mut bob = Browser::new(&t);
+    sign_up(&t, &mut bob, "bob", BOB).await;
+    without_app(&t, ADA).await;
+    without_app(&t, BOB).await;
+    // The sessions there are keep working.
+    assert!(logged_in(&mut ada).await && logged_in(&mut bob).await);
+
+    // Bob, with no powers: his new password waits for his app.
+    let mut two = Browser::new(&t);
+    let answer = reset_by_mail(&t, &mut two, BOB, "bob's new one").await;
+    assert_eq!(answer.body["setup"], true, "{}", answer.body);
+    assert!(!logged_in(&mut two).await);
+    let answer = password(&mut Browser::new(&t), BOB, "0123456789").await;
+    assert_eq!(answer.status, StatusCode::ACCEPTED, "the old one works");
+    let answer = set_up_app(&t, &mut two, "/auth/app", BOB, "").await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+    assert!(logged_in(&mut two).await);
+    assert!(!logged_in(&mut bob).await, "logged out everywhere");
+    log_in(&t, &mut Browser::new(&t), BOB, "bob's new one").await;
+
+    // Ada approves work: her mailbox alone changes nothing.
+    let id = user_id(&t, ADA).await;
+    let pool = &t.app.store.pool;
+    for (role, group) in [(Some(iam::WORK_OWNER), None), (None, Some("staff"))] {
+        if let Some(role) = role {
+            iam::grant_role(pool, &id, role, None, "test")
+                .await
+                .unwrap();
+        }
+        if let Some(group) = group {
+            iam::join_group(pool, &id, group, "test").await.unwrap();
+        }
+        let mut eve = Browser::new(&t);
+        let answer = reset_by_mail(&t, &mut eve, ADA, "eve's password").await;
+        assert_eq!(answer.status, StatusCode::FORBIDDEN, "{}", answer.body);
+        assert!(!logged_in(&mut eve).await);
+        let answer = eve.post("/auth/app/setup", json!({})).await;
+        assert_eq!(answer.status, StatusCode::GONE);
+        let answer = password(&mut Browser::new(&t), ADA, "eve's password").await;
+        assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
+        if let Some(role) = role {
+            iam::revoke_role(pool, &id, role).await.unwrap();
+        }
+    }
+    // A reset begun before she got her powers can't finish either.
+    iam::leave_group(pool, &id, "staff").await.unwrap();
+    let mut eve = Browser::new(&t);
+    let answer = reset_by_mail(&t, &mut eve, ADA, "eve's password").await;
+    assert_eq!(answer.body["setup"], true);
+    iam::join_group(pool, &id, "staff", "test").await.unwrap();
+    let answer = set_up_app(&t, &mut eve, "/auth/app", ADA, "").await;
+    assert_eq!(answer.status, StatusCode::FORBIDDEN, "{}", answer.body);
+
+    // The break-glass way lets her, once, and it's in the trace.
+    let who = "uz-iam (kubectl exec)";
+    let run = async |what: &str| {
+        let command = command::parse(&["app", ADA, what]).unwrap();
+        command::execute(&t.app.store, &command, who).await
+    };
+    run("allow-reset").await.unwrap();
+    t.app.limits.reset_mailed.clear(ADA);
+    let mut back = Browser::new(&t);
+    let answer = reset_by_mail(&t, &mut back, ADA, "ada's new one").await;
+    assert_eq!(answer.body["setup"], true, "{}", answer.body);
+    let answer = set_up_app(&t, &mut back, "/auth/app", ADA, "").await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+    log_in(&t, &mut Browser::new(&t), ADA, "ada's new one").await;
+    assert!(run("allow-reset").await.is_err(), "she has an app now");
+
+    // Lost with its recovery codes: taken away, she logs in with the
+    // password and a mailed code, and sets up another.
+    run("remove").await.unwrap();
+    let mut eve = Browser::new(&t);
+    let answer = reset_by_mail(&t, &mut eve, ADA, "eve's password").await;
+    assert_eq!(
+        answer.status,
+        StatusCode::FORBIDDEN,
+        "once: {}",
+        answer.body
+    );
+    let mut back = Browser::new(&t);
+    password(&mut back, ADA, "ada's new one").await;
+    let answer = back.post(VERIFY, json!({"code": t.last_code(ADA)})).await;
+    assert_eq!(answer.body["setup"], true, "{}", answer.body);
+    let answer = set_up_app(&t, &mut back, "/auth/app", ADA, "").await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+    let trace: Vec<String> =
+        sqlx::query_scalar("SELECT what FROM break_glass WHERE who = $1 ORDER BY id")
+            .bind(who)
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        trace,
+        [
+            "allow a reset without an authenticator app",
+            "allow a reset without an authenticator app",
+            "remove authenticator app"
+        ]
+    );
+}
+
+/// While it's rolled out (`UZ_IAM_APP_REQUIRED` unset) an account logs in as
+/// before until it sets up its app, and from then on with it; the reset
+/// that opens a staff account by its mailbox is closed already.
+#[tokio::test]
+async fn an_app_is_possible_before_its_mandatory() {
+    let Some(t) = app_with(|s| s.app_required = false).await else {
+        return;
+    };
+    const ADA: &str = "ada@example.com";
+    let mut ada = Browser::new(&t);
+    sign_up(&t, &mut ada, "ada", ADA).await;
+    let me = ada.get("/account").await.body;
+    assert_eq!(me["authenticator"], Value::Null, "{me}");
+    assert_eq!(me["authenticator_required"], false);
+    let mut two = Browser::new(&t);
+    let answer = password(&mut two, ADA, "0123456789").await;
+    assert_eq!(answer.body["code"], true);
+    let answer = two.post(VERIFY, json!({"code": t.last_code(ADA)})).await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+
+    // A session found open isn't enough for the first app: a fresh login is.
+    age_session(&t, &ada, 60).await;
+    let answer = ada.post("/account/app/setup", json!({})).await;
+    assert_eq!(answer.status, StatusCode::FORBIDDEN, "{}", answer.body);
+    assert_eq!(answer.body["fresh"], false);
+    let answer = set_up_app(&t, &mut two, "/account/app", ADA, "").await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+    log_in(&t, &mut Browser::new(&t), ADA, "0123456789").await;
+    let mut eve = Browser::new(&t);
+    let answer = reset_by_mail(&t, &mut eve, ADA, "eve's password").await;
+    assert_eq!(answer.body["app"], true, "{}", answer.body);
+
+    let mut bob = Browser::new(&t);
+    sign_up(&t, &mut bob, "bob", "bob@example.com").await;
+    let id = user_id(&t, "bob@example.com").await;
+    iam::join_group(&t.app.store.pool, &id, "staff", "test")
+        .await
+        .unwrap();
+    let mut eve = Browser::new(&t);
+    let answer = reset_by_mail(&t, &mut eve, "bob@example.com", "eve's password").await;
+    assert_eq!(answer.status, StatusCode::FORBIDDEN, "{}", answer.body);
+    assert!(logged_in(&mut bob).await);
 }

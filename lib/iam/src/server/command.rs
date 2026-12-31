@@ -15,6 +15,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use uuid::Uuid;
 
 use super::accounts::normalize_email;
+use super::authenticator::ALLOW_RESET_MINUTES;
 use super::store::Store;
 
 pub const USAGE: &str = "       uz-iam iam show EMAIL
@@ -23,7 +24,8 @@ pub const USAGE: &str = "       uz-iam iam show EMAIL
        uz-iam iam grant EMAIL role NAME [--until DATE]
        uz-iam iam grant EMAIL group NAME
        uz-iam iam revoke EMAIL role|group NAME
-       uz-iam iam passkey EMAIL [remove ID]";
+       uz-iam iam passkey EMAIL [remove ID]
+       uz-iam iam app EMAIL [remove | allow-reset]";
 
 pub const HELP: &str = "  iam show          what an account holds: its groups, its roles and each
                     permission, with what gives it
@@ -35,6 +37,14 @@ pub const HELP: &str = "  iam show          what an account holds: its groups, i
   iam passkey       an account's passkeys, which staff powers need a touch
                     of; remove ID takes one away (a lost key, or one that
                     isn't theirs)
+  iam app           whether an account has its authenticator app, and how
+                    many recovery codes are left; remove takes both away,
+                    for someone who lost both: their next login takes the
+                    password and a mailed code, and sets up a new one.
+                    allow-reset lets an account with staff powers and no
+                    app set a new password with a mailed code alone, once,
+                    within the hour. Be sure who's asking: either makes
+                    their mailbox worth more for a while
                   On the database these stand above the tiers: they make
                   the first owner and get back in, and each change is in
                   the audit log and raises an alert. Through the management
@@ -68,6 +78,9 @@ pub enum Command {
         email: String,
         id: String,
     },
+    App(String),
+    RemoveApp(String),
+    AllowReset(String),
 }
 
 pub fn parse(args: &[&str]) -> Result<Command> {
@@ -105,6 +118,9 @@ pub fn parse(args: &[&str]) -> Result<Command> {
             email: owned(email),
             id: owned(id),
         },
+        ["app", email] => Command::App(owned(email)),
+        ["app", email, "remove"] => Command::RemoveApp(owned(email)),
+        ["app", email, "allow-reset"] => Command::AllowReset(owned(email)),
         _ => bail!("usage:\n{USAGE}"),
     })
 }
@@ -176,7 +192,15 @@ impl Command {
             Command::RevokeRole { email, role } => (format!("revoke role {role}"), email),
             Command::LeaveGroup { email, group } => (format!("revoke group {group}"), email),
             Command::RemovePasskey { email, id } => (format!("remove passkey {id}"), email),
-            Command::Show(_) | Command::Roles(_) | Command::Groups(_) | Command::Passkeys(_) => {
+            Command::RemoveApp(email) => ("remove authenticator app".into(), email),
+            Command::AllowReset(email) => {
+                ("allow a reset without an authenticator app".into(), email)
+            }
+            Command::Show(_)
+            | Command::Roles(_)
+            | Command::Groups(_)
+            | Command::Passkeys(_)
+            | Command::App(_) => {
                 return None;
             }
         })
@@ -318,6 +342,34 @@ async fn run(store: &Store, command: &Command, operator: &str) -> Result<String>
             }
             Ok(format!("{email} no longer has passkey {key}\n"))
         }
+        Command::App(email) => {
+            let id = account(store, email).await?;
+            Ok(format!("{email} {}\n", app_line(store, &id).await?))
+        }
+        Command::RemoveApp(email) => {
+            let id = account(store, email).await?;
+            if !store.remove_authenticator(&id).await? {
+                bail!("{email} has no authenticator app");
+            }
+            Ok(format!(
+                "{email} no longer has an authenticator app or recovery codes\n"
+            ))
+        }
+        Command::AllowReset(email) => {
+            let id = account(store, email).await?;
+            if store.authenticator(&id).await?.is_some() {
+                bail!(
+                    "{email} has an authenticator app, which a reset takes a code of; if it's \
+                     lost, remove it first"
+                );
+            }
+            let until = Utc::now() + chrono::Duration::minutes(ALLOW_RESET_MINUTES);
+            store.allow_reset(&id, until).await?;
+            Ok(format!(
+                "{email} may set a new password with a mailed code alone, once, until {}\n",
+                day(until)
+            ))
+        }
         Command::LeaveGroup { email, group } => {
             let id = account(store, email).await?;
             Ok(if iam::leave_group(pool, &id, group).await? {
@@ -346,12 +398,25 @@ async fn above_tiers(store: &Store, change: iam::Change<'_>) -> Result<&'static 
     })
 }
 
+/// Whether the account has its authenticator app, in words.
+async fn app_line(store: &Store, id: &Uuid) -> Result<String> {
+    Ok(match store.authenticator(id).await? {
+        None => "has no authenticator app".into(),
+        Some(app) => format!(
+            "has an authenticator app, set up {}, and {} recovery codes left",
+            day(app.set_up_at),
+            app.recovery_codes_left
+        ),
+    })
+}
+
 /// What an account holds, and why.
 async fn show(store: &Store, email: &str) -> Result<String> {
     let id = account(store, email).await?;
     let grants = iam::grants(&store.pool, &id).await?;
     let now = Utc::now();
     let mut out = format!("{} (user {id})\n", normalize_email(email));
+    out += &format!("{}\n", app_line(store, &id).await?);
     if grants.groups.is_empty() {
         out += "groups: none\n";
     } else {
@@ -431,6 +496,15 @@ mod tests {
         assert_eq!(remove.change(), Some(("remove passkey k1".into(), "a@b.c")));
         assert_eq!(parse(&["show", "a@b.c"]).unwrap().change(), None);
         assert_eq!(parse(&["passkey", "a@b.c"]).unwrap().change(), None);
+        for (how, what) in [
+            ("remove", "remove authenticator app"),
+            ("allow-reset", "allow a reset without an authenticator app"),
+        ] {
+            let change = parse(&["app", "a@b.c", how]).unwrap();
+            assert_eq!(change.change(), Some((what.into(), "a@b.c")));
+        }
+        assert_eq!(parse(&["app", "a@b.c"]).unwrap().change(), None);
+        assert!(parse(&["app", "a@b.c", "off"]).is_err());
     }
 
     #[test]

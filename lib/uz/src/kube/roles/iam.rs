@@ -54,7 +54,9 @@
 //! account sends both. The database password and the key IAM signs its
 //! tokens with are made once, at random, and kept in iam/iam-db and
 //! iam/iam-secret; the key is never replaced, as a new one makes every
-//! token out there worthless.
+//! token out there worthless, and every authenticator app and recovery code
+//! with it: their secrets are encrypted in the database with keys made from
+//! it (#300).
 //!
 //! Paying for membership is on once a run has Stripe's secret key:
 //! `STRIPE_SECRET_KEY` in its environment, else `stripe.secret_key` in the
@@ -126,7 +128,8 @@ const DB_API: &str = "postgresql.cnpg.io/v1";
 /// the operator reads.
 const DB_SECRET: &str = "iam-db";
 const DB_AUTH_SECRET: &str = "iam-db-auth";
-/// What IAM's token signing key is made from.
+/// What IAM's token signing key is made from, and the keys the authenticator
+/// apps' secrets are encrypted with.
 const KEY_SECRET: &str = "iam-secret";
 const SMTP_SECRET: &str = "iam-smtp";
 const SMTP_PASSWORD: &str = "SMTP_PASSWORD";

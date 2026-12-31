@@ -7,6 +7,10 @@
 //! - Email sign-up, log in, password reset and the mailed codes that finish
 //!   them, and the browser's session (`routes/account.rs`, `accounts.rs`);
 //!   sign up's bot check, a proof of work made here (`captcha.rs`).
+//! - The authenticator app every account has as its second factor, and its
+//!   recovery codes (`routes/authenticator.rs`, `authenticator.rs`, #300):
+//!   the mailbox alone gets nobody in. There are no app passwords, as one
+//!   would go around it.
 //! - The OpenID Connect issuer (`routes/oidc.rs`, `oidc.rs`): discovery,
 //!   keys, the code flow with PKCE, refresh tokens, userinfo. Its tokens
 //!   carry the user's permissions, so a service checks a request without
@@ -26,6 +30,7 @@
 //! migrations seed them, as the API's do); who holds which is data.
 
 mod accounts;
+mod authenticator;
 mod billing;
 mod break_glass;
 mod captcha;
@@ -75,7 +80,8 @@ const HELP: &str = "  serve             migrate the database, then serve IAM
 const SETTINGS: &str = "Settings come from UZ_IAM_* variables (and .env): DATABASE_URL, PUBLIC_URL,
 SECRET_KEY, BIND, COOKIE_DOMAIN, OIDC_CLIENTS_DIR, BRAND, HOME_URL, SMTP_HOST,
 _PORT, _USER, _PASSWORD, _FROM, CAPTCHA_MAX_NUMBER (how hard sign up's bot
-check is), FIRST_OWNER (the email made owner while nobody is, the person a
+check is), APP_REQUIRED (1: every account has to have an authenticator app),
+FIRST_OWNER (the email made owner while nobody is, the person a
 new IAM is for), and STRIPE_SECRET_KEY, _PRICE_ID and
 _WEBHOOK_SECRET, which switch paying on (Stripe's webhook goes to
 <PUBLIC_URL>/stripe/webhook).";

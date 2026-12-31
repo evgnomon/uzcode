@@ -507,6 +507,13 @@ async fn execute(http: &reqwest::Client, iam: &Iam, command: Command) -> Result<
         Command::Passkeys(_) | Command::RemovePasskey { .. } => {
             bail!("passkeys are on your account page at {}", iam.public)
         }
+        Command::App(_) | Command::RemoveApp(_) | Command::AllowReset(_) => {
+            bail!(
+                "the authenticator app is on your account page at {}; letting someone back in \
+                 without theirs is `uz-iam iam app` in the iam pod",
+                iam.public
+            )
+        }
     })
 }
 
