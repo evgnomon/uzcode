@@ -32,6 +32,9 @@
 //!    challenge the signer issued (`"do": "nonce"`) and on that token
 //!    ([`machine_message`]).
 //!
+//! The API that carries all this can't use any of it: the token goes back
+//! sealed to a key the machine made for that one login ([`seal`]).
+//!
 //! There's no session for it: each token takes both anew (`"do": "login"`),
 //! so taking either away shuts the machine out within [`TOKEN_SECONDS`].
 //!
@@ -213,14 +216,55 @@ impl Machines {
     }
 }
 
-/// What a machine's key signs to log in: the signer's challenge and the
-/// token it comes with, so neither a signature nor a token is good with
-/// another. `uz::kube::login` makes the same.
-pub fn machine_message(challenge: &str, access_token: &str) -> String {
+/// What a machine's key signs to log in: the signer's challenge, the key
+/// the token is to be sealed to, and the login's token, so none of them is
+/// good with another. `uz::kube::login` makes the same.
+pub fn machine_message(challenge: &str, seal_to: &str, access_token: &str) -> String {
     format!(
-        "uzcode kube login v1\n{challenge}\n{}",
+        "uzcode kube login v1\n{challenge}\n{seal_to}\n{}",
         URL_SAFE_NO_PAD.encode(Sha256::digest(access_token))
     )
+}
+
+/// The key a token is sealed with, from what the two sides of one login
+/// share and their public halves. `uz::kube::login` makes the same.
+fn sealing_key(shared: &[u8], machine: &[u8], signer: &[u8]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"uzcode kube token v1\n");
+    hash.update(shared);
+    hash.update(machine);
+    hash.update(signer);
+    hash.finalize().into()
+}
+
+/// `token` for the holder of `to` alone (a P-256 public key, SEC1 in
+/// base64url): `box` is it in ChaCha20-Poly1305, under a key made with
+/// `key`, the public half of one made for this. The API carries it and
+/// can't read it.
+pub fn seal(to: &str, token: &str) -> Result<Value> {
+    use chacha20poly1305::aead::{Aead, KeyInit};
+    use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+    use p256::elliptic_curve::sec1::ToEncodedPoint;
+    let machine = URL_SAFE_NO_PAD
+        .decode(to)
+        .ok()
+        .and_then(|sec1| p256::PublicKey::from_sec1_bytes(&sec1).ok())
+        .ok_or_else(|| err!("The key to seal the token to isn't P-256."))?;
+    let secret = p256::ecdh::EphemeralSecret::random(&mut OsRng);
+    let public = secret.public_key().to_encoded_point(false);
+    let key = sealing_key(
+        secret.diffie_hellman(&machine).raw_secret_bytes(),
+        machine.to_encoded_point(false).as_bytes(),
+        public.as_bytes(),
+    );
+    // The key is this one token's, so the nonce needn't differ.
+    let sealed = ChaCha20Poly1305::new(&Key::from(key))
+        .encrypt(&Nonce::default(), token.as_bytes())
+        .map_err(|_| err!("sealing the token failed"))?;
+    Ok(json!({
+        "key": URL_SAFE_NO_PAD.encode(public.as_bytes()),
+        "box": URL_SAFE_NO_PAD.encode(sealed),
+    }))
 }
 
 /// What the kube module points the API server at, written by the signer
@@ -374,6 +418,7 @@ impl Signer {
     pub fn login(&mut self, ask: &Value, iam_key: &VerifyingKey, now: i64) -> Result<Value> {
         let text = |name: &str| ask[name].as_str().unwrap_or_default();
         let (challenge, access_token) = (text("challenge"), text("access_token"));
+        let seal_to = text("seal_to");
         // Used up whether or not the rest checks out.
         match self.challenges.remove(challenge) {
             Some(expires) if expires > now => {}
@@ -396,7 +441,7 @@ impl Signer {
             .ok_or_else(|| err!("The machine's signature isn't ES256."))?;
         public_key(&machine.public_key)?
             .verify(
-                machine_message(challenge, access_token).as_bytes(),
+                machine_message(challenge, seal_to, access_token).as_bytes(),
                 &signature,
             )
             .map_err(|_| err!("{name}'s signature doesn't check out."))?;
@@ -710,7 +755,8 @@ fn now() -> i64 {
 /// Do what a `{"type": "signer"}` message from the API asks: `"do"` is
 /// `challenge`, `sign` (with an `assertion`) or `refresh` (with a
 /// `session`) for a passkey; `nonce` and `login` (with the `challenge`, the
-/// `machine`, its `signature` and the `access_token`) for a machine. The
+/// `machine`, its `signature`, the `access_token` and the key to `seal_to`)
+/// for a machine. The
 /// answer, or why not. A `login` may ask IAM for its keys first, so it can
 /// take seconds.
 pub fn handle(message: &Value) -> Result<Value> {
@@ -738,12 +784,17 @@ pub fn handle(message: &Value) -> Result<Value> {
         "challenge" => signer.challenge(now),
         "nonce" => signer.nonce(now),
         act @ ("sign" | "login") => {
-            let signed = match (act, &iam_key) {
+            let mut signed = match (act, &iam_key) {
                 ("login", Some(key)) => signer.login(message, key, now)?,
                 _ => signer.sign(&message["assertion"], now)?,
             };
+            let token = signed["token"].as_str().unwrap_or_default().to_string();
+            if act == "login" {
+                let to = message["seal_to"].as_str().unwrap_or_default();
+                signed["sealed"] = seal(to, &token)?;
+                signed["token"] = Value::Null;
+            }
             if !signer.proven {
-                let token = signed["token"].as_str().unwrap_or_default().to_string();
                 std::thread::spawn(move || prove(&token));
             }
             Ok(signed)
@@ -929,10 +980,12 @@ mod tests {
         }
 
         fn ask(&self, challenge: &str, token: &str) -> Value {
-            let signature: Signature = self.key.sign(machine_message(challenge, token).as_bytes());
+            let signature: Signature = self
+                .key
+                .sign(machine_message(challenge, "to", token).as_bytes());
             json!({
                 "do": "login", "machine": "laptop", "challenge": challenge,
-                "access_token": token,
+                "access_token": token, "seal_to": "to",
                 "signature": URL_SAFE_NO_PAD.encode(signature.to_bytes()),
             })
         }
@@ -1011,6 +1064,11 @@ mod tests {
         ask["access_token"] = json!(laptop.token(|c| c["exp"] = json!(3_000)));
         assert!(signer.login(&ask, &iam, 1_001).is_err());
 
+        // Nor can who carries it have the token sealed to a key of theirs.
+        let mut ask = laptop.ask(&nonce_of(&mut signer, 1_000), &good);
+        ask["seal_to"] = json!("theirs");
+        assert!(signer.login(&ask, &iam, 1_001).is_err());
+
         // The machine taken off the list is out.
         let ask = laptop.ask(&nonce_of(&mut signer, 1_000), &good);
         signer.machines.machines.clear();
@@ -1021,8 +1079,37 @@ mod tests {
     #[test]
     fn what_a_machine_signs() {
         assert_eq!(
-            machine_message("c", "t"),
-            "uzcode kube login v1\nc\n47mKTaMaEn1L3m5DAz9muidMqw636xxw7EFAK_YnPdg"
+            machine_message("c", "k", "t"),
+            "uzcode kube login v1\nc\nk\n47mKTaMaEn1L3m5DAz9muidMqw636xxw7EFAK_YnPdg"
+        );
+    }
+
+    #[test]
+    fn a_token_is_sealed_to_the_machine_alone() {
+        use chacha20poly1305::aead::{Aead, KeyInit};
+        use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+        use p256::elliptic_curve::sec1::ToEncodedPoint;
+        let secret = p256::ecdh::EphemeralSecret::random(&mut OsRng);
+        let public = secret.public_key().to_encoded_point(false);
+        let sealed = seal(&URL_SAFE_NO_PAD.encode(public.as_bytes()), "T").unwrap();
+        assert!(!sealed.to_string().contains("\"T\""));
+        let part = |name: &str| {
+            URL_SAFE_NO_PAD
+                .decode(sealed[name].as_str().unwrap())
+                .unwrap()
+        };
+        let signer = p256::PublicKey::from_sec1_bytes(&part("key")).unwrap();
+        let open = |secret: &p256::ecdh::EphemeralSecret| {
+            let shared = secret.diffie_hellman(&signer);
+            let key = sealing_key(shared.raw_secret_bytes(), public.as_bytes(), &part("key"));
+            ChaCha20Poly1305::new(&Key::from(key)).decrypt(&Nonce::default(), &*part("box"))
+        };
+        assert_eq!(open(&secret).unwrap(), b"T");
+        assert!(open(&p256::ecdh::EphemeralSecret::random(&mut OsRng)).is_err());
+        assert!(seal("AAAA", "T").is_err());
+        assert_eq!(
+            sealing_key(b"s", b"m", b"g"),
+            <[u8; 32]>::from(Sha256::digest(b"uzcode kube token v1\nsmg"))
         );
     }
 

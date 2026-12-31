@@ -188,14 +188,17 @@ pub struct Proof {
     challenge: String,
     /// What the machine is called.
     machine: String,
-    /// Its key's signature on the challenge and the token.
+    /// Its key's signature on the challenge, `seal_to` and the token.
     signature: String,
+    /// The key the signer seals the kubectl token to: the machine's alone,
+    /// so the API can't read what it carries.
+    seal_to: String,
     /// The access token of the login at IAM.
     access_token: String,
 }
 
 /// `uz kube login` (#153): a challenge of the caller's cluster's signer, or
-/// with a [`Proof`] on one, a kubectl token.
+/// with a [`Proof`] on one, a kubectl token sealed to the machine.
 pub async fn login(
     State(app): State<Arc<App>>,
     Client(client, _): Client,
@@ -208,6 +211,7 @@ pub async fn login(
             "challenge": proof.challenge,
             "machine": proof.machine,
             "signature": proof.signature,
+            "seal_to": proof.seal_to,
             "access_token": proof.access_token,
         }),
     };

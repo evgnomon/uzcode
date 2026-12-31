@@ -1612,7 +1612,7 @@ mod tests {
                         done["result"] = json!({"challenge": "n1", "expires_at": 1});
                     }
                     (Some("signer"), Some("login")) if ask["machine"] == "laptop" => {
-                        done["result"] = json!({"token": "T2", "expires_at": 2, "admin": "ada"});
+                        done["result"] = json!({"sealed": {"box": "B"}, "expires_at": 2});
                     }
                     (Some("signer"), Some("sign")) if ask["assertion"]["id"] == "k" => {
                         done["result"] = json!({"token": "T1", "session": "S1"});
@@ -1743,17 +1743,20 @@ mod tests {
         assert_eq!(nonce.body["challenge"], "n1");
         let proof = |machine: &str| {
             json!({"login": {"challenge": "n1", "machine": machine, "signature": "s",
-                             "access_token": "t"}})
+                             "seal_to": "k", "access_token": "t"}})
         };
         let login = ask(proof("laptop")).await;
         assert_eq!(login.status, StatusCode::OK, "{}", login.body);
-        assert_eq!(login.body["token"], "T2");
+        assert_eq!(login.body["sealed"]["box"], "B");
         let carried = asked.lock().unwrap().last().unwrap().clone();
         assert_eq!(
             (&carried["do"], &carried["challenge"], &carried["signature"]),
             (&json!("login"), &json!("n1"), &json!("s"))
         );
-        assert_eq!(carried["access_token"], "t");
+        assert_eq!(
+            (&carried["access_token"], &carried["seal_to"]),
+            (&json!("t"), &json!("k"))
+        );
         let refused = ask(proof("phone")).await;
         assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
         let other = ask(json!({"cluster": "k2"})).await;
