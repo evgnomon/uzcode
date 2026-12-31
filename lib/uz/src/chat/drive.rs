@@ -61,6 +61,11 @@
 //!   a uz that has it. A turn that finds the package takes something uz
 //!   lacks hands it back with `drive needs`, its work pushed, instead of
 //!   asking a person.
+//! - It works within a budget (see [`budget`]). Each package may use so much
+//!   working time, so many tokens, or both. Past it uz stops the turn, keeps
+//!   the work on the package's branch and parks the package: a person gives
+//!   it the same again, or has the rest split into packages of their own. On
+//!   a day that reached its limit, uz takes nothing new until the next one.
 //! - It doesn't leave what can't be undone to the model. While it runs
 //!   alone, the bash tool refuses, in code, force pushes, pushes to `main`,
 //!   `rm` outside the work tree, `kubectl delete`/`helm uninstall` and
@@ -92,7 +97,7 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -103,12 +108,14 @@ use super::guard::{self, Kind, Refusal};
 use super::out;
 use crate::work::PLAIN;
 
+mod budget;
 mod has;
 mod many;
 mod packages;
 mod seat;
 mod trace;
 
+pub(super) use budget::{over as over_budget, past as past_budget};
 pub use many::{drive_child, drive_jobs, drive_many};
 use seat::seat;
 pub(super) use trace::set_agent;
@@ -313,6 +320,8 @@ struct Run {
     started: chrono::DateTime<chrono::Local>,
     /// Each package turn: its key, its title and where it ended.
     turns: Vec<(String, String, String)>,
+    /// What each package used up to then, all its turns together.
+    used: BTreeMap<String, String>,
     /// The review turn went out.
     reviewed: bool,
 }
@@ -323,6 +332,7 @@ impl Run {
         Run {
             started: chrono::Local::now(),
             turns: Vec::new(),
+            used: BTreeMap::new(),
             reviewed: false,
         }
     }
@@ -385,6 +395,8 @@ pub(super) struct Drive {
     since: Option<std::time::Instant>,
     /// What this uz has, as it last said.
     has: Vec<String>,
+    /// That the day's limit is reached, as it last said.
+    paused: Option<String>,
 }
 
 impl Drive {
@@ -408,11 +420,34 @@ impl Drive {
     /// for review with the reply as the summary.
     pub(super) async fn turn_over(&mut self, reply: &str, trail: Option<Trail>) {
         self.took("ended");
+        budget::end().await;
         if let Some((key, title)) = self.package.take() {
             if let (Some(trail), Ok(runner)) = (trail, packages::runner()) {
                 attach(runner, &key, trail).await;
             }
             self.after_package(&key, &title, Some(reply)).await;
+        }
+        set_package(None);
+    }
+
+    /// The package's budget was gone, and its turn was stopped there: what it
+    /// did is kept, its session goes on the package, and the board asks how
+    /// to go on. uz goes on with the next one.
+    pub(super) async fn out_of_budget(&mut self, trail: Option<Trail>) {
+        self.took("was stopped, its package's budget gone,");
+        if let (Some((key, title)), Ok(runner)) = (self.package.take(), packages::runner()) {
+            let package = runner.show(&key).await.unwrap_or_default();
+            let kept = budget::save(&key, package["repo"].as_str()).await;
+            budget::end().await;
+            if let Some(trail) = trail {
+                attach(runner, &key, trail).await;
+            }
+            if !park_past_budget(runner, &key, &kept).await
+                && let Err(err) = runner.note(&key, &kept).await
+            {
+                note(&format!("{key}: {kept} That isn't in its log: {err:#}"));
+            }
+            self.after_package(&key, &title, None).await;
         }
         set_package(None);
     }
@@ -425,6 +460,7 @@ impl Drive {
         self.board_waiting = false;
         self.seen = None;
         self.suggest = false;
+        budget::end().await;
         if let Some((key, title)) = self.package.take() {
             if let (Some(trail), Ok(runner)) = (trail, packages::runner()) {
                 attach(runner, &key, trail).await;
@@ -516,8 +552,8 @@ impl Drive {
                 return None;
             }
         };
-        let board = match runner.list(None).await {
-            Ok(board) => board,
+        let all = match runner.board().await {
+            Ok(all) => all,
             Err(err) => {
                 if !std::mem::replace(&mut self.board_said, true) {
                     note(&format!("the board can't be read: {err:#}"));
@@ -525,6 +561,7 @@ impl Drive {
                 return None;
             }
         };
+        let board = all["packages"].as_array().cloned().unwrap_or_default();
         self.board_said = false;
         if !std::mem::replace(&mut self.named, true) {
             note(&format!("on the board as {}", seat().name));
@@ -536,6 +573,12 @@ impl Drive {
             self.has = has.clone();
         }
         self.looked = Some(format!("{}{}", counts(&board), for_others(&board, &has)));
+        // Only that it's full, not by how much: others may still be at work.
+        let paused = budget::paused(&all);
+        if let Some(why) = paused.as_ref().filter(|_| self.paused.is_none()) {
+            note(why);
+        }
+        self.paused = paused;
         let column = |state: &str| -> Vec<Value> {
             board
                 .iter()
@@ -559,7 +602,7 @@ impl Drive {
             .filter(|p| !self.planned.contains(p["key"].as_str().unwrap_or_default()))
             .cloned()
             .collect();
-        if coming.len() >= RUNWAY_AT && !leaving && many::looks_ahead() {
+        if coming.len() >= RUNWAY_AT && !leaving && self.paused.is_none() && many::looks_ahead() {
             for p in &coming {
                 self.planned
                     .insert(p["key"].as_str().unwrap_or_default().to_string());
@@ -687,6 +730,18 @@ impl Drive {
                 continue;
             }
             let title = package["title"].as_str().unwrap_or_default().to_string();
+            // Cut off as it ran out, or used up while it was answered.
+            if budget::gone(&package) {
+                trace::begin(&package);
+                let kept = budget::save(&key, package["repo"].as_str()).await;
+                trace::end();
+                if !park_past_budget(runner, &key, &kept).await {
+                    return None;
+                }
+                seat().keep(None);
+                self.record(&key, &title, "parked");
+                continue;
+            }
             note(&format!(
                 "{key} {title} (approved by {}{})",
                 packages::who(&package, &package["approved_by"]),
@@ -703,6 +758,7 @@ impl Drive {
             self.package = Some((key.clone(), title));
             set_package(Some(key));
             trace::begin(&package);
+            budget::begin(&package);
             let yes = granted(&packages::exchanges(&package));
             if !yes.is_empty() {
                 let what: Vec<&str> = yes.iter().map(|k| k.what()).collect();
@@ -733,6 +789,9 @@ impl Drive {
         let state = package["state"].as_str().unwrap_or_default().to_string();
         // The turn may have given it a better one.
         let title = package["title"].as_str().unwrap_or(title);
+        if let (Some(run), Some(used)) = (self.run.as_mut(), budget::used(&package)) {
+            run.used.insert(key.to_string(), used);
+        }
         // Parked and answered while this turn still ran, another uz may be
         // on it by now: it's that one's to hand in.
         if state == "in_progress"
@@ -750,7 +809,10 @@ impl Drive {
                 state
             }
             ("in_progress", Some(reply)) => {
-                let summary = packages::summary(reply);
+                let mut summary = packages::summary(reply);
+                if let Some(line) = budget::line(&package) {
+                    summary.push_str(&format!("\n\n{line}"));
+                }
                 match runner.review(key, &summary).await {
                     Ok(()) => {
                         note(&format!("{key} handed in for review"));
@@ -828,6 +890,25 @@ impl Drive {
             .push((key.to_string(), title.to_string(), state.to_string()));
         run.reviewed = false;
     }
+}
+
+/// Parks `key` past its budget, `kept` saying where its work is; whether it
+/// did.
+async fn park_past_budget(runner: &packages::Runner, key: &str, kept: &str) -> bool {
+    if let Err(err) = runner.over_budget(key, kept).await {
+        note(&format!(
+            "{key} went past its budget, and isn't parked for it: {err:#}"
+        ));
+        return false;
+    }
+    note(&format!("{key} went past its budget. {kept}"));
+    keep(&format!("parked {key}: it went past its budget"));
+    log(
+        key,
+        Did::Parked,
+        "past its budget: the same again, or split the rest?",
+    );
+    true
 }
 
 /// Attaches a turn's session to `key`, with the commits it pushed and
@@ -1102,7 +1183,14 @@ async fn digest(run: Run) {
         "Worked on",
         ended
             .iter()
-            .map(|(key, title, state)| format!("- {key} {title}: {}", said(state)))
+            .map(|(key, title, state)| {
+                let used = run.used.get(key).map(|used| format!(" ({used} so far)"));
+                format!(
+                    "- {key} {title}: {}{}",
+                    said(state),
+                    used.unwrap_or_default()
+                )
+            })
             .collect(),
     ));
     text.push_str(&section(

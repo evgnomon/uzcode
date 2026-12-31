@@ -13,6 +13,7 @@
 
 use super::*;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::AtomicU64;
 
 /// The most of a tool's name that's kept: a model may make one up.
 const NAME_CHARS: usize = 40;
@@ -99,6 +100,15 @@ pub(super) struct Sub {
     pub stats: Stats,
 }
 
+/// The tokens of every request this process made, its subagents' too, as
+/// they come in: a package's budget is held against it while a turn runs.
+static ALL_TOKENS: AtomicU64 = AtomicU64::new(0);
+
+/// The tokens this process has used so far.
+pub(super) fn tokens() -> u64 {
+    ALL_TOKENS.load(Ordering::Relaxed)
+}
+
 /// `since` until now, in milliseconds.
 pub(super) fn ms(since: Instant) -> u64 {
     since.elapsed().as_millis() as u64
@@ -146,6 +156,8 @@ impl Stats {
         self.cached += tokens.cached;
         self.written += tokens.written;
         self.output += tokens.output;
+        let all = tokens.input + tokens.cached + tokens.written + tokens.output;
+        ALL_TOKENS.fetch_add(all, Ordering::Relaxed);
     }
 
     /// A tool ran, and gave back `output`.
