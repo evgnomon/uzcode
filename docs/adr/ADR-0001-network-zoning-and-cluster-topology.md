@@ -1312,7 +1312,8 @@ Not done by uzcode (yet), and left to the managed services or to you:
 - The kubelet from the controllers (and the node obs scrapes from) only:
   today every node reaches every other node's 10250 and 9100 (#39).
 - sshd itself bound to the bastion's mesh address (the firewall alone
-  keeps 22 off its public address today), short-lived SSH certificates, and a limit on what the bastion reaches out to.
+  keeps 22 off its public address today), short-lived SSH certificates,
+  and a limit on what the bastion reaches out to.
 - An egress policy that keeps the console's pods off 6443 (#41).
 - Hardening an existing cluster in place: k3s needs `secrets-encryption` the
   same on every controller, so found a new cluster and move over (and the
