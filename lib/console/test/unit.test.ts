@@ -42,6 +42,7 @@ import {
   moves,
   movesTo,
   packageKey,
+  heldOf,
   parseNeeds,
   reorder,
   sha256,
@@ -654,6 +655,15 @@ test("needs are kind:name, as the API keeps them", () => {
   assert.deepEqual(parseNeeds("Tool:podman, kube:core kube:core"), ["kube:core", "tool:podman"]);
   assert.deepEqual(parseNeeds("  "), []);
   for (const bad of ["silvermoon", "host:silvermoon", "kube:", "tool:a:b"]) assert.equal(parseNeeds(bad), null, bad);
+});
+
+test("a package waits until its time, and no longer", () => {
+  const wp = { state: "backlog", held_until: "2027-01-31T14:30:00Z", held_for: "the old bastion off for a day" } as const;
+  const at = (time: string) => Date.parse(time);
+  assert.deepEqual(heldOf(wp, at("2027-01-31T14:29:00Z")), { until: new Date(wp.held_until), what: wp.held_for });
+  assert.equal(heldOf(wp, at("2027-01-31T14:30:00Z")), null);
+  assert.equal(heldOf({ ...wp, state: "dropped" }, at("2027-01-30T00:00:00Z")), null);
+  assert.equal(heldOf({ state: "backlog" }), null);
 });
 
 test("a package's links go to the forge, its log says who did what", async () => {
