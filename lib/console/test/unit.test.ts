@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import { fromB64, toB64 } from "../src/lib/passkeys.js";
 import assert from "node:assert/strict";
-import { withApi } from "../server/app.js";
+import { withSettings } from "../server/app.js";
 import { load } from "../server/config.js";
 import { safeNext } from "../src/lib/safe-next.js";
 import { accountUrl, loginUrl, membershipUrl } from "../src/lib/login.js";
@@ -148,7 +148,7 @@ test("panes go round, and a tab is as alive as its liveliest pane", () => {
 });
 
 test("a login only sends you somewhere on this site", () => {
-  assert.equal(safeNext("/pricing"), "/pricing");
+  assert.equal(safeNext("/docs"), "/docs");
   assert.equal(safeNext("//evil.example"), "/account");
   assert.equal(safeNext("/\\evil.example"), "/account");
   assert.equal(safeNext("https://evil.example"), "/account");
@@ -158,7 +158,7 @@ test("a login only sends you somewhere on this site", () => {
   assert.equal(loginUrl("https://api.uzcode.ai", "/hosts?x=1"), "https://api.uzcode.ai/auth/login?next=%2Fhosts%3Fx%3D1");
   assert.equal(loginUrl("https://api.uzcode.ai", null, true), "https://api.uzcode.ai/auth/login?next=%2Faccount&signup=1");
   assert.equal(loginUrl("https://api.uzcode.ai", "https://evil.example"), "https://api.uzcode.ai/auth/login?next=%2Faccount");
-  assert.equal(membershipUrl("https://api.uzcode.ai", "/pricing"), "https://api.uzcode.ai/auth/membership?next=%2Fpricing");
+  assert.equal(membershipUrl("https://api.uzcode.ai", "/account"), "https://api.uzcode.ai/auth/membership?next=%2Faccount");
   assert.equal(membershipUrl("https://api.uzcode.ai", "//evil.example"), "https://api.uzcode.ai/auth/membership?next=%2Faccount");
   assert.equal(accountUrl("https://api.uzcode.ai"), "https://api.uzcode.ai/auth/account");
   assert.equal(accountUrl("https://api.uzcode.ai", "delete"), "https://api.uzcode.ai/auth/account?page=delete");
@@ -174,9 +174,23 @@ test("the API is where the settings say, inside the cluster too", () => {
   assert.equal(live.apiInternalUrl, "http://api:8000");
 });
 
-test("a page carries the API's address", () => {
-  const html = withApi('<html><head><title>x</title></head></html>', 'https://api.uzcode.ai/"x');
+test("the link to services is an http(s) address, or there's none", (t) => {
+  assert.equal(load({}).servicesUrl, null);
+  assert.equal(load({ SERVICES_URL: " " }).servicesUrl, null);
+  assert.equal(load({ SERVICES_URL: "https://clusterlean.com/uzcode/" }).servicesUrl, "https://clusterlean.com/uzcode/");
+  const said = t.mock.method(console, "error", () => {});
+  assert.equal(load({ SERVICES_URL: "javascript:alert(1)" }).servicesUrl, null);
+  assert.equal(load({ SERVICES_URL: "clusterlean.com" }).servicesUrl, null);
+  assert.equal(said.mock.callCount(), 2, "and it says it left them out");
+});
+
+test("a page carries the API's address, and the services' when there is one", () => {
+  const page = "<html><head><title>x</title></head></html>";
+  const html = withSettings(page, { apiUrl: 'https://api.uzcode.ai/"x', servicesUrl: null });
   assert.match(html, /<head>\s*<meta name="uz-api" content="https:\/\/api.uzcode.ai\/&quot;x" \/>/);
+  assert.doesNotMatch(html, /uz-services/);
+  const linked = withSettings(page, { apiUrl: "https://api.uzcode.ai", servicesUrl: "https://services.example/?a=$&b" });
+  assert.match(linked, /<meta name="uz-services" content="https:\/\/services.example\/\?a=\$&amp;b" \/>/);
 });
 
 test("a page of hosts is asked for with only what differs from the defaults", () => {
@@ -443,7 +457,7 @@ test("only an account with no membership is locked, and only out of hosts, group
   for (const state of ["trial", "paid", "waived"] as const) assert.equal(locked({ state, until: null }), false, state);
   assert.equal(locked(undefined), false, "an API from before memberships locks nothing");
   for (const path of ["/hosts", "/groups", "/workspaces"]) assert.equal(lockedPage(path, over), true, path);
-  for (const path of ["/account", "/pricing", "/access", "/"]) assert.equal(lockedPage(path, over), false, path);
+  for (const path of ["/account", "/docs", "/access", "/"]) assert.equal(lockedPage(path, over), false, path);
   assert.equal(lockedPage("/hosts", { state: "waived", until: null }), false);
   assert.equal(UPGRADE, "/account?upgrade=1");
 });

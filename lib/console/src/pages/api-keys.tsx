@@ -187,7 +187,7 @@ export function ApiKeys({ have }: { have: string[] }) {
         <h3 className="mb-3">API keys</h3>
         {!may ? (
           <p className="text-muted-foreground">
-            API keys come with a membership (they need api_keys.manage). Start one from the plans and come back here.
+            API keys come with a membership (they need api_keys.manage). Start one above and come back here.
           </p>
         ) : (
           <>

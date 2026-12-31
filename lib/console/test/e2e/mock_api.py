@@ -9,11 +9,15 @@ moves as it's told. GET /_log tells what it saw; POST /_permissions sets
 what the account holds, POST /_refuse has the next move refused with a
 reason, POST /_take has drive take packages, POST /_need has packages need
 what no running uz has, and POST /_board puts the
-board back as it was.
+board back as it was. POST /_membership sets the account's membership, and
+the price Stripe would name (null: paying is off); IAM's membership page
+(lib/iam) is served here too, on that same account, and /_services stands
+for the page services are offered on.
 """
 import hashlib
 import itertools
 import json
+from pathlib import Path
 
 from aiohttp import WSMsgType, web
 
@@ -37,13 +41,40 @@ async def cors(request, handler):
 
 WORK_OWNER = ["work.read", "work.propose", "work.approve", "work.plan", "work.answer", "work.accept"]
 permissions = list(WORK_OWNER)
+membership = {"state": "waived", "until": None}
+price = None
+IAM_PAGES = Path(__file__).parents[3] / "iam/src/server/pages"
 
 
 async def account(_):
     return web.json_response(
-        {"user": {"email": "t@example.com", "username": "t"}, "subscribed": False,
-         "membership": {"state": "waived", "until": None}, "permissions": permissions}
+        {"user": {"email": "t@example.com", "username": "t"}, "subscribed": membership["state"] == "paid",
+         "membership": membership, "permissions": permissions, "billing": price is not None}
     )
+
+
+async def set_membership(request):
+    """{"state", "until", "price"}: the membership, and what Stripe says one costs."""
+    global price
+    said = await request.json()
+    price = said.pop("price", None)
+    membership.clear()
+    membership.update(said)
+    return web.Response(status=204)
+
+
+async def membership_price(_):
+    return web.json_response({"price": price})
+
+
+def iam_page(name):
+    async def send(_):
+        return web.FileResponse(IAM_PAGES / name)
+    return send
+
+
+async def services(_):
+    return web.Response(text="Services on uzcode")
 
 
 async def set_permissions(request):
@@ -321,4 +352,10 @@ app.router.add_post("/_refuse", refuse)
 app.router.add_post("/_take", take)
 app.router.add_post("/_need", need)
 app.router.add_post("/_permissions", set_permissions)
+app.router.add_post("/_membership", set_membership)
+app.router.add_get("/_services", services)
+app.router.add_get("/membership", iam_page("index.html"))
+app.router.add_get("/billing/price", membership_price)
+for name in ("app.js", "app.css", "logo.jpeg"):
+    app.router.add_get(f"/{name}", iam_page(name))
 web.run_app(app, host="localhost", port=8000, print=None)

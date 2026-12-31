@@ -12,7 +12,6 @@ import { Home } from "@/pages/home";
 import { Hosts } from "@/pages/hosts";
 import { GoLogIn } from "@/pages/login";
 import { NotFound } from "@/pages/not-found";
-import { Pricing } from "@/pages/pricing";
 import { Privacy } from "@/pages/privacy";
 import { Why } from "@/pages/why";
 import { Work } from "@/pages/work";
@@ -33,7 +32,6 @@ export interface Page {
 // Keep in step with PAGES in server/app.ts.
 export const PAGES: Record<string, Page> = {
   "/": { title: "Ship real products from a prompt · uzcode.ai", render: () => <Home />, prerender: true },
-  "/pricing": { title: "Pricing · uzcode.ai", render: () => <Pricing />, prerender: true },
   "/why": { title: "Use Code and/or Make AGI. · uzcode.ai", render: () => <Why />, prerender: true },
   "/docs": { title: "Under the hood · uzcode.ai", render: () => <Docs />, prerender: true },
   "/privacy": { title: "Privacy · uzcode.ai", render: () => <Privacy />, prerender: true },

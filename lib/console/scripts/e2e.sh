@@ -9,7 +9,9 @@
 #
 # mock:    the pages against test/e2e/mock_api.py, the console on :8080
 #          and the mock on :8000: split panes, workspace power, admin shell,
-#          the work packages board.
+#          the work packages board, and the services link, the account page
+#          and IAM's membership page without a price of their own. A second
+#          console on :8082 has no services link.
 # journey: a new user's whole journey (test/e2e/journey.py) against the
 #          real API and IAM built from this checkout, on a Postgres of their
 #          own in podman, with IAM's mail going to its log; the console on
@@ -52,13 +54,17 @@ wait_for() {
 mock() {
     python3 test/e2e/mock_api.py &
     pids+=($!)
-    API_URL=http://localhost:8000 PORT=8080 PUBLIC_URL=http://localhost:8080 node dist/server/main.js >/dev/null &
+    API_URL=http://localhost:8000 PORT=8080 PUBLIC_URL=http://localhost:8080 SERVICES_URL=http://localhost:8000/_services \
+        node dist/server/main.js >/dev/null &
     pids+=($!)
-    wait_for http://localhost:8000/account http://localhost:8080/
+    API_URL=http://localhost:8000 PORT=8082 PUBLIC_URL=http://localhost:8082 node dist/server/main.js >/dev/null &
+    pids+=($!)
+    wait_for http://localhost:8000/account http://localhost:8080/ http://localhost:8082/
     python3 test/e2e/split_panes.py
     python3 test/e2e/workspace_power.py
     python3 test/e2e/admin_shell.py
     python3 test/e2e/work_board.py
+    python3 test/e2e/membership.py
 }
 
 journey() {

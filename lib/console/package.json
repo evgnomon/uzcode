@@ -2,7 +2,7 @@
   "name": "uzcode-console",
   "private": true,
   "version": "0.1.0",
-  "description": "uzcode.ai: the landing page, pricing, sign up and log in, on the uzcode API",
+  "description": "uzcode.ai: the landing page, sign up and log in, on the uzcode API",
   "license": "SEE LICENSE IN ../../COPYING",
   "type": "module",
   "packageManager": "pnpm@12.23.0",

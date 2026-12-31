@@ -19,7 +19,7 @@ import { loginUrl } from "../src/lib/login.js";
 import { lockedPage, UPGRADE, type Membership } from "../src/lib/membership.js";
 
 /** The pages the app in src/ has; any other path gets it with a 404. */
-export const PAGES = ["/", "/pricing", "/why", "/docs", "/privacy", "/login", "/signup", "/forgot", "/account", "/hosts", "/groups", "/workspaces", "/work", "/access"];
+export const PAGES = ["/", "/why", "/docs", "/privacy", "/login", "/signup", "/forgot", "/account", "/hosts", "/groups", "/workspaces", "/work", "/access"];
 
 /**
  * Pages for the logged in, and the ones for the logged out. Of the first,
@@ -35,8 +35,13 @@ export const SHELL = "/workspaces";
 /** Where the shells were before they moved in with the workspaces. */
 const OLD_SHELL = "/shell";
 
+/** Where the prices were before they left for whoever sells services (ADR-0007). */
+const OLD_PRICING = "/pricing";
+
 /** The <meta> the pages read the API's address from (src/lib/api.tsx). */
 export const API_META = "uz-api";
+/** And the one with the address of services on uzcode, when there is one. */
+export const SERVICES_META = "uz-services";
 
 /** What the server calls the API with; tests hand in their own. */
 export type Fetch = (url: string, init?: RequestInit) => Promise<Response>;
@@ -64,10 +69,15 @@ export async function whoIs(config: Config, cookie: string | undefined, fetchApi
   }
 }
 
-/** The page's HTML with the API's address in it. */
-export function withApi(html: string, apiUrl: string): string {
-  const escaped = apiUrl.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
-  return html.replace("<head>", `<head>\n    <meta name="${API_META}" content="${escaped}" />`);
+/** The page's HTML with the settings its scripts read in it, those that are set. */
+export function withSettings(html: string, { apiUrl, servicesUrl }: Pick<Config, "apiUrl" | "servicesUrl">): string {
+  const metas = Object.entries({ [API_META]: apiUrl, [SERVICES_META]: servicesUrl })
+    .filter(([, value]) => value)
+    .map(([name, value]) => {
+      const escaped = value!.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
+      return `\n    <meta name="${name}" content="${escaped}" />`;
+    });
+  return html.replace("<head>", () => `<head>${metas.join("")}`);
 }
 
 /**
@@ -78,7 +88,7 @@ export function createApp(config: Config, clientDir: string, fetchApi: Fetch = f
   const app = new Hono();
   const files = new Map<string, Promise<string>>();
   const file = (name: string) => {
-    if (!files.has(name)) files.set(name, readFile(join(clientDir, name), "utf8").then((html) => withApi(html, config.apiUrl)));
+    if (!files.has(name)) files.set(name, readFile(join(clientDir, name), "utf8").then((html) => withSettings(html, config)));
     return files.get(name)!;
   };
 
@@ -107,6 +117,10 @@ export function createApp(config: Config, clientDir: string, fetchApi: Fetch = f
 
   // Old links to the shells, the shells they named with them.
   app.get(OLD_SHELL, (c) => c.redirect(`${SHELL}${new URL(c.req.url).search}`, 301));
+  // Old links to the prices go to where services are offered. A 302, as the
+  // address is a setting; without one the page is gone, a 404 as any other.
+  const { servicesUrl } = config;
+  if (servicesUrl) app.get(OLD_PRICING, (c) => c.redirect(servicesUrl));
   for (const path of MEMBERS) {
     app.get(path, async (c, next) => {
       const who = await whoIs(config, c.req.header("cookie"), fetchApi);

@@ -4,7 +4,7 @@
 // Talking to the API (lib/api), straight from the browser. Its address is
 // in the page (server/app.ts puts it there); the session is its cookie.
 
-import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
 import { locked, type Membership } from "@/lib/membership";
 import { staffUrl } from "@/lib/staff";
 
@@ -40,6 +40,16 @@ export function apiUrl(): string {
   if (typeof document === "undefined") return "";
   return document.querySelector<HTMLMetaElement>('meta[name="uz-api"]')?.content || "http://localhost:8000";
 }
+
+const servicesUrl = () => document.querySelector<HTMLMetaElement>('meta[name="uz-services"]')?.content || null;
+const never = () => () => {};
+
+/**
+ * Where services on uzcode are offered, when this console has such a link
+ * (server/config.ts's SERVICES_URL). It isn't known when a page is
+ * prerendered, so there, and while hydrating, it's null.
+ */
+export const useServicesUrl = () => useSyncExternalStore(never, servicesUrl, () => null);
 
 /** Calls the API with the session cookie; the reply's `detail` becomes an ApiError. */
 async function call<T>(method: string, path: string, body?: unknown, signal?: AbortSignal, base = apiUrl()): Promise<T> {

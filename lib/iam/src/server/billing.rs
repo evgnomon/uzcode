@@ -1,7 +1,7 @@
 // License-Identifier: HGL
 // Copyright (C) The uzcode Authors (see AUTHORS)
 
-//! Paying for membership: €10 a month per person (ADR-0003), through
+//! Paying for membership, by the month and person (ADR-0003), through
 //! Stripe, moved here from uz-agent-api (#174). Paddle takes its place
 //! with #169.
 //!
@@ -17,14 +17,17 @@
 //! copies the subscription's state into `subscriptions` and moves the
 //! membership's end. The subscription is read back from Stripe rather than
 //! taken from the event, so events arriving late or out of order still
-//! leave its latest state.
+//! leave its latest state. What a membership costs is Stripe's too, read
+//! from the price it charges ([`price`]): no amount is written here, as
+//! every company that runs its own IAM has its own (ADR-0007).
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, TimeZone, Utc};
 use hmac::{Hmac, Mac};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::Sha256;
+use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
@@ -220,6 +223,51 @@ pub fn first_period_starts(
     (membership.state == iam::MembershipState::Trial
         && until > now + chrono::Duration::hours(SHORTEST_TRIAL_HOURS))
     .then_some(until)
+}
+
+/// What a membership costs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Price {
+    /// In the currency's smallest unit, as Stripe counts: 1000 is ten euros.
+    pub amount: i64,
+    /// ISO 4217, e.g. `EUR`.
+    pub currency: String,
+    /// `month` or `year` (or `day`, `week`), and how many of them it pays for.
+    pub interval: String,
+    pub every: i64,
+}
+
+/// How long the price read from Stripe is kept.
+const PRICE_KEPT: Duration = Duration::from_secs(3600);
+
+/// The price last read from Stripe, and when.
+pub type PriceCache = std::sync::Mutex<Option<(Instant, Price)>>;
+
+/// What `stripe.price_id` charges, asked of Stripe once an hour.
+pub async fn price(app: &App, stripe: &Stripe) -> Result<Price> {
+    // Not held while asking Stripe, so one slow answer keeps nobody waiting.
+    let kept = app.price.lock().expect("the price's lock").clone();
+    if let Some((at, price)) = kept
+        && at.elapsed() < PRICE_KEPT
+    {
+        return Ok(price);
+    }
+    let path = format!("/prices/{}", stripe.price_id);
+    let found = call(app, stripe, reqwest::Method::GET, &path, &[]).await?;
+    let price = read_price(&found).context("Stripe's price isn't one recurring amount")?;
+    *app.price.lock().expect("the price's lock") = Some((Instant::now(), price.clone()));
+    Ok(price)
+}
+
+/// The amount in one of Stripe's prices; `None` for one that isn't a plain
+/// recurring amount (tiers, a price once).
+fn read_price(price: &Value) -> Option<Price> {
+    Some(Price {
+        amount: price["unit_amount"].as_i64()?,
+        currency: price["currency"].as_str()?.to_uppercase(),
+        interval: price["recurring"]["interval"].as_str()?.to_string(),
+        every: price["recurring"]["interval_count"].as_i64().unwrap_or(1),
+    })
 }
 
 /// Where to send `who` to pay: Stripe's checkout, coming back to
@@ -476,6 +524,25 @@ mod tests {
         for unpaid in ["past_due", "unpaid", "canceled", "incomplete"] {
             assert_eq!(sub(unpaid).paid_until(), None, "{unpaid}");
         }
+    }
+
+    #[test]
+    fn a_price_is_read_as_stripe_has_it() {
+        let price = read_price(&serde_json::json!({
+            "id": "price_1", "unit_amount": 1250, "currency": "sek",
+            "recurring": {"interval": "month", "interval_count": 3},
+        }));
+        let want = Price {
+            amount: 1250,
+            currency: "SEK".into(),
+            interval: "month".into(),
+            every: 3,
+        };
+        assert_eq!(price, Some(want));
+        // Tiers have no one amount to show.
+        let tiers = serde_json::json!({"unit_amount": null, "currency": "sek",
+                                       "recurring": {"interval": "month"}});
+        assert_eq!(read_price(&tiers), None);
     }
 
     #[test]

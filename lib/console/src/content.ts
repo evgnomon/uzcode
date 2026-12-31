@@ -7,57 +7,6 @@
 export const REPO_URL = "https://git.clusterlean.com/uzcode/uzcode";
 export const CONTACT = "mailto:hg@evgnomon.org";
 
-// What the Team plan costs; the Stripe price behind it is IAM's (iam/iam-stripe).
-export const TEAM_PRICE = {
-  amount: "€10",
-  period: "per user a month",
-};
-
-// Who a user is, for the price: the people at the company, not their customers.
-export const WHO_PAYS =
-  "A user is someone at your company with a uzcode.ai account. The people " +
-  "who use what you build don't count, and neither does anyone running " +
-  "uzcode for themselves.";
-
-// The line the paid plans are sold on.
-export const PROMISE = "We help you run your clusters.";
-
-export const PLANS = {
-  individual: {
-    name: "Individual",
-    price: "Free",
-    note: "All of uzcode, on your own nodes, run by you and your agents.",
-    points: [
-      "Every feature, freely distributed.",
-      "Unlimited nodes, edge or Kubernetes.",
-      "A private WireGuard mesh between your nodes.",
-      "API access for your agents.",
-    ],
-  },
-  team: {
-    name: "Team",
-    price: TEAM_PRICE.amount,
-    note: "The same uzcode as Individual, with us lifting the heavy parts of getting your clusters working.",
-    points: [
-      "Every tool in Individual, and nothing locked away from it.",
-      "We do the heavy lifting with you: setting up, upgrading, changing.",
-      "Your clusters stay yours, on your nodes, run by you.",
-      "You pay for the people on your team with a uzcode.ai account, nothing else.",
-    ],
-  },
-  enterprise: {
-    name: "Enterprise",
-    price: "Let's talk",
-    note: "Team, on your company's terms.",
-    points: [
-      "Everything in Team.",
-      "We review what your agents plan to change in production.",
-      "Someone who knows your setup to talk to.",
-      "A contract, invoicing and terms that fit your company.",
-    ],
-  },
-};
-
 /**
  * The landing page, one screen per idea: ownership first, then the magic.
  * The screens' visuals (src/pages/home.tsx) are drawn around this copy.
@@ -88,9 +37,18 @@ export const STORY = {
         "add it, and it stays for next time. You and your agent continuously " +
         "improve, use and share it.",
       "*** Some workflows need endpoints. Set up your own with the free " +
-        "source, or use uzcode’s to save time. Bitcoin is all it takes to pay " +
-        "for them.",
+        "source, or use someone else’s to save time. Bitcoin is all it takes " +
+        "to pay for them.",
     ],
+  },
+  // What uzcode is, in ADR-0007's words.
+  what: {
+    title: "An open source platform, for any company.",
+    body:
+      "uzcode creates an environment to work in, and keeps it running: " +
+      "servers, deploys, databases, DNS, mail and workspaces, on machines you " +
+      "own. It's open source under HGL, developed by Clusterlean and other " +
+      "contributors, and yours to run from the same source.",
   },
   problem: {
     title: "AI builds it. Then what?",
@@ -164,7 +122,10 @@ const BLOG = "https://evgnomon.org/posts";
 export const AGI = {
   tagline: "Use Code and/or Make AGI.",
   intro: [
-    "uzcode is part of HGL/z: one platform as code, under HGL, that every " +
+    "uzcode is an open source platform under HGL. It creates an environment " +
+      "to work in and keeps it running, for any company, and it's developed by " +
+      "Clusterlean and other contributors.",
+    "It is part of HGL/z: one platform as code, under HGL, that every " +
       "contribution merges back into. HGL/z is the AGI we can all build, and " +
       "own together.",
     "Start with a coding agent that comes with everything real software needs: " +
@@ -354,9 +315,8 @@ export const FEATURES = [
     tag: "open",
     title: "Freely distributed, no node meter.",
     body:
-      "uzcode is freely distributed. Your own account is " +
-      "free with two nodes or two hundred. You pay only when you'd like us to " +
-      "lift the heavy parts with you, per person on your team, never per node.",
+      "uzcode is open source under HGL. Every feature is in the source, and " +
+      "there are no license fees, with two nodes or two hundred.",
   },
 ];
 
@@ -371,21 +331,14 @@ export const FAQS = [
   {
     q: "Is it really free?",
     a:
-      "Yes. Every feature is freely distributed, however many nodes you " +
-      "add. Team adds no features. You pay for our effort: we lift the " +
-      "heavy parts of getting your clusters working, for " + TEAM_PRICE.amount + " " +
-      TEAM_PRICE.period + ".",
-  },
-  {
-    q: "Who counts as a user?",
-    a: WHO_PAYS + " However many clusters and nodes you run, the price only moves with your team.",
+      "Yes. uzcode is open source under HGL, with every feature in the " +
+      "source and no license fees, however many nodes you add.",
   },
   {
     q: "Do you host my cluster?",
     a:
-      "No. Your clusters run on your own nodes, wherever they are, and you " +
-      "run them. What you pay for is our effort while you do: we take on the " +
-      "heavy parts with you, like setting up, upgrading and changing.",
+      "No. Your clusters run on your own nodes, wherever they are, and they " +
+      "stay yours.",
   },
   {
     q: "What counts as a node?",
@@ -394,17 +347,10 @@ export const FAQS = [
       "dedicated server, or a node in your Kubernetes cluster.",
   },
   {
-    q: "What happens to my nodes if I cancel?",
-    a:
-      "Your nodes keep running exactly as they are; they never depended on " +
-      "us. Once the period you paid for ends, we stop lifting the heavy parts and your " +
-      "account goes back to Individual, with every tool you had.",
-  },
-  {
     q: "Can I run it all myself instead?",
     a:
-      "Sure. uzcode is freely distributed, and Team has no tool Individual " +
-      "doesn't. It just takes more of your own effort to get your clusters " +
-      "working. If you'd like us to lift the heavy parts, that's Team.",
+      "Sure. Any company can run its own uzcode, from the same source as " +
+      "uzcode.ai. It takes some of your own time; if you'd rather not spend " +
+      "it, there are companies that offer services on uzcode.",
   },
 ];

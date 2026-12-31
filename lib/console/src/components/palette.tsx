@@ -11,7 +11,7 @@ import { ArrowRight, ExternalLink, Lock, LogOut, Monitor, Moon, Search, Sun } fr
 import { Kbd } from "@/components/kbd";
 import { REPO_URL } from "@/content";
 import { useMe } from "@/lib/api";
-import { forWho, hrefFor, HOTKEYS, isLocked } from "@/lib/keys";
+import { forWho, hrefFor, isLink, isLocked, useKeys } from "@/lib/keys";
 import { filter, opensPalette } from "@/lib/palette";
 import { navigate, useLocation } from "@/lib/router";
 import { useTheme, type Theme } from "@/lib/theme";
@@ -48,15 +48,15 @@ function useCommands(onLogout: () => void): Command[] {
   const { path } = useLocation();
   const [theme, setTheme] = useTheme();
   const member = me ? Boolean(me.user) : null;
-  const pages: Command[] = HOTKEYS.filter((k) => k.href && forWho(k, member, me?.permissions)).map((k) => {
+  const pages: Command[] = useKeys().filter((k) => k.href && forWho(k, member, me?.permissions)).map((k) => {
     // A page that needs a membership you haven't got: locked, to the upgrade.
     const closed = isLocked(k, me);
     return {
       id: `page:${k.href}`,
       label: k.label,
       keywords: closed ? `${k.keywords ?? ""} upgrade membership` : k.keywords,
-      kind: closed ? "Locked, upgrade" : "Page",
-      icon: closed ? Lock : ArrowRight,
+      kind: closed ? "Locked, upgrade" : isLink(k) ? "Link" : "Page",
+      icon: closed ? Lock : isLink(k) ? ExternalLink : ArrowRight,
       key: k.key,
       current: k.href === path,
       run: () => {

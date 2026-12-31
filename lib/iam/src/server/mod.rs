@@ -58,6 +58,8 @@ pub struct App {
     pub limits: accounts::Limits,
     /// For the payment provider's API.
     pub http: reqwest::Client,
+    /// What a membership costs, as last read from it.
+    pub price: billing::PriceCache,
 }
 
 const USAGE: &str = "usage: uz-iam serve
@@ -145,6 +147,7 @@ async fn serve(settings: Settings) -> Result<()> {
         mailer: mail::Mailer::from_settings(&settings),
         limits: accounts::Limits::default(),
         http: reqwest::Client::new(),
+        price: billing::PriceCache::default(),
         store,
         settings,
     });

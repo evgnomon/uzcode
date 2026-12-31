@@ -111,6 +111,7 @@ async fn app_with(change: impl FnOnce(&mut Settings)) -> Option<TestApp> {
         mailer: Mailer::Memory(mail.clone()),
         limits: accounts::Limits::default(),
         http: reqwest::Client::new(),
+        price: Default::default(),
     });
     Some(TestApp { app, mail })
 }
@@ -688,6 +689,11 @@ async fn the_membership_page_sends_people_back_only_to_known_sites() {
     assert_eq!(account.body["subscription"], Value::Null);
     let checkout = anyone.post("/billing/checkout", json!({})).await;
     assert_eq!(checkout.status, StatusCode::CONFLICT);
+    // And names no amount, in the page or to it.
+    let price = anyone.get("/billing/price").await;
+    assert_eq!(price.status, StatusCode::OK);
+    assert_eq!(price.body, json!({"price": null}));
+    assert!(!include_str!("pages/index.html").contains(['€', '$']));
     let portal = anyone.post("/billing/portal", json!({})).await;
     assert_eq!(portal.body["url"], "http://localhost:8100/membership");
 }
@@ -705,6 +711,8 @@ struct FakeStripe {
     cancelled: Vec<String>,
     /// Cancelling fails, as when Stripe is down.
     refuse_cancel: bool,
+    /// The prices asked for.
+    prices: Vec<String>,
 }
 
 type Stripe = Arc<Mutex<FakeStripe>>;
@@ -734,6 +742,18 @@ async fn fake_stripe() -> (String, Stripe) {
                 |State(s): State<Stripe>, Form(form): Form<Vec<(String, String)>>| async move {
                     s.lock().unwrap().portal = form;
                     axum::Json(json!({"url": "https://billing.stripe.test/p"}))
+                },
+            ),
+        )
+        .route(
+            "/prices/{id}",
+            get(
+                |State(s): State<Stripe>, Path(id): Path<String>| async move {
+                    s.lock().unwrap().prices.push(id.clone());
+                    axum::Json(json!({
+                        "id": id, "unit_amount": 700, "currency": "eur",
+                        "recurring": {"interval": "month", "interval_count": 1},
+                    }))
                 },
             ),
         )
@@ -815,6 +835,15 @@ async fn paying_through_stripe() {
     sign_up(&t, &mut ada, "ada", "ada@example.com").await;
     let me = ada.get("/account").await.body;
     assert_eq!(me["billing"], true, "{me}");
+    // What it costs is what the price it charges says, asked for once.
+    for _ in 0..2 {
+        let price = ada.get("/billing/price").await.body;
+        assert_eq!(
+            price["price"],
+            json!({"amount": 700, "currency": "EUR", "interval": "month", "every": 1})
+        );
+    }
+    assert_eq!(stripe.lock().unwrap().prices, ["price_1"]);
     let id: uuid::Uuid = me["user"]["id"].as_str().unwrap().parse().unwrap();
     assert!(t.app.store.start_trial(&id).await.unwrap());
     let me = ada.get("/account").await.body;

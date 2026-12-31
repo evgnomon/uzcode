@@ -2,8 +2,8 @@
 // Copyright (C) The uzcode Authors (see AUTHORS)
 
 //! Paying for membership, from the membership page (`/membership`): off to
-//! Stripe's checkout or its customer portal, and Stripe's signed webhook
-//! (`billing.rs` has the rest).
+//! Stripe's checkout or its customer portal, what it costs there, and
+//! Stripe's signed webhook (`billing.rs` has the rest).
 //!
 //! The page posts `{"next": URL}`, where the browser goes once done: a path
 //! here, or an address on a site IAM knows (as `/back` takes it). Stripe
@@ -17,7 +17,7 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
-use axum::routing::post;
+use axum::routing::{get, post};
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -31,6 +31,7 @@ use crate::server::oidc;
 
 pub fn routes() -> Router<Arc<App>> {
     Router::new()
+        .route("/billing/price", get(price))
         .route("/billing/checkout", post(checkout))
         .route("/billing/portal", post(portal))
         .route(WEBHOOK_PATH, post(webhook))
@@ -88,6 +89,19 @@ fn closed() -> AppError {
         StatusCode::CONFLICT,
         "Paying online isn't open yet. Please write to us.",
     )
+}
+
+/// What a membership costs, as Stripe has it; null where paying is off, or
+/// when Stripe doesn't say, and then the page names no amount.
+async fn price(State(app): State<Arc<App>>) -> Json<Value> {
+    let price = match &app.settings.stripe {
+        Some(stripe) => billing::price(&app, stripe)
+            .await
+            .inspect_err(|err| tracing::warn!("reading the membership's price: {err:#}"))
+            .ok(),
+        None => None,
+    };
+    Json(json!({"price": price}))
 }
 
 /// Where to send the browser to pay: Stripe's checkout, or straight back

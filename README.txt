@@ -12,12 +12,14 @@ To run code, an agent needs a place to run it; it can't work in a void.
 uzcode is that container: machines your agent can spin up, tools it can
 run, and an API it can call.
 
-uzcode is open source and freely distributed. The code is right here.
+uzcode is an open source platform under HGL. It creates an environment to
+work in and keeps it running, for any company, and it's developed by
+Clusterlean and other contributors. The code is right here.
 
 The easiest way to use it is uzcode.ai. It's already set up and kept
 running, so your agents can start working today:
 
-  1. Sign in at https://uzcode.ai (free for individuals) and get an API key.
+  1. Sign in at https://uzcode.ai and get an API key.
   2. Hand it to your agent. For Claude Code that's one line:
 
        claude mcp add uzcode -e UZCODE_MCP_API_KEY=<your key> -- uz-agent-mcp
@@ -25,7 +27,8 @@ running, so your agents can start working today:
 Cursor, Codex, Gemini CLI, opencode and friends, see:
 https://git.clusterlean.com/uzcode/uzcode/src/branch/master/docs/coding-agents.md
 
-Upgrades, backups and uptime are on us, not your weekend.
+Upgrades, backups and uptime are on us, not your weekend. What that costs,
+and what comes with it, is at https://clusterlean.com/uzcode/
 
 
 Running it yourself
@@ -41,8 +44,8 @@ installs the rest of the tools. Then run `uz help`.
 
 Everything uzcode.ai hosts, like monitoring, the audit log and backups,
 you can run yourself too; it just takes machines and someone watching them.
-If you'd rather we make sure it doesn't break, we're happy to talk:
-https://uzcode.ai
+If you'd rather someone else makes sure it doesn't break, Clusterlean is
+happy to help: https://clusterlean.com/uzcode/
 
 
 Contributing

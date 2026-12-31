@@ -23,7 +23,7 @@ const TITLE = /<title>[^<]*<\/title>/;
 
 const escape = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
-/** Where server/app.ts looks for a page: pages/index.html, pages/pricing.html, ... */
+/** Where server/app.ts looks for a page: pages/index.html, pages/why.html, ... */
 const fileFor = (path: string) => `pages/${path === "/" ? "index" : path.slice(1)}.html`;
 
 const client = process.argv[2] ?? "dist/client";
@@ -48,7 +48,7 @@ for (const [path, page, file] of pages.filter(([, page]) => page.prerender)) {
   );
   // server/app.ts's CSP blocks style attributes that come in with the HTML.
   if (/<[^>]+\sstyle="/.test(html)) throw new Error(`${path} has an inline style the CSP would block`);
-  // Functions, so a "$" in the page (there are prices) isn't read as a pattern.
+  // Functions, so a "$" in the page isn't read as a pattern.
   const out = shell
     .replace(TITLE, () => `<title>${escape(page.title)}</title>`)
     .replace(ROOT, () => `<div id="root">${html}</div>`);

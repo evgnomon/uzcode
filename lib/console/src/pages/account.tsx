@@ -8,7 +8,6 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Pill } from "@/components/console";
 import { KeyLegend } from "@/components/kbd";
 import { Notice, Section } from "@/components/layout";
-import { TEAM_PRICE } from "@/content";
 import { apiUrl, isMember, useMe, type Me } from "@/lib/api";
 import { accountUrl, membershipUrl } from "@/lib/login";
 import { daysLeft, locked, plural } from "@/lib/membership";
@@ -26,7 +25,7 @@ const date = (iso: string) =>
 function Upgrade({ focus }: { focus: boolean }) {
   return (
     <Button asChild autoFocus={focus} data-testid="upgrade">
-      <a href={membershipUrl(apiUrl(), "/account")}>Become a member for {TEAM_PRICE.amount} a month</a>
+      <a href={membershipUrl(apiUrl(), "/account")}>Become a member</a>
     </Button>
   );
 }
@@ -68,8 +67,8 @@ function Plan({ me, upgrade }: { me: Me; upgrade: boolean }) {
           {m?.until ? `Ended on ${date(m.until)}` : null}
         </p>
         <p className="mb-3 text-muted-foreground">
-          Hosts, groups and workspaces come with a membership, {TEAM_PRICE.amount} a month. Your account and your hosts stay
-          as they are in the meantime.
+          Hosts, groups and workspaces come with a membership. Your account and your hosts stay as they are in the
+          meantime.
         </p>
         <Upgrade focus={upgrade} />
       </>
@@ -79,7 +78,7 @@ function Plan({ me, upgrade }: { me: Me; upgrade: boolean }) {
     <>
       <p className="mb-3 flex flex-wrap items-center gap-2">
         <Pill state="settled">Member</Pill>
-        {TEAM_PRICE.amount} a month{m?.until ? `, paid to ${date(m.until)}` : null}
+        {m?.until ? `Paid to ${date(m.until)}` : null}
       </p>
       <p className="mb-3 text-muted-foreground">
         Your card, your invoices and cancelling are on your membership page at clusterlean.com.

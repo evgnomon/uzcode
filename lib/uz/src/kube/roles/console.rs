@@ -1,7 +1,7 @@
 // License-Identifier: HGL
 // Copyright (C) The uzcode Authors (see AUTHORS)
 
-//! `console`: uzcode.ai itself, the landing page, pricing, sign up and log
+//! `console`: uzcode.ai itself, the landing page, sign up and log
 //! in (`lib/console`), and the uzcode API behind it (`lib/api`), with their
 //! Postgres.
 //!
@@ -78,6 +78,13 @@
 //!   pinned to one location keeps both instances there.
 //! * `console_dns_target`, `console_dns_zone`: as `forgejo_dns_target` and
 //!   `forgejo_dns_zone` in [`forgejo`](super::forgejo).
+//!
+//! * `console_services_url`: where services on uzcode are offered, for a
+//!   company that has such a page (ours: `https://clusterlean.com/uzcode/`):
+//!   the menu's "Services", and where `/pricing` goes. The pages name no
+//!   price themselves (ADR-0007). Kept in the ConfigMap console/console-links,
+//!   a key per link, which is what the console reads: without the variable
+//!   what's there stays as it is, and an empty one takes the link away.
 //!
 //! Paying for membership is IAM's (the [`iam`](super::iam) role keeps the
 //! Stripe keys); uzcode.ai sends people to its membership page.
@@ -166,6 +173,10 @@ const DB_HOST: &str = "console-db-rw";
 const DB_API: &str = "postgresql.cnpg.io/v1";
 /// console/console-db's password as the operator reads it.
 const DB_AUTH_SECRET: &str = "console-db-auth";
+/// The ConfigMap with the console's links, each under the name of the
+/// environment variable the console reads it from.
+const LINKS: &str = "console-links";
+const SERVICES_URL: &str = "SERVICES_URL";
 /// The name the Cluster gives the Postgres from before, which it imports.
 const DB_SOURCE: &str = "deployment";
 /// The console image's `node` user.
@@ -252,6 +263,9 @@ pub struct Settings {
     /// `forgejo_host`: Forgejo on this cluster, whose issues work packages
     /// tell how they move (#224).
     pub forgejo_host: Option<String>,
+    /// `console_services_url`: where services on uzcode are offered; empty
+    /// takes the link away, `None` leaves it as the cluster has it.
+    pub services_url: Option<String>,
     /// `uzcode_repo` ([`crate::endpoints`]): whose releases the API's
     /// install script takes uzcoded from.
     pub repo: Repo,
@@ -275,6 +289,19 @@ fn iam_url(console_host: Option<&str>, iam_host: Option<&str>) -> Result<String>
             zone_of(console)
         ),
     }
+}
+
+/// `console_services_url` as given, when it's an address a browser can go to
+/// or empty.
+fn services_url(given: Option<String>) -> Result<Option<String>> {
+    let given = given.map(|url| url.trim().to_string());
+    if let Some(url) = &given
+        && !url.is_empty()
+        && !["https://", "http://"].iter().any(|s| url.starts_with(s))
+    {
+        bail!("console_services_url is {url}, which isn't an http(s) address");
+    }
+    Ok(given)
 }
 
 impl Settings {
@@ -348,6 +375,7 @@ impl Settings {
             staff_from: Vec::new(),
             runtime_class: None,
             forgejo_host: name(var(vars, "forgejo_host")?),
+            services_url: services_url(var(vars, "console_services_url")?)?,
             repo: vars.endpoints.repo.clone(),
         })
     }
@@ -440,6 +468,9 @@ impl Settings {
             json!({"name": "PUBLIC_URL", "value": format!("https://{host}")}),
             json!({"name": "API_URL", "value": format!("https://{api_host}")}),
             json!({"name": "API_INTERNAL_URL", "value": format!("http://{API}:{API_PORT}")}),
+            json!({"name": SERVICES_URL, "valueFrom": {"configMapKeyRef": {
+                "name": LINKS, "key": SERVICES_URL, "optional": true,
+            }}}),
             // The rest is for consoles from before the API, until the new
             // one has rolled out; it no longer reads them.
             json!({"name": "PGHOST", "value": DB_HOST}),
@@ -986,6 +1017,21 @@ pub fn tasks(
         .run(move |ctx| async move { pull_secret(&ctx, &c, &s).await }),
     );
 
+    let (c, s) = (cluster.clone(), settings.clone());
+    plan.add(
+        Task::new(
+            "console/links",
+            "Keep the console's links (where services on uzcode are offered) in console/console-links",
+        )
+        .tags(&["console", "links"])
+        .after(["console/namespace"])
+        .when(
+            settings.services_url.is_some(),
+            "console_services_url is not set; the console's links stay as they are",
+        )
+        .run(move |ctx| async move { links(&ctx, &c, &s).await }),
+    );
+
     let s = settings.clone();
     plan.add(
         Task::new(
@@ -1024,6 +1070,7 @@ pub fn tasks(
             "console/iam-client",
             "console/forgejo-work",
             "console/pull-secret",
+            "console/links",
             // cert-manager asks Let's Encrypt as soon as the Gateway is
             // there, so the name has to resolve by then.
             "console/dns",
@@ -1560,6 +1607,43 @@ async fn keep_secret(
         .output()
         .await?;
     Ok(Outcome::Changed)
+}
+
+/// console/console-links, with this run's `services`.
+fn links_config(services: &str) -> Value {
+    let data = match services {
+        "" => json!({}),
+        url => json!({SERVICES_URL: url}),
+    };
+    json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {"name": LINKS, "namespace": NAMESPACE},
+        "data": data,
+    })
+}
+
+/// Keeps the console's links; a console that runs already reads them only
+/// when it starts, so a change starts it again, one pod at a time.
+async fn links(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
+    let config = links_config(s.services_url.as_deref().unwrap_or_default());
+    let outcome = apply(ctx, cluster, &config.to_string()).await?;
+    if outcome == Outcome::Ok || ctx.check() {
+        return Ok(outcome);
+    }
+    let running = kubectl(ctx, cluster)
+        .args(["-n", NAMESPACE, "get", "deployment", NAME])
+        .args(["--ignore-not-found", "-o", "name"])
+        .read_only()
+        .output()
+        .await?;
+    if !running.stdout.trim().is_empty() {
+        kubectl(ctx, cluster)
+            .args(["-n", NAMESPACE, "rollout", "restart", "deployment", NAME])
+            .output()
+            .await?;
+    }
+    Ok(outcome)
 }
 
 /// What `install` applies on `cluster` of the console's `manifest`: its
@@ -2258,6 +2342,7 @@ mod tests {
             staff_from: vec!["198.51.100.7".parse().unwrap()],
             runtime_class: None,
             forgejo_host: None,
+            services_url: None,
             repo: Repo::default(),
         }
     }
@@ -2449,6 +2534,10 @@ mod tests {
             DB_SECRET
         );
         assert!(!env.iter().any(|e| e["name"] == "STRIPE_SECRET_KEY"));
+        // Its links are the cluster's to say; without any it starts too.
+        let services = &get(SERVICES_URL)["valueFrom"]["configMapKeyRef"];
+        assert_eq!(services["name"], LINKS);
+        assert_eq!(services["optional"], true);
         assert_eq!(get("SMTP_HOST")["value"], "mail.clusterlean.net");
         assert_eq!(get("SMTP_PORT")["value"], "465");
         assert_eq!(get("SMTP_USER")["value"], "no-reply@uzcode.ai");
@@ -2456,6 +2545,20 @@ mod tests {
             get(SMTP_PASSWORD)["valueFrom"]["secretKeyRef"]["name"],
             SMTP_SECRET
         );
+    }
+
+    #[test]
+    fn the_services_link_is_kept_in_a_config_map() {
+        let ours = "https://clusterlean.com/uzcode/";
+        assert_eq!(services_url(None).unwrap(), None);
+        assert_eq!(
+            services_url(Some(format!(" {ours} "))).unwrap().as_deref(),
+            Some(ours)
+        );
+        assert_eq!(services_url(Some("".into())).unwrap().as_deref(), Some(""));
+        assert!(services_url(Some("javascript:alert(1)".into())).is_err());
+        assert_eq!(links_config(ours)["data"][SERVICES_URL], ours);
+        assert_eq!(links_config("")["data"], json!({}));
     }
 
     #[test]

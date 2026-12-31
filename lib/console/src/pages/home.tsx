@@ -152,6 +152,15 @@ function Hero() {
   );
 }
 
+/** What uzcode is, said plainly before the story starts. */
+function What() {
+  return (
+    <Screen head={<H2>{STORY.what.title}</H2>}>
+      <Body>{STORY.what.body}</Body>
+    </Screen>
+  );
+}
+
 /** A screen of the story: its title, its words and its sketch. */
 function Slide({ story, sketch }: { story: { title: string; body: string }; sketch: ReactNode }) {
   return (
@@ -196,7 +205,7 @@ function Close() {
   );
 }
 
-export function Faqs() {
+function Faqs() {
   return (
     <Section>
       <div className="wrap max-w-[680px]">
@@ -220,6 +229,7 @@ export function Home() {
   return (
     <div>
       <Hero />
+      <What />
       <Slide story={STORY.problem} sketch={<ProblemSketch />} />
       <Slide story={STORY.turn} sketch={<TurnSketch />} />
       <Slide story={STORY.machines} sketch={<MachinesSketch />} />

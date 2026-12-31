@@ -68,9 +68,9 @@ test("pages are prerendered when they can be, and know where the API is", async 
   assert.match(html, /<meta name="uz-api" content="http:\/\/api.test" \/>/);
   assert.match(home.headers.get("content-security-policy") ?? "", /connect-src 'self' http:\/\/api.test/);
 
-  const pricing = await get("/pricing");
-  assert.equal(pricing.status, 200);
-  assert.match(await pricing.text(), /<title>console<\/title>/, "the app renders it in the browser");
+  const docs = await get("/docs");
+  assert.equal(docs.status, 200);
+  assert.match(await docs.text(), /<title>console<\/title>/, "the app renders it in the browser");
 
   const missing = await get("/nope");
   assert.equal(missing.status, 404);
@@ -82,6 +82,22 @@ test("pages are prerendered when they can be, and know where the API is", async 
   assert.match(manifest.headers.get("content-type") ?? "", /application\/manifest\+json/);
   assert.match((await get("/sw.js")).headers.get("content-type") ?? "", /javascript/);
   assert.equal(await (await get("/healthz")).text(), "ok");
+});
+
+test("/pricing goes to where services are offered, when this console has such a link", async () => {
+  const services = "https://services.example/uzcode/";
+  const linked = createApp({ ...cfg, servicesUrl: services }, client, fakeApi);
+  for (const cookie of ["", "uz_session=over"]) {
+    const old = await linked.request("/pricing?from=mail", { headers: { cookie } });
+    assert.equal(old.status, 302);
+    assert.equal(old.headers.get("location"), services);
+  }
+  assert.match(await (await linked.request("/")).text(), /<meta name="uz-services" content="https:\/\/services.example\/uzcode\/" \/>/);
+
+  const without = await get("/pricing");
+  assert.equal(without.status, 404);
+  assert.match(await without.text(), /not found, prerendered/);
+  assert.doesNotMatch(await (await get("/")).text(), /uz-services/);
 });
 
 test("the account is for the logged in, the login for the others", async () => {
@@ -134,7 +150,7 @@ test("the account is for the logged in, the login for the others", async () => {
 
 test("in the trial and waived, every page opens; once it's over, only the account", async () => {
   for (const who of ["uz_session=good", "uz_session=waived"]) {
-    for (const path of ["/account", "/hosts", "/groups", "/workspaces", "/pricing"]) {
+    for (const path of ["/account", "/hosts", "/groups", "/workspaces", "/docs"]) {
       assert.equal((await get(path, who)).status, 200, `${who} ${path}`);
     }
   }
@@ -144,7 +160,7 @@ test("in the trial and waived, every page opens; once it's over, only the accoun
     assert.equal(res.status, 302, path);
     assert.equal(res.headers.get("location"), "/account?upgrade=1", `${path} sends to the upgrade`);
   }
-  for (const path of ["/account", "/account?upgrade=1", "/pricing", "/access?missing=hosts.list", "/"]) {
+  for (const path of ["/account", "/account?upgrade=1", "/docs", "/access?missing=hosts.list", "/"]) {
     assert.equal((await get(path, over)).status, 200, `${path} is still open`);
   }
   assert.equal((await get("/login", over)).headers.get("location"), "/account", "still logged in");

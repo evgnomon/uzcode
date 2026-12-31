@@ -132,7 +132,7 @@ struct MembershipIn {
     next: Option<String>,
 }
 
-/// The console's "Upgrade" and its pricing page: off to the membership
+/// The console's "Upgrade" and "Become a member": off to the membership
 /// page at IAM (clusterlean.com's, where people pay), and back to `next`,
 /// a path on the console.
 async fn membership(State(app): State<Arc<App>>, Query(q): Query<MembershipIn>) -> Response {

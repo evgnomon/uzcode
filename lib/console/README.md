@@ -5,10 +5,12 @@ Copyright (C) The uzcode Authors (see AUTHORS)
 
 # console
 
-The uzcode.ai you land on: the landing page, the pricing, and signing up
-and logging in. An individual account is free, Team is $10 a month per
-user, and Enterprise is a conversation. Either way uzcode.ai works with
-all your nodes, edge or Kubernetes, however many you add.
+The uzcode.ai you land on: the landing page, and signing up and logging in.
+It works with all your nodes, edge or Kubernetes, however many you add.
+
+It sells nothing and names no price (ADR-0007): every company that runs its
+own uzcode serves these pages. Whoever offers services on uzcode says so on
+their own site, and `SERVICES_URL` puts a link there in the menu.
 
 The pages are a [Vite](https://vite.dev) + React app styled with
 [Tailwind CSS](https://tailwindcss.com) and [shadcn/ui](https://ui.shadcn.com)
@@ -44,6 +46,12 @@ make test
 | `API_URL`          | Where browsers reach the API, default `http://localhost:8000`  |
 | `API_INTERNAL_URL` | Where this server reaches it, e.g. `http://api:8000`; default `API_URL` |
 | `PORT`             | Default `8080`                                                 |
+| `SERVICES_URL`     | Where services on uzcode are offered, e.g. `https://clusterlean.com/uzcode/`: the menu's "Services" (`p`), and where `/pricing` goes. Without it there's no such entry, and `/pricing` is a 404 |
+
+On the cluster, the links are in the ConfigMap `console/console-links`, a key
+for each by its variable's name. The `console` role puts them there
+(`uz kube sync -t console -e console_services_url=...`) and leaves what's there
+alone when it isn't told one.
 
 The database is the API's setting (see `lib/api/README.md`); mail and
 Stripe are IAM's (`lib/iam`, kept by the `iam` kube role).
@@ -91,7 +99,7 @@ see `lib/uz/src/kube/roles/console.rs` for the rest.
 Copy lives in `src/content.ts` and the pages are in `src/pages/`. The API
 they call is `lib/api`, through `src/lib/api.tsx`.
 
-The landing page, pricing and the 404 are rendered to plain HTML at build
+The landing page, the other content pages and the 404 are rendered to plain HTML at build
 time (`src/prerender.tsx`, the pages marked `prerender` in `src/App.tsx`),
 so search engines, AI tools and `curl` read the whole page without running
 any JavaScript. The browser then picks them up and carries on as an app.

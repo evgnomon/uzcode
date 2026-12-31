@@ -9,7 +9,7 @@ import { Kbd, KeyLegend } from "@/components/kbd";
 import { CommandPalette } from "@/components/palette";
 import { REPO_URL, STORY } from "@/content";
 import { ApiError, post, useMe } from "@/lib/api";
-import { forWho, hrefFor, HOTKEYS, isLocked, useHotkeys } from "@/lib/keys";
+import { forWho, hrefFor, isLocked, useHotkeys, useKeys } from "@/lib/keys";
 import { locked, trialNote, UPGRADE } from "@/lib/membership";
 import { Link, navigate, useLocation } from "@/lib/router";
 import { nextTheme, useTheme, type Theme } from "@/lib/theme";
@@ -81,7 +81,7 @@ function SiteMenu({ hotkeys, onClose, onLogout }: { hotkeys: boolean; onClose?: 
   };
 
   const member = me ? Boolean(me.user) : null;
-  const pages = HOTKEYS.filter((k) => k.href && forWho(k, member, me?.permissions));
+  const pages = useKeys().filter((k) => k.href && forWho(k, member, me?.permissions));
 
   return (
     <details
@@ -281,7 +281,7 @@ export function problem(err: unknown): ReactNode {
 function Footer() {
   const { me } = useMe();
   const { path } = useLocation();
-  const keys = HOTKEYS.filter((k) => forWho(k, me ? Boolean(me.user) : null, me?.permissions));
+  const keys = useKeys().filter((k) => forWho(k, me ? Boolean(me.user) : null, me?.permissions));
   return (
     <footer className="border-t py-5 text-xs">
       {/* The landing page's one way to the why: HGL/z and AGI live on /why. */}
