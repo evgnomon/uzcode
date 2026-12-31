@@ -35,9 +35,14 @@ a uz prompt.
 
 `serve`, `api`, `mcp` and `uz --remote` don't end: `background: true`.
 
+`uz agent mcp` is a server for other agents (Claude Code, Cursor, ...; see
+`docs/coding-agents.md`). uz itself is no MCP client: it has no setting to
+add an MCP server to, and works with its own tools and commands.
+
 Flags of uz itself: `--ask`, `--output`, `--commands`, `--no-shell`,
-`--long-cache`, `--parallel`/`--exa`/`--duckduckgo`; each also `UZ_<FLAG>`
-or under `uz:` in `config.yaml`. `provider:`, `model:` and `effort:` in
+`--long-cache`, `--no-subagents`, `--subagent-model`, `--subagent-effort`,
+`--parallel`/`--exa`/`--duckduckgo`, and `--drive` with its own (see
+`work.md`); each also `UZ_<FLAG>` or under `uz:` in `config.yaml`. `provider:`, `model:` and `effort:` in
 agent.yaml (or `UZ_PROVIDER`, `UZ_MODEL`, `UZ_EFFORT`) pick the start.
 
 A model more than one provider serves comes from the provider named after

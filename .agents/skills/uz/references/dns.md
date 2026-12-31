@@ -19,7 +19,14 @@ uz dns rm example.com www CNAME              # all of a name's records of a type
 uz dns rm example.com @ A 192.0.2.11         # just these
 uz dns sync --from pdns-1 -C                 # what the others are missing
 uz dns sync --from pdns-1 -y [--prune] [example.com]
+uz dns soa -C [example.com]                  # zones whose SOA names another server than their first
+uz dns soa [example.com]                     # make it their first name server
+uz dns glue example.com                      # the registry's glue next to ours; fails while they differ
+uz dns glue example.com --apply              # move it at the registrar (Namecheap)
 ```
+
+`glue --apply` changes the domain at its registrar: `ask: true`. It needs
+Namecheap's API key, and an address on its allowlist.
 
 - A name without a dot is in the zone (`mail` is `mail.example.com`), one
   with dots is a full name, `@` is the zone itself.
