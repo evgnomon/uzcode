@@ -62,11 +62,15 @@ Everything it made lives in that namespace: the Deployment, Service,
 Gateway, both routes and the certificate with its `nginx-tls` secret. Your
 domain's A records stay (they're what `registry.` and `s3.` CNAME to, and
 mail and TXT records are untouched), so nothing else changes; the domain
-just has no page any more. Before you do, `kubectl -n nginx get all,gateway,httproute,certificate`
-should show only the test site, and `kubectl get gateway,certificate -A | grep nginx-tls`
-that nothing outside the namespace uses its certificate. Don't run
-`bootstrap.sh` again afterwards unless you want the page back: it installs
-the test site each time.
+just has no page any more. Don't run `bootstrap.sh` again afterwards unless
+you want the page back: it installs the test site each time.
+
+Put something of your own in there? Look before you delete:
+
+```bash
+kubectl -n nginx get all,gateway,httproute,certificate   # only the test site?
+kubectl -n nginx get referencegrant                      # none: nobody else can use its certificate
+```
 
 ## The edge
 

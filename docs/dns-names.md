@@ -34,7 +34,7 @@ our name servers. The name servers' own records (`@` NS) aren't listed here.
 
 | Name | Record | For | |
 |---|---|---|---|
-| `@` | A | The cluster's edge, which `registry` and `s3` follow. Its test page is WP-50's | Stays |
+| `@` | A | The cluster's edge, which `registry` and `s3` follow. It serves no page | Stays |
 | `registry` | CNAME | Container images | Stays |
 | `s3` | CNAME | Object storage | Stays |
 | `mail` | A, TXT | The mail server and its web pages | Stays |

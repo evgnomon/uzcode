@@ -169,7 +169,7 @@ If the cluster runs on k3s, these defaults must change:
 | Risk | Mitigation |
 |---|---|
 | Ingress proxy exploit on `ingress` | Managed WAF in front, gVisor (in force, and enforced by `uzcode-sandbox` since #238), no API access, node-level isolation |
-| Container escape on a `worker` node | Restricted PSS, gVisor where exposed (Forgejo and the registry since #236, the console, its API and IAM since #237, RustFS and clusterlean.com since #240, and the sites no role deploys, evgnomon.org, archive.uzcode.ai's proxy, idiomatic.rs and clusterlean.net's page, since #244), enforced by `uzcode-sandbox` (#238), minimal tokens, runtime detection |
+| Container escape on a `worker` node | Restricted PSS, gVisor where exposed (Forgejo and the registry since #236, the console, its API and IAM since #237, RustFS and clusterlean.com since #240, and the sites no role deploys, evgnomon.org, archive.uzcode.ai's proxy and idiomatic.rs, since #244), enforced by `uzcode-sandbox` (#238), minimal tokens, runtime detection |
 | Stolen service account token | No automount, minimal RBAC, bound short-lived tokens, audit alerts |
 | VPN zero-day on `bastion` | WireGuard's small attack surface, DDNS allowlist, no stored credentials on `bastion` |
 | DDNS account takeover | VPN still requires device keys and SSO; DDNS is only an outer layer |
