@@ -49,6 +49,25 @@ stale DNS.
 Running it again changes nothing. Added or replaced a node? Just
 `lib/infra/dns.sh` to fix the records.
 
+## Taking the test site down
+
+The nginx page is only there to show you the cluster works. Once you've
+seen it, one command takes it off again:
+
+```bash
+kubectl delete namespace nginx
+```
+
+Everything it made lives in that namespace: the Deployment, Service,
+Gateway, both routes and the certificate with its `nginx-tls` secret. Your
+domain's A records stay (they're what `registry.` and `s3.` CNAME to, and
+mail and TXT records are untouched), so nothing else changes; the domain
+just has no page any more. Before you do, `kubectl -n nginx get all,gateway,httproute,certificate`
+should show only the test site, and `kubectl get gateway,certificate -A | grep nginx-tls`
+that nothing outside the namespace uses its certificate. Don't run
+`bootstrap.sh` again afterwards unless you want the page back: it installs
+the test site each time.
+
 ## The edge
 
 `uz kube sync -t envoy_gateway` runs Envoy Gateway's controller on the

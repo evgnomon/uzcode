@@ -953,8 +953,9 @@ What that sets up:
   (`envoy-gateway-system`), `dns`, `mail`, `forgejo`, `registry`,
   `console`, `iam`, `rustfs`, `clusterlean` (#240), `workspace` and `ci`.
   The sites no role deploys carry the label in their own manifests (#244):
-  `evgnomon` (evgnomon.org and archive.uzcode.ai's proxy), `idiomatic-rs`
-  and `nginx` (clusterlean.net's page, `lib/infra`, out of `default`).
+  `evgnomon` (evgnomon.org and archive.uzcode.ai's proxy) and
+  `idiomatic-rs`. (clusterlean.net serves no page; `lib/infra`'s `nginx`
+  test site is for a new cluster, and carries the label too.)
   A pod there that takes nothing from the internet says so with
   `uzcode.ai/sandbox=exempt` on itself: the console's, IAM's and
   idiomatic.rs's Postgres, the Envoy Gateway controller and its
