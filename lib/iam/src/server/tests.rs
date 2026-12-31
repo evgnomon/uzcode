@@ -2867,11 +2867,11 @@ async fn accounts_from_before_set_up_an_app() {
     );
 }
 
-/// While it's rolled out (`UZ_IAM_APP_REQUIRED` unset) an account logs in as
+/// Where it isn't mandatory (`UZ_IAM_APP_REQUIRED=0`) an account logs in as
 /// before until it sets up its app, and from then on with it; the reset
 /// that opens a staff account by its mailbox is closed already.
 #[tokio::test]
-async fn an_app_is_possible_before_its_mandatory() {
+async fn an_app_is_possible_where_it_isnt_mandatory() {
     let Some(t) = app_with(|s| s.app_required = false).await else {
         return;
     };

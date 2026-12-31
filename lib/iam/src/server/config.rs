@@ -48,9 +48,9 @@ pub struct Settings {
     /// holds `owner`, their account is made owner as soon as it's there,
     /// through the audited `uz-iam iam` path (`first_owner.rs`, #205).
     pub first_owner: Option<String>,
-    /// Whether every account has to have an authenticator app (#300,
-    /// `APP_REQUIRED=1`). Off while it's rolled out: an account sets one up
-    /// when it likes, and logs in as before until then.
+    /// Whether every account has to have an authenticator app (#300). It
+    /// does, unless `APP_REQUIRED=0`: then an account sets one up when it
+    /// likes, and logs in as before until then.
     pub app_required: bool,
 }
 
@@ -142,8 +142,7 @@ impl Settings {
                 .and_then(|n| n.trim().parse().ok())
                 .unwrap_or(crate::server::captcha::MAX_NUMBER),
             first_owner: var("FIRST_OWNER").map(|e| e.trim().to_string()),
-            app_required: var("APP_REQUIRED")
-                .is_some_and(|v| matches!(v.trim().to_lowercase().as_str(), "1" | "true")),
+            app_required: app_required(var("APP_REQUIRED").as_deref()),
             public_url,
         })
     }
@@ -154,5 +153,26 @@ impl Settings {
             bail!("set {PREFIX}SECRET_KEY: {} is public", self.public_url);
         }
         Ok(())
+    }
+}
+
+/// What `APP_REQUIRED` says: only a plain no makes the app optional, so a
+/// typo doesn't.
+fn app_required(set: Option<&str>) -> bool {
+    !set.is_some_and(|v| matches!(v.trim().to_lowercase().as_str(), "0" | "false"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_app_is_mandatory_unless_told_otherwise() {
+        for set in [None, Some(""), Some("1"), Some("true"), Some("flase")] {
+            assert!(app_required(set), "{set:?}");
+        }
+        for set in ["0", "false", " False "] {
+            assert!(!app_required(Some(set)), "{set:?}");
+        }
     }
 }

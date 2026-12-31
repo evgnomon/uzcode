@@ -134,8 +134,13 @@ pub struct Forge<'a> {
 /// A call Forgejo refused for good: the issue isn't there, or the account
 /// may not touch it. Retrying won't help until someone changes that.
 #[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-struct Refused(String);
+#[error("{what}")]
+pub(crate) struct Refused {
+    pub status: StatusCode,
+    /// Forgejo's own words.
+    pub said: String,
+    what: String,
+}
 
 /// How many labels a page holds: Forgejo's most.
 const PAGE: usize = 50;
@@ -150,7 +155,21 @@ impl<'a> Forge<'a> {
         })
     }
 
-    async fn call(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Value> {
+    /// The forge, signed in to with another account's `token`.
+    pub(crate) fn with(app: &'a App, token: &'a str) -> Option<Self> {
+        Some(Self {
+            http: &app.http,
+            url: app.settings.forgejo_url.as_deref()?,
+            token,
+        })
+    }
+
+    pub(crate) async fn call(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value> {
         let url = format!("{}/api/v1{path}", self.url);
         let mut request = self
             .http
@@ -167,11 +186,19 @@ impl<'a> Forge<'a> {
         let status = response.status();
         let text = response.text().await.unwrap_or_default();
         if !status.is_success() {
+            let said = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| v["message"].as_str().map(str::to_string));
             let text: String = text.chars().take(300).collect();
             let what = format!("{method} {url}: {status} {text}");
             return Err(
                 if status.is_client_error() && status != StatusCode::TOO_MANY_REQUESTS {
-                    Refused(what).into()
+                    Refused {
+                        status,
+                        said: said.unwrap_or(text),
+                        what,
+                    }
+                    .into()
                 } else {
                     anyhow!(what)
                 },
@@ -621,6 +648,15 @@ mod tests {
             project: None,
             part_of: None,
             worker: None,
+            alive_at: None,
+            silent: false,
+            budget_ms: Some(1),
+            budget_tokens: None,
+            used_ms: 0,
+            used_tokens: 0,
+            left_ms: Some(1),
+            left_tokens: None,
+            over_budget: None,
             created_at: now,
             updated_at: now,
         };
@@ -734,7 +770,7 @@ mod tests {
             .await
             .unwrap();
         store
-            .next_work_package(&drive, "", &[])
+            .next_work_package(&drive, "", &[], None)
             .await
             .unwrap()
             .unwrap();
@@ -761,7 +797,7 @@ mod tests {
             .await
             .unwrap();
         store
-            .next_work_package(&drive, "", &[])
+            .next_work_package(&drive, "", &[], None)
             .await
             .unwrap()
             .unwrap();

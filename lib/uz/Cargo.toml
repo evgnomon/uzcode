@@ -247,6 +247,7 @@ ignore.workspace = true
 regex.workspace = true
 rustls-platform-verifier = "0.7"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+iana-time-zone = "0.1"
 mail-send = { version = "0.6", default-features = false, features = ["builder", "tls12"] }
 mime_guess = "2"
 axum = { workspace = true, default-features = false, features = ["http1", "tokio", "ws", "query"] }

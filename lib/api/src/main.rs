@@ -24,6 +24,8 @@ mod testing;
 // The board's store (#219); the routes under /work come with #221.
 #[cfg_attr(not(test), allow(dead_code))]
 mod work;
+// Drive's own account on the forge: its pull requests, and their merge.
+mod work_forge;
 // Work packages, back to Forgejo, one way (#224).
 mod work_reflect;
 
@@ -205,6 +207,7 @@ async fn serve(settings: Settings) -> Result<()> {
 
     let sweeper = tokio::spawn(sweep_tasks_forever(app.clone()));
     let retention = tokio::spawn(apply_retention_forever(app.clone()));
+    let silent = tokio::spawn(work::alive::watch_forever(app.clone()));
     let listener = tokio::net::TcpListener::bind(&app.settings.bind)
         .await
         .with_context(|| format!("binding {}", app.settings.bind))?;
@@ -215,6 +218,7 @@ async fn serve(settings: Settings) -> Result<()> {
 
     sweeper.abort();
     retention.abort();
+    silent.abort();
     db.close().await;
     Ok(())
 }

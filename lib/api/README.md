@@ -120,6 +120,10 @@ The console (uzcode.ai) and its accounts:
   they move (#224): a `work:<state>` label and a comment per move, nothing read back. The
   console's kube role sets both on a cluster with `forgejo_host`, the token being the
   Forgejo account `uz-work`'s (`write:issue` only). Unset, nothing is told.
+- `UZCODE_AGENT_FORGEJO_DRIVE_TOKEN`, `_FORGEJO_MERGE_TOKEN` — drive's own account on that forge
+  (`uz-drive`), and `uz-work`'s token for repositories, both `write:repository`: a package's work
+  arrives as a pull request, merged on the package's approval once its checks pass. The console's kube role sets
+  both. Unset, drive has nothing to push with and takes no packages.
 - `UZCODE_AGENT_IAM_CLI_CLIENTS` (default `uz-work,uz-kube`) — the public clients of programs on
   people's own machines whose access tokens count too: `uz work`'s and `uz kube login`'s. The
   second asks `POST /kube/login`, which only carries it to the cluster's token signer.
@@ -244,7 +248,10 @@ everything up to its `alembic_version` goes in the ledger, and that table
 is dropped.
 
 The tests that need Postgres run against `make test-db` (podman, port
-55433) and skip themselves without it.
+55433) and skip themselves without it. The ones for drive's pull requests
+also take `make test-forge`, a real Forgejo (podman, port 55434), and the one
+where uz itself drives a package there a built uz (`make -C ../uz`). A
+`make test-db-stop test-forge-stop` clears both away.
 
 ## Code map
 
@@ -254,10 +261,15 @@ The tests that need Postgres run against `make test-db` (podman, port
   partition resolution.
 - `src/store.rs` — row storage over the shards.
 - `src/tasks.rs`, `src/server_tasks.rs` — the task engine and the server workflows.
+- `src/work_forge.rs` — drive's own forge account: let into the repositories a package names, a
+  pull request for its work, merged on its approval, or when it's accepted if it still waits.
 - `src/work.rs`, `src/routes/work.rs`, `src/work_reflect.rs` — work packages (ADR-0005): the
   store and its state machine, the `/work` routes, and telling linked Forgejo issues. Several
   uz may run as drive at a time, each naming itself in the `X-Uz-Worker` header.
   `src/work/projects.rs`: the packages for one result, a package's parts, and the score that says
   which project goes first. `src/work/needs.rs`: what a package needs, what each uz has, and who waits for what.
+  `src/work/alive.rs`: the uz on a package saying it still is, and taking back the packages of those gone silent.
+  `src/work/budgets.rs`: what a package may use before it's parked, what its turns used, and the
+  limit for a day.
 - `../cloud/` — Hetzner and UpCloud clients (the `cloud` crate, shared with the autoscaler).
 - `src/routes/` — the JSON API.

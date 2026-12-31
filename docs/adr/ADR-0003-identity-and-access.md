@@ -114,9 +114,10 @@ had the account, and with it what the account may approve.
 - Passkeys are something else and stay as they are: a touch opens the staff
   permissions (below), and the app doesn't stand in for it.
 
-It's rolled out in two steps, so nobody is locked out: first an app is
-possible, then `UZ_IAM_APP_REQUIRED` makes it mandatory. How it works inside
-is in `lib/iam/README.md`.
+It was rolled out in two steps, so nobody was locked out: first an app was
+possible, and once evgnomon and the daily walk had logged in with theirs it
+became mandatory, which is the default. `UZ_IAM_APP_REQUIRED=0` gives another
+deployment the same first step. How it works inside is in `lib/iam/README.md`.
 
 ### Nothing is allowed by default
 

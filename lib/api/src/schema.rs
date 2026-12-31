@@ -288,6 +288,19 @@ pub const TABLES: &[Table] = &[
         },
     },
     Table {
+        // What each turn on a package used, by day.
+        name: "work_usage",
+        placement: Placement::InheritsFrom {
+            column: "package_id",
+            parent: WORK_PACKAGES,
+        },
+    },
+    Table {
+        // What all packages together may use in a day.
+        name: "work_limits",
+        placement: Placement::WholeSpace("one row, read together with the board"),
+    },
+    Table {
         // The uz that ask for work, and what each has.
         name: "work_workers",
         placement: Placement::WholeSpace("a few rows, read together with the board"),
@@ -300,6 +313,14 @@ pub const TABLES: &[Table] = &[
     Table {
         // How far each linked issue has been told of its package's moves.
         name: "work_package_reflections",
+        placement: Placement::InheritsFrom {
+            column: "package_id",
+            parent: WORK_PACKAGES,
+        },
+    },
+    Table {
+        // The repositories drive's forge account is let into for a package.
+        name: "work_package_repos",
         placement: Placement::InheritsFrom {
             column: "package_id",
             parent: WORK_PACKAGES,

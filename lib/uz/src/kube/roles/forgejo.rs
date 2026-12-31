@@ -304,7 +304,7 @@ const EXPENSIVE: &str = r"/([^/]+/[^/]+/((archive|blame|compare)/.*|search([/?].
 /// downloads, the registries and the Actions runners. Everything else is
 /// on Forgejo's own route, which gives a request [`REQUEST_TIMEOUT`].
 const LONG_ROUTE: &str = "forgejo-git";
-const LONG_REGEX: [&str; 4] = [
+const LONG_REGEX: [&str; 5] = [
     // git over HTTPS and LFS.
     r"/[^/]+/[^/]+/(info/refs|git-upload-pack|git-receive-pack|info/lfs/.*)",
     // Uploads in the web UI and to the API, but the ones to issues and
@@ -313,6 +313,9 @@ const LONG_REGEX: [&str; 4] = [
     r"/api/v1/repos/[^/]+/[^/]+/releases/[0-9]+/assets",
     // Release files, raw files and LFS objects.
     r"/[^/]+/[^/]+/(releases/download|raw|media)/.*",
+    // Merging a pull request, by the button and by the API: a big repository
+    // takes over a minute, and a request that's cut off merges nothing.
+    r"(/api/v1/repos)?/[^/]+/[^/]+/pulls/[0-9]+/merge",
 ];
 const LONG_PREFIXES: [&str; 6] = [
     "/attachments",
@@ -2456,6 +2459,34 @@ async fn add_to_uncapped(host: &str, token: &str, name: &str) -> Result<bool> {
     }
 }
 
+/// The quota group with no room at all, and its one rule.
+const NO_ROOM: &str = "no-room";
+
+/// Leaves the account `name` no room for a repository of its own, a fork
+/// included, which Forgejo's limit on their number doesn't hold for. What it
+/// pushes elsewhere counts as the owner's there.
+pub(super) async fn no_room(ctx: &Ctx, cluster: &Cluster, host: &str, name: &str) -> Result<()> {
+    with_admin_token(ctx, cluster, host, async |token| {
+        let groups = format!("https://{host}/api/v1/admin/quota/groups");
+        let group = json!({
+            "name": NO_ROOM,
+            "rules": [{"name": NO_ROOM, "limit": 0, "subjects": ["size:all"]}],
+        });
+        let member = format!("{groups}/{NO_ROOM}/users/{name}");
+        for (method, url, body) in [
+            (reqwest::Method::POST, &groups, Some(&group)),
+            (reqwest::Method::PUT, &member, None),
+        ] {
+            let (status, reply) = api(method.clone(), url, token, body).await?;
+            if !status.is_success() && status != reqwest::StatusCode::CONFLICT {
+                bail!("{method} {url}: HTTP {status}: {reply}");
+            }
+        }
+        Ok(())
+    })
+    .await
+}
+
 /// A version like `15.0.13`, from `15.0.13`, `v15.0.13` or an image tag
 /// like `15.0.13-rootless`.
 fn version(text: &str) -> Option<(u64, u64, u64)> {
@@ -3071,6 +3102,9 @@ mod tests {
         assert!(regex("/uzcode/uzcode/releases/download/v1/uz.deb"));
         assert!(regex("/uzcode/uzcode/releases/attachments"));
         assert!(regex("/api/v1/repos/uzcode/uzcode/releases/7/assets"));
+        assert!(regex("/uzcode/uzcode/pulls/303/merge"));
+        assert!(regex("/api/v1/repos/uzcode/uzcode/pulls/303/merge"));
+        assert!(!regex("/uzcode/uzcode/pulls/303"));
         assert!(!regex("/uzcode/uzcode/issues/70"));
         assert!(!regex("/uzcode/uzcode/issues/attachments"));
         assert!(!regex("/api/v1/repos/uzcode/uzcode/issues/70/assets"));
