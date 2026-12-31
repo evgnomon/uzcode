@@ -375,6 +375,32 @@ a kubeconfig, on nodes meant for that, not by saying it has it.
 Work that needs little and a step that needs much (write the text, deploy
 it) are better as two packages, the first blocking the second.
 
+### Until a set time
+
+*Added 2026-12-31, for WP-96.*
+
+Some work can only go on later. The old bastion could be deleted a day after
+it was switched off, and drive took that package up too early twice, asking a
+person about the clock each time.
+
+- **A package can wait until a time** (`held_until`), and says for what
+  (`held_for`). `next` leaves it alone until then, and after that it's like
+  any other in the backlog: a uz takes it with nobody doing anything.
+- **Drive holds the package it's on** with the time, once what can be done now
+  is pushed (`POST /work/{key}/hold`, `work.run`): `in_progress` goes back to
+  `backlog`, and that isn't a turn that failed. A coming one it may hold where
+  it is. It can only make a package wait longer.
+- **A person sets the time, or ends the wait**, with the other planning
+  (`POST /work/{key}/plan`, `work.plan`; `uz work wait`; the package's page).
+- **The approval and the answers stand**: a time changes when a package goes,
+  not what is done. It replaces neither. A proposal or a parked package whose
+  time comes still waits for its yes or its answer, and an answer doesn't end
+  the wait.
+- **The board says until when, and for what**, on the card and the package's
+  page. Taking the package clears both; the log keeps them.
+
+As built: `lib/api/src/work/hold.rs`. The clock is the API's.
+
 ### Projects, and which one goes first
 
 *Added 2026-12-31, for WP-95.*
@@ -488,7 +514,7 @@ proposal ──approve──▶ backlog ──next──▶ in_progress ──�
    └─── editing an approved body (from backlog, parked)
 
 backlog ──park (the runway asks ahead)──▶ parked
-in_progress ──hand back (this uz lacks a need)──▶ backlog
+in_progress ──hand back (this uz lacks a need, or it waits for a time)──▶ backlog
 in_progress ──return (the turn ended early, or its uz went silent)──▶ backlog
 dropped: from any state before done
 ```
@@ -497,9 +523,9 @@ dropped: from any state before done
 - **`backlog`**: approved. The approval pins the body by its sha256,
   with who approved it and when, and its parts with it.
 - **`in_progress`**: drive took it (`next`: from the project with the
-  highest score, its first backlog package with nothing blocking it), and is
-  on it now. When its turn ends early it's in `backlog` again, with the
-  reason.
+  highest score, its first backlog package with nothing blocking it and no
+  time still to wait for), and is on it now. When its turn ends early it's
+  in `backlog` again, with the reason.
 - **`parked`**: drive needs an answer, on its turn or asked ahead from
   `backlog` by the runway (#228). The question and its options are
   on the package. An answer sends it back to `backlog`, the answer becoming
@@ -529,8 +555,8 @@ Permissions in IAM (ADR-0003's `area.action`), first cut:
 | `work.read` | see packages, their log and links |
 | `work.propose` | create and edit proposals, link packages, and put them in a project or under another; drafts from issues land here under the proposer's name |
 | `work.approve` | `proposal` → `backlog`, pinning the body, and the same for its parts; `dropped` |
-| `work.plan` | priority and order in the backlog, the needs of an approved package, a package's budget, and the limit for a day |
-| `work.run` | drive's own identity: `backlog` → `in_progress` by priority, `parked` (from `in_progress`, or from `backlog` ahead of its turn), `review`, appending updates, giving the package in progress a better title, proposing under its own name (#228), putting waiting proposals in plain words and packages in projects, adding a need and handing back the package it's on for it, saying it's still on a package, having its work merged on its approval, giving it back when its turn ends early, saying what its turn used and parking what's past its budget |
+| `work.plan` | priority and order in the backlog, the needs of an approved package, a package's budget, the time one waits for, and the limit for a day |
+| `work.run` | drive's own identity: `backlog` → `in_progress` by priority, `parked` (from `in_progress`, or from `backlog` ahead of its turn), `review`, appending updates, giving the package in progress a better title, proposing under its own name (#228), putting waiting proposals in plain words and packages in projects, adding a need and handing back the package it's on for it, holding one until a set time, saying it's still on a package, having its work merged on its approval, giving it back when its turn ends early, saying what its turn used and parking what's past its budget |
 | `work.answer` | answer a parked decision (`parked` → `backlog`), and comment on any package that isn't closed |
 | `work.accept` | `review` → `done`, or back to `backlog` with notes, which a comment by someone who also holds `work.answer` does too |
 

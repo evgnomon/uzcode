@@ -233,6 +233,15 @@ impl Runner {
         self.call(Method::POST, &path, Some(body)).await.map(drop)
     }
 
+    /// Holds a package `until` a time (RFC 3339), for `what`: one in
+    /// progress goes back to the backlog, and `next` hands it out again
+    /// once it's then.
+    pub(super) async fn hold(&self, key: &str, until: &str, what: &str, note: &str) -> Result<()> {
+        let path = format!("/work/{}/hold", package_key(key)?);
+        let body = json!({"until": until, "what": what, "note": note});
+        self.call(Method::POST, &path, Some(body)).await.map(drop)
+    }
+
     /// A package with its log, links and the people they name.
     pub(super) async fn show(&self, key: &str) -> Result<Value> {
         let path = format!("/work/{}", package_key(key)?);
@@ -506,7 +515,7 @@ fn answers(package: &Value) -> String {
 }
 
 /// Whether `event` is a uz handing the package back, for one that has what
-/// it needs.
+/// it needs, or until a set time.
 fn hand_back(event: &Value) -> bool {
     event["kind"] == "transition"
         && event["from_state"] == "in_progress"
@@ -514,7 +523,7 @@ fn hand_back(event: &Value) -> bool {
 }
 
 /// What the uz that had the package before this one said as they handed it
-/// back: what it takes, and where their work is.
+/// back: what it takes or waited for, and where their work is.
 fn handed_back(package: &Value) -> String {
     let said: String = package["events"]
         .as_array()
@@ -533,7 +542,9 @@ fn handed_back(package: &Value) -> String {
     match said.is_empty() {
         true => said,
         false => format!(
-            "{said}\nCarry on from the work they pushed: fetch its branch and finish there.\n"
+            "{said}\nCarry on from the work they pushed: fetch its branch and finish there. When it \
+             waited for a time, that time has come, or a person let it go sooner: check that \
+             what it waited for is so, and go on.\n"
         ),
     }
 }
@@ -819,6 +830,12 @@ pub(super) fn prompt(
          don't ask a person: do what you can without it, commit, push it to the branch \
          {branch}, then call drive needs with what it takes. The package goes to a uz that \
          has it.\n\n\
+         When what's left can only be done after a set time (a day after something was \
+         switched off, say), that's no question for a person, and nothing to sit out in this \
+         turn: do what you can now, push it to {branch}, then call drive wait with until, what \
+         it waits for and a note on what's left. uz takes the package up again by itself then, \
+         its approval and answers still standing. An answer it still needs is asked with drive \
+         park all the same.\n\n\
          Do what the body asks, and only that: name anything else it would need in your \
          summary, and when it's more than one session, do the first part and name the rest \
          there; uz's review turn proposes it as a package of its own.\n\n\
@@ -975,8 +992,9 @@ pub(super) fn runway_prompt(coming: &[Value], has: &[String]) -> String {
          about the others: another uz may have it. This one has: {}. For a package that will \
          need more than that (a cluster, a secret, another OS or architecture, a device), \
          call drive needs with package set to its key and what it takes; it waits for a uz \
-         that has it.\n\nWork on no package in this turn; end it with a line on what you \
-         parked and which needs you added.\n\nThe coming packages, as approved:\n{}",
+         that has it. For one that can only go after a set time, call drive wait with package \
+         set to its key, until, and what it waits for.\n\nWork on no package in this turn; end \
+         it with a line on what you parked, held, and which needs you added.\n\nThe coming packages, as approved:\n{}",
         coming.len(),
         has.join(", "),
         entries(coming, 3000, 30_000)
@@ -985,7 +1003,8 @@ pub(super) fn runway_prompt(coming: &[Value], has: &[String]) -> String {
 
 /// How many turns uz has taken on a package: each time it went to
 /// `in_progress`, but for those that handed it back for a uz that has what
-/// it needs. One that ended early counts, so what keeps failing is reviewed.
+/// it needs, or until a set time. One that ended early counts, so what keeps
+/// failing is reviewed.
 pub(super) fn turns(package: &Value) -> usize {
     let events = || package["events"].as_array().into_iter().flatten();
     let taken = events()
@@ -1116,7 +1135,13 @@ pub(super) fn board_lines(board: &[Value], parked: &[Value]) -> String {
     ] {
         let list = column(state);
         if !list.is_empty() {
-            let keys: Vec<String> = list.iter().map(|p| line(p)).collect();
+            let keys: Vec<String> = list
+                .iter()
+                .map(|p| match crate::work::held(p, chrono::Utc::now()) {
+                    Some(held) => format!("{} ({held})", line(p)),
+                    None => line(p),
+                })
+                .collect();
             out.push_str(&format!("{what}:\n{}\n", keys.join("\n")));
         }
     }
@@ -1177,6 +1202,32 @@ mod tests {
         );
         assert!(out.contains("a/b@abc1234 on origin/wp-7"), "{out}");
         // Handing it back was no turn that failed.
+        assert_eq!(turns(&p), 1);
+    }
+
+    #[test]
+    fn a_package_that_waited_for_a_time_carries_on() {
+        let body = "Delete the old bastion.";
+        let mut p = package(body, &body_sha(body));
+        assert!(prompt(&p).contains("push it to wp-7, then call drive wait with until"));
+        let events = p["events"].as_array_mut().unwrap();
+        events.extend([
+            json!({"kind": "transition", "from_state": "backlog", "to_state": "in_progress"}),
+            json!({"kind": "transition", "from_state": "in_progress", "to_state": "backlog",
+                   "worker": "desk", "at": "2026-12-30T16:00:00Z",
+                   "body": "it waits until 2026-12-31 16:00 UTC, for: it off for a day"}),
+            json!({"kind": "transition", "from_state": "backlog", "to_state": "in_progress"}),
+        ]);
+        let out = prompt(&p);
+        assert!(
+            out.contains(
+                "The uz on desk handed it back (2026-12-30): it waits until 2026-12-31 16:00 \
+                 UTC, for: it off for a day"
+            ),
+            "{out}"
+        );
+        assert!(out.contains("that time has come"), "{out}");
+        assert!(out.contains("ada answered (2026-05-03):\nindex"), "{out}");
         assert_eq!(turns(&p), 1);
     }
 
@@ -1474,6 +1525,8 @@ mod tests {
             json!({"key": "WP-5", "title": "Board tests", "state": "review"}),
             json!({"key": "WP-6", "title": "Drafted one", "state": "proposal", "drafted_with": "m1"}),
             json!({"key": "WP-7", "title": "Next up", "state": "backlog"}),
+            json!({"key": "WP-8", "title": "Later", "state": "backlog", "held_for": "a day off",
+                   "held_until": "2126-01-31T14:30:00Z"}),
         ];
         let parked = [json!({"key": "WP-4", "state": "parked", "events": [
             {"kind": "decision", "body": "Delete the old one?", "options": ["yes", "no"]},
@@ -1486,6 +1539,10 @@ mod tests {
         assert!(lines.contains("waiting for a review (accept, or reopen with notes):\n- WP-5"));
         assert!(lines.contains("- WP-6 Drafted one (drafted from issues by m1)"));
         assert!(lines.contains("in the backlog (uz takes these on its own):\n- WP-7 Next up"));
+        assert!(
+            lines.contains("- WP-8 Later (waits until 2126-01-31 14:30 UTC, for: a day off)"),
+            "{lines}"
+        );
         assert_eq!(board_lines(&[], &[]), "(nothing on the board)\n");
     }
 

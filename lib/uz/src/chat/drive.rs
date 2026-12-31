@@ -80,6 +80,11 @@
 //!   a uz that has it. A turn that finds the package takes something uz
 //!   lacks hands it back with `drive needs`, its work pushed, instead of
 //!   asking a person.
+//! - It waits for a time without anyone's help. A turn that finds the rest
+//!   can only be done later (a server may go a day after it was switched
+//!   off) holds the package until then with `drive wait`, its work pushed.
+//!   The board says until when and for what, and hands it to a uz again once
+//!   it's then, its approval and answers as they were.
 //! - It works within a budget (see [`budget`]). Each package may use so much
 //!   working time, so many tokens, or both. Past it uz stops the turn, keeps
 //!   the work on the package's branch and parks the package: a person gives
@@ -225,7 +230,7 @@ enum Did {
     Proposed,
     /// Its work merged into the primary branch.
     Merged,
-    /// Left for a uz that has what the package needs.
+    /// Left for a uz that has what the package needs, or for later.
     Left,
 }
 
@@ -301,6 +306,26 @@ fn for_others(board: &[Value], has: &[String]) -> String {
     match list.is_empty() {
         true => String::new(),
         false => format!(" · for another uz: {}", list.join(", ")),
+    }
+}
+
+/// The packages in the backlog that wait for a time still to come, after
+/// those: ` · for later: WP-7 (waits until ...)`.
+fn for_later(board: &[Value]) -> String {
+    let list: Vec<String> = board
+        .iter()
+        .filter(|p| p["state"] == "backlog")
+        .filter_map(|p| {
+            let held = crate::work::held(p, chrono::Utc::now())?;
+            Some(format!(
+                "{} ({held})",
+                p["key"].as_str().unwrap_or_default()
+            ))
+        })
+        .collect();
+    match list.is_empty() {
+        true => String::new(),
+        false => format!(" · for later: {}", list.join(", ")),
     }
 }
 
@@ -697,7 +722,12 @@ impl Drive {
             note(&format!("this uz has {}", has.join(", ")));
             self.has = has.clone();
         }
-        self.looked = Some(format!("{}{}", counts(&board), for_others(&board, &has)));
+        self.looked = Some(format!(
+            "{}{}{}",
+            counts(&board),
+            for_others(&board, &has),
+            for_later(&board)
+        ));
         // First of all: what nobody works on isn't in progress.
         if let Err(err) = self.take_back(runner, seat(), &board, &has).await {
             if !std::mem::replace(&mut self.board_said, true) {
@@ -732,10 +762,12 @@ impl Drive {
             let shown = shown(runner, &again).await;
             return Some(Step::turn(packages::triage_prompt(&shown, &board)));
         }
-        // What another uz is to do is that one's to look ahead at, too.
+        // What another uz is to do is that one's to look ahead at, too, and
+        // what waits for a time isn't touched before it.
         let coming: Vec<Value> = backlog
             .iter()
             .filter(|p| has::lacks(&has::needs(p), &has).is_empty())
+            .filter(|p| crate::work::held(p, chrono::Utc::now()).is_none())
             .filter(|p| !self.planned.contains(p["key"].as_str().unwrap_or_default()))
             .cloned()
             .collect();
@@ -1615,7 +1647,10 @@ async fn digest(run: Run) {
     text.push_str(&section("Parked with a question", parked.clone()));
     let left = mine(Did::Left);
     if !left.is_empty() {
-        text.push_str(&section("Left for a uz that has what it takes", left));
+        text.push_str(&section(
+            "Left for a uz that has what it takes, or until a set time",
+            left,
+        ));
     }
     text.push_str(&section("Proposed, waiting for approval", proposed.clone()));
     let counts = format!(
@@ -1689,35 +1724,10 @@ async fn need(key: &str, args: &Value) -> Result<String> {
             needs.join(", ")
         );
     }
-    let mut why = args["note"].as_str().unwrap_or_default().trim().to_string();
     let runner = packages::runner()?;
     let mine = current_package().as_deref() == Some(key.as_str());
-    if mine {
-        let package = runner.show(&key).await?;
-        let left = trace::left(&key, &checkouts_of(&package, seat()));
-        let branch = packages::branch(&key);
-        if !left.unpushed.is_empty() {
-            bail!(
-                "{key} isn't handed back yet: these commits are only on this machine, where \
-                 the next uz can't get them: {}. Push them to a branch (git push origin \
-                 HEAD:refs/heads/{branch}), then call this again",
-                left.unpushed.join("; ")
-            );
-        }
-        let told = UNCOMMITTED_SAID.swap(true, Ordering::Relaxed);
-        if !left.uncommitted.is_empty() && !told {
-            bail!(
-                "{key} isn't handed back yet: there are changes nobody committed in {}. \
-                 Commit what's yours and push it to the branch {branch}, then call this \
-                 again. Leave what isn't yours as it is",
-                left.uncommitted.join(", ")
-            );
-        }
-        if !left.pushed.is_empty() {
-            why.push_str(&format!("\n\nIts work so far: {}", left.pushed.join("; ")));
-        }
-    }
-    runner.need(&key, &lacks, why.trim(), &has).await?;
+    let why = with_work(runner, &key, args).await?;
+    runner.need(&key, &lacks, &why, &has).await?;
     let takes = lacks.join(", ");
     note(&format!("{key} left for a uz that has {takes}"));
     keep(&format!("left {key} for a uz that has {takes}"));
@@ -1731,8 +1741,77 @@ async fn need(key: &str, args: &Value) -> Result<String> {
     })
 }
 
-/// The `drive` tool: `remember`, `decide`, `park`, `needs`, `title`, `repo`
-/// and `propose`.
+/// The note that goes with `key` as it's handed back: the model's own, and
+/// for the package the turn is on, where its work so far is. An error while
+/// some of that is only on this machine, since another uz may go on with it.
+async fn with_work(runner: &packages::Runner, key: &str, args: &Value) -> Result<String> {
+    let mut why = args["note"].as_str().unwrap_or_default().trim().to_string();
+    if current_package().as_deref() != Some(key) {
+        return Ok(why);
+    }
+    let package = runner.show(key).await?;
+    let left = trace::left(key, &checkouts_of(&package, seat()));
+    let branch = packages::branch(key);
+    if !left.unpushed.is_empty() {
+        bail!(
+            "{key} isn't handed back yet: these commits are only on this machine, where \
+             the next uz can't get them: {}. Push them to a branch (git push origin \
+             HEAD:refs/heads/{branch}), then call this again",
+            left.unpushed.join("; ")
+        );
+    }
+    let told = UNCOMMITTED_SAID.swap(true, Ordering::Relaxed);
+    if !left.uncommitted.is_empty() && !told {
+        bail!(
+            "{key} isn't handed back yet: there are changes nobody committed in {}. \
+             Commit what's yours and push it to the branch {branch}, then call this \
+             again. Leave what isn't yours as it is",
+            left.uncommitted.join(", ")
+        );
+    }
+    if !left.pushed.is_empty() {
+        why.push_str(&format!("\n\nIts work so far: {}", left.pushed.join("; ")));
+    }
+    Ok(why.trim().to_string())
+}
+
+/// `drive wait`: `key` can only go on after a set time. The package the turn
+/// is on goes back to the backlog until then, with what it did on a remote;
+/// one in the backlog stays there.
+async fn wait(key: &str, args: &Value) -> Result<String> {
+    let arg = |k: &str| args[k].as_str().unwrap_or_default().trim().to_string();
+    let key = crate::work::package_key(key)?;
+    let (until, what) = (arg("until"), arg("what"));
+    if until.is_empty() || what.is_empty() {
+        bail!(
+            "wait needs until ({}) and what it waits for",
+            crate::work::UNTIL_HOW
+        );
+    }
+    let until = crate::work::until_of(&until, chrono::Utc::now())?;
+    let runner = packages::runner()?;
+    let mine = current_package().as_deref() == Some(key.as_str());
+    let why = with_work(runner, &key, args).await?;
+    runner.hold(&key, &until.to_rfc3339(), &what, &why).await?;
+    let waits = format!(
+        "waits until {}, for: {what}",
+        until.format("%Y-%m-%d %H:%M UTC")
+    );
+    note(&format!("{key} {waits}"));
+    keep(&format!("{key} {waits}"));
+    log(&key, Did::Left, &format!("it {waits}"));
+    Ok(match mine {
+        true => format!(
+            "{key} is back in the backlog and {waits}. uz takes it up by itself after that, \
+             its approval and answers still standing. Do nothing more on it, and end your turn \
+             with a short summary."
+        ),
+        false => format!("{key} {waits}"),
+    })
+}
+
+/// The `drive` tool: `remember`, `decide`, `park`, `needs`, `wait`, `title`,
+/// `repo` and `propose`.
 pub(super) async fn tool(args: &Value) -> Result<String> {
     let arg = |k: &str| args[k].as_str().unwrap_or_default().trim().to_string();
     match arg("action").as_str() {
@@ -1744,13 +1823,16 @@ pub(super) async fn tool(args: &Value) -> Result<String> {
             keep(&format!("note: {what}"));
             Ok("kept for the next suggestions".into())
         }
-        "decide" | "park" | "needs" => {
+        "decide" | "park" | "needs" | "wait" => {
             let key = Some(arg("package"))
                 .filter(|k| !k.is_empty())
                 .or_else(current_package)
                 .context("which package? give package (its key, like WP-7)")?;
             if arg("action") == "needs" {
                 return need(&key, args).await;
+            }
+            if arg("action") == "wait" {
+                return wait(&key, args).await;
             }
             package_tool(&key, arg("action") == "park", args).await
         }
@@ -1780,8 +1862,8 @@ pub(super) async fn tool(args: &Value) -> Result<String> {
         "merge" => merge().await,
         "propose" => propose(args).await,
         other => Err(anyhow!(
-            "there is no drive action '{other}'; one of remember, decide, park, needs, title, \
-             repo, merge, propose"
+            "there is no drive action '{other}'; one of remember, decide, park, needs, wait, \
+             title, repo, merge, propose"
         )),
     }
 }
@@ -1927,7 +2009,10 @@ pub(super) fn tool_spec() -> Value {
                         it until a person answers on the board, for a step that can't be \
                         undone or needs something only a person has; needs says what a \
                         package takes that this machine lacks (needs, note), so it goes to a \
-                        uz that has it: never park for that. All three act on the package \
+                        uz that has it: never park for that; wait holds a package that can \
+                        only go on after a set time until then (until, what, note), and uz \
+                        takes it up again by itself: never park to ask about the clock, and \
+                        never sit it out. All four act on the package \
                         the turn is on, or on the one package names (the runway handles \
                         coming packages that way). title gives the package the turn is on a better \
                         title. repo has drive's forge account let into another \
@@ -1942,23 +2027,27 @@ pub(super) fn tool_spec() -> Value {
             "action": {
                 "type": "string",
                 "enum": [
-                    "remember", "decide", "park", "needs", "title", "repo", "merge", "propose",
+                    "remember", "decide", "park", "needs", "wait", "title", "repo", "merge",
+                    "propose",
                 ],
                 "description": "what to do",
             },
-            "package": string("for decide, park and needs, the package's key (WP-7); without \
+            "package": string("for decide, park, needs and wait, the package's key (WP-7); without \
                                it, the package the turn is on"),
             "needs": strings(&format!(
                 "for needs, what the package takes that this uz lacks; for propose, what a uz \
                  has to have to take it, when it's out of the ordinary; {}",
                 crate::work::NEEDS_HOW
             )),
+            "until": string(&format!("for wait, {}", crate::work::UNTIL_HOW)),
+            "what": string("for wait, what it waits for, in one short plain line, as people read \
+                            it on the board"),
             "choice": string("for decide, what you chose, in a line"),
             "question": string("for park, the question, in a line"),
             "options": strings("for park, the answers to pick from, the best first"),
             "note": string("for remember, what to keep, in one line; for decide, why and how \
                             to change it later; for park, why it can't go on without a person; \
-                            for needs, what's done and what's left"),
+                            for needs and wait, what's done and what's left"),
             "title": string("for title and propose, the package's title: one short line, 80 \
                              characters at most"),
             "body": string(&format!(
@@ -2641,6 +2730,16 @@ mod tests {
             " · for another uz: WP-1 (kube:core)"
         );
         assert_eq!(for_others(&board[1..], &has), "");
+    }
+
+    #[test]
+    fn a_look_says_what_waits_for_a_time() {
+        let held = |until: &str| json!({"key": "WP-1", "state": "backlog", "held_until": until, "held_for": "a day off"});
+        assert_eq!(
+            for_later(&[held("2126-01-31T14:30:00Z")]),
+            " · for later: WP-1 (waits until 2126-01-31 14:30 UTC, for: a day off)"
+        );
+        assert_eq!(for_later(&[held("2026-01-31T14:30:00Z")]), "");
     }
 
     #[test]
