@@ -255,7 +255,9 @@ class KeptHost(RealHost):
     the hosts page's command in it verbatim: the release's uzcoded, from
     the site's API over the internet, as a user's machine gets it. Later
     runs find it registered and only start it, should it be stopped; the
-    daemon keeps its k3s and calls home by itself. It's never removed.
+    daemon keeps its k3s and calls home by itself. The account keeps one: a
+    walk from another machine takes this one off the page, and the next walk
+    here starts a new one.
 
     Its journal goes back over earlier runs, so what the journey looks for
     in it is named for this run (the workspace, the TAG in what's typed).
@@ -266,9 +268,6 @@ class KeptHost(RealHost):
     def __init__(self, api, name="e2e-box"):
         super().__init__(api, name)
         self.container = os.environ.get("E2E_HOST_CONTAINER") or "uz-e2e-kept"
-        # A new container needs the stale host of a lost one taken off the
-        # page first (journey.py does), as it's a new machine to the API.
-        self.made = False
 
     async def ready(self):
         """Starts the kept host, making it when there's none: whether the
@@ -278,12 +277,23 @@ class KeptHost(RealHost):
             await self.podman("start", self.container)
         elif running != "true":
             await self.create("--restart=always")
-            self.made = True
         await self.boot()
-        registered = (await self.sh("test -e /var/lib/uzcode/callhome.toml && echo yes")).strip() == "yes"
+        registered = await self.registered()
+        if running in ("true", "false") and not registered:
+            # Taken off the page: a new one, as a user's new machine is.
+            self.follower.cancel()
+            self.journal = ""
+            await self.podman("rm", "-f", "-t", "0", "-v", self.container)
+            await self.create("--restart=always")
+            await self.boot()
         self.installs = not registered
-        self.events.append("made" if self.made else "registered" if registered else "not registered")
+        self.events.append("registered" if registered else "not registered")
         return self.installs
+
+    async def registered(self):
+        """Whether it calls home: the daemon drops this file once the API
+        doesn't know the host any more."""
+        return (await self.sh("test -e /var/lib/uzcode/callhome.toml && echo yes")).strip() == "yes"
 
     async def run(self, token):
         """Runs the hosts page's command with `token`, when it has to, and
