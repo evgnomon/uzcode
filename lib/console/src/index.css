@@ -13,7 +13,9 @@
  * needs deeper ones of the same hue there, for contrast). The states
  * (desired, reconciling, settled, drift, failed) are the only other
  * colours, from gruvbox as the shell bar is; drift is its yellow and failed
- * its red.
+ * its red. A work package has a colour for each column it can be in
+ * (--wp-<state>), the same in every view of the board; only what's in
+ * progress is green, and only what's parked, waiting for you, is amber.
  */
 
 @import "tailwindcss";
@@ -146,6 +148,13 @@
   --drift-soft: rgba(215, 153, 33, 0.12);
   --failed: #9d0006;
   --failed-soft: rgba(157, 0, 6, 0.07);
+  --wp-proposal: #6d3fc0;
+  --wp-backlog: #1f5fae;
+  --wp-in_progress: var(--settled);
+  --wp-parked: var(--drift);
+  --wp-review: #a8327c;
+  --wp-done: #4b5260;
+  --wp-dropped: var(--failed);
 }
 
 .dark {
@@ -178,6 +187,13 @@
   --drift-soft: rgba(250, 189, 47, 0.1);
   --failed: #fb4934;
   --failed-soft: rgba(251, 73, 52, 0.1);
+  --wp-proposal: #b79af5;
+  --wp-backlog: #7fb0f0;
+  --wp-in_progress: var(--settled);
+  --wp-parked: var(--drift);
+  --wp-review: #f08cc4;
+  --wp-done: #b4bac4;
+  --wp-dropped: var(--failed);
 }
 
 /* The bar along the top of every page, as an editor has: it follows the
