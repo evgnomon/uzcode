@@ -28,6 +28,7 @@ import {
 } from "../src/lib/hosts.js";
 import { filter, opensPalette, score } from "../src/lib/palette.js";
 import { presetPermissions } from "../src/lib/api-keys.js";
+import { amounts, dayText, parseTime, parseTokens, typedTime, typedTokens, usedText } from "../src/lib/work-budget.js";
 import { counted, percent, shortModel, spell, tokens, took } from "../src/lib/work-stats.js";
 import { staffUrl } from "../src/lib/staff.js";
 import {
@@ -713,6 +714,25 @@ test("what a package's sessions took is added up, their subagents' too", () => {
   assert.deepEqual([42_000, 312_000, 3_840_000].map(spell), ["42s", "5m 12s", "1h 04m"]);
   assert.equal(percent(1, 0), 0);
   assert.equal(shortModel("uz anthropic/claude-opus-5.6"), "claude-opus-5.6");
+});
+
+test("budgets are typed and read as a person says them", () => {
+  assert.deepEqual(["2h", "90m", "1h 30m", "45S", " "].map(parseTime), [7_200_000, 5_400_000, 5_400_000, 45_000, null]);
+  for (const bad of ["2", "h", "0m", "1.5h", "-1h", "2d"]) assert.equal(parseTime(bad), undefined, bad);
+  assert.deepEqual(["5M", "1.2m", "500k", "7", ""].map(parseTokens), [5_000_000, 1_200_000, 500_000, 7, null]);
+  for (const bad of ["M", "0", "-5", "1e9", "5G"]) assert.equal(parseTokens(bad), undefined, bad);
+  // What a box shows is what it takes.
+  for (const ms of [7_200_000, 5_400_000, 61_000]) assert.equal(parseTime(typedTime(ms)), ms);
+  for (const n of [5_000_000, 1_200_000, 12_000, 34_567]) assert.equal(parseTokens(typedTokens(n)), n);
+  assert.deepEqual([typedTime(null), typedTokens(null)], ["", ""]);
+
+  const wp = { budget_ms: 7_200_000, budget_tokens: null, used_ms: 7_260_000, used_tokens: 34_100_000, left_ms: -60_000, left_tokens: null };
+  assert.equal(usedText(wp), "2h 01m and 34.1M tokens used, 0s left of 2h 00m");
+  assert.equal(usedText({}), "", "an API from before budgets");
+  assert.equal(amounts(60_000, 5_000_000, " or "), "1m 00s or 5.0M tokens");
+  const day = { day: "2026-12-31", used_ms: 60_000, used_tokens: 5, limit_ms: 120_000, limit_tokens: null, paused: false, ends_at: "", zone: "UTC" };
+  assert.equal(dayText(day), "1m 00s and 5 tokens of 2m 00s");
+  assert.equal(dayText({ ...day, limit_ms: null }), "1m 00s and 5 tokens, with no limit");
 });
 
 test("passkeys' bytes go to and from base64url, as the API and the controllers read them", () => {
