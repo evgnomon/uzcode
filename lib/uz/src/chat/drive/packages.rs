@@ -970,6 +970,22 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_knows_its_budget_and_when_the_rest_is_to_be_split() {
+        let body = "Deploy the site.";
+        let mut p = package(body, &body_sha(body));
+        assert!(!prompt(&p).contains("budget"), "a board from before them");
+        p["left_ms"] = json!(5_400_000);
+        p["over_budget"] = json!("asked");
+        let out = prompt(&p);
+        assert!(out.contains("Its budget has 1h 30m left"), "{out}");
+        assert!(!out.contains("split the rest"), "{out}");
+        p["over_budget"] = json!("split");
+        let out = prompt(&p);
+        assert!(out.contains("naming WP-7 in packages"), "{out}");
+        assert!(out.contains(PLAIN), "{out}");
+    }
+
+    #[test]
     fn a_package_handed_back_says_what_it_takes_and_where_its_work_is() {
         let body = "Deploy the site.";
         let mut p = package(body, &body_sha(body));

@@ -315,6 +315,55 @@ any result.
 - **A blocked package's page starts with what it waits for**, each with its
   text and the buttons that settle it.
 
+### What a package may use
+
+*Added 2026-12-31, for WP-11 (#118).*
+
+Drive runs with nobody watching, and nothing said how long one package may
+go on. So each has a budget, and past it a person decides.
+
+- **A budget is working time, tokens or both**, whichever is gone first; two
+  hours when nobody says. It's a person's to set (`work.plan`), at any time:
+  the approval stands, since it changes for how long and not what. Drive
+  can't, and what it proposes has the usual one.
+- **Working time is what its turns take**, all of them together, from when
+  one starts to when it ends, whatever it waits for meanwhile. Parked, in
+  the backlog or in review a package uses none. **Tokens** are all the model
+  reads and writes, the cache's and the subagents' too, as `uz work stats`
+  counts them. Money is another matter (#199, #200).
+- **The amounts are on the board**: uz says every minute what its turn has
+  used, under the turn's own name, so a report that comes twice or late
+  counts once. A uz that's killed loses a minute at most, and the next turn
+  counts on from there. What's left comes back with each report, so a budget
+  changed in the middle of a turn counts at once.
+- **Past it, uz stops the turn in code**, wherever it is. What it did is
+  kept: uz commits what's changed in its own checkouts and pushes it to the
+  package's branch (one beside it when that has gone on elsewhere), never
+  forced, and without new files that look like keys. In a person's checkout
+  it touches nothing and says where the changes are. Then the package is
+  parked with its numbers and two ways on.
+- **The same budget again, or split the rest.** Any answer but the second
+  begins the budget afresh. To split, drive gets one more turn that does no
+  more of the work: it makes what's there stand on its own, proposes what's
+  left as smaller packages, and hands the package in. Approving a package
+  and sending back a review begin its budget afresh too: a person asked for
+  more. An answer to any other question doesn't.
+- **A day can have a limit**, for all packages together, from midnight in
+  the time zone of whoever set it. Once it's reached, `next` gives out
+  nothing until the next day; what runs goes on to its own end, and drive
+  leaves its look ahead for later as well. There's none until someone sets
+  one (`work.plan`). Drive's turns around the packages (runway, triage,
+  review) are on no package, so they aren't counted.
+- **A summary ends with what the package took**, and so does each line of a
+  run's digest.
+
+As built: the amounts are on `work_packages`, each turn's by day in
+`work_usage`, the limit in `work_limits` (`lib/api/src/work/budgets.rs`);
+`POST /work/{key}/usage` and `/over-budget` are drive's (`work.run`),
+`/work/{key}/plan` and `/work/limits` a person's; uz's side is
+`lib/uz/src/chat/drive/budget.rs`. `lib/uz/scripts/budget-test.py` shows it
+with a real uz on a board made for it.
+
 ### Many to many
 
 An issue can become several packages, and a package can cover several
@@ -371,8 +420,8 @@ Permissions in IAM (ADR-0003's `area.action`), first cut:
 | `work.read` | see packages, their log and links |
 | `work.propose` | create and edit proposals, link packages, and put them in a project or under another; drafts from issues land here under the proposer's name |
 | `work.approve` | `proposal` → `backlog`, pinning the body, and the same for its parts; `dropped` |
-| `work.plan` | priority and order in the backlog, and the needs of an approved package |
-| `work.run` | drive's own identity: `backlog` → `in_progress` by priority, `parked` (from `in_progress`, or from `backlog` ahead of its turn), `review`, appending updates, giving the package in progress a better title, proposing under its own name (#228), putting waiting proposals in plain words and packages in projects, adding a need and handing back the package it's on for it |
+| `work.plan` | priority and order in the backlog, the needs of an approved package, a package's budget, and the limit for a day |
+| `work.run` | drive's own identity: `backlog` → `in_progress` by priority, `parked` (from `in_progress`, or from `backlog` ahead of its turn), `review`, appending updates, giving the package in progress a better title, proposing under its own name (#228), putting waiting proposals in plain words and packages in projects, adding a need and handing back the package it's on for it, saying what its turn used and parking what's past its budget |
 | `work.answer` | answer a parked decision (`parked` → `backlog`), and comment on any package that isn't closed |
 | `work.accept` | `review` → `done`, or back to `backlog` with notes, which a comment by someone who also holds `work.answer` does too |
 
