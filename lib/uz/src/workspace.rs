@@ -227,7 +227,7 @@ impl Drive {
                     json!({"name": "UZ_DRIVE_NAME", "value": name}),
                     json!({"name": "UZ_API", "value": self.api}),
                     json!({"name": "UZ_FORGE", "value": self.forge}),
-                    // Made new on each start: uz may push and remove there
+                    // Made new on each start: uz may remove files there
                     // without asking.
                     json!({"name": "UZ_EPHEMERAL", "value": "1"}),
                     // For the script.

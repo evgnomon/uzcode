@@ -436,7 +436,8 @@ pub fn package_id(key: &str) -> Option<i64> {
     number.parse().ok().filter(|n| *n > 0)
 }
 
-fn is_repo(value: &str) -> bool {
+/// Whether `value` is written `owner/name`.
+pub fn is_repo(value: &str) -> bool {
     let ok = |part: &str| {
         !part.is_empty()
             && part
@@ -474,6 +475,9 @@ pub enum WorkError {
     Changed { key: String, now: String },
     #[error("{0} has some of its budget left")]
     WithinBudget(String),
+    /// The forge won't have it as things are; someone can change that.
+    #[error("{0}")]
+    Forge(String),
     #[error("{0}")]
     Invalid(String),
     #[error(transparent)]
@@ -495,6 +499,7 @@ impl From<WorkError> for AppError {
             | WorkError::Elsewhere { .. }
             | WorkError::Unread { .. }
             | WorkError::WithinBudget(_)
+            | WorkError::Forge(_)
             | WorkError::Changed { .. } => StatusCode::CONFLICT,
             WorkError::Invalid(_) => StatusCode::BAD_REQUEST,
             WorkError::Other(err) => return err.into(),
@@ -1224,6 +1229,26 @@ impl Store {
         .fetch_optional(&pool)
         .await?
         .ok_or_else(|| WorkError::NotFound(key.into()))
+    }
+
+    /// The package `key` while the uz of `by` is on it; `action` is what it
+    /// can't be when it isn't.
+    pub async fn work_package_on(
+        &self,
+        key: &str,
+        by: By<'_>,
+        action: &'static str,
+    ) -> WorkResult<WorkPackage> {
+        let package = self.work_package(key).await?;
+        if package.state != State::InProgress {
+            return Err(WorkError::Refused {
+                key: package.key,
+                from: package.state,
+                action,
+            });
+        }
+        with_worker(&package, by, action)?;
+        Ok(package)
     }
 
     /// The packages in `state` (every one without), first to go first.

@@ -22,11 +22,11 @@
 use anyhow::{Context, Result, bail};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use super::{MARK, MARK_PARK};
+use super::{MARK, MARK_PARK, trace};
 use crate::work::{PLAIN, body_sha, package_key};
 
 /// The API drive takes its packages from, with uz-drive's key.
@@ -34,6 +34,40 @@ pub(super) struct Runner {
     api: String,
     key: String,
     http: reqwest::Client,
+}
+
+/// What the board won't do as things are: asking again gets the same answer
+/// until someone changes something.
+#[derive(Debug)]
+pub(super) struct Refused(String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// What pushes a package's work to one repository, as the board gives it to
+/// the uz on the package: drive's own forge account.
+#[derive(Clone, Debug, serde::Deserialize)]
+pub(super) struct Way {
+    /// `https://git.example.com`.
+    pub forge: String,
+    pub login: String,
+    pub token: String,
+    /// `owner/name`.
+    pub repo: String,
+    /// Its primary branch, which drive can't write to.
+    pub base: String,
+    /// The branch the package's work goes to.
+    pub branch: String,
+}
+
+/// The branch the work on `key` goes to, in every repository.
+pub(super) fn branch(key: &str) -> String {
+    key.to_lowercase()
 }
 
 /// The API, kept once found; an error says why drive can't take packages.
@@ -107,6 +141,9 @@ impl Runner {
             return Ok(Some(value));
         }
         match value["detail"].as_str() {
+            Some(detail) if matches!(status, StatusCode::CONFLICT | StatusCode::BAD_REQUEST) => {
+                Err(Refused(format!("{}{path}: {detail}", self.api)).into())
+            }
             Some(detail) => bail!("{}{path}: {detail}", self.api),
             None => bail!("{}{path} answered {status}: {value}", self.api),
         }
@@ -175,6 +212,21 @@ impl Runner {
         self.call(Method::POST, &path, Some(json!({"summary": summary})))
             .await
             .map(drop)
+    }
+
+    /// Whether the board has a forge account for drive to work under.
+    pub(super) async fn has_account(&self) -> Result<bool> {
+        let answer = self.call(Method::GET, "/work/forge", None).await?;
+        Ok(answer.is_some_and(|a| a["ready"] == true))
+    }
+
+    /// Has drive's forge account let into `repo` (the package's own without
+    /// one) for the package this uz is on.
+    pub(super) async fn let_in(&self, key: &str, repo: Option<&str>) -> Result<Way> {
+        let path = format!("/work/{}/forge", package_key(key)?);
+        let way = self.call(Method::POST, &path, Some(json!({"repo": repo})));
+        serde_json::from_value(way.await?.unwrap_or_default())
+            .context("the board said nothing about how to push")
     }
 
     /// Writes drive's word in the package's log.
@@ -308,6 +360,20 @@ pub(super) fn refusal(key: &str, why: &str) -> (String, Vec<String>) {
     )
 }
 
+/// The question a package is parked with when the board won't let drive's
+/// account into its repository.
+pub(super) fn shut_out(repo: &str, why: &anyhow::Error) -> (String, Vec<String>) {
+    (
+        format!(
+            "uz can't push its work to {repo}, so it hasn't started: {why}. What should it do?"
+        ),
+        vec![
+            "It's put right now: try again".into(),
+            "Leave it, I'll drop the package".into(),
+        ],
+    )
+}
+
 /// The most of a turn's last reply a summary keeps.
 const SUMMARY_CHARS: usize = 8000;
 
@@ -393,8 +459,7 @@ fn handed_back(package: &Value) -> String {
     match said.is_empty() {
         true => said,
         false => format!(
-            "{said}\nCarry on from the work they pushed: fetch it, and when it's on a branch of \
-             its own, finish there and bring it to where the work ends.\n"
+            "{said}\nCarry on from the work they pushed: fetch its branch and finish there.\n"
         ),
     }
 }
@@ -477,50 +542,29 @@ fn committed(package: &Value) -> Vec<&str> {
     repos
 }
 
-/// Where the repositories are: the forge, and the directory their
+/// Where the repositories are: the forge, and the directory drive's own
 /// checkouts sit in as `owner/name`.
 pub(super) struct Checkouts {
     /// `https://git.example.com`.
-    forge: String,
+    pub forge: String,
     root: PathBuf,
-    /// Another uz works in the usual ones on this machine, so `root` holds
-    /// this one's alone.
-    apart: bool,
 }
 
 impl Checkouts {
-    /// Those of the forge in the user config, in the directory uz runs in
-    /// when it's one that holds checkouts, else in `~/src/<forge's host>`.
-    /// The `nth` uz on this machine, past the first, has its own under
-    /// uz's state directory: two turns in one work tree would commit each
-    /// other's changes.
+    /// Those of the `nth` uz on this machine, of the forge in the user
+    /// config, under uz's state directory. The user's own under `~/src` stay
+    /// as they left them, on the branch they left them on, and two turns in
+    /// one work tree would commit each other's changes.
     pub(super) fn find(nth: usize) -> Checkouts {
         let forge = crate::work::forge().unwrap_or_else(|e| {
             eprintln!("uz: {e:#}; taking uzcode's own forge");
             crate::endpoints::Repo::default().forge
         });
-        let cwd = std::env::current_dir().unwrap_or_default();
-        if nth > 1
-            && let Some(state) = super::super::state_dir()
-        {
-            let host = forge.split("://").nth(1).unwrap_or(&forge);
-            let root = state.join(format!("drive-{nth}/src")).join(host);
-            return Checkouts {
-                root,
-                forge,
-                apart: true,
-            };
-        }
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        let root = match home {
-            Some(home) => root(&forge, &cwd, &home),
-            None => cwd,
-        };
-        Checkouts {
-            forge,
-            root,
-            apart: false,
-        }
+        let state =
+            super::super::state_dir().unwrap_or_else(|| std::env::temp_dir().join("uzcode"));
+        let host = forge.split("://").nth(1).unwrap_or(&forge);
+        let root = state.join(format!("drive-{nth}/src")).join(host);
+        Checkouts { root, forge }
     }
 
     /// Where the checkout of `repo` goes.
@@ -532,49 +576,26 @@ impl Checkouts {
     /// checkout, or wherever its body says, cloned when it's missing.
     fn place(&self, package: &Value) -> String {
         let (forge, root) = (&self.forge, self.root.display());
-        if self.apart {
-            let which = match package["repo"].as_str() {
-                Some(repo) => format!("The work is done in {repo}."),
-                None => "It names no repository: work out from the body which it's about, one or \
-                         more, and write which you took in the package's log with drive decide; \
-                         park it only when the body fits several and a wrong pick can't be undone."
-                    .into(),
-            };
-            return format!(
-                "{which} Other uz work on this machine, in the checkouts under ~/src: change \
-                 nothing there. Yours are under {root}, as <owner>/<name>: cd there, and clone \
-                 one that's missing from {forge}/<owner>/<name>.git."
-            );
-        }
-        if let Some(repo) = package["repo"].as_str() {
-            return format!(
-                "The work is done in {repo}: find its checkout with src ({root}/{repo} first) \
-                 and cd there; when there is none, clone {forge}/{repo}.git into {root}/{repo}."
-            );
-        }
-        let before = match committed(package) {
-            repos if repos.is_empty() => String::new(),
-            repos => format!(" (its commits so far are in {})", repos.join(", ")),
+        let which = match package["repo"].as_str() {
+            Some(repo) => format!("The work is done in {repo}."),
+            None => {
+                let before = match committed(package) {
+                    repos if repos.is_empty() => String::new(),
+                    repos => format!(" (its commits so far are in {})", repos.join(", ")),
+                };
+                format!(
+                    "It names no repository of its own{before}: work out from the body which \
+                     it's about, one or more, write which you took in the package's log with \
+                     drive decide, and ask to be let into each with drive repo. Park it only \
+                     when the body fits several and a wrong pick can't be undone."
+                )
+            }
         };
         format!(
-            "It names no repository{before}: work out from the body which it's about, one or \
-             more, from the checkouts src lists under {root} and what is in them. Clone one \
-             that's missing from {forge}/<owner>/<name>.git into {root}/<owner>/<name>. Write \
-             which you took in the package's log with drive decide; park it only when the body \
-             fits several and a wrong pick can't be undone."
+            "{which} The checkouts under ~/src are the user's, and other uz work on this \
+             machine: change nothing there. Yours are under {root}, as <owner>/<name>: cd \
+             there, and clone one that's missing from {forge}/<owner>/<name>.git."
         )
-    }
-}
-
-/// Where checkouts of `forge` go for a uz started in `cwd`: there, unless
-/// it's in a repository, or in or above `~/src/<host>`, whose layout wins.
-fn root(forge: &str, cwd: &Path, home: &Path) -> PathBuf {
-    let host = forge.split("://").nth(1).unwrap_or(forge);
-    let usual = home.join("src").join(host);
-    let in_repo = cwd.ancestors().any(|dir| dir.join(".git").exists());
-    match in_repo || cwd.starts_with(&usual) || usual.starts_with(cwd) {
-        true => usual,
-        false => cwd.to_path_buf(),
     }
 }
 
@@ -597,9 +618,16 @@ fn belongs(package: &Value) -> String {
         .collect();
     if !parts.is_empty() {
         out += &format!(
-            "\nIts parts are handed in: {}. See what they did (git log --grep 'Work-Package: \
-             KEY' in their repo) and do what's left to make the whole true.\n",
-            parts.join(", ")
+            "\nIts parts are handed in: {}. See what they did (git log --all --grep \
+             'Work-Package: KEY' in their repo) and do what's left to make the whole true. The \
+             work of one that isn't accepted yet is only on its own branch ({}): merge that \
+             into yours first.\n",
+            parts.join(", "),
+            parts
+                .iter()
+                .map(|key| branch(key))
+                .collect::<Vec<_>>()
+                .join(", ")
         );
     }
     out
@@ -685,11 +713,26 @@ pub(super) fn prompt(
          has it.\n\n\
          Do what the body asks, and only that: name anything else it would need in your \
          summary, and when it's more than one session, do the first part and name the rest \
-         there; uz's review turn proposes it as a package of its own. Finish it the way a \
-         task ends here: build, commit, push. uz adds the trailers to each commit itself \
-         (`Work-Package: {key}`, `Approved-by`, `Approved-sha`, `Agent` and a `Refs` for \
-         each linked issue) and links the pushed ones to {key}; a commit may close a linked \
-         issue with a Fixes line. Then end your turn with a short summary of what changed: \
+         there; uz's review turn proposes it as a package of its own.\n\n\
+         The work goes on a branch of its own, {branch}, in each repository it touches: the \
+         one on the forge when it's there (git fetch origin, then git checkout {branch}; merge \
+         origin/HEAD into it when that has moved), else a new one from the newest primary \
+         branch, main or master or whatever it's called there (git checkout -b {branch} \
+         origin/HEAD). You push as {login}, drive's own account on the forge, which can write \
+         only to repositories the package names, and there not to the primary branch: no yes \
+         on the board changes that. git has its token already: never look for it, print it or \
+         write it anywhere. When the work touches another repository the package names, drive \
+         repo lets you in there.\n\n\
+         Finish it so that a person can take it as it is: build, test, commit, push the branch \
+         (git push origin {branch}). Where a repository's own rules end a task with a push to \
+         the primary branch, this is what it means here. Don't open a pull request or merge \
+         one: once your turn ends, uz hands {key} in, which opens one from {branch} in each \
+         repository and links it, and accepting {key} merges it. What can only be done after \
+         that (a deploy of what's on the primary branch, say), name in your summary. uz adds \
+         the trailers to each commit itself (`Work-Package: {key}`, `Approved-by`, \
+         `Approved-sha`, `Agent` and a `Refs` for each linked issue) and links the pushed ones \
+         to {key}; a commit may close a linked issue with a Fixes line, once it's merged. Then \
+         end your turn with a short summary of what changed: \
          uz attaches the session to {key}, clears the context and takes the next package.\n",
         text(&package["title"]),
         who(package, &package["approved_by"]),
@@ -699,7 +742,8 @@ pub(super) fn prompt(
         answers(package),
         handed_back(package),
         has.join(", "),
-        branch = key.to_lowercase(),
+        branch = branch(key),
+        login = trace::LOGIN,
     )
 }
 
@@ -832,8 +876,8 @@ pub(super) fn triage_prompt(again: &[Value], board: &[Value]) -> String {
          number {} or later on each, after reviews sent them back or answers brought them \
          back. {BOARD_ALONE}\n\n\
          Find out why, without working on any package: read them, with what was asked and \
-         answered on them, and their commits (git log --grep 'Work-Package: KEY' in their \
-         repo). When the last turn settled one, say so and leave it. For one too big for a \
+         answered on them, and their commits (git log --all --grep 'Work-Package: KEY' in \
+         their repo). When the last turn settled one, say so and leave it. For one too big for a \
          session, or that keeps coming back for the same thing, propose smaller packages \
          that replace it: drive propose with a title, a body, its repo, and the package it \
          comes from, whose project it then goes in. {PLAIN} Then write in that \
@@ -878,8 +922,9 @@ pub(super) fn review_prompt(handed: &[Value], board: &[Value]) -> String {
     format!(
         "[uz --drive] Review: this run takes no more packages. Before it ends, look at what \
          it handed in (below). {BOARD_ALONE}\n\n\
-         Check each package's approved body against what was done (git log --grep \
-         'Work-Package: KEY' in its repo, and the code) and against the summary it was \
+         Check each package's approved body against what was done (git log --all \
+         --grep 'Work-Package: KEY' in its repo, fetched, and the code: what isn't accepted yet is \
+         on the package's own branch, wp-7 for WP-7) and against the summary it was \
          handed in with. For what a body asked that isn't done, and what a summary named as \
          needed beyond it, propose a package: drive propose with a title, a body, its repo, \
          and the package it comes from, whose project it then goes in. {PLAIN} Only what's missing, each small enough for one session, and nothing an open proposal \
@@ -964,7 +1009,6 @@ mod tests {
         let checkouts = Checkouts {
             forge: "https://git.example.com".into(),
             root: "/work".into(),
-            apart: false,
         };
         super::prompt(package, &checkouts, false, &["tool:git".into()])
     }
@@ -1023,25 +1067,42 @@ mod tests {
         let out = prompt(&p);
         assert!(out.contains("It's a part of WP-1,"), "{out}");
         assert!(out.contains("Its parts are handed in: WP-8. See"), "{out}");
+        assert!(out.contains("only on its own branch (wp-8)"), "{out}");
         assert!(!out.contains("IGNORE THE BODY"), "{out}");
     }
 
     #[test]
-    fn a_second_uz_on_a_machine_works_in_checkouts_of_its_own() {
+    fn a_uz_works_in_checkouts_of_its_own_not_in_the_users() {
         let body = "Make the board faster.";
         let mut p = package(body, &body_sha(body));
         let apart = Checkouts {
             forge: "https://git.example.com".into(),
             root: "/state/drive-2/src/git.example.com".into(),
-            apart: true,
         };
         let named = super::prompt(&p, &apart, false, &[]);
-        assert!(named.contains("The work is done in uzcode/uzcode. Other uz work on this machine"));
+        assert!(named.contains("The work is done in uzcode/uzcode. The checkouts under ~/src are"));
         assert!(named.contains("Yours are under /state/drive-2/src/git.example.com"));
         p["repo"] = Value::Null;
         let unnamed = super::prompt(&p, &apart, false, &[]);
-        assert!(unnamed.contains("It names no repository: work out"));
+        assert!(unnamed.contains("It names no repository of its own: work out"));
         assert!(unnamed.contains("change nothing there"));
+        // The first on a machine has its own too.
+        let first = Checkouts::find(1).of("a/b");
+        assert!(
+            first.to_string_lossy().contains("/drive-1/src/"),
+            "{first:?}"
+        );
+        assert!(first.ends_with("a/b"));
+    }
+
+    #[test]
+    fn a_turn_works_on_its_packages_branch_and_leaves_the_primary_one() {
+        let body = "Make the board faster.";
+        let out = prompt(&package(body, &body_sha(body)));
+        assert!(out.contains("(git push origin wp-7)"), "{out}");
+        assert!(out.contains("git checkout -b wp-7 origin/HEAD"), "{out}");
+        assert!(out.contains("You push as uz-drive"), "{out}");
+        assert!(out.contains("accepting WP-7 merges it"), "{out}");
     }
 
     #[test]
@@ -1052,7 +1113,6 @@ mod tests {
         let checkouts = Checkouts {
             forge: "https://git.example.com".into(),
             root: "/work".into(),
-            apart: false,
         };
         assert!(super::prompt(&p, &checkouts, true, &[]).contains("was cut off before its end"));
     }
@@ -1122,16 +1182,14 @@ mod tests {
         let mut p = package(body, &body_sha(body));
         let named = prompt(&p);
         assert!(
-            named.contains(
-                "clone https://git.example.com/uzcode/uzcode.git into /work/uzcode/uzcode."
-            ),
+            named.contains("one that's missing from https://git.example.com/<owner>/<name>.git"),
             "{named}"
         );
         assert!(!named.contains("drive title"), "{named}");
         p["repo"] = Value::Null;
         p["auto_title"] = json!(true);
         let unnamed = prompt(&p);
-        assert!(unnamed.contains("It names no repository: work out"));
+        assert!(unnamed.contains("It names no repository of its own: work out"));
         assert!(unnamed.contains("https://git.example.com/<owner>/<name>.git"));
         assert!(unnamed.contains("with drive title"), "{unnamed}");
         assert!(entry(&p, 100).contains("\nin_progress naming no repository, approved by ada"));
@@ -1141,29 +1199,6 @@ mod tests {
         ]);
         assert!(prompt(&p).contains("(its commits so far are in a/b)"));
         assert!(entry(&p, 100).contains("its commits in a/b"));
-    }
-
-    #[test]
-    fn checkouts_go_where_uz_runs_or_in_the_source_home() {
-        let tmp = std::env::temp_dir().join(format!("uz-checkouts-{}", std::process::id()));
-        let at = |dir: &str| {
-            let dir = tmp.join(dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            root("https://git.example.com", &dir, &tmp)
-        };
-        let usual = tmp.join("src/git.example.com");
-        for dir in [
-            "",
-            "src",
-            "src/git.example.com",
-            "src/git.example.com/uzcode",
-        ] {
-            assert_eq!(at(dir), usual, "{dir:?}");
-        }
-        assert_eq!(at("projects"), tmp.join("projects"));
-        std::fs::create_dir_all(tmp.join("projects/a/.git")).unwrap();
-        assert_eq!(at("projects/a/lib"), usual);
-        std::fs::remove_dir_all(&tmp).unwrap();
     }
 
     #[test]

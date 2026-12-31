@@ -5,11 +5,12 @@
 """Shows that `uz --drive` stops at a package's budget, on a board made for it (#118).
 
 A real uz, on a real model, takes real packages from the API and IAM of this
-checkout, on a Postgres in podman, and works in a scratch repository:
+checkout, on a Postgres and a Forgejo in podman, and works in a scratch
+repository there, as drive's own account:
 
 - a package with a one-minute budget ends up parked, with its numbers in the
   question and its unfinished work on the package's branch, and splitting the
-  rest hands in what's done and proposes what's left;
+  rest hands in what's done, as a pull request, and proposes what's left;
 - one whose uz is killed halfway keeps what it had used, and is parked by the
   uz that takes it up again once both turns together are past the budget;
 - on a day that's past its limit, nothing new is taken.
@@ -21,7 +22,6 @@ lib/uz. BIN names the binaries' directory, UZ_MODEL the model. It takes about
 eight minutes and a few cents, and leaves nothing.
 """
 
-import fcntl
 import hashlib
 import json
 import os
@@ -43,6 +43,7 @@ TOP = Path(__file__).resolve().parents[3]
 BIN = Path(os.environ.get("BIN", TOP / "target/fast")).resolve()
 MODEL = os.environ.get("UZ_MODEL", "haiku")
 DB = f"uz-budget-test-{os.getpid()}"
+FORGE_PORT = 18003
 API, IAM = "http://127.0.0.1:18001", "http://127.0.0.1:18101"
 MINUTE = 60_000
 SLOW = """Today: the scratch repository has no progress.txt.
@@ -104,7 +105,7 @@ class Board:
             sys.exit(f"{method} {path}: {err.code} {err.read().decode()}")
 
     def package(self, title, ms):
-        made = self.call("POST", "/work", {"title": title, "body": SLOW, "repo": "test/scratch", "budget": {"ms": ms}})
+        made = self.call("POST", "/work", {"title": title, "body": SLOW, "repo": "ann/scratch", "budget": {"ms": ms}})
         sha = hashlib.sha256(SLOW.encode()).hexdigest()
         self.call("POST", f"/work/{made['key']}/approve", {"sha": sha})
         return made["key"]
@@ -121,9 +122,9 @@ class Board:
 class Uz:
     """`uz --drive --silent` on a terminal of its own, its state in `tmp`."""
 
-    def __init__(self, tmp, key):
+    def __init__(self, tmp, key, forge):
         env = {k: v for k, v in os.environ.items() if not k.startswith(("UZ_", "GIT_", "UZCODE_"))}
-        env |= {"UZ_API": API, "UZ_DRIVE_API_KEY": key, "UZ_MODEL": MODEL, "UZ_FORGE": "https://git.test",
+        env |= {"UZ_API": API, "UZ_DRIVE_API_KEY": key, "UZ_MODEL": MODEL, "UZ_FORGE": forge["url"],
                 "UZ_DRIVE_NAME": "budget-test", "XDG_STATE_HOME": str(tmp / "state"), "TERM": "xterm"}
         self.pid, terminal = pty.fork()
         if self.pid == 0:
@@ -150,19 +151,25 @@ class Uz:
             pass
 
 
-def scratch(tmp):
-    """The scratch repository, checked out where the second uz of a machine works."""
-    origin, own = tmp / "origin.git", tmp / "state/uzcode/drive-2/src/git.test/test/scratch"
-    own.parent.mkdir(parents=True)
+def forge_of(tmp):
+    """A Forgejo with drive's account on it, and the scratch repository ann/scratch; `git` on that one."""
+    file = tmp / "forge.json"
+    run(TOP / "lib/api/scripts/test-forge.sh", "start", str(FORGE_PORT), str(file))
+    forge = json.loads(file.read_text())
+    request = urllib.request.Request(
+        forge["url"] + "/api/v1/user/repos", method="POST",
+        data=json.dumps({"name": "scratch", "auto_init": True, "default_branch": "main"}).encode(),
+        headers={"authorization": f"token {forge['ann']}", "content-type": "application/json"})
+    urllib.request.urlopen(request, timeout=20).close()
     env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "UZ_"))}
-    git = lambda *args: run("git", *args, env=env)
-    git("init", "-q", "--bare", "-b", "main", str(origin))
-    git("clone", "-q", str(origin), str(own))
-    git("-C", str(own), "config", "user.name", "uz budget test")
-    git("-C", str(own), "config", "user.email", "uz@example.com")
-    git("-C", str(own), "commit", "-q", "--allow-empty", "-m", "start")
-    git("-C", str(own), "push", "-q", "origin", "HEAD:main")
-    return lambda *args: git("-C", str(origin), *args)
+    look = tmp / "look"
+    run("git", "clone", "-q", forge["url"] + "/ann/scratch.git", str(look), env=env)
+
+    def git(*args):
+        run("git", "-C", str(look), "fetch", "-q", "origin", env=env)
+        return run("git", "-C", str(look), *args, env=env)
+
+    return forge, git
 
 
 def database():
@@ -177,7 +184,7 @@ def database():
     return "postgres://postgres:test@127.0.0.1:" + run("podman", "port", DB, "5432").split(":")[-1]
 
 
-def people(tmp, url):
+def people(tmp, url, forge):
     """IAM and the API, a person who answers for the board, and drive: a key for each."""
     clients = tmp / "clients"
     clients.mkdir()
@@ -189,7 +196,9 @@ def people(tmp, url):
     serve("uz-agent-api", tmp, {"UZCODE_AGENT_NODE_NAME": "test", "UZCODE_AGENT_BIND": API[7:], "UZCODE_AGENT_INTERNAL_URL": API,
                                 "UZCODE_AGENT_PUBLIC_URL": API, "UZCODE_AGENT_CONSOLE_URL": API,
                                 "UZCODE_AGENT_DATABASE_URL": f"{url}/api", "UZCODE_AGENT_SECRET_KEY": secrets.token_hex(16),
-                                "UZCODE_AGENT_IAM_URL": IAM, "UZCODE_AGENT_IAM_CLIENT_SECRET": "test"})
+                                "UZCODE_AGENT_IAM_URL": IAM, "UZCODE_AGENT_IAM_CLIENT_SECRET": "test",
+                                "UZCODE_AGENT_FORGEJO_URL": forge["url"], "UZCODE_AGENT_FORGEJO_DRIVE_TOKEN": forge["drive"],
+                                "UZCODE_AGENT_FORGEJO_MERGE_TOKEN": forge["merge"]})
     answers(f"{API}/health")
     person = str(uuid.uuid4())
     sql("iam", f"""INSERT INTO users (id, email, username, created_at) VALUES ('{person}', 'ada@example.com', 'ada', now());
@@ -207,16 +216,12 @@ def people(tmp, url):
 
 
 def main(tmp):
-    person, drive = people(tmp, database())
-    board, origin = Board(person), scratch(tmp)
-    # The first uz of a machine works in its user's checkouts: be the second.
-    seats = tmp / "state/uzcode/drive-seats"
-    seats.mkdir(parents=True)
-    first = open(seats / "1.lock", "w")
-    fcntl.flock(first, fcntl.LOCK_EX)
+    forge, git = forge_of(tmp)
+    person, drive = people(tmp, database(), forge)
+    board = Board(person)
 
     key = board.package("One minute", MINUTE)
-    uz = Uz(tmp, drive)
+    uz = Uz(tmp, drive, forge)
     package = board.until(key, lambda p: p["state"] == "parked", 240)
     check("a package with a one-minute budget is parked", package["state"] == "parked" and package["over_budget"] == "asked", package["state"])
     question = next((e for e in reversed(package["events"]) if e["kind"] == "decision"), {"body": "", "options": []})
@@ -226,8 +231,8 @@ def main(tmp):
     check("with its tokens", package["used_tokens"] > 0)
     branch = key.lower()
     try:
-        lines = origin("show", f"{branch}:progress.txt").splitlines()
-        trailers = origin("log", "-1", "--format=%(trailers)", branch)
+        lines = git("show", f"origin/{branch}:progress.txt").splitlines()
+        trailers = git("log", "-1", "--format=%(trailers)", f"origin/{branch}")
     except subprocess.CalledProcessError as err:
         lines, trailers = [], err.stderr
     check("its unfinished work is on its branch", len(lines) > 2, trailers)
@@ -241,6 +246,7 @@ def main(tmp):
     package = board.until(key, lambda p: p["state"] not in ("backlog", "in_progress"), 400)
     check("told to split the rest, uz hands in what's done", package["state"] == "review", package["state"])
     rest = [p["key"] for p in board.call("GET", "/work")["packages"] if p["state"] == "proposal"]
+    check("as a pull request", any(link["kind"] == "pr" for link in package["links"]))
     check("and proposes what's left", rest)
     summary = next((e["body"] for e in reversed(package["events"]) if e["kind"] == "summary"), "")
     check("its summary ends with the time and tokens it took", "\n\nTime and tokens so far: " in summary, summary)
@@ -252,7 +258,7 @@ def main(tmp):
     package = board.call("GET", f"/work/{key}")
     had = package["used_ms"]
     check("a killed uz leaves what it had used on the board", had >= MINUTE and package["state"] == "in_progress", f"{had} {package['state']}")
-    uz = Uz(tmp, drive)
+    uz = Uz(tmp, drive, forge)
     package = board.until(key, lambda p: p["state"] != "in_progress", 240)
     check("the next one is stopped by what both used", package["state"] == "parked" and package["over_budget"] == "asked", package["state"])
     check("which is the budget, not twice it", 2 * MINUTE <= package["used_ms"] < 2 * MINUTE + 15_000, package["used_ms"])
@@ -277,7 +283,7 @@ if __name__ == "__main__":
     finally:
         for process in started:
             process.kill()
-        subprocess.run(["podman", "rm", "-f", DB], capture_output=True)
+        subprocess.run(["podman", "rm", "-f", "-v", DB, "uz-api-test-forge"], capture_output=True)
         if failed or sys.exc_info()[0]:
             print(f"the logs are in {tmp}")
         else:

@@ -12,8 +12,9 @@
 //!
 //! Past the budget the turn is stopped where it is, in code. What it did is
 //! kept ([`save`]): in uz's own checkouts what's changed is committed and
-//! pushed to a branch, never forced; in a person's nothing is touched, and
-//! the question on the board says where it is. The board asks how to go on.
+//! pushed to the package's branch, never forced; in a person's nothing is
+//! touched, and the question on the board says where it is. The board asks how
+//! to go on.
 
 use serde_json::Value;
 use std::ffi::OsString;
@@ -260,7 +261,7 @@ pub(super) async fn save(key: &str, repo: Option<&str>) -> String {
     }
     match said.is_empty() {
         true => "Nothing it changed was left unpushed.".into(),
-        false => format!("Its work is kept: {}.", said.join("; ")),
+        false => trace::hide(&format!("Its work is kept: {}.", said.join("; "))),
     }
 }
 
@@ -308,12 +309,11 @@ async fn git(dir: &Path, args: &[&str]) -> anyhow::Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
 }
 
-/// Commits what's changed in `dir`, one of uz's own checkouts, on `key`'s
-/// branch and pushes that, or one beside it when the branch has gone on
-/// elsewhere. `None` when there's nothing to keep.
+/// Commits what's changed in `dir`, one of uz's own checkouts, and pushes it
+/// to `key`'s branch, together with what that got elsewhere meanwhile.
+/// `None` when there's nothing to keep.
 async fn save_in(dir: &Path, key: &str) -> Option<String> {
     let branch = key.to_lowercase();
-    let beside = format!("{branch}-{}", chrono::Local::now().format("%Y%m%d-%H%M%S"));
     let mut left_out = Vec::new();
     if git(dir, &["status", "--porcelain"])
         .await
@@ -323,8 +323,9 @@ async fn save_in(dir: &Path, key: &str) -> Option<String> {
         if on.ok().as_deref() != Some(branch.as_str())
             && git(dir, &["switch", "-c", &branch]).await.is_err()
         {
-            // Halfway a rebase there's no switching: it's committed there.
-            let _ = git(dir, &["switch", "-c", &beside]).await;
+            // There's one by that name, or it's halfway a rebase: it's
+            // committed on none, and pushed to the right one.
+            let _ = git(dir, &["switch", "--detach"]).await;
         }
         match commit_all(dir, key).await {
             Ok(out) => left_out = out,
@@ -350,26 +351,38 @@ async fn save_in(dir: &Path, key: &str) -> Option<String> {
     if ahead.as_deref().unwrap_or("0") == "0" {
         return (!but.is_empty()).then(|| format!("all of it is pushed{but}"));
     }
-    let sha = git(dir, &["rev-parse", "--short", "HEAD"])
-        .await
-        .unwrap_or_default();
-    let mut why = String::new();
-    for to in [&branch, &beside] {
-        let spec = format!("HEAD:refs/heads/{to}");
-        match git(dir, &["push", "origin", &spec]).await {
-            Ok(_) => {
-                let repo = trace::repo_of(&dir.to_string_lossy());
-                let repo = repo.unwrap_or_else(|| dir.display().to_string());
-                return Some(format!("{repo}@{sha} on the branch {to}{but}"));
-            }
-            Err(err) => why = format!("{err:#}"),
-        }
+    let spec = format!("HEAD:refs/heads/{branch}");
+    let mut pushed = git(dir, &["push", "origin", &spec]).await;
+    if pushed.is_err() && join(dir, &branch).await {
+        pushed = git(dir, &["push", "origin", &spec]).await;
     }
-    Some(format!(
-        "{sha} in {} on {}, which couldn't be pushed ({why})",
-        dir.display(),
-        seat().machine
-    ))
+    let sha = git(dir, &["rev-parse", "--short", "HEAD"]).await;
+    let sha = sha.unwrap_or_default();
+    Some(match pushed {
+        Ok(_) => {
+            let repo = trace::repo_of(&dir.to_string_lossy());
+            let repo = repo.unwrap_or_else(|| dir.display().to_string());
+            format!("{repo}@{sha} on the branch {branch}{but}")
+        }
+        Err(err) => format!(
+            "{sha} in {} on {}, which couldn't be pushed ({err:#})",
+            dir.display(),
+            seat().machine
+        ),
+    })
+}
+
+/// Merges what the forge has on `branch` into what's checked out in `dir`;
+/// whether it could. One that can't be merged leaves things as they were.
+async fn join(dir: &Path, branch: &str) -> bool {
+    let merged = git(dir, &["fetch", "-q", "origin", branch]).await.is_ok()
+        && git(dir, &["merge", "-q", "--no-edit", "FETCH_HEAD"])
+            .await
+            .is_ok();
+    if !merged {
+        let _ = git(dir, &["merge", "--abort"]).await;
+    }
+    merged
 }
 
 /// Commits everything that changed in `dir` but for new files that hold a
@@ -543,16 +556,33 @@ mod tests {
         assert!(there("origin/wp-7", ".env").await.is_err());
         assert_eq!(there("origin/main", "a").await.unwrap(), "one");
 
-        // The branch went on elsewhere: nothing there is lost.
-        git(&own, &["reset", "-q", "--hard", "main"]).await.unwrap();
-        git(&own, &["update-ref", "-d", "refs/remotes/origin/wp-7"])
-            .await
-            .unwrap();
+        // The branch went on elsewhere: both are on it.
+        let theirs = async |file: &str| {
+            git(&own, &["switch", "-q", "--detach", "origin/wp-7"])
+                .await
+                .unwrap();
+            std::fs::write(own.join(file), "theirs\n").unwrap();
+            git(&own, &["add", file]).await.unwrap();
+            git(&own, &["commit", "-q", "-m", "theirs"]).await.unwrap();
+            git(&own, &["push", "-q", "origin", "HEAD:wp-7"])
+                .await
+                .unwrap();
+            git(&own, &["switch", "-q", "wp-7"]).await.unwrap();
+        };
+        theirs("b").await;
         std::fs::write(own.join("a"), "three\n").unwrap();
         let said = save_in(&own, "WP-7").await.unwrap();
-        assert!(said.contains(" on the branch wp-7-2"), "{said}");
-        git(&own, &["fetch", "-q", "origin"]).await.unwrap();
-        assert_eq!(there("origin/wp-7", "a").await.unwrap(), "two");
+        assert!(said.contains(" on the branch wp-7 (but"), "{said}");
+        assert_eq!(there("origin/wp-7", "a").await.unwrap(), "three");
+        assert_eq!(there("origin/wp-7", "b").await.unwrap(), "theirs");
+
+        // When they can't go together, theirs stays, and ours is here.
+        theirs("a").await;
+        std::fs::write(own.join("a"), "four\n").unwrap();
+        let said = save_in(&own, "WP-7").await.unwrap();
+        assert!(said.contains("which couldn't be pushed"), "{said}");
+        assert_eq!(there("HEAD", "a").await.unwrap(), "four");
+        assert_eq!(there("origin/wp-7", "a").await.unwrap(), "theirs");
     }
 
     #[tokio::test]
