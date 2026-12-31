@@ -536,7 +536,9 @@ async def main():
             check("without work.read, the menu has no board", not await cdp.js("!!document.querySelector('nav[aria-label=Site] a[href=\"/work\"]')"))
             iam("grant", EMAIL, "role", "work-owner")
             await goto("/work")
-            check("a work owner sees the board", await soon(lambda: cdp.js("document.querySelectorAll('[data-column]').length === 7")),
+            check("a work owner sees the board", await soon(has("No packages yet.")), await cdp.js("document.body.innerText.slice(0, 400)"))
+            await goto("/work?view=state")
+            check("and its columns", await soon(lambda: cdp.js("document.querySelectorAll('[data-column]').length === 7")),
                   await cdp.js("document.body.innerText.slice(0, 400)"))
             check("and may propose", await soon(lambda: button("Propose a package")))
             proposal = 'form[aria-label="Propose a package"]'
@@ -544,17 +546,20 @@ async def main():
             await soon(lambda: cdp.js(f"!!document.querySelector('{proposal} input[list]')"))
             await fill(f"{proposal} input", f"e2e package {TAG}")
             await fill(f"{proposal} input[list]", "uzcode/e2e")
+            await fill(f"{proposal} input[list=work-projects]", "The journey ends well")
             await fill(f"{proposal} textarea", "Walk the board.")
             await button("Propose it", f"document.querySelector('{proposal}')")
             check("the proposal gets its page", await soon(lambda: cdp.js("document.querySelector('[data-package]')?.dataset.state === 'proposal'")),
                   await cdp.js("document.body.innerText.slice(0, 400)"))
             check("proposed under their name", await soon(has(f"{USER} proposed it")))
+            check("for its result", await soon(has("For The journey ends well (nothing in it is approved yet)")), await cdp.js("document.body.innerText.slice(0, 400)"))
             await soon(lambda: cdp.js("[...document.querySelectorAll('button')].some(b => b.innerText.trim() === 'Approve' && !b.disabled)"))
             key = await cdp.js("document.querySelector('[data-package]').dataset.package")
             await button("Approve")
             check("Approve asks again, then approves the body as it reads", await soon(lambda: button(f"Approve {key} as it reads")))
             check("it's in the backlog, approved by them", await soon(lambda: cdp.js("document.querySelector('[data-package]')?.dataset.state === 'backlog'"))
                   and await soon(has(f"Approved by {USER}")), await cdp.js("document.body.innerText.slice(0, 600)"))
+            check("the page says why it's its turn", await soon(has("(score 0: priority 0, 0 days waited)")), await cdp.js("document.body.innerText.slice(0, 400)"))
             check("drop asks why", await button("Drop…"))
             await fill('form[aria-label="Drop"] input', "only a test")
             await soon(lambda: button(f"Drop {key}", "document.querySelector('form[aria-label=Drop]')"))

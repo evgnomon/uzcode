@@ -15,12 +15,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use serde::Deserialize;
 use serde_json::Value;
 
 use super::{PLAIN, PROPOSAL_WORDS, TITLE_CHARS, text, words};
 
+/// How often the model is asked for what it got wrong.
+pub const TRIES: usize = 4;
 /// How many proposals one request rewrites.
 pub const AT_ONCE: usize = 10;
 /// The most characters of a proposal's body the model reads.
@@ -182,32 +184,38 @@ struct Reply {
     proposals: Vec<Plain>,
 }
 
-/// The rewritten proposals in the model's `reply`: every one of `asked`,
-/// each within what the board takes, or an error saying what's wrong.
-pub fn parse(reply: &str, asked: &[&str]) -> Result<Vec<Plain>> {
-    let reply: Reply = super::json_in(reply)?;
-    asked
-        .iter()
-        .map(|key| {
-            let mut plain = reply
-                .proposals
-                .iter()
-                .find(|p| p.key.trim() == *key)
-                .cloned()
-                .with_context(|| format!("{key} is missing"))?;
-            plain.key = key.to_string();
-            plain.title = one_line(&plain.title);
-            plain.body = plain.body.trim().to_string();
-            let (count, chars) = (words(&plain.body), plain.title.chars().count());
-            if count == 0 || count > PROPOSAL_WORDS {
-                bail!("{key}'s body is {count} words; it has to be {PROPOSAL_WORDS} at most");
-            }
-            if chars == 0 || chars > TITLE_CHARS {
-                bail!("{key}'s title is {chars} characters; it has to be {TITLE_CHARS} at most");
-            }
-            Ok(plain)
-        })
-        .collect()
+/// The rewritten proposals in the model's `reply` that are within what the
+/// board takes, and what's wrong with the others of `asked`.
+pub fn parse(reply: &str, asked: &[&str]) -> (Vec<Plain>, Vec<String>) {
+    let reply: Reply = match super::json_in(reply) {
+        Ok(reply) => reply,
+        Err(err) => return (Vec::new(), vec![format!("{err:#}")]),
+    };
+    let (mut good, mut wrong) = (Vec::new(), Vec::new());
+    for key in asked {
+        let Some(found) = reply.proposals.iter().find(|p| p.key.trim() == *key) else {
+            wrong.push(format!("{key} is missing"));
+            continue;
+        };
+        let plain = Plain {
+            key: key.to_string(),
+            title: one_line(&found.title),
+            body: found.body.trim().to_string(),
+        };
+        let (count, chars) = (words(&plain.body), plain.title.chars().count());
+        if count == 0 || count > PROPOSAL_WORDS {
+            wrong.push(format!(
+                "{key}'s body is {count} words; it has to be {PROPOSAL_WORDS} at most"
+            ));
+        } else if chars == 0 || chars > TITLE_CHARS {
+            wrong.push(format!(
+                "{key}'s title is {chars} characters; it has to be {TITLE_CHARS} at most"
+            ));
+        } else {
+            good.push(plain);
+        }
+    }
+    (good, wrong)
 }
 
 #[cfg(test)]
@@ -274,18 +282,18 @@ mod tests {
         let one = |body: &str| {
             json!({"proposals": [{"key": "WP-1", "title": "T", "body": body}]}).to_string()
         };
-        assert_eq!(
-            parse(&one(" Short. "), &["WP-1"]).unwrap()[0].body,
-            "Short."
-        );
+        // What's good is kept, whatever is wrong with the others.
+        let (good, wrong) = parse(&one(" Short. "), &["WP-1", "WP-2"]);
+        assert_eq!(good[0].body, "Short.");
+        assert_eq!(wrong, ["WP-2 is missing"]);
         for (reply, why) in [
             (one(&"word ".repeat(121)), "121 words"),
             (one(""), "0 words"),
             (r#"{"proposals": []}"#.into(), "missing"),
             ("no".into(), "no JSON"),
         ] {
-            let err = parse(&reply, &["WP-1"]).unwrap_err().to_string();
-            assert!(err.contains(why), "{err}");
+            let (good, wrong) = parse(&reply, &["WP-1"]);
+            assert!(good.is_empty() && wrong[0].contains(why), "{wrong:?}");
         }
     }
 }

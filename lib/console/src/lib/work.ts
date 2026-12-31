@@ -17,7 +17,7 @@ export const WORK_STATES: readonly WorkState[] = ["proposal", "backlog", "in_pro
 /** A column's name, and what's in it. */
 export const STATE_TEXT: Record<WorkState, { label: string; hint: string }> = {
   proposal: { label: "Proposal", hint: "Drafts, waiting for an approval." },
-  backlog: { label: "Backlog", hint: "Approved, waiting their turn; drive takes the top one." },
+  backlog: { label: "Backlog", hint: "Approved, waiting their turn; drive takes the project with the highest score." },
   in_progress: { label: "In progress", hint: "Drive is on it." },
   parked: { label: "Parked", hint: "Drive needs an answer." },
   review: { label: "Review", hint: "Drive finished; accept it or reopen it." },
@@ -64,8 +64,26 @@ export type WorkPackage = {
   /** The uz that took it last, by the name it gave itself (`uz --drive`
    * on a machine or in a workspace); null for one that gave none. */
   worker?: string | null;
+  /** The project it's in, `P-<id>`. */
+  project?: string | null;
+  /** The package it's a part of, `WP-<id>`. */
+  part_of?: string | null;
   created_at: string;
   updated_at: string;
+};
+
+/** The packages for one result, or one in no project with its parts. */
+export type WorkProject = {
+  /** `P-<id>`; null for a package in no project. */
+  key: string | null;
+  title: string;
+  /** Unset while nothing in it is approved and open. */
+  score?: number;
+  /** The score in words, or what it waits for. */
+  why: string;
+  /** Its packages' keys, first to go first. */
+  packages: string[];
+  closed: boolean;
 };
 
 export type EventKind = "transition" | "update" | "decision" | "answer" | "comment" | "summary" | "edit";
@@ -101,10 +119,50 @@ export type WorkDetail = WorkPackage & {
   people: Record<string, string>;
   /** In the backlog: what it needs that no running uz has. */
   waits_for?: string[];
+  /** The project it's in, and why that goes when it does. */
+  in_project?: WorkProject | null;
+  /** The open packages it waits for. */
+  blockers?: WorkPackage[];
+  /** Its parts, and theirs. */
+  parts?: WorkPackage[];
 };
 
-/** GET /work: the packages, and what each in the backlog needs that no running uz has, by key. */
-export type WorkBoard = { packages: WorkPackage[]; waits_for?: Record<string, string[]> };
+/** GET /work: the packages and their projects, first to go first; and by key what each waits for: other packages, and needs no running uz has. */
+export type WorkBoard = {
+  packages: WorkPackage[];
+  projects?: WorkProject[];
+  blocked_by?: Record<string, string[]>;
+  waits_for?: Record<string, string[]>;
+};
+
+/** The most words a proposal has, as the API has it. */
+export const PROPOSAL_WORDS = 120;
+
+/** How many words `text` has, as the API counts them. */
+export const words = (text: string) => text.split(/\s+/).filter(Boolean).length;
+
+/** The parts of a package that are still proposals: approving it approves them too. */
+export const proposedParts = (wp: Pick<WorkDetail, "parts">) => (wp.parts ?? []).filter((p) => p.state === "proposal");
+
+/** A package in its project, as deep as it's a part of others there. */
+export type ProjectRow = { wp: WorkPackage; depth: number };
+
+/** The board by result: each project, in the API's order, with its packages, each followed by its parts. */
+export function byProject(packages: WorkPackage[], projects: WorkProject[]): { project: WorkProject; rows: ProjectRow[] }[] {
+  const all = new Map(packages.map((p) => [p.key, p]));
+  return projects.flatMap((project) => {
+    const own = project.packages.flatMap((k) => all.get(k) ?? []);
+    const keys = new Set(own.map((p) => p.key));
+    const rows: ProjectRow[] = [];
+    const add = (wp: WorkPackage, depth: number) => {
+      if (rows.some((r) => r.wp === wp)) return;
+      rows.push({ wp, depth });
+      for (const part of own) if (part.part_of === wp.key) add(part, depth + 1);
+    };
+    for (const p of own) if (!p.part_of || !keys.has(p.part_of)) add(p, 0);
+    return rows.length > 0 ? [{ project, rows }] : [];
+  });
+}
 
 /** What a need is, for whoever types one. */
 export const NEEDS_HINT = "kube:core, secret:cloudflare, tool:podman, arch:arm64, os:windows, hw:yubikey";
@@ -120,6 +178,9 @@ export const FORGE = "https://git.clusterlean.com";
 
 /** The board's page, and one package's. */
 export const workHref = (key?: string) => (key ? `/work?wp=${encodeURIComponent(key)}` : "/work");
+
+/** The board with a column per state, instead of by result. */
+export const COLUMNS_HREF = "/work?view=state";
 
 /** Whether the board's query names a package, checked: `WP-N`, else null. */
 export function packageKey(query: URLSearchParams): string | null {

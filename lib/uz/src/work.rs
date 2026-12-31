@@ -116,7 +116,7 @@ pub const TITLE_CHARS: usize = 80;
 
 /// How a proposal's body is written, for whoever writes one.
 pub const PLAIN: &str = "Write the body for the person who approves it, who is busy and not \
-     deep in the code: about 90 words, never more than 120, all of it, in short plain sentences. Four parts, each \
+     deep in the code: about 80 words, never more than 120, all of it, in short plain sentences. Four parts, each \
      starting with its word on a line of its own paragraph: \"Today:\" what is wrong or missing, \
      as they would notice it; \"After:\" what is true once it is done; \"Limits:\" what must not \
      happen, and what needs a person first (leave it out when there is nothing); \"Proof:\" how \

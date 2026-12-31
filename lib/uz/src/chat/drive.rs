@@ -1840,22 +1840,34 @@ pub async fn rewrite(keys: &[String], model: Option<&str>, dry: bool) -> Result<
         long.retain(|p| p["state"] == "proposal" && picked(p));
     }
     let mut to: std::collections::BTreeMap<String, Value> = Default::default();
+    let mut left: Vec<String> = Vec::new();
     let marker = work::marker(&board.to_string());
-    for (n, some) in long.chunks(plain::AT_ONCE).enumerate() {
-        let asked: Vec<String> = some.iter().map(|p| key(p)).collect();
-        let done = n * plain::AT_ONCE + some.len();
-        eprintln!("rewriting {} ({done} of {})", asked.join(", "), long.len());
-        let asked: Vec<&str> = asked.iter().map(String::as_str).collect();
-        let (written, _) = work::ask(
-            &plain::system(),
-            &plain::prompt(some, &marker),
-            model,
-            |reply| plain::parse(reply, &asked),
-        )
-        .await?;
-        for p in written {
-            to.insert(p.key, json!({"title": p.title, "body": p.body}));
+    for some in long.chunks(plain::AT_ONCE) {
+        let mut some = some.to_vec();
+        let mut wrong: Vec<String> = Vec::new();
+        for _ in 0..plain::TRIES {
+            let asked: Vec<String> = some.iter().map(|p| key(p)).collect();
+            eprintln!("rewriting {}", asked.join(", "));
+            let mut user = plain::prompt(&some, &marker);
+            if !wrong.is_empty() {
+                user += &format!(
+                    "\nYour last answer couldn't be taken: {}\n",
+                    wrong.join("; ")
+                );
+            }
+            let written = super::text_only(&plain::system(), &user, model).await?;
+            let asked: Vec<&str> = asked.iter().map(String::as_str).collect();
+            let good;
+            (good, wrong) = plain::parse(&written.text, &asked);
+            for p in good {
+                some.retain(|s| key(s) != p.key);
+                to.insert(p.key, json!({"title": p.title, "body": p.body}));
+            }
+            if some.is_empty() {
+                break;
+            }
         }
+        left.append(&mut wrong);
     }
     // Sorted by what they're called now.
     for p in board["packages"].as_array_mut().into_iter().flatten() {
@@ -1900,6 +1912,9 @@ pub async fn rewrite(keys: &[String], model: Option<&str>, dry: bool) -> Result<
         for line in said("body").lines().filter(|l| !l.trim().is_empty()) {
             out += &format!("  {line}\n");
         }
+    }
+    if !left.is_empty() {
+        out += &format!("\nNot rewritten: {}\n", left.join("; "));
     }
     if out.is_empty() {
         out = "Nothing to do: every proposal is short, and every package has its place.\n".into();

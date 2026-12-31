@@ -8,7 +8,8 @@ ones, tickets, a fake shell on each socket that echoes and ends on
 moves as it's told. GET /_log tells what it saw; POST /_permissions sets
 what the account holds, POST /_refuse has the next move refused with a
 reason, POST /_take has drive take packages, POST /_need has packages need
-what no running uz has, and POST /_board puts the
+what no running uz has, POST /_group puts packages in a project, under one
+another and before one another, and POST /_board puts the
 board back as it was. POST /_membership sets the account's membership, and
 the price Stripe would name (null: paying is off); IAM's membership page
 (lib/iam) is served here too, on that same account, and /_services stands
@@ -96,7 +97,7 @@ def package(n, title, state, priority, body="", drafted_with=None, repo="uzcode/
     key = f"WP-{n}"
     packages[key] = {"id": n, "key": key, "title": title, "body": body or f"Do {title}.", "repo": repo,
                      "state": state, "priority": priority, "created_by": ME, "approved_by": None, "approved_at": None,
-                     "approved_sha": None, "drafted_with": drafted_with, "created_at": AT, "updated_at": AT}
+                     "approved_sha": None, "drafted_with": drafted_with, "project": None, "part_of": None, "created_at": AT, "updated_at": AT}
     events[key] = [event(key, "transition", ME, packages[key]["body"], None, state)]
     links[key] = []
     return packages[key]
@@ -111,6 +112,33 @@ def moved(key, kind, actor, body, to, options=None):
     p = packages[key]
     events[key].append(event(key, kind, actor, body, p["state"], to, options))
     p["state"] = to
+
+
+def parts_of(key):
+    """A package's parts, and theirs."""
+    own = [p for p in packages.values() if p["part_of"] == key]
+    return own + [part for p in own for part in parts_of(p["key"])]
+
+
+def blockers_of(key):
+    """The open packages a package waits for: what blocks it, and its parts."""
+    if packages[key]["state"] in ("done", "dropped"):
+        return []
+    by = [p for p in packages.values() if p["state"] not in ("done", "dropped")
+          and {"kind": "package", "target": key, "relation": "blocks"} in links[p["key"]]]
+    return by + [p for p in packages.values() if p["part_of"] == key and p["state"] not in ("review", "done", "dropped")]
+
+
+def in_projects():
+    """The projects, those in one first, then each package on its own."""
+    out = [{"key": "P-1", "title": "Pages load fast", "score": 7, "why": "score 7: priority 5, 2 days waited",
+            "packages": [p["key"] for p in packages.values() if p["project"]], "closed": False}] if any(p["project"] for p in packages.values()) else []
+    for p in packages.values():
+        if not p["project"]:
+            closed = p["state"] in ("done", "dropped")
+            out.append({"key": None, "title": p["title"], "why": "finished" if closed else "nothing in it is approved yet",
+                        "packages": [p["key"]], "closed": closed})
+    return sorted(out, key=lambda g: g["closed"])
 
 
 # Names one of each thing that becomes a link, and some HTML that mustn't.
@@ -177,6 +205,18 @@ async def need(request):
     return web.Response(status=204)
 
 
+async def group(request):
+    """Packages in the project P-1, one a part of another, one blocking another: {"project": [], "part_of": {}, "blocks": {}}."""
+    said = await request.json()
+    for key in said.get("project", []):
+        packages[key]["project"] = "P-1"
+    for key, whole in said.get("part_of", {}).items():
+        packages[key]["part_of"] = whole
+    for key, held in said.get("blocks", {}).items():
+        links[key].append({"kind": "package", "target": held, "relation": "blocks"})
+    return web.Response(status=204)
+
+
 async def refuse(request):
     """The next move is refused with the reason it's given."""
     refusals.append(await request.json())
@@ -185,7 +225,8 @@ async def refuse(request):
 
 async def work_list(_):
     return web.json_response({"packages": sorted(packages.values(), key=lambda p: (-p["priority"], p["id"])),
-                              "workers": [], "waits_for": waits})
+                              "workers": [], "waits_for": waits, "projects": in_projects(),
+                              "blocked_by": {key: [p["key"] for p in by] for key in packages if (by := blockers_of(key))}})
 
 
 async def work_show(request):
@@ -194,7 +235,9 @@ async def work_show(request):
         return web.json_response({"detail": f"There's no work package {key}."}, status=404)
     return web.json_response({**packages[key], "events": events[key], "links": links[key],
                               "sessions": sessions.get(key, []),
-                              "people": {ME: "t", DRIVE: "uz-drive"}, "waits_for": waits.get(key, [])})
+                              "people": {ME: "t", DRIVE: "uz-drive"}, "waits_for": waits.get(key, []),
+                              "parts": parts_of(key), "blockers": blockers_of(key),
+                              "in_project": next(g for g in in_projects() if key in g["packages"])})
 
 
 async def work_propose(request):
@@ -217,6 +260,11 @@ async def work_move(request):
         if body["sha"] != hashlib.sha256(p["body"].encode()).hexdigest():
             return web.json_response({"detail": "The body changed since you read it."}, status=409)
         p.update(approved_by=ME, approved_at=AT, approved_sha=body["sha"])
+        for part in [q for q in parts_of(key) if q["state"] == "proposal"]:
+            sha = body.get("parts", {}).get(part["key"])
+            log.append(f"with {part['key']} {sha}")
+            part.update(approved_by=ME, approved_at=AT, approved_sha=sha)
+            moved(part["key"], "transition", ME, sha, "backlog")
         moved(key, "transition", ME, body["sha"], "backlog")
     elif act == "plan" and "needs" in body:
         log.append(f"needs {key} {' '.join(body['needs'])}")
@@ -366,6 +414,7 @@ app.router.add_post("/_board", board_again)
 app.router.add_post("/_refuse", refuse)
 app.router.add_post("/_take", take)
 app.router.add_post("/_need", need)
+app.router.add_post("/_group", group)
 app.router.add_post("/_permissions", set_permissions)
 app.router.add_post("/_membership", set_membership)
 app.router.add_get("/_services", services)
