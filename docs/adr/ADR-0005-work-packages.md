@@ -223,6 +223,8 @@ nobody was shown. Now a package arrives as a pull request:
   and merges, and stays in the API.
 - A board without the account gets no packages worked on: uz says so and
   waits, rather than push as someone else.
+- **Seen live** on 2026-12-31, with WP-4 in uzcode/uzcode itself: `uz-drive`
+  pushed these lines to `wp-4`, not to `master`, for a pull request.
 
 What a part of a package made is on its own branch until it's accepted, so
 the whole's turn merges those branches into its own. In `lib/api` it's
