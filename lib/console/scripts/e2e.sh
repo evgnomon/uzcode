@@ -115,6 +115,7 @@ journey() {
         UZ_IAM_PUBLIC_URL=http://localhost:8101 \
         UZ_IAM_DATABASE_URL="$iam_db" \
         UZ_IAM_SECRET_KEY="iam-$secret" \
+        UZ_IAM_APP_REQUIRED="${E2E_APP_REQUIRED:-1}" \
         UZ_IAM_OIDC_CLIENTS_DIR="$tmp/oidc-clients" \
         "$iam_bin" serve >"$tmp/iam.log" 2>&1) &
     pids+=($!)

@@ -90,6 +90,34 @@ their own runs their own IAM with it, from the same code, on its own
 endpoint ([ADR-0004](ADR-0004-one-company-per-iam.md),
 [ADR-0008](ADR-0008-no-environment-no-action.md)).
 
+### An authenticator app is mandatory, a mailed code is optional
+
+Decided by evgnomon on 2026-12-31 (#300). Before, a login took the password
+and a mailed code, and a reset only a mailed code, so whoever had the mailbox
+had the account, and with it what the account may approve.
+
+- Every account has an authenticator app (TOTP) as its second factor. A new
+  one confirms its address with a mailed code, then sets the app up, and has
+  no session until it did.
+- A login takes the password and the app's code. A mailed code on top is
+  each account's choice, off by default, and never replaces the app's.
+- A new password takes the mailed code and the app's code. Until both are
+  right the old one works and there's no session.
+- Ten recovery codes, each good once, stand in for the app. Another app, or
+  new recovery codes, take a code: a session alone isn't enough. The app is
+  replaced, never turned off.
+- An account from before this sets its app up at its next login, after the
+  password and a mailed code. One with staff permissions or `work.approve`
+  can't do that after a reset, as its mailbox would still be enough: it takes
+  the password it had, or the break-glass way (`uz-iam iam app`, ADR-0004).
+- No app passwords, anywhere: one would go around all of this.
+- Passkeys are something else and stay as they are: a touch opens the staff
+  permissions (below), and the app doesn't stand in for it.
+
+It's rolled out in two steps, so nobody is locked out: first an app is
+possible, then `UZ_IAM_APP_REQUIRED` makes it mandatory. How it works inside
+is in `lib/iam/README.md`.
+
 ### Nothing is allowed by default
 
 A new identity, with no grant at all, can:
@@ -154,7 +182,8 @@ The first roles and groups:
   8443 of the same name to the mesh only, through the bastion, and every
   call to them is in the audit log. A session or token carries them only
   for 12 hours after a passkey touch at IAM (WebAuthn, `iam::TOUCH_HOURS`,
-  #186); a password, a mailed code or an API key never does. `uz iam`
+  #186); a password, a mailed code, an authenticator app's code or an API key
+  never does. `uz iam`
   logs in with one and calls the management API from the mesh.
 - Role **`owner`** (ADR-0004, #206): everything `staff` holds, and
   `iam.grant_privileged`, staff-only too. Only it gives or takes away

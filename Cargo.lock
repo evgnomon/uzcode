@@ -2478,17 +2478,21 @@ dependencies = [
  "anyhow",
  "axum",
  "base64 0.22.1",
+ "chacha20poly1305",
  "chrono",
+ "data-encoding",
  "dotenvy",
  "hmac 0.12.1",
  "mail-send",
  "p256 0.13.2",
+ "qrcodegen",
  "rand 0.9.5",
  "reqwest",
  "rustls-graviola",
  "scrypt 0.11.0",
  "serde",
  "serde_json",
+ "sha1 0.10.7",
  "sha2 0.10.9",
  "sqlx",
  "subtle",
@@ -4188,6 +4192,12 @@ dependencies = [
  "num-traits",
  "thiserror 1.0.69",
 ]
+
+[[package]]
+name = "qrcodegen"
+version = "1.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4339fc7a1021c9c1621d87f5e3505f2805c8c105420ba2f2a4df86814590c142"
 
 [[package]]
 name = "quinn"

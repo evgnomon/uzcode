@@ -184,7 +184,8 @@ needs.
 
 The `uz-iam iam` path on the database (`kubectl exec` into the iam pod)
 is there for two things: making the first owner, and getting back in
-when every passkey is lost. It is audited like the management API (#207):
+when every passkey is lost, or the authenticator app and its recovery codes
+are (`uz-iam iam app`, #300). It is audited like the management API (#207):
 
 - every change it makes is a line under `iam::AUDIT`, with the same
   fields as the API's (who: `uz-iam (kubectl exec)` with the pod and the

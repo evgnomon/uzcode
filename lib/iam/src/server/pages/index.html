@@ -40,7 +40,11 @@ Copyright (C) The uzcode Authors (see AUTHORS)
 
     <section id="signup" class="card" hidden>
       <h1>Make an account</h1>
-      <p class="sub">One account for everything Clusterlean makes. We mail you a code to finish.</p>
+      <p class="sub">
+        One account for everything Clusterlean makes. We mail you a code, and then you set up an
+        authenticator app: a free app on your phone that shows a new code every half minute. Logging in
+        takes one, so your password or your mailbox alone lets nobody in.
+      </p>
       <form data-post="/auth/email/signup">
         <label>Username <input name="username" autocomplete="username" required minlength="2" maxlength="39"></label>
         <label>Email <input name="email" type="email" autocomplete="email" required></label>
@@ -54,7 +58,10 @@ Copyright (C) The uzcode Authors (see AUTHORS)
 
     <section id="reset" class="card" hidden>
       <h1>A new password</h1>
-      <p class="sub">Give your email and the password you'd like; we mail you a code to set it.</p>
+      <p class="sub">
+        Give your email and the password you'd like. We mail you a code, and then ask for one from your
+        authenticator app. Your old password works until both are right.
+      </p>
       <form data-post="/auth/email/reset">
         <label>Email <input name="email" type="email" autocomplete="email" required></label>
         <label>New password <input name="password" type="password" autocomplete="new-password" required minlength="10"></label>
@@ -72,6 +79,52 @@ Copyright (C) The uzcode Authors (see AUTHORS)
       </form>
     </section>
 
+    <section id="appcode" class="card" hidden>
+      <h1>Your app's code</h1>
+      <p class="sub">Open your authenticator app and type the six digits it shows for Clusterlean.</p>
+      <form data-post="/auth/app/verify">
+        <label>Code <input name="code" autocomplete="one-time-code" autocapitalize="off" spellcheck="false" required></label>
+        <button class="button">Go on</button>
+      </form>
+      <p class="links">
+        Haven't got your phone? Type one of your recovery codes instead; each works once. Lost those too?
+        <a href="/home#contact">Write to us</a>.
+      </p>
+    </section>
+
+    <section id="appsetup" class="card" hidden>
+      <h1>Set up your authenticator app</h1>
+      <p class="sub" data-field="why">
+        Logging in takes a code from an app on your phone, so your password or your mailbox alone lets nobody
+        in. Any authenticator app does: Google Authenticator, Aegis, 1Password, Bitwarden and others.
+      </p>
+      <ol>
+        <li>In the app, add an account and scan this:
+          <svg class="qr" data-field="qr" role="img" aria-label="QR code for your authenticator app"><path/></svg>
+          <a data-field="uri" href="#">On this phone already? Open your app</a>
+        </li>
+        <li>Can't scan it? Type this in: <code class="secret" data-field="secret"></code></li>
+        <li>Type the six digits the app shows now.</li>
+      </ol>
+      <form data-post="confirm">
+        <label>Code <input name="code" inputmode="numeric" autocomplete="one-time-code" required></label>
+        <button class="button">Turn it on</button>
+      </form>
+    </section>
+
+    <section id="recovery" class="card" hidden>
+      <h1>Save your recovery codes</h1>
+      <p class="sub">
+        If you lose your phone, one of these gets you in instead of the app's code. Each works once. We show
+        them only now, so save them somewhere that isn't your phone: a password manager, or on paper.
+      </p>
+      <ul class="codes" data-field="codes"></ul>
+      <p>
+        <button id="copy-codes" class="button ghost small">Copy them</button>
+        <button id="codes-saved" class="button small">I've saved them</button>
+      </p>
+    </section>
+
     <section id="account" class="card" hidden>
       <h1>Your account</h1>
       <dl>
@@ -83,6 +136,25 @@ Copyright (C) The uzcode Authors (see AUTHORS)
         <label>Pick a username; it stays as it is <input name="username" required minlength="2" maxlength="39"></label>
         <button class="button">Keep it</button>
       </form>
+      <h2>Authenticator app</h2>
+      <p class="sub">Logging in and setting a new password take a code from an app on your phone, on top of your password.</p>
+      <div data-field="no-app" hidden>
+        <p>You haven't set yours up yet.</p>
+        <p><button id="setup-app" class="button small">Set up your app</button></p>
+        <p data-field="app-relogin" hidden><button id="app-relogin" class="button ghost small">Log in again</button></p>
+      </div>
+      <div data-field="has-app" hidden>
+        <p data-field="app"></p>
+        <form id="app-form">
+          <label>To change something here, a code from your app, or a recovery code
+            <input name="code" autocomplete="one-time-code" autocapitalize="off" spellcheck="false" required></label>
+          <p class="choices">
+            <button class="button ghost small" value="setup">Set up another app</button>
+            <button class="button ghost small" value="codes">Make new recovery codes</button>
+            <button class="button ghost small" value="mail" data-field="mail-code"></button>
+          </p>
+        </form>
+      </div>
       <h2>Passkeys</h2>
       <p class="sub">A security key or a passkey of your phone or computer. Staff powers need a touch of one.</p>
       <ul data-field="passkeys"></ul>
@@ -117,7 +189,7 @@ Copyright (C) The uzcode Authors (see AUTHORS)
       <h1>Delete your account</h1>
       <p class="sub">
         This deletes your Clusterlean account at once, for everything we make: your email, username and
-        password, your passkeys, what you've been given, and every login, here and on our sites. It can't
+        password, your authenticator app and passkeys, what you've been given, and every login, here and on our sites. It can't
         be undone.
       </p>
       <p data-field="billing" hidden>Your membership's billing is cancelled first, so nothing more is charged.</p>

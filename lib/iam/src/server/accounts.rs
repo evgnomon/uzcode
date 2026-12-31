@@ -4,12 +4,14 @@
 //! Email accounts: the password, the code mailed to finish a sign up, a
 //! log in or a reset, and the storage behind them.
 //!
-//! A sign up or a log in takes the email and password first, then a six
-//! digit code mailed to the address, good for [`CODE_MINUTES`] and
-//! [`MAX_TRIES`] guesses. The account is only made once the code is right.
-//! A reset takes the address and a new password, then the code; an address
-//! without an account gets the same answers, no mail and no row
-//! ([`decoy_token`]).
+//! A sign up takes the email and password first, then a six digit code
+//! mailed to the address, good for [`CODE_MINUTES`] and [`MAX_TRIES`]
+//! guesses. The account is only made once the code is right. A log in takes
+//! the email and password, then the code of the authenticator app; the
+//! mailed one only when the account turned it on, or has no app yet. A
+//! reset takes the address and a new password, then the mailed code and the
+//! app's; an address without an account gets the same answers, no mail and
+//! no row ([`decoy_token`]). What comes after what is `authenticator.rs`'s.
 //!
 //! Passwords are scrypt hashes in the `scrypt$N$r$p$salt$hash` form the
 //! console and uz-agent-api use, so their accounts carry over as they are.
@@ -267,7 +269,7 @@ pub enum Purpose {
 }
 
 impl Purpose {
-    fn as_str(self) -> &'static str {
+    pub(super) fn as_str(self) -> &'static str {
         match self {
             Purpose::Signup => "signup",
             Purpose::Login => "login",
@@ -275,7 +277,7 @@ impl Purpose {
         }
     }
 
-    fn parse(s: &str) -> Option<Self> {
+    pub(super) fn parse(s: &str) -> Option<Self> {
         match s {
             "signup" => Some(Purpose::Signup),
             "login" => Some(Purpose::Login),
@@ -297,6 +299,8 @@ pub struct Pending {
     pub password_hash: Option<String>,
     /// The username a sign up picked.
     pub username: Option<String>,
+    /// The authenticator app's code was right before this one was mailed.
+    pub app: bool,
 }
 
 #[derive(Debug)]
@@ -615,13 +619,25 @@ impl Store {
         }
     }
 
-    /// A new password, and every session of the user logged out.
+    /// A new password, every session of the user logged out, and every
+    /// login begun with the old password dropped. It uses up what the
+    /// break-glass way allowed (`reset_allowed_until`).
     pub async fn set_password(&self, user_id: &Uuid, password_hash: &str) -> Result<()> {
-        sqlx::query("UPDATE users SET password_hash = $2 WHERE id = $1")
+        sqlx::query(
+            "UPDATE users SET password_hash = $2, reset_allowed_until = NULL WHERE id = $1",
+        )
+        .bind(user_id)
+        .bind(password_hash)
+        .execute(&self.pool)
+        .await?;
+        for table in ["login_steps", "email_codes"] {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DELETE FROM {table} WHERE user_id = $1"
+            )))
             .bind(user_id)
-            .bind(password_hash)
             .execute(&self.pool)
             .await?;
+        }
         self.end_sessions(user_id).await
     }
 
@@ -651,8 +667,8 @@ impl Store {
         sqlx::query(
             "INSERT INTO email_codes
                  (token_hash, purpose, email, user_id, password_hash, username, code_hash,
-                  expires_at, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                  expires_at, created_at, app_checked)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
         )
         .bind(hash(&token))
         .bind(p.purpose.as_str())
@@ -663,6 +679,7 @@ impl Store {
         .bind(code_hash(&token, &code))
         .bind(now + chrono::Duration::minutes(CODE_MINUTES))
         .bind(now)
+        .bind(p.app)
         .execute(&self.pool)
         .await?;
         // Clearing out old codes now and then keeps the table small.
@@ -691,18 +708,21 @@ impl Store {
             Option<String>,
             String,
             i32,
+            bool,
         );
         let row: Option<Row> = sqlx::query_as(
             "UPDATE email_codes SET attempts = attempts + 1
              WHERE token_hash = $1 AND expires_at > $2 AND attempts < $3
-             RETURNING purpose, email, user_id, password_hash, username, code_hash, attempts",
+             RETURNING purpose, email, user_id, password_hash, username, code_hash, attempts,
+                       app_checked",
         )
         .bind(&token_hash)
         .bind(Utc::now())
         .bind(MAX_TRIES)
         .fetch_optional(&self.pool)
         .await?;
-        let Some((purpose, email, user_id, password_hash, username, want, attempts)) = row else {
+        let Some((purpose, email, user_id, password_hash, username, want, attempts, app)) = row
+        else {
             return Ok(Checked::Gone);
         };
         let Some(purpose) = Purpose::parse(&purpose) else {
@@ -744,6 +764,7 @@ impl Store {
             user_id,
             password_hash,
             username,
+            app,
         }))
     }
 }

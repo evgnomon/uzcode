@@ -1,11 +1,10 @@
 // License-Identifier: HGL
 // Copyright (C) The uzcode Authors (see AUTHORS)
 
-//! The account: sign up, log in and a forgotten password with an email, a
-//! password and a mailed code; who's looking and what's held on them, as
-//! one file to download too; a username; log out; and deleting it all. The
-//! same JSON as uz-agent-api's, so a page written for one works on the
-//! other.
+//! The account: sign up, log in and a forgotten password, as far as the
+//! email, the password and the mailed code go (the authenticator app is
+//! `authenticator.rs`'s); who's looking and what's held on them, as one
+//! file to download too; a username; log out; and deleting it all.
 //!
 //! A sign up makes an identity that holds nothing: no trial, no role, no
 //! group. What it may do anywhere is given to it (ADR-0003).
@@ -16,22 +15,21 @@ use axum::Json;
 use axum::Router;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::{AppendHeaders, IntoResponse, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{
-    Caller, JsonBody, MaybeCaller, SESSION_COOKIE, cookie, set_cookie, sweep_now_and_then,
-};
+use super::authenticator::go_on;
+use super::{Caller, JsonBody, MaybeCaller, SESSION_COOKIE, cookie, set_cookie};
 use crate::server::accounts::{
     self, CODE_MINUTES, Checked, Created, Pending, Picked, Purpose, normalize_email,
     normalize_username, signup_problem, username_problem,
 };
+use crate::server::authenticator::Progress;
 use crate::server::error::{AppError, AppResult};
-use crate::server::store::SESSION_DAYS;
 use crate::server::{App, billing, captcha, first_owner, held};
 
 /// The cookie holding the token of the code waiting to be typed in.
@@ -52,7 +50,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/auth/logout", post(logout))
 }
 
-fn fail(status: StatusCode, message: &str) -> AppError {
+pub(super) fn fail(status: StatusCode, message: &str) -> AppError {
     AppError::new(status, message)
 }
 
@@ -99,6 +97,10 @@ async fn account(
                 "subscribed": membership.state == iam::MembershipState::Paid,
                 // The rest of what's held on them.
                 "passkeys": app.store.passkeys(&who.id).await?,
+                // The app, once there's one, and the extra mailed code.
+                "authenticator": app.store.authenticator(&who.id).await?,
+                "authenticator_required": app.settings.app_required,
+                "mail_code": app.store.mail_code(&who.id).await?,
                 "grants": {"roles": grants.roles, "groups": grants.groups},
                 "sessions": app.store.sessions_of(&who.id, caller.session()).await?,
                 "authorizations": app.store.authorizations_of(&who.id).await?,
@@ -110,15 +112,17 @@ async fn account(
 
 /// The session's token, or the 401: exporting and deleting the account
 /// are only for IAM's own pages, never for a token a site holds.
-fn own_pages(caller: &Caller) -> AppResult<&str> {
+pub(super) fn own_pages(caller: &Caller) -> AppResult<&str> {
     caller.session().ok_or_else(|| {
         AppError::unauthorized("That's only for your account page at IAM, logged in there.")
     })
 }
 
 /// What's kept of the account but not handed out, and why.
-const NOT_INCLUDED: &str = "Your password, session tokens and mailed codes are kept only as \
-    one-way hashes, which say nothing about you and aren't handed out.";
+const NOT_INCLUDED: &str = "Your password, session tokens, mailed codes and recovery codes are \
+    kept only as one-way hashes, which say nothing about you and aren't handed out. The secret \
+    your authenticator app makes its codes from is kept encrypted, and isn't either: whoever \
+    has this file could make your codes with it.";
 
 /// What stays once the account is deleted, and why.
 const KEPT: &str = "The invoices of what you paid stay with Stripe for seven years, as the \
@@ -145,9 +149,12 @@ async fn export(State(app): State<Arc<App>>, caller: Caller) -> AppResult<Respon
         "roles": grants.roles,
         "groups": grants.groups,
         "passkeys": app.store.passkey_records(&who.id).await?,
+        "authenticator": app.store.authenticator(&who.id).await?,
+        "mail_code": app.store.mail_code(&who.id).await?,
         "sessions": app.store.sessions_of(&who.id, caller.session()).await?,
         "authorizations": app.store.authorizations_of(&who.id).await?,
         "pending_codes": app.store.pending_codes(&who.id, &who.email).await?,
+        "pending_logins": app.store.pending_logins(&who.id).await?,
         "billing": app.store.billing_record(&who.id).await?,
         "changes_by_staff": app.store.changes_on(&who.id).await?,
         "not_included": NOT_INCLUDED,
@@ -291,7 +298,7 @@ async fn signup_door(
 }
 
 /// The caller's address, as the edge saw it.
-fn caller_address(headers: &HeaderMap) -> Option<&str> {
+pub(super) fn caller_address(headers: &HeaderMap) -> Option<&str> {
     iam::forwarded_for(headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()))
 }
 
@@ -320,7 +327,7 @@ fn too_many_tries() -> AppError {
 
 /// Mail a code for `pending` and keep its token in a cookie; the browser
 /// then posts the code to the verify endpoint.
-async fn challenge(app: &App, pending: Pending) -> AppResult<Response> {
+pub(super) async fn challenge(app: &App, pending: Pending) -> AppResult<Response> {
     let limit = mailed(app, pending.purpose);
     if limit.blocked(&pending.email) {
         return Err(sent_a_few());
@@ -393,12 +400,14 @@ async fn signup(
             user_id: None,
             password_hash: Some(password_hash),
             username: Some(username),
+            app: false,
         },
     )
     .await
 }
 
-/// Step one of a log in: the email and password, then a code goes out.
+/// Step one of a log in: the email and password, then it asks for the
+/// authenticator app's code, or mails one to an account without an app.
 /// Every limit comes before the password is checked: a few tries per
 /// caller's address, failures per email and address (so a stranger's
 /// don't lock the owner out), and a much higher ceiling per email against
@@ -433,14 +442,16 @@ async fn login(
             "That email and password don't match.",
         ));
     };
-    challenge(
+    go_on(
         &app,
-        Pending {
+        &headers,
+        Progress {
             purpose: Purpose::Login,
+            user_id: user.id,
             email: user.email,
-            user_id: Some(user.id),
             password_hash: None,
-            username: None,
+            mailed: false,
+            app: false,
         },
     )
     .await
@@ -451,6 +462,8 @@ async fn login(
 /// this doesn't say who has an account. Its codes are counted apart from
 /// login's, so resets someone else asks for don't stop the owner logging
 /// in; and every limit comes before the new password is hashed (#215).
+/// After the mailed code it takes the app's too, and only then is the new
+/// password set.
 async fn reset(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
@@ -481,6 +494,7 @@ async fn reset(
             user_id: user.map(|u| u.id),
             password_hash: Some(password_hash),
             username: None,
+            app: false,
         },
     )
     .await
@@ -492,7 +506,8 @@ struct CodeIn {
     code: String,
 }
 
-/// Step two: the code from the mail. A right one logs the browser in.
+/// The code from the mail. A right one makes a sign up's account; what a
+/// login or reset still takes after it, `go_on` says.
 async fn verify(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
@@ -563,46 +578,30 @@ async fn verify(
                 }
             }
         }
-        Purpose::Login | Purpose::Reset => {
-            let id = pending
-                .user_id
-                .ok_or_else(|| fail(StatusCode::GONE, ON_OUR_SIDE))?;
-            if let (Purpose::Reset, Some(hash)) = (pending.purpose, &pending.password_hash) {
-                app.store.set_password(&id, hash).await?;
-            }
-            let from = caller_address(&headers);
-            app.limits
-                .login
-                .clear(&accounts::login_key(&pending.email, from));
-            app.limits.login_email.clear(&pending.email);
-            id
-        }
+        Purpose::Login | Purpose::Reset => pending
+            .user_id
+            .ok_or_else(|| fail(StatusCode::GONE, ON_OUR_SIDE))?,
     };
     mailed(&app, pending.purpose).clear(&pending.email);
-    sweep_now_and_then(&app).await;
-    let session = app.store.issue_session(&user_id).await?;
-    let session = set_cookie(
-        settings,
-        SESSION_COOKIE,
-        &session,
-        "/",
-        SESSION_DAYS * 24 * 3600,
-        "Lax",
-    );
-    let status = if pending.purpose == Purpose::Signup {
-        StatusCode::CREATED
-    } else {
-        StatusCode::OK
-    };
-    Ok((
-        status,
-        AppendHeaders([
-            (header::SET_COOKIE, clear_otp),
-            (header::SET_COOKIE, session),
-        ]),
-        Json(json!({"email": pending.email})),
+    let done = go_on(
+        &app,
+        &headers,
+        Progress {
+            purpose: pending.purpose,
+            user_id,
+            email: pending.email,
+            // A sign up's is the account's already.
+            password_hash: pending
+                .password_hash
+                .filter(|_| pending.purpose == Purpose::Reset),
+            mailed: true,
+            app: pending.app,
+        },
     )
-        .into_response())
+    .await;
+    let mut response = done.into_response();
+    response.headers_mut().append(header::SET_COOKIE, clear_otp);
+    Ok(response)
 }
 
 #[derive(Deserialize, Default)]
