@@ -35,6 +35,7 @@ our name servers. The name servers' own records (`@` NS) aren't listed here.
 | Name | Record | For | |
 |---|---|---|---|
 | `@` | A | The cluster's edge, which `registry` and `s3` follow. It serves no page | Stays |
+| `ns1`, `ns2` | A | The name servers of all our zones, with glue at the registry (`uz dns glue`) | Stays |
 | `registry` | CNAME | Container images | Stays |
 | `s3` | CNAME | Object storage | Stays |
 | `mail` | A, TXT | The mail server and its web pages | Stays |

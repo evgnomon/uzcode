@@ -22,11 +22,19 @@ uz dns sync --from pdns-1 -y [--prune] [example.com]
 uz dns soa -C [example.com]                  # zones whose SOA names another server than their first
 uz dns soa [example.com]                     # make it their first name server
 uz dns glue example.com                      # the registry's glue next to ours; fails while they differ
-uz dns glue example.com --apply              # move it at the registrar (Namecheap)
+uz dns glue example.com --apply              # move or register it at the registrar (Namecheap)
+uz dns delegate [example.com]                # what the registry delegates to next to the NS records; fails while they differ
+uz dns delegate example.com --apply          # delegate it to its NS records' servers (Namecheap)
 ```
 
-`glue --apply` changes the domain at its registrar: `ask: true`. It needs
-Namecheap's API key, and an address on its allowlist.
+`glue --apply` and `delegate --apply` change the domain at its registrar:
+`ask: true`. They need Namecheap's API key, and an address on its allowlist.
+
+To move zones to other name servers: `dns add` the servers' A records, `dns
+set <zone> @ NS ...` in the zone they're in, `glue --apply` and `delegate
+--apply` for it, then `set @ NS`, `soa` and `delegate --apply` for the others.
+The old names have to resolve until the parents' TTL (48 hours for .com and
+.net) has passed.
 
 - A name without a dot is in the zone (`mail` is `mail.example.com`), one
   with dots is a full name, `@` is the zone itself.

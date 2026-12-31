@@ -80,7 +80,7 @@ The installed help is the source of truth when it and a reference disagree:
   cloud `vm create`/`remove`, `vm remove`, `ws down --purge`, `ci down`, `ci disable`, `kube remove`,
   `replace`, `disable --purge`, `unlock`, `restore`, `kube group apply`/`add`/
   `remove`/`rotate`/`verify`, `kube volume move`, `bastion replace`,
-  `iam grant`/`revoke`, `dns zone rm`/`rm`/`sync --prune`/`glue --apply`, `fs rm`,
+  `iam grant`/`revoke`, `dns zone rm`/`rm`/`sync --prune`/`glue --apply`/`delegate --apply`, `fs rm`,
   `fs rb`, `mail account rm`, `mail send`, `net firewall enable`,
   `deb publish`, `db pg kickstart --force`.
 - Approving, accepting and answering work packages are the user's calls: run
