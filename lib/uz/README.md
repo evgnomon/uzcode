@@ -979,6 +979,20 @@ that can finish it, without a question for you. When no running uz has it,
 the board says so. And if you'd like to retire a machine, `uz work uz` ends
 with what only that one has, and which open packages need it.
 
+Some work has to sit for a while first: a server you may delete a day after
+it's switched off, say. uz does what it can now, pushes it, and holds the
+package until then by itself. The board says until when and for what, and
+your approval and answers still stand when it goes on, so nobody asks you
+what time it is. You can set the time yourself too:
+
+```sh
+uz work wait WP-3 26h the old server off for a day   # or 2027-01-31T14:30:00Z
+uz work wait WP-3 --over                             # it may go now
+```
+
+A package that isn't approved yet, or waits for your answer, still does when
+its time comes.
+
 The pod is made new on each start, so it runs with `--ephemeral`
 (`UZ_EPHEMERAL`): there uz pushes to `main` and removes files without asking, since a push
 can be reverted and the pod made again. Force pushes, other hosts and
