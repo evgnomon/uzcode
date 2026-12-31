@@ -119,6 +119,7 @@ mod out;
 pub mod serve;
 mod shell;
 mod skills;
+mod stats;
 mod sub;
 mod voice;
 
@@ -634,6 +635,9 @@ struct Session {
     last_usage: Option<Value>,
     /// The tokens every request has billed so far, shown beside the spinner.
     tokens: Tokens,
+    /// What this conversation took, saved with it: unlike `tokens`, a
+    /// cleared context starts it again.
+    stats: stats::Stats,
     /// What the subagents' requests took, by kind and model (`explore on
     /// claude-haiku-5.5`): also in `tokens`, and on lines of their own in
     /// `uz agent status`.
@@ -2722,6 +2726,7 @@ impl Session {
             waiting: None,
             last_usage: None,
             tokens: Tokens::default(),
+            stats: stats::Stats::default(),
             subs: BTreeMap::new(),
             sub_model: crate::flag::value(None, "--subagent-model")
                 .or_else(|| providers::settings().subagent_model.clone())
@@ -2881,6 +2886,7 @@ impl Session {
         self.started = None;
         self.saved_as = None;
         self.saved = 0;
+        self.stats = stats::Stats::default();
         self.instructed.clear();
         if let Ok(dir) = std::env::current_dir().and_then(|d| d.canonicalize()) {
             self.instructed = instruction_files(&dir);
@@ -2900,6 +2906,7 @@ impl Session {
         self.messages.push(json!({"role": "user", "content": line}));
         self.since = Instant::now();
         self.tokens.turn = Turn::default();
+        self.stats.begin();
         self.turn().await.map(drop)
     }
 
@@ -3155,6 +3162,7 @@ impl Session {
                 .map(|(at, line)| (at.saturating_sub(1), line.clone()))
                 .collect(),
             prompts: self.prompts.clone(),
+            stats: self.stats.clone(),
         }
     }
 
@@ -3326,6 +3334,8 @@ impl Session {
         let exported = read_session(&path)?;
         let (lines, model) = (exported.asked.len(), exported.model.clone());
         self.import(exported);
+        // A session of its own from here on: what the other took is its.
+        self.stats = stats::Stats::default();
         note!(
             "imported {lines} line{} from {}, the conversation was on {model}",
             if lines == 1 { "" } else { "s" },
@@ -3339,6 +3349,7 @@ impl Session {
     fn import(&mut self, exported: Exported) {
         self.forget();
         self.prompts = exported.prompts();
+        self.stats = exported.stats;
         self.messages.extend(
             exported
                 .messages
@@ -3525,6 +3536,7 @@ impl Session {
         // The conversation is read in full once more anyway: the place to
         // take the instructions learned since into the system prompt.
         self.settle();
+        self.stats.compactions += 1;
         // The count was of the longer conversation.
         self.last_usage = None;
         self.tokens.last = None;
@@ -3554,6 +3566,7 @@ impl Session {
         });
         let _clock = clock(self.who(), self.since);
         let value = send_on(&provider, &body).await?;
+        self.stats.bill(value.get("usage"));
         if provider.name == self.provider && model == self.model {
             self.tokens.add(&value["usage"]);
         } else {
@@ -3563,6 +3576,7 @@ impl Session {
                 who: format!("compact on {}", sub::short_model(&model)),
                 tokens,
                 transcript: Value::Null,
+                stats: None,
             }]);
         }
         value["choices"][0]["message"]["content"]
@@ -3677,7 +3691,10 @@ impl Session {
             {
                 note!("could not compact the context: {err:#}");
             }
+            let asked = Instant::now();
             let message = self.complete().await?;
+            self.stats.model_ms += stats::ms(asked);
+            self.stats.tick(self.since);
             let text = message["content"]
                 .as_str()
                 .unwrap_or_default()
@@ -3694,6 +3711,7 @@ impl Session {
             // Looking around changes nothing, so a batch of it runs at once.
             // Subagents leave the session's files and shell as they are (but
             // `run`'s, which has the shell), so they run beside each other too.
+            let ran = Instant::now();
             if calls.len() > 1
                 && calls
                     .iter()
@@ -3704,8 +3722,11 @@ impl Session {
                 let outputs =
                     futures_util::future::join_all(calls.iter().map(|call| self.look(call))).await;
                 drop(clock);
+                self.stats.tool_ms += stats::ms(ran);
+                self.stats.tick(self.since);
                 for (call, (output, used)) in calls.iter().zip(outputs) {
                     self.count(used);
+                    self.stats.tool(&name_of(call), &output);
                     let output = self.touched(call, truncate(output));
                     self.messages.push(json!({
                         "role": "tool",
@@ -3717,6 +3738,7 @@ impl Session {
             }
             for call in calls {
                 let output = self.call(&call).await;
+                self.stats.tool(&name_of(&call), &output);
                 let output = self.touched(&call, truncate(output));
                 self.messages.push(json!({
                     "role": "tool",
@@ -3724,6 +3746,8 @@ impl Session {
                     "content": output,
                 }));
             }
+            self.stats.tool_ms += stats::ms(ran);
+            self.stats.tick(self.since);
         }
     }
 
@@ -3759,6 +3783,7 @@ impl Session {
         for used in used {
             self.tokens.absorb(&used.tokens);
             self.subs.entry(used.who).or_default().absorb(&used.tokens);
+            self.stats.subagents.extend(used.stats);
             if !used.transcript.is_null() {
                 self.transcripts.push(used.transcript);
             }
@@ -3853,6 +3878,7 @@ impl Session {
         }
         // What the last turn took: the token counts the provider says the
         // messages came to.
+        self.stats.reply(reply.usage.as_ref());
         if let Some(usage) = reply.usage.clone() {
             self.tokens.add(&usage);
             self.last_usage = Some(usage);
@@ -3862,6 +3888,7 @@ impl Session {
         {
             self.tokens.window = window;
         }
+        self.stats.context.window = self.tokens.window;
         let message = reply.message();
         if message["content"].is_null() && message.get("tool_calls").is_none() {
             bail!("{} sent no message", providers::label(&self.provider));
@@ -3999,6 +4026,8 @@ impl Session {
             // What a job leaves behind isn't taken on: it ran beside the
             // commands after it, not before them.
             self.jobs.get_mut(&id).map(|job| job.state.take());
+            self.stats.jobs.background += 1;
+            self.count_running();
             note!("job {id} started");
             return Ok(format!("started job {id}"));
         }
@@ -4008,6 +4037,7 @@ impl Session {
         let job = self.jobs.get_mut(&id).context("the job is gone")?;
         job.echo.store(false, Ordering::Relaxed);
         let state = job.state.take();
+        let outlived = job.status.is_none();
         match (job.status, line) {
             (None, _) => note!("still running after {timeout}s, as job {id}"),
             (Some(status), Some(line)) => line.done(status),
@@ -4019,6 +4049,10 @@ impl Session {
                 .map(|dir| format!("\nthe working directory is now {}", dir.display())),
             _ => None,
         };
+        if outlived {
+            self.stats.jobs.outlived += 1;
+            self.count_running();
+        }
         let (status, text) = self.take(id);
         Ok(format!(
             "{status}{}\noutput:\n{text}",
@@ -4163,12 +4197,29 @@ impl Session {
         (status, text)
     }
 
+    /// Another job runs beside the conversation: how many do now, if that's
+    /// the most so far.
+    fn count_running(&mut self) {
+        let running = self
+            .jobs
+            .values_mut()
+            .filter_map(|job| match job.status {
+                None => job.child.try_wait().ok(),
+                Some(_) => None,
+            })
+            .filter(Option::is_none)
+            .count() as u64;
+        let most = &mut self.stats.jobs.at_once;
+        *most = running.max(*most);
+    }
+
     async fn job_output(&mut self, id: usize, wait: u64) -> Result<String> {
         if !self.jobs.contains_key(&id) {
             bail!("there is no job {id}");
         }
         self.wait(id, wait).await;
         let (status, text) = self.take(id);
+        self.stats.jobs.failed += u64::from(stats::bad_status(&status));
         if self.show_output {
             out::output(id, text.as_bytes());
         }
@@ -4190,6 +4241,7 @@ impl Session {
                 break;
             }
         }
+        self.stats.jobs.killed += 1;
         note!("job {id} stopped");
         let (status, text) = self.take(id);
         Ok(format!("{status}\noutput:\n{text}"))
@@ -4546,7 +4598,7 @@ fn clock(who: String, since: Instant) -> Option<Clock> {
 }
 
 /// Seconds the way a clock says them: 9s, 1m 07s, 1h 02m.
-fn elapsed(secs: u64) -> String {
+pub(crate) fn elapsed(secs: u64) -> String {
     match secs {
         0..60 => format!("{secs}s"),
         60..3600 => format!("{}m {:02}s", secs / 60, secs % 60),
@@ -4783,7 +4835,7 @@ impl Tokens {
 }
 
 /// A token count the way a glance takes it: 950, 12k, 2.1k, 1.3M.
-fn short(n: u64) -> String {
+pub(crate) fn short(n: u64) -> String {
     match n {
         0..1_000 => n.to_string(),
         1_000..10_000 => format!("{:.1}k", n as f64 / 1e3),
@@ -5279,6 +5331,9 @@ struct Exported {
     /// Up finds in the session. Files from before it have only `asked`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     prompts: Vec<(u64, String)>,
+    /// What it took so far; files from before it have none.
+    #[serde(default)]
+    stats: stats::Stats,
 }
 
 impl Exported {
@@ -7484,6 +7539,7 @@ mod tests {
             waiting: None,
             last_usage: None,
             tokens: Tokens::default(),
+            stats: stats::Stats::default(),
             subs: BTreeMap::new(),
             sub_model: String::new(),
             sub_models: Vec::new(),
@@ -7555,8 +7611,14 @@ mod tests {
         let text = serde_json::to_string(&exported).unwrap();
         let summary: Summary = serde_json::from_str(&text).unwrap();
         assert_eq!(summary.asked.len(), 1);
+        // Taken up again, it counts on; a fresh one counts from nothing.
+        session.stats.requests = 3;
+        let saved = session.exported();
         session.forget();
         assert!(session.saved_as.is_none() && session.started.is_none());
+        assert_eq!(session.stats.requests, 0);
+        session.import(saved);
+        assert_eq!(session.stats.requests, 3);
     }
 
     #[test]
@@ -7623,6 +7685,8 @@ mod tests {
         assert!(last.starts_with("exit status: 0"), "{last}");
         assert!(last.ends_with("output:\nb\n"), "{last}");
         assert!(s.jobs.is_empty());
+        let jobs = &s.stats.jobs;
+        assert_eq!((jobs.outlived, jobs.at_once, jobs.failed), (1, 1, 0));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -7635,6 +7699,8 @@ mod tests {
         // SAFETY: signal 0 only checks whether the group still exists.
         assert_eq!(unsafe { libc::kill(-group, 0) }, -1);
         assert!(!GROUPS.lock().unwrap().contains(&group));
+        let jobs = &s.stats.jobs;
+        assert_eq!((jobs.background, jobs.killed, jobs.failed), (1, 1, 0));
     }
 
     #[test]

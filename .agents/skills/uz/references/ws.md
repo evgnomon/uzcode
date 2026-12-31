@@ -17,6 +17,7 @@ uz ws up ada --cpu 4 --memory 8Gi --size 50Gi
 uz ws up dev --image registry.example.com/me/base:latest
 uz ws up dev --key ~/.ssh/other.pub        # let in another key (repeatable)
 uz ws up dev --user ada                    # another login name than $USER
+uz ws up dev-1 --drive                     # runs `uz --drive`: takes work packages (see work.md)
 uz ws ls                                   # the workspaces and whether they run
 uz ws registry                             # registry_host, where `up` pulls and lib/base pushes
 uz ws ssh                                  # a shell in dev
@@ -53,7 +54,9 @@ node), with no service account token, under Pod Security `baseline`. The
 80, 443 (and `forgejo_ssh_port`) only: no node, no other namespace, not
 169.254.169.254. `up` and `uz kube sync` (task `workspace/policy`) write it
 from the nodes the cluster has, so after adding a node run either. A
-workspace made before this keeps its old pod until its next `up`.
+workspace made before this keeps its old pod until its next `up`. One made
+with `--drive` also reaches the controllers' API (6443), and works on the
+cluster if the Secret `workspace/drive` has a kubeconfig.
 
 `uz ws check` proves it: a probe pod on each workspace node (the
 workspaces' own image, same walls) tries every node's ports, the NodePorts,

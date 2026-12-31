@@ -14,9 +14,13 @@ Copyright (C) The uzcode Authors (see AUTHORS)
   [ADR-0001](ADR-0001-network-zoning-and-cluster-topology.md) (admin access),
   [ADR-0002](ADR-0002-node-groups.md) (bastions)
 - **Followed by:** [ADR-0004](ADR-0004-one-company-per-iam.md): one company
-  per IAM. iam.clusterlean.com is Clusterlean's alone; each customer runs
-  its own IAM on its own endpoint (`IAM_URL`); an `owner` role above
+  per IAM. Each company that runs its own uzcode runs its own IAM with it, on
+  its own endpoint (`IAM_URL`); an `owner` role above
   `staff`; the `uz-iam` path is audited too.
+  [ADR-0008](ADR-0008-no-environment-no-action.md): no environment, no action.
+  A permission over resources is held in an environment, by a grant there, and
+  that's how things are shared. iam.clusterlean.com has the accounts of
+  everyone on uzcode.ai.
 
 ## Context
 
@@ -72,16 +76,19 @@ product, and each would grow its own accounts the same way.
 ### Identity lives in IAM
 
 There is one identity per person, made at iam.clusterlean.com.
-clusterlean.com is where people sign up and pay (#172). uzcode.ai,
+clusterlean.com offers the membership (#172, ADR-0007), and it's paid at
+iam.clusterlean.com, where the account is. uzcode.ai,
 Forgejo and the clusters' admin shells all get identity from IAM over
 OIDC; none of them keeps accounts of its own.
 
 An identity's id (`sub`) is the `user_id` every row already carries, so
 moving accounts into IAM changes no owner (#171).
 
-iam.clusterlean.com is Clusterlean's own IAM and holds no other
-company's people: a customer's cluster runs its own IAM, from the same
-code, on its own endpoint ([ADR-0004](ADR-0004-one-company-per-iam.md)).
+iam.clusterlean.com is Clusterlean's own IAM, and the login of uzcode.ai:
+everyone who uses that has an account there. Whoever runs a deployment of
+their own runs their own IAM with it, from the same code, on its own
+endpoint ([ADR-0004](ADR-0004-one-company-per-iam.md),
+[ADR-0008](ADR-0008-no-environment-no-action.md)).
 
 ### Nothing is allowed by default
 
@@ -198,8 +205,13 @@ sees it unless given. Every row already carries its `user_id`; this makes
 it the rule rather than a habit. A permission is always over the caller's
 own resources: `hosts.delete` deletes your hosts, not anyone's.
 Permissions that reach across owners would get names of their own (say,
-`hosts.list_any`), and nobody holds one today, staff included. Sharing a
-resource with a person or a group is a later decision.
+`hosts.list_any`), and nobody holds one today, staff included.
+
+Sharing is decided in [ADR-0008](ADR-0008-no-environment-no-action.md):
+resources belong to an environment, and a grant gives a person a role in it.
+With that built, "the caller's own resources" above reads "the resources of the
+environment the call names", and an environment's owner has them, not the person
+who made each one. Staff still get into nobody's.
 
 ### Tokens carry a clear set of permissions
 
@@ -294,12 +306,12 @@ it (#171).
 
 - Whether Forgejo is part of membership (`login.forgejo` in `member`); for
   now it's staff only (#167).
-- A queue for access requests, and sharing a resource with a group.
+- A queue for access requests.
 
 ## Revisit when
 
-- Customers want to share resources with each other or with a team: look
-  at option C again.
+- Customers want to share a single resource, not an environment (which
+  ADR-0008 does): look at option C again.
 - A second product signs in through IAM and needs permissions of its own
   (a prefix per product, say `uzcode.hosts.enroll`).
 - Paying per team rather than per person.

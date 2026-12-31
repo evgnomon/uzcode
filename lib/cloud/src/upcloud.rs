@@ -560,6 +560,44 @@ pub async fn power_off(credentials: &Value, server_id: &str) -> ProviderResult<(
     }
 }
 
+pub async fn power_on(credentials: &Value, server_id: &str) -> ProviderResult<()> {
+    let auth = auth(PROVIDER, credentials)?;
+    let server = server_detail(&auth, server_id)
+        .await?
+        .ok_or_else(|| bad_request(PROVIDER, format!("no server '{server_id}'")))?;
+    if server.get("state").and_then(Value::as_str) == Some("started") {
+        return Ok(());
+    }
+    request(
+        &auth,
+        Method::POST,
+        &format!("/server/{server_id}/start"),
+        &[],
+        Some(&json!({"server": {"start_type": "async"}})),
+        &[200, 202],
+    )
+    .await
+    .map(|_| ())
+}
+
+pub async fn set_labels(
+    credentials: &Value,
+    server_id: &str,
+    labels: &Labels,
+) -> ProviderResult<()> {
+    let auth = auth(PROVIDER, credentials)?;
+    request(
+        &auth,
+        Method::PUT,
+        &format!("/server/{server_id}"),
+        &[],
+        Some(&json!({"server": {"labels": label_list(labels)}})),
+        &[200, 202],
+    )
+    .await
+    .map(|_| ())
+}
+
 pub async fn delete_server(credentials: &Value, server_id: &str) -> ProviderResult<()> {
     let auth = auth(PROVIDER, credentials)?;
     // See the note in hetzner::delete_server: an absent server is the

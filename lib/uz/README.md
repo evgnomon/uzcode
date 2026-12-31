@@ -846,6 +846,19 @@ if the body is still the one you read. The API is `--api` (`UZ_API`,
 `api:`), else `api.<console_host>` of your cluster; IAM is `--iam-host`,
 else its `iam_host`.
 
+Curious what went on in there? Ask what a package's sessions took:
+
+```sh
+uz work stats WP-3   # a row a session: time, requests, tokens, context, subagents, jobs
+uz work stats        # every package, the one that took the most tokens first
+```
+
+Below the rows you get the tools it called and how many failed, each kind of
+subagent with its own tokens and largest context, and the jobs it ran in the
+background. The package's page on the board has the same, so you can watch it
+add up after each turn. Sessions from before uz counted show their requests,
+tool calls and time.
+
 One uz takes one package at a time. More on the board than one can get
 through? Run a few, each in a workspace on your cluster:
 

@@ -54,6 +54,8 @@
 //!   ([`Settings::clusterlean_class`], #240): its Service has the gate's
 //!   port alone, and the form's mail leaves through the site's caller gate
 //!   in its own pod.
+//! * The sites that are only pages ([`static_site`](super::static_site)) on
+//!   [`CLASS`], as the Envoys ([`Settings::class`]).
 //!
 //! * `sandbox/runtime_class`: the RuntimeClasses. The edge roles run their
 //!   pods with them ([`Settings::class`], [`Settings::hostnet_class`]) once
@@ -72,7 +74,7 @@
 //!   decision that names their class, and takes the label off when they
 //!   go back to runc (a `false` below, or a node without gVisor): the
 //!   Envoys', `dns`, `mail`, `forgejo`, `registry`, `console`, `iam`,
-//!   `rustfs`, `clusterlean`, `workspace` and `ci`. A pod there that takes nothing from the internet
+//!   `rustfs`, `clusterlean`, the static sites', `workspace` and `ci`. A pod there that takes nothing from the internet
 //!   carries [`EXEMPT`] ([`exempt`]): the console's and IAM's Postgres,
 //!   the Envoy Gateway controller and its certificate job, `uz kube volume
 //!   move`'s copy pods, `uz kube heal`'s stand-in CI jobs.
@@ -386,7 +388,7 @@ pub fn tasks(plan: &mut Plan, cluster: &Arc<Cluster>, vars: &Vars) -> Result<Arc
 
 /// The roles that label their namespace [`REQUIRED`] and put pods there:
 /// `sandbox/report` runs after them.
-const SANDBOXED_ROLES: [&str; 12] = [
+const SANDBOXED_ROLES: [&str; 13] = [
     "envoy_gateway",
     "forgejo",
     "registry",
@@ -394,6 +396,7 @@ const SANDBOXED_ROLES: [&str; 12] = [
     "console",
     "iam",
     "clusterlean",
+    "static_site",
     "vaultwarden",
     "mail",
     "dns",

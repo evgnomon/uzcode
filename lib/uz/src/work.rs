@@ -32,6 +32,7 @@ use sha2::{Digest, Sha256};
 use crate::login::{self, Login};
 
 pub mod draft;
+pub mod stats;
 
 /// IAM's client for `uz work`: public, back to the loopback address, for
 /// whoever holds `work.read`.
@@ -316,6 +317,11 @@ impl Board {
     pub async fn session(&self, key: &str, session: &str) -> Result<Value> {
         let path = format!("{}/sessions/{session}", package_path(key)?);
         self.call(Method::GET, &path, None).await
+    }
+
+    /// What every session on the board's packages took.
+    pub async fn stats(&self) -> Result<Value> {
+        self.call(Method::GET, "/work/stats", None).await
     }
 
     pub async fn post(&self, key: &str, action: &str, body: Value) -> Result<Value> {
@@ -733,6 +739,7 @@ pub fn show_text(answer: &Value) -> String {
                 "  what ran in a session: uz work session {} {session}\n",
                 text(&answer["key"])
             );
+            out += &format!("  what they took: uz work stats {}\n", text(&answer["key"]));
         }
     }
     let events = answer["events"].as_array().cloned().unwrap_or_default();

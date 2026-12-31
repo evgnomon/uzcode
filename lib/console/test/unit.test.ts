@@ -28,6 +28,7 @@ import {
 } from "../src/lib/hosts.js";
 import { filter, opensPalette, score } from "../src/lib/palette.js";
 import { presetPermissions } from "../src/lib/api-keys.js";
+import { counted, percent, shortModel, spell, tokens, took } from "../src/lib/work-stats.js";
 import { staffUrl } from "../src/lib/staff.js";
 import {
   columns,
@@ -656,6 +657,41 @@ test("a package's links go to the forge, its log says who did what", async () =>
   assert.equal(lastOf(log, "decision")?.id, 9);
   assert.equal(lastOf(log, "summary"), null);
   assert.equal(await sha256("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+});
+
+test("what a package's sessions took is added up, their subagents' too", () => {
+  const before = { stats: { ms: 60_000, requests: 3, tools: { bash: { calls: 4 }, task: { calls: 2 } } } };
+  const since = {
+    stats: {
+      ms: 312_000,
+      requests: 14,
+      input: 10_000,
+      cached: 900_000,
+      written: 90_000,
+      output: 12_000,
+      context: { max: 130_000, window: 1_000_000 },
+      tools: { bash: { calls: 20, failed: 2 } },
+      jobs: { background: 1, outlived: 1, at_once: 2 },
+      subagents: [
+        { kind: "explore", model: "anthropic/claude-haiku-5.5", requests: 9, cached: 300_000, output: 3000, context: { max: 200_000 }, tools: { grep: { calls: 11 } } },
+        { kind: "explore", model: "claude-haiku-5.5", failed: true, requests: 1 },
+      ],
+    },
+  };
+  const all = took([before, since]);
+  assert.deepEqual([all.sessions, all.uncounted, all.requests, all.calls, all.failedCalls], [2, 1, 27, 37, 2]);
+  assert.deepEqual([all.input, all.cached, all.output], [1_300_000, 1_200_000, 15_000]);
+  assert.equal(all.context, 130_000, "a subagent's context is its own");
+  assert.equal(all.subagents, 4, "two of them only known by their task calls");
+  assert.deepEqual(all.kinds.map((k) => [k.name, k.count, k.failed, k.requests, k.context]), [["explore on claude-haiku-5.5", 2, 1, 10, 200_000]]);
+  assert.deepEqual([all.jobs.all, all.jobs.atOnce], [2, 2]);
+  assert.deepEqual(all.tools.map((t) => t.name), ["bash", "grep", "task"]);
+  assert.equal(counted(all), true);
+  assert.equal(counted(took([before])), false);
+  assert.deepEqual([950, 2100, 12_900, 1_300_000].map(tokens), ["950", "2.1k", "12k", "1.3M"]);
+  assert.deepEqual([42_000, 312_000, 3_840_000].map(spell), ["42s", "5m 12s", "1h 04m"]);
+  assert.equal(percent(1, 0), 0);
+  assert.equal(shortModel("uz anthropic/claude-opus-5.6"), "claude-opus-5.6");
 });
 
 test("passkeys' bytes go to and from base64url, as the API and the controllers read them", () => {

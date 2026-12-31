@@ -12,7 +12,8 @@
 //! the Secret the autoscaler reads; `save` takes the keys back into the
 //! vault, from that Secret or, with `--from-host`, from the bastion
 //! itself (the first time, for one made by hand). `uz kube group apply`
-//! and `save` run them.
+//! and `save` run them. `replace` is `uz-bastion-replace`, in lib/uz: a new
+//! bastion with no cluster at all (#127), from what `bundle` prints.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -46,6 +47,11 @@ one on the same Floating IP without changing anything (ADR-0002).
                         take the SSH host keys off the bastion itself
                         into the vault: once, for a bastion made by hand
                         [default: each bastion group's host]
+  bundle [GROUP]        print what GROUP's bastion comes up with, private keys
+                        and all, from the vault: what `replace` reads
+  replace [check|back|remove-old]
+                        a new bastion on the same address, made from here
+                        without the cluster (`uz bastion replace -h`)
 
 --context is the kubeconfig context [default: the current one], whose
 groups are ~/.config/uzcode/kube/<context>/groups.yaml.";
@@ -75,7 +81,7 @@ fn run(args: &[String]) -> Result<()> {
             println!("{USAGE}");
             Ok(())
         }
-        "apply" | "save" if wants_help(rest) => {
+        "apply" | "save" | "bundle" if wants_help(rest) => {
             println!(
                 "usage: uz bastion {cmd} ...\n\n{}",
                 usage_of(USAGE, &format!("  {cmd} "))
@@ -89,6 +95,10 @@ fn run(args: &[String]) -> Result<()> {
             }
             apply(&context)
         }
+        "bundle" => {
+            let (context, words, _) = options(rest, &[])?;
+            bundle(&context, &words)
+        }
         "save" => {
             let (context, words, from_host) = options(rest, &["--from-host"])?;
             if from_host {
@@ -99,8 +109,22 @@ fn run(args: &[String]) -> Result<()> {
                 save(&context)
             }
         }
+        "replace" => hand_over("uz-bastion-replace", rest),
         other => bail!("{USAGE}\n\nunknown command {other:?}"),
     }
+}
+
+/// Hands over to `program`, found next to this executable or on PATH. It
+/// only returns when that cannot be run.
+fn hand_over(program: &str, args: &[String]) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    let beside = std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.join(program)))
+        .filter(|p| p.is_file());
+    let mut cmd = Command::new(beside.unwrap_or_else(|| program.into()));
+    let err = cmd.arg0(program).args(args).exec();
+    bail!("running {program}: {err}")
 }
 
 /// `--context NAME` (or `UZ_KUBE_CONTEXT`, else the current one), the
@@ -179,12 +203,9 @@ fn bastion_groups(context: &str) -> Result<Vec<String>> {
     kube_groups::bastion_groups(&text).with_ctx(|| format!("in {}", path.display()))
 }
 
-fn apply(context: &str) -> Result<()> {
-    let groups = bastion_groups(context)?;
-    if groups.is_empty() {
-        println!("{context} has no bastion group: nothing to deliver");
-        return Ok(());
-    }
+/// The bundle each of `groups` comes up with, by group, from the vault and
+/// the inventory. It needs no cluster.
+fn bundles(groups: &[String]) -> Result<BTreeMap<String, String>> {
     let mut inv = Inventory::load(&inventory::find()?)?;
     inv.check_addresses()?;
     inv.expand_gateways(
@@ -194,8 +215,8 @@ fn apply(context: &str) -> Result<()> {
     )?;
     let vault = Vault::new(&inv, "");
     let private_keys = vault.private_keys()?;
-    let mut data = BTreeMap::new();
-    for group in &groups {
+    let mut bundles = BTreeMap::new();
+    for group in groups {
         if inv.host(group).is_none() {
             bail!(
                 "group {group} is a bastion with no mesh: in groups.yaml (address, public_key, \
@@ -205,8 +226,35 @@ fn apply(context: &str) -> Result<()> {
         let host_keys = vault.ssh_host_keys(group)?;
         let bundle = Bundle::bastion(&inv, &private_keys, &host_keys, group)
             .with_ctx(|| format!("group {group}"))?;
-        data.insert(bastion_key(group), bundle.encode()?);
+        bundles.insert(group.clone(), bundle.encode()?);
     }
+    Ok(bundles)
+}
+
+fn bundle(context: &str, named: &[String]) -> Result<()> {
+    let groups = bastion_groups(context)?;
+    let group = match named {
+        [name] if groups.contains(name) => name,
+        [name] => bail!("{name} is no bastion group of {context}"),
+        [] if groups.len() == 1 => &groups[0],
+        _ => bail!("usage: uz bastion bundle [--context NAME] GROUP"),
+    };
+    for text in bundles(std::slice::from_ref(group))?.values() {
+        print!("{text}");
+    }
+    Ok(())
+}
+
+fn apply(context: &str) -> Result<()> {
+    let groups = bastion_groups(context)?;
+    if groups.is_empty() {
+        println!("{context} has no bastion group: nothing to deliver");
+        return Ok(());
+    }
+    let data: BTreeMap<String, String> = bundles(&groups)?
+        .into_iter()
+        .map(|(group, text)| (bastion_key(&group), text))
+        .collect();
     let secret = serde_json::json!({
         "apiVersion": "v1",
         "kind": "Secret",

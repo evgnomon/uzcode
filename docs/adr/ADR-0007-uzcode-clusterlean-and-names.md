@@ -11,7 +11,8 @@ Copyright (C) The uzcode Authors (see AUTHORS)
 - **Work packages:** WP-46 to WP-51
 - **Related:** #204 (strategy notes);
   [ADR-0004](ADR-0004-one-company-per-iam.md) (one company per IAM),
-  [ADR-0006](ADR-0006-internal-sites.md) (internal sites, whose naming rule this completes)
+  [ADR-0006](ADR-0006-internal-sites.md) (internal sites, whose naming rule this completes),
+  [ADR-0008](ADR-0008-no-environment-no-action.md) (working on uzcode.ai, or on a deployment of your own)
 
 ## Context
 
@@ -41,8 +42,10 @@ in.
 - **What it does:** it creates an environment people can work in, and keeps
   all of it running. That is its whole mandate. git.clusterlean.com and
   iam.clusterlean.com are examples: Clusterlean's names, provided by uzcode.ai.
-- **Who it's for:** Clusterlean and other companies. Each runs it from the same
-  source, on its own machines, with its own IAM (ADR-0004).
+- **Who it's for:** Clusterlean and other companies. Each uses the copy that
+  runs at uzcode.ai, with an environment of its own there, or runs its own from
+  the same source, with its own IAM (ADR-0008). The servers are its own either
+  way.
 - **Who develops it:** Clusterlean, as a user and a contributor, with anyone
   else who wants to.
 - **License:** open source under HGL.
@@ -131,16 +134,21 @@ form. It lists only work anyone can go and look at.
 ## How this reads with ADR-0004
 
 ADR-0004 says uzcode.ai belongs to Clusterlean AB. That is about the running
-service: its hosts, its accounts, who gets a shell. It stands. This ADR is
-about the project: the source, its name and what it's for. "Platform provider
-for other companies" means they run it themselves, not that they become tenants
-on ours.
+service: Clusterlean operates it and answers for it. This ADR is about the
+project: the source, its name and what it's for.
+
+What's *on* the running service isn't all Clusterlean's any more.
+[ADR-0008](ADR-0008-no-environment-no-action.md) replaced that part: another
+company can run uzcode itself, or have its own environment on uzcode.ai, where
+Clusterlean's is one like any other. That costs nothing extra on uzcode.ai, so
+section 3 holds: the one price is the membership of an account at
+iam.clusterlean.com.
 
 ## Order of work
 
 1. This ADR.
 2. clusterlean.org: the site (WP-46), then live on core instead of the
-   parking page (WP-47).
+   parking page (WP-47). *Done on 2026-12-31.*
 3. clusterlean.com offers everything we charge for, with uzcode as the open
    platform (WP-48). Then the prices leave uzcode.ai (WP-49).
 4. clusterlean.net stops serving a test page to the public (WP-50).

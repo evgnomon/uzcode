@@ -1,6 +1,0 @@
-# License-Identifier: HGL
-# Copyright (C) The uzcode Authors (see AUTHORS)
-
-.venv/
-dist/
-__pycache__/

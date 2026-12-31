@@ -179,7 +179,18 @@ Lost quorum recovers by itself (#104): a controller that sees no quorum for
 10 minutes and is the only one left resets the cluster on its own data,
 or from the newest etcd snapshot in object storage outside the cluster
 (#103); the autoscaler then brings the rest back. With no controller left,
-`uz kube restore` on the control node makes one from the newest snapshot.
+`uz kube restore` on the control node makes one from the newest snapshot
+(#126): the same cluster id, API address and allow-list, with the server
+token from the recovery kit. It reads which cluster the snapshot is before it
+makes anything, and refuses while a controller of it is still there: a server
+its provider says is on, silent or not. Nodes that joined through the lost
+controllers know no other, and more than half the nodes missing at once looks
+like a network fault to the autoscaler, so the restore deletes the Nodes that
+aren't back in 3 minutes and the autoscaler replaces them.
+`lib/uz/scripts/restore-test.py` tests it on a cluster it makes for that,
+three controllers and a worker at Hetzner with a bucket of their own. On
+2026-12-31, with every controller deleted, the API answered on its old address
+after 1m 59s, and all three controllers and the worker were back after 12m 54s.
 
 The snapshots (#103) are k3s's own: every controller takes one every hour
 and uploads it to a bucket in UpCloud's object storage (europe-1, off
@@ -252,6 +263,18 @@ they match the vault's does the IP move to it and the old server go.
 Its endpoint is the Floating IP, and what it passes on leaves from that
 IP (SNAT), so the allow-lists that name it (`api_from`, `ssh_via`) hold
 across a replacement without redelivering any.
+
+`uz bastion replace` needs no cluster, so nobody checks in: it asks the new
+server for a WireGuard handshake at its own address, which only the
+vault's key can answer, moves the IP, and then goes through its own
+machine's tunnel to the new server's SSH, with the vault's host keys. If
+that fails, the IP goes back to the old server, which ran all along; if it
+works, the old one is powered off and kept for a day at least
+(`uz bastion replace back`, `remove-old`). A kept server has none of the
+group's labels, so to the autoscaler the bastion is hand-made while the old
+one holds the IP, and the old one no concern of its own after: it touches
+neither. The vault runs on the cluster (ADR-0006), so when that's gone too,
+the keys come from the recovery kit (`--bastion-bundle`).
 
 It has no inventory host (#122): the group's `mesh` in groups.yaml keeps
 its mesh address, public key, gateway and firewall, and the vault its

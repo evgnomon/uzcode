@@ -444,6 +444,30 @@ the snapshot runs twice), shows your namespaces, nodes and Secrets, and is
 deleted. With obs on, the `EtcdSnapshotStale` alert fires when the newest
 snapshot is over two hours old.
 
+And should you ever lose every controller at once, one command brings the
+cluster back:
+
+```bash
+uz kube restore --dry-run  # which cluster would come back, and whether it can
+uz kube restore            # bring it back
+```
+
+It reads the newest snapshot and tells you which cluster that is, what's in
+it and how old it is. Then it makes one new controller, puts the snapshot on
+it and moves the API's Floating IP there. It's the same cluster on the same
+address with the same allow-list, so your kubeconfig works as it is, and the
+autoscaler brings back the other controllers and your groups. Nodes that
+can't find their way back in three minutes are replaced too.
+
+On a small test cluster (three controllers and a worker), `kubectl` worked
+again after two minutes, and every node was back after thirteen.
+
+It needs your [recovery kit](#a-recovery-kit-for-the-day-the-cluster-is-gone) (`uz kube kit`), which
+holds the cluster's token and the snapshots' read key, and your passphrase or
+the offline key to open it. While any controller is still there it refuses,
+since two of the same cluster would fight over your addresses and volumes.
+What was written after the snapshot, up to an hour, is lost.
+
 ## Your password vault
 
 Keep your passwords on your own cluster, and use them from the Bitwarden apps

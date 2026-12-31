@@ -10,7 +10,8 @@
 //!
 //! - Servers: [`Provider::list_servers`], [`Provider::list_servers_labeled`],
 //!   [`Provider::create_server`] (with cloud-init `user_data`, image and
-//!   labels), [`Provider::power_off`] and [`Provider::delete_server`].
+//!   labels), [`Provider::set_labels`], [`Provider::power_off`],
+//!   [`Provider::power_on`] and [`Provider::delete_server`].
 //! - Floating IPs, never Primary IPs: [`Provider::list_floating_ips`],
 //!   [`Provider::create_floating_ip`], and [`Provider::assign_floating_ip`]
 //!   and [`Provider::unassign_floating_ip`], which move one between running
@@ -346,6 +347,27 @@ impl Provider {
         match self {
             Self::Hetzner => hetzner::power_off(credentials, server_id).await,
             Self::UpCloud => upcloud::power_off(credentials, server_id).await,
+        }
+    }
+
+    /// Start a server that is off. One already running is fine.
+    pub async fn power_on(self, credentials: &Value, server_id: &str) -> ProviderResult<()> {
+        match self {
+            Self::Hetzner => hetzner::power_on(credentials, server_id).await,
+            Self::UpCloud => upcloud::power_on(credentials, server_id).await,
+        }
+    }
+
+    /// Give a server `labels` in place of all it had.
+    pub async fn set_labels(
+        self,
+        credentials: &Value,
+        server_id: &str,
+        labels: &Labels,
+    ) -> ProviderResult<()> {
+        match self {
+            Self::Hetzner => hetzner::set_labels(credentials, server_id, labels).await,
+            Self::UpCloud => upcloud::set_labels(credentials, server_id, labels).await,
         }
     }
 

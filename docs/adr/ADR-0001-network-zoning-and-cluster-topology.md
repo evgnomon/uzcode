@@ -763,8 +763,10 @@ exactly one. It's usually a company, and can be an association or one person.
   and that gives it no rights on another owner's cluster.
 - It's not whoever rents out the machines, or helped set the cluster up.
 - It's not the role `owner` in IAM (ADR-0004). That's a person, who acts for
-  the cluster owner. One IAM holds one company's identities, and that company
-  is the cluster owner.
+  the cluster owner. On a deployment of its own, one IAM holds one company's
+  identities, and that company is the cluster owner. On uzcode.ai the cluster
+  owner is whoever the cluster's environment belongs to, and an insider is
+  someone with a grant there (ADR-0008).
 
 **Insider:** a person the cluster owner has let in to work for it (an employee,
 or a contractor it answers for), or an agent working for one. The cluster owner

@@ -90,6 +90,7 @@ use crate::configure::vars::Vars;
 use crate::kube::cluster::{Cluster, Node};
 use crate::kube::probe::{self, Target};
 use crate::kube::roles::envoy_gateway::{self, CLASS, OWNING_CLASS};
+use crate::kube::roles::static_site::{self, Found};
 use crate::kube::roles::{clusterlean, isolation, mesh, obs, tokens};
 use crate::kube::{apply, get_json, kubectl, restricted_container, restricted_pod, var};
 use anyhow::{Result, bail};
@@ -537,7 +538,8 @@ pub struct Findings {
 }
 
 /// The namespaces k3s brings, which `check` leaves to k3s.
-const K3S_NAMESPACES: [&str; 4] = ["kube-system", "kube-public", "kube-node-lease", "default"];
+pub(super) const K3S_NAMESPACES: [&str; 4] =
+    ["kube-system", "kube-public", "kube-node-lease", "default"];
 
 /// What [`check`] finds: which namespaces deny by default.
 pub fn findings(namespaces: &Value, netpols: &Value, traefik: bool) -> Findings {
@@ -555,15 +557,19 @@ pub fn findings(namespaces: &Value, netpols: &Value, traefik: bool) -> Findings 
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|n| n["metadata"]["name"].as_str());
-    for ns in names {
-        let checked = CHECKED.iter().find(|(n, _)| *n == ns);
+        .filter_map(|n| Some((n["metadata"]["name"].as_str()?, static_site::labelled(n))));
+    for (ns, site) in names {
+        let checked = CHECKED
+            .iter()
+            .find(|(n, _)| *n == ns)
+            .map(|(_, by)| *by)
+            .or(site.then_some("static_site"));
         match checked {
             _ if isolated.contains(ns) => closed.push(ns),
-            Some(_) if traefik && BEHIND_THE_EDGE.contains(&ns) => found.notes.push(format!(
+            Some(_) if traefik && (site || BEHIND_THE_EDGE.contains(&ns)) => found.notes.push(format!(
                 "{ns} is open while Traefik runs: its pods and ServiceLB's reach the backends"
             )),
-            Some((_, by)) => found.problems.push(format!(
+            Some(by) => found.problems.push(format!(
                 "{ns} takes connections from every pod: no NetworkPolicy denies by default ({by} sets it)"
             )),
             None if K3S_NAMESPACES.contains(&ns) => {}
@@ -590,17 +596,18 @@ fn labelled(pod: &Value, key: &str, value: &str) -> bool {
 }
 
 /// What the probe from `default` tries: every TCP port of every running
-/// pod in [`CHECKED`]'s namespaces, to be closed, but [`OPEN`]'s, to be
-/// open. Pods on the host's network are the node's, which no policy
+/// pod in [`CHECKED`]'s namespaces and the static `sites`', to be closed,
+/// but [`OPEN`]'s, to be open. Pods on the host's network are the node's, which no policy
 /// covers; so are the backends while Traefik runs.
-pub fn targets(pods: &Value, traefik: bool) -> Vec<Target> {
+pub fn targets(pods: &Value, sites: &[Found], traefik: bool) -> Vec<Target> {
     let mut out = Vec::new();
     for pod in pods["items"].as_array().into_iter().flatten() {
         let ns = pod["metadata"]["namespace"].as_str().unwrap_or_default();
         let name = pod["metadata"]["name"].as_str().unwrap_or_default();
         let ip = pod["status"]["podIP"].as_str().unwrap_or_default();
-        if !CHECKED.iter().any(|(n, _)| *n == ns)
-            || (traefik && BEHIND_THE_EDGE.contains(&ns))
+        let site = sites.iter().any(|s| s.namespace == ns);
+        if !(site || CHECKED.iter().any(|(n, _)| *n == ns))
+            || (traefik && (site || BEHIND_THE_EDGE.contains(&ns)))
             || pod["spec"]["hostNetwork"] == true
             || pod["status"]["phase"] != "Running"
             || ip.parse::<IpAddr>().is_err()
@@ -863,7 +870,7 @@ async fn check(ctx: &Ctx, cluster: &Cluster) -> Result<Outcome> {
 
 async fn probe_from_default(ctx: &Ctx, cluster: &Cluster) -> Result<Outcome> {
     let pods = get_json(ctx, cluster, &["get", "pods", "-A"]).await?;
-    let targets = targets(&pods, cluster.traefik());
+    let targets = targets(&pods, &cluster.static_sites, cluster.traefik());
     if targets.is_empty() {
         return Ok(Outcome::Skipped("no role's pods to probe".into()));
     }
@@ -985,6 +992,12 @@ mod tests {
         assert!(found.problems[0].starts_with("obs takes connections from every pod"));
         assert_eq!(found.notes[0], "2 namespace(s) deny by default: dns, mail");
         assert!(found.notes[1].ends_with(": evgnomon"));
+        // A static site's namespace is a role's too.
+        let site = json!({"items": [
+            {"metadata": {"name": "example-org", "labels": {static_site::LABEL: "true"}}},
+        ]});
+        let found = findings(&site, &json!({"items": []}), false);
+        assert!(found.problems[0].ends_with("(static_site sets it)"));
         // While Traefik runs, a backend may be open.
         let names = json!({"items": [{"metadata": {"name": "forgejo"}}]});
         let found = findings(&names, &json!({"items": []}), true);
@@ -1011,7 +1024,7 @@ mod tests {
             pod("forgejo", "forgejo-x", json!({}), &[3000]),
             host,
         ]});
-        let t = targets(&pods, false);
+        let t = targets(&pods, &[], false);
         let got: Vec<(u16, bool)> = t.iter().map(|t| (t.port, t.open)).collect();
         assert_eq!(
             got,
@@ -1025,7 +1038,14 @@ mod tests {
         );
         assert_eq!(t[0].what, "obs/vlsingle-x's 9428");
         // While Traefik runs, the backends are open: not probed.
-        assert!(targets(&pods, true).iter().all(|t| t.port != 3000));
+        assert!(targets(&pods, &[], true).iter().all(|t| t.port != 3000));
+        // A static site's pods are closed too, and probed.
+        let site = Found {
+            namespace: "evgnomon".into(),
+            data: None,
+        };
+        let t = targets(&pods, &[site], false);
+        assert!(t.iter().any(|t| t.port == 8080 && !t.open));
     }
 
     #[test]

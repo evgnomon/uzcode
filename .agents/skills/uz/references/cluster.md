@@ -45,6 +45,10 @@ uz kube remove w-2 [--via cp-1] [--no-drain]           # out of the cluster for 
 uz kube disable w-2                     # stop k3s, keep its data
 uz kube disable w-2 --purge             # uninstall k3s and delete its data
 uz kube lock cp-1 cp-2 cp-3 [--from SRC]  # API for the nodes and the bastion only; nodes by role
+uz kube unlock cp-1 cp-2 cp-3           # the API open to anyone again: ask: true
+uz kube config [CONTEXT...]             # point kubectl at the API's Floating IP
+uz kube traefik off cp-1 cp-2 cp-3      # k3s's own Traefik off, so Envoy Gateway takes 80 and 443
+                                        # (a cluster founded without hardening); `on` brings it back
 ```
 
 The pods of the workspace and ci zones never reach a node: every node's
@@ -69,6 +73,45 @@ bastion; it also teaches every node which peers are controllers.
 
 `remove`, `replace` and `disable --purge` change the cluster for good:
 `ask: true`. Use `--via CONTROLLER` when the host can't be reached any more.
+
+Node groups (ADR-0002): every node is in a group that keeps itself at its
+size, by the autoscaler. They live in
+`~/.config/uzcode/kube/<context>/groups.yaml`; `uz kube group -h` shows what
+a group looks like.
+
+```bash
+uz kube group                           # the groups, their nodes, and why one can't be placed
+uz kube group check                     # is groups.yaml right? touches nothing
+uz kube group apply                     # deliver it, and the providers' credentials
+uz kube group save                      # take back what the cluster has
+uz kube group add workers [--provider upcloud --location de-fra1]  # one more node
+uz kube group remove ci-3f9a1c          # drain it, delete its node and server; another one comes
+uz kube group rotate workers [NODE]     # replace them one at a time, new first
+uz kube group adopt                     # put nodes made by hand into their groups
+uz kube group passkeys pull             # the admins' new passkeys, into groups.yaml
+uz kube group verify --dry-run          # what the heal test would kill
+```
+
+`add` costs money, `remove` and `rotate` delete servers, `apply` can do all of
+that, and `verify` kills live nodes on purpose: `ask: true`. To have fewer
+nodes, make the group's size smaller: after `remove`, the autoscaler makes
+another one.
+
+Volumes, and what goes in and out:
+
+```bash
+uz kube volume                          # every claim, where it is, what uses it
+uz kube volume move forgejo/forgejo-data --to fsn1 --dry-run
+uz kube volume move forgejo/forgejo-data --to fsn1     # the app is down for the last copy only
+uz kube volume move forgejo/forgejo-data --purge       # delete the old volume it kept
+uz kube egress                          # the egress Floating IPs, and what leaves from them
+uz kube exposure [--json]               # what the cluster answers to the internet: run it off the mesh
+uz kube exposure --targets > t.json     # on the mesh: what to try; then `--from t.json` outside
+uz kube outsider [api|console|ci]       # prove that no outsider starts a pod, by trying it
+```
+
+Backups, the recovery kit and bringing back a lost cluster are in
+`recovery.md`.
 
 Day to day:
 

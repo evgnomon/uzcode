@@ -68,6 +68,7 @@ pub mod secret;
 pub mod tries;
 pub mod usage;
 pub mod vm;
+pub mod wg;
 pub mod work;
 pub mod workspace;
 

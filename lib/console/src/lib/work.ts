@@ -7,6 +7,8 @@
 // what its text names, and how a reorder becomes priorities. No React here,
 // so the tests can read it too.
 
+import type { SessionStats } from "./work-stats.js";
+
 /** Where a package is; the board's columns, in this order. */
 export type WorkState = "proposal" | "backlog" | "in_progress" | "parked" | "review" | "done" | "dropped";
 
@@ -93,6 +95,8 @@ export type WorkLink = { kind: LinkKind; target: string; relation: "blocks" | "r
 export type WorkDetail = WorkPackage & {
   events: WorkEvent[];
   links: WorkLink[];
+  /** What each session on it took, oldest first. */
+  sessions?: SessionStats[];
   /** A name for each id the package names. */
   people: Record<string, string>;
   /** In the backlog: what it needs that no running uz has. */

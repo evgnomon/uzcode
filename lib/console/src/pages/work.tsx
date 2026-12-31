@@ -21,6 +21,7 @@ import { ErrorNote, Notice, problem, Section } from "@/components/layout";
 import { get, post, useMe } from "@/lib/api";
 import { Link, navigate, useLocation } from "@/lib/router";
 import { cn } from "@/lib/utils";
+import { Sessions } from "@/pages/work-stats";
 import {
   columns,
   droppedAt,
@@ -821,6 +822,7 @@ function PackageView({ wp, permissions, onChanged }: { wp: WorkDetail; permissio
         </div>
       ) : null}
 
+      <Sessions sessions={wp.sessions ?? []} />
       <Links wp={wp} />
       <Log wp={wp} who={who} />
       {may.comment ? <Comment wp={wp} reopens={may.accept} onChanged={onChanged} /> : null}

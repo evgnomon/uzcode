@@ -449,7 +449,7 @@ pub(super) fn export(export: &Value) -> Value {
 }
 
 /// What ran in a session: its commands, the files it wrote, the tasks it
-/// handed off, and the commits it made; a few lines.
+/// handed off, what it took so far, and the commits it made; a few lines.
 pub(super) fn ran(export: &Value, made: &[Made]) -> String {
     let mut commands = Vec::new();
     let mut files = Vec::new();
@@ -482,6 +482,9 @@ pub(super) fn ran(export: &Value, made: &[Made]) -> String {
         plural(files.len(), "file"),
         plural(tasks, "task")
     );
+    if let Some(took) = crate::work::stats::line(&export["stats"]) {
+        out += &format!("took {took}\n");
+    }
     for c in commands.iter().take(RAN_LINES) {
         out += &format!("$ {}\n", super::cut(c, 200));
     }

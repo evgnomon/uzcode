@@ -87,6 +87,7 @@ AT = "2026-12-26T09:00:00Z"
 packages = {}
 events = {}
 links = {}
+sessions = {}
 refusals = []
 waits = {}
 
@@ -119,7 +120,7 @@ NAMING = ("Follows WP-2 and uzcode/uzcode#259 (also #12), as of uzcode/uzcode@17
 
 def board():
     """The board as the tests find it: a package in each state."""
-    for kept in (packages, events, links, waits):
+    for kept in (packages, events, links, sessions, waits):
         kept.clear()
     package(1, "a proposal", "proposal", 0, "Line one.\nLine two, with ünïcode.", "a-model (openrouter)")
     package(2, "first in line", "backlog", 5)
@@ -131,6 +132,19 @@ def board():
     links["WP-5"] = [{"kind": "commit", "target": "uzcode/uzcode@17e48a25aabbccdd", "relation": None},
                      {"kind": "forgejo_issue", "target": "uzcode/uzcode#223", "relation": None},
                      {"kind": "session", "target": "s-123", "relation": None}]
+    # One session uz counted, with a subagent and a job, and one from before it did.
+    sessions["WP-5"] = [
+        {"key": "WP-5", "session": "s-122", "agent": "uz anthropic/claude-sonnet-5.5", "worker": None, "created_at": AT,
+         "stats": {"ms": 60_000, "requests": 3, "tools": {"bash": {"calls": 4}}}},
+        {"key": "WP-5", "session": "s-123", "agent": "uz anthropic/claude-opus-5.6", "worker": "dev-1", "created_at": AT,
+         "stats": {"ms": 312_000, "model_ms": 200_000, "tool_ms": 100_000, "requests": 14, "input": 10_000,
+                   "cached": 900_000, "written": 90_000, "output": 12_000,
+                   "context": {"last": 90_000, "max": 130_000, "window": 1_000_000}, "compactions": 0,
+                   "tools": {"bash": {"calls": 20, "failed": 2}, "task": {"calls": 1, "failed": 0}},
+                   "jobs": {"background": 1, "outlived": 0, "killed": 1, "failed": 0, "at_once": 1},
+                   "subagents": [{"kind": "explore", "model": "anthropic/claude-haiku-5.5", "failed": False, "ms": 40_000,
+                                  "requests": 9, "input": 0, "cached": 250_000, "written": 50_000, "output": 3000,
+                                  "context": {"last": 41_000, "max": 41_000}, "tools": {"grep": {"calls": 11, "failed": 0}}}]}}]
     package(6, "all done", "done", 0, NAMING)
     package(7, "also handed in", "review", 0)
     moved("WP-7", "summary", DRIVE, "Done as asked.", "review")
@@ -179,6 +193,7 @@ async def work_show(request):
     if key not in packages:
         return web.json_response({"detail": f"There's no work package {key}."}, status=404)
     return web.json_response({**packages[key], "events": events[key], "links": links[key],
+                              "sessions": sessions.get(key, []),
                               "people": {ME: "t", DRIVE: "uz-drive"}, "waits_for": waits.get(key, [])})
 
 

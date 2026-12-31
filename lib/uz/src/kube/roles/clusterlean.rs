@@ -13,10 +13,11 @@
 //! with a PDB, through the edge ([`envoy_gateway`](super::envoy_gateway))
 //! with Let's Encrypt certificates and the WAF, the `www.` name sent to the
 //! apex, and the names on the cluster's own name servers
-//! ([`dns`](super::dns)). The namespace takes connections from the Envoys
-//! only (ADR-0001), and those through the site's gate, by the Envoys'
-//! certificate ([`mesh`](super::mesh), #10). The site runs on gVisor's
-//! kernel, network stack and all (`clusterlean_gvisor`, see
+//! ([`dns`](super::dns)): what [`web`](super::web) does for any site. The
+//! namespace takes connections from the Envoys only (ADR-0001), and those
+//! through the site's gate, by the Envoys' certificate
+//! ([`mesh`](super::mesh), #10). The site runs on gVisor's kernel, network
+//! stack and all (`clusterlean_gvisor`, see
 //! [`sandbox`](super::sandbox), #240): it parses the internet's requests
 //! and the contact form's messages, and nothing port-forwards to it.
 //!
@@ -53,33 +54,23 @@
 use crate::configure::ctx::Ctx;
 use crate::configure::engine::{Outcome, Plan, Task};
 use crate::configure::vars::Vars;
-use crate::dns::{self, names, pdns::RRset};
-use crate::kube::cluster::{CONTROL_PLANE, Cluster};
+use crate::kube::cluster::Cluster;
 use crate::kube::roles::console::{registry_login, secret_field};
-use crate::kube::roles::envoy_gateway::{self, Exposure, ISSUER, Site};
+use crate::kube::roles::envoy_gateway::{self, Site};
 use crate::kube::roles::forgejo::check_resolves;
-use crate::kube::roles::{ha, mail, mesh, sandbox};
-use crate::kube::{apply, get_json, kubectl, restricted_container, restricted_pod, unset, var};
+use crate::kube::roles::web::{self, NAME, PULL_SECRET, Web};
+use crate::kube::roles::{mail, mesh, sandbox};
+use crate::kube::{apply, get_json, kubectl, unset, var};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
-use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Duration;
 
 pub(super) const NAMESPACE: &str = "clusterlean";
-const NAME: &str = "web";
-const CONTAINER_PORT: u16 = 8080;
-/// `node`, as the image runs.
-const UID: u32 = 1000;
-const PULL_SECRET: &str = "registry";
 const TLS_SECRET: &str = "clusterlean-com-tls";
 const SMTP_SECRET: &str = "smtp";
 /// What the site's old manifest (k8s/clusterlean.yaml) had that this role
 /// does otherwise: its own www redirect and the settings' ConfigMap.
 const STALE: &[&str] = &["httproute/www-to-apex", "configmap/web"];
-/// A short TTL, so a move of the edge lands soon.
-const TTL: u32 = 300;
 
 /// What the user decided, from the variables.
 #[derive(Debug, Clone, Default)]
@@ -102,10 +93,6 @@ pub struct Settings {
     /// ([`sandbox::Settings::clusterlean_class`], #240): gVisor, or runc
     /// without one.
     pub runtime_class: Option<String>,
-}
-
-fn labels() -> Value {
-    json!({"app.kubernetes.io/name": NAME})
 }
 
 /// The site's caller gate: the contact form reaches Stalwart's
@@ -194,67 +181,32 @@ impl Settings {
             .filter(|r| self.image.starts_with(&format!("{r}/")))
     }
 
-    /// The site's gate: the Envoys, by their certificate, and no one else.
-    pub fn gate(&self) -> mesh::Gate<'static> {
-        mesh::Gate::behind_the_edge(NAMESPACE, NAME, CONTAINER_PORT)
+    /// The site as it runs, its Deployment at `image`.
+    fn web<'a>(&'a self, image: &'a str) -> Web<'a> {
+        Web {
+            namespace: NAMESPACE,
+            host: self.host(),
+            moved: &self.moved,
+            tls_secret: TLS_SECRET,
+            image,
+            pull_secret: self.pull_registry().is_some(),
+            replicas: self.replicas,
+            runtime_class: self.runtime_class.as_deref(),
+            health: "/healthz",
+            env: self.env(),
+            caller: self.smtp_gated.then(caller),
+        }
     }
 
     /// Where the site answers on the edge.
     pub fn site(&self) -> Site<'_> {
-        Site {
-            namespace: NAMESPACE,
-            name: NAME,
-            host: self.host(),
-            tls_secret: TLS_SECRET,
-            service: NAME,
-            port: mesh::PORT,
-            also: &[],
-            moved: &self.moved,
-            exposure: Exposure::Public,
-        }
+        self.web(&self.image).site()
     }
 
-    /// Everything the site is, as one kubectl `List`, its Deployment at
-    /// `image`.
-    pub fn manifest(&self, image: &str) -> Value {
-        let mut web = self.deployment(image);
-        if self.pull_registry().is_some() {
-            web["spec"]["template"]["spec"]["imagePullSecrets"] = json!([{"name": PULL_SECRET}]);
-        }
-        sandbox::put_on(
-            &mut web["spec"]["template"]["spec"],
-            self.runtime_class.as_deref(),
-        );
-        let gate = self.gate();
-        gate.add_to(&mut web);
-        let caller = self.smtp_gated.then(caller);
-        if let Some(caller) = &caller {
-            caller.add_to(&mut web);
-        }
-        let service = json!({
-            "apiVersion": "v1",
-            "kind": "Service",
-            "metadata": {"name": NAME, "namespace": NAMESPACE},
-            "spec": {
-                "selector": labels(),
-                // The gate only: the app's own port takes nothing from the
-                // edge.
-                "ports": [gate.service_port()],
-            },
-        });
-        let items = [
-            vec![web, service, ha::pdb(NAME, NAMESPACE, &labels())],
-            gate.objects(),
-            caller.map(|c| c.objects()).unwrap_or_default(),
-            self.site().objects(),
-        ]
-        .concat();
-        json!({"apiVersion": "v1", "kind": "List", "items": items})
-    }
-
-    fn deployment(&self, image: &str) -> Value {
+    /// What the contact form sends with.
+    fn env(&self) -> Vec<Value> {
         let value = |name: &str, value: String| json!({"name": name, "value": value});
-        let env = vec![
+        vec![
             value("SMTP_HOST", self.smtp_host.clone()),
             value("SMTP_PORT", self.smtp_port.to_string()),
             value("SMTP_TLS_SERVERNAME", self.smtp_tls_name.clone()),
@@ -264,56 +216,7 @@ impl Settings {
             json!({"name": "SMTP_PASSWORD", "valueFrom": {"secretKeyRef": {
                 "name": SMTP_SECRET, "key": "password",
             }}}),
-        ];
-        let mut sc = restricted_container();
-        sc["readOnlyRootFilesystem"] = json!(true);
-        let mut pod_labels = labels();
-        pod_labels["app.kubernetes.io/part-of"] = json!(NAMESPACE);
-        json!({
-            "apiVersion": "apps/v1",
-            "kind": "Deployment",
-            "metadata": {"name": NAME, "namespace": NAMESPACE, "labels": pod_labels},
-            "spec": {
-                "replicas": self.replicas,
-                // The site's old manifest made it with this selector, which
-                // can't change.
-                "selector": {"matchLabels": labels()},
-                "template": {
-                    "metadata": {"labels": pod_labels},
-                    "spec": {
-                        "affinity": {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {
-                            "nodeSelectorTerms": [{"matchExpressions": [
-                                {"key": CONTROL_PLANE, "operator": "DoesNotExist"},
-                            ]}]
-                        }}},
-                        "topologySpreadConstraints": ha::spread(&labels()),
-                        "securityContext": restricted_pod(UID),
-                        "automountServiceAccountToken": false,
-                        "containers": [{
-                            "name": NAME,
-                            "image": image,
-                            "imagePullPolicy": if image.ends_with(":latest") { "Always" } else { "IfNotPresent" },
-                            "ports": [{"name": "http", "containerPort": CONTAINER_PORT}],
-                            "env": env,
-                            "readinessProbe": {"httpGet": {"path": "/healthz", "port": "http"}, "periodSeconds": 5},
-                            "livenessProbe": {"httpGet": {"path": "/healthz", "port": "http"}, "periodSeconds": 20},
-                            "resources": {
-                                "requests": {"cpu": "10m", "memory": "48Mi"},
-                                "limits": {"memory": "160Mi"},
-                            },
-                            "securityContext": sc,
-                        }],
-                    },
-                },
-            },
-        })
-    }
-
-    /// Every name the site answers on, the moved ones too.
-    fn names(&self) -> Vec<&str> {
-        std::iter::once(self.host())
-            .chain(self.moved.iter().map(String::as_str))
-            .collect()
+        ]
     }
 }
 
@@ -466,7 +369,7 @@ async fn report(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
         s.contact_to, s.smtp_user
     ));
     if !s.dns {
-        for host in s.names() {
+        for host in s.web(&s.image).names() {
             check_resolves(ctx, cluster, host).await?;
         }
     }
@@ -484,35 +387,12 @@ async fn running_image(ctx: &Ctx, cluster: &Cluster) -> Option<String> {
         .map(str::to_string)
 }
 
-/// What `install` applies on `cluster`: the site, and the namespace kept
-/// to the edge once the edge is Envoy's.
-fn applied(s: &Settings, cluster: &Cluster, image: &str) -> Value {
-    let manifest = envoy_gateway::with_traefik(s.manifest(image), cluster, &[s.site()]);
-    envoy_gateway::guarded_gated(manifest, cluster, NAMESPACE, &[])
-}
-
 async fn install(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
     let image = running_image(ctx, cluster)
         .await
         .unwrap_or_else(|| s.image.clone());
-    let outcome = apply(ctx, cluster, &applied(s, cluster, &image).to_string()).await?;
-    if ctx.check() || outcome == Outcome::Ok {
-        return Ok(outcome);
-    }
-    let rollout = kubectl(ctx, cluster)
-        .args(["-n", NAMESPACE, "rollout", "status"])
-        .arg(format!("deployment/{NAME}"))
-        .arg("--timeout=300s")
-        .any_code()
-        .output()
-        .await?;
-    if !rollout.success() {
-        bail!(
-            "deployment/{NAME} isn't ready: {}\n(kubectl -n {NAMESPACE} logs deployment/{NAME})",
-            rollout.combined().trim()
-        );
-    }
-    Ok(outcome)
+    let web = s.web(&image);
+    web.install(ctx, cluster, &web.applied(cluster)).await
 }
 
 async fn tidy(ctx: &Ctx, cluster: &Cluster) -> Result<Outcome> {
@@ -540,163 +420,12 @@ async fn tidy(ctx: &Ctx, cluster: &Cluster) -> Result<Outcome> {
     Ok(outcome)
 }
 
-/// The RRsets each name should have: A (and AAAA) to the edge.
-fn wanted_records(
-    zone: &str,
-    hosts: &[&str],
-    targets: &[IpAddr],
-) -> BTreeMap<(String, String), RRset> {
-    let mut wanted = BTreeMap::new();
-    for (kind, v4) in [("A", true), ("AAAA", false)] {
-        let mut records: Vec<String> = targets
-            .iter()
-            .filter(|ip| ip.is_ipv4() == v4)
-            .map(IpAddr::to_string)
-            .collect();
-        if records.is_empty() {
-            continue;
-        }
-        records.sort();
-        for host in hosts {
-            wanted.insert(
-                (names::name(host, zone), kind.to_string()),
-                RRset {
-                    ttl: TTL,
-                    records: records.clone(),
-                },
-            );
-        }
-    }
-    wanted
-}
-
 async fn keep_dns(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
-    keep_names(ctx, cluster, s.host(), &s.names()).await
-}
-
-/// The names of `hosts` that are in the zone `zone`: A records to the edge
-/// on every name server of the cluster's; a CNAME in the way goes, as a
-/// name can't have both.
-pub(super) async fn keep_names(
-    ctx: &Ctx,
-    cluster: &Cluster,
-    zone: &str,
-    hosts: &[&str],
-) -> Result<Outcome> {
-    let zone = names::zone(zone)?;
-    let answering = dns::answering(&cluster.context).await?;
-    let targets = mail::edge_targets(&cluster.context, answering)?;
-    if targets.is_empty() {
-        bail!("the edge answers on no address yet: uz kube sync -t envoy_gateway");
-    }
-    let hosts: Vec<&str> = hosts
-        .iter()
-        .copied()
-        .filter(|n| names::name(n, &zone).ends_with(&zone))
-        .collect();
-    let wanted = wanted_records(&zone, &hosts, &targets);
-    let fleet = dns::Fleet::connect(&cluster.context).await?;
-    let mut outcome = Outcome::Ok;
-    let mut failed = fleet.down();
-    for p in fleet.up() {
-        let Some(records) = p.records(&zone).await? else {
-            bail!(
-                "{} has no {zone}: `uz dns zone add {}` makes it",
-                p.name,
-                zone.trim_end_matches('.')
-            );
-        };
-        let mut changes: BTreeMap<(String, String), Option<RRset>> = BTreeMap::new();
-        for (key, set) in &wanted {
-            // The TTL a record has already stays: only the addresses count.
-            if records.get(key).map(|r| &r.records) != Some(&set.records) {
-                changes.insert(key.clone(), Some(set.clone()));
-            }
-            let cname = (key.0.clone(), "CNAME".to_string());
-            if records.contains_key(&cname) {
-                changes.insert(cname, None);
-            }
-        }
-        if changes.is_empty() {
-            continue;
-        }
-        outcome = Outcome::Changed;
-        for ((name, kind), set) in &changes {
-            let what = set
-                .as_ref()
-                .map_or("removed".to_string(), |s| s.records.join(", "));
-            ctx.log(&format!("{}: {name} {kind} {what}", p.name));
-        }
-        if ctx.check() {
-            continue;
-        }
-        if let Err(err) = p.patch(&zone, &changes).await {
-            failed.push(format!("{}: {err:#}", p.name));
-        }
-    }
-    if !failed.is_empty() {
-        bail!(
-            "not every name server has {zone}'s records: {}\nOnce they're all up, \
-             `uz dns sync --from <one that has them>` brings the others in line",
-            failed.join("; ")
-        );
-    }
-    Ok(outcome)
+    web::keep_names(ctx, cluster, s.host(), &s.web(&s.image).names()).await
 }
 
 async fn verify(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
-    if ctx.check() && ctx.deps_changed() {
-        return Ok(Outcome::Skipped("checked once it is installed".into()));
-    }
-    let rollout = kubectl(ctx, cluster)
-        .args(["-n", NAMESPACE, "rollout", "status"])
-        .arg(format!("deployment/{NAME}"))
-        .arg("--timeout=300s")
-        .any_code()
-        .read_only()
-        .output()
-        .await?;
-    if !rollout.success() {
-        bail!(
-            "deployment/{NAME} is not ready: {}",
-            rollout.combined().trim()
-        );
-    }
-    for (host, secret) in s.site().certificates() {
-        let cert = kubectl(ctx, cluster)
-            .args([
-                "-n",
-                NAMESPACE,
-                "get",
-                "certificate",
-                &secret,
-                "-o",
-                "jsonpath={.status.conditions[?(@.type==\"Ready\")].status}",
-            ])
-            .any_code()
-            .read_only()
-            .output()
-            .await?;
-        if cert.stdout.trim() != "True" {
-            ctx.note(&format!(
-                "the certificate for {host} is not ready yet; once DNS points at the edge and \
-                 the {ISSUER} ClusterIssuer exists, cert-manager gets it \
-                 (kubectl -n {NAMESPACE} describe certificate {secret})"
-            ));
-            return Ok(Outcome::Ok);
-        }
-    }
-    let url = format!("https://{}/healthz", s.host());
-    // graviola is pure Rust, see `kube::cloudflare::client`.
-    let _ = rustls_graviola::default_provider().install_default();
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()?;
-    match client.get(&url).send().await {
-        Ok(answer) if answer.status().is_success() => ctx.log(&format!("{url} answers")),
-        Ok(answer) => ctx.note(&format!("{url} answers {}", answer.status())),
-        Err(err) => ctx.note(&format!("{url} doesn't answer yet: {err}")),
-    }
+    let outcome = s.web(&s.image).verify(ctx, cluster).await?;
     if secret_field(cluster, NAMESPACE, SMTP_SECRET, "password")
         .await
         .is_none()
@@ -707,7 +436,7 @@ async fn verify(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
             s.smtp_user
         ));
     }
-    Ok(Outcome::Ok)
+    Ok(outcome)
 }
 
 #[cfg(test)]
@@ -735,7 +464,7 @@ mod tests {
     #[test]
     fn the_site_runs_on_gvisor_when_there_is_a_class() {
         let pod = |s: &Settings| {
-            let m = s.manifest("web:abc");
+            let m = s.web("web:abc").manifest();
             m["items"]
                 .as_array()
                 .unwrap()
@@ -754,7 +483,7 @@ mod tests {
 
     #[test]
     fn the_form_sends_through_its_caller_gate_to_stalwarts() {
-        let manifest = settings().manifest("web:abc");
+        let manifest = settings().web("web:abc").manifest();
         let items = manifest["items"].as_array().unwrap();
         let web = items.iter().find(|i| i["kind"] == "Deployment").unwrap();
         let spec = &web["spec"]["template"]["spec"];
@@ -784,7 +513,7 @@ mod tests {
             smtp_gated: false,
             ..settings()
         };
-        let manifest = own.manifest("web:abc");
+        let manifest = own.web("web:abc").manifest();
         let web = manifest["items"]
             .as_array()
             .unwrap()
@@ -806,7 +535,9 @@ mod tests {
 
     #[test]
     fn the_manifest_keeps_the_old_names_and_sends_www_to_the_apex() {
-        let manifest = settings().manifest("registry.example.com/clusterlean-web:abc");
+        let manifest = settings()
+            .web("registry.example.com/clusterlean-web:abc")
+            .manifest();
         let items = manifest["items"].as_array().unwrap();
         let find = |kind: &str, name: &str| {
             items
@@ -864,25 +595,10 @@ mod tests {
     }
 
     #[test]
-    fn the_names_point_at_the_edge() {
-        let targets: Vec<IpAddr> = ["198.51.100.2", "198.51.100.1"]
-            .iter()
-            .map(|ip| ip.parse().unwrap())
-            .collect();
-        let wanted = wanted_records(
-            "clusterlean.example.",
-            &["clusterlean.example", "www.clusterlean.example"],
-            &targets,
-        );
-        assert_eq!(wanted.len(), 2);
-        let apex = &wanted[&("clusterlean.example.".to_string(), "A".to_string())];
-        assert_eq!(apex.records, ["198.51.100.1", "198.51.100.2"]);
-        assert!(wanted.contains_key(&("www.clusterlean.example.".to_string(), "A".to_string())));
-    }
-
-    #[test]
     fn holds_no_kubernetes_api_token() {
-        let m = settings().manifest("registry.example.com/clusterlean-web:abc");
+        let m = settings()
+            .web("registry.example.com/clusterlean-web:abc")
+            .manifest();
         assert_eq!(crate::kube::roles::tokens::workload_specs(&m).len(), 1);
         assert_eq!(
             crate::kube::roles::tokens::problems(&m),
@@ -893,7 +609,7 @@ mod tests {
     #[test]
     fn nothing_but_the_edge_comes_in() {
         use crate::kube::roles::netpol;
-        let m = applied(&settings(), &Cluster::default(), "web:abc");
+        let m = settings().web("web:abc").applied(&Cluster::default());
         assert_eq!(netpol::problems(&m, &[NAMESPACE]), Vec::<String>::new());
         let edge = netpol::find(&m, NAMESPACE, envoy_gateway::EDGE_ONLY).unwrap();
         // The Envoys on the gate's port only.

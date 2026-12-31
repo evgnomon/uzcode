@@ -10,9 +10,11 @@
 //! any task starts, and the [`roles`] change that cluster with kubectl and
 //! helm, both pinned to that context.
 
+pub mod bastion;
 pub mod bucket;
 pub mod cloudflare;
 pub mod cluster;
+pub mod etcd;
 pub mod exposure;
 pub mod groups;
 pub mod heal;
@@ -22,6 +24,7 @@ pub mod oci;
 pub mod outsider;
 pub mod probe;
 pub mod remote;
+pub mod restore;
 pub mod roles;
 pub mod snapshot;
 pub mod stripe;
@@ -61,6 +64,8 @@ pub fn plan(cluster: &Arc<Cluster>, vars: &Vars) -> Result<Plan> {
     roles::console::tasks(&mut plan, cluster, vars, sandbox.console_class())?;
     roles::iam::tasks(&mut plan, cluster, vars, sandbox.iam_class())?;
     roles::clusterlean::tasks(&mut plan, cluster, vars, sandbox.clusterlean_class())?;
+    // The sites that are only pages, each from its ConfigMap (WP-47).
+    roles::static_site::tasks(&mut plan, cluster, sandbox.class());
     // The vault, right behind the edge too (#262).
     roles::vaultwarden::tasks(&mut plan, cluster, vars, sandbox.vaultwarden_class())?;
     // What copies its organization's items into Secrets (#265).

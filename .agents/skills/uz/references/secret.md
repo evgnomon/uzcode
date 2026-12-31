@@ -2,9 +2,21 @@
 
 ## uz secret
 
-Secret stores are ansible-vault files. A store has a name; with `-r`/`--repo`
-it is the current repository's store, `<org>_<repo>[_NAME]` (where `uz vm`
-and others find tokens like `hetzner.prod`).
+A secret store has a name; with `-r`/`--repo` it is the current repository's
+store, `<org>_<repo>[_NAME]` (where `uz vm` and others find tokens like
+`hetzner.prod`).
+
+A store lives in two places, and uz looks in this order:
+
+1. The password vault (Vaultwarden on the cluster), when `secrets_vault`
+   under `uz:` (or `UZ_SECRETS_VAULT`, `--secrets-vault`) names the
+   kubeconfig context whose vault it is. A store is a collection in the
+   organization `Workspace` (`secrets_organization` for another name), and
+   each top-level key an item.
+2. The ansible-vault file in `~/.config/uzcode/secrets`.
+
+New secrets belong in the vault. uz reads all of that organization, so keys
+to backups, the recovery kit and the mesh go in another one, for people.
 
 ```bash
 uz secret gen                            # a random 32-char password
@@ -15,7 +27,21 @@ uz secret get mystore -f api.token
 uz secret ensure -r                      # make the store if missing, print its file
 uz secret edit -r                        # opens $EDITOR: leave it to the user
 uz secret rotate NAME                    # re-encrypt under a new password
+uz secret set -f hetzner.prod < FILE     # one value, from stdin; to the vault when it's set
+uz secret add [-r] [NAME] < FILE         # append a YAML mapping's keys; keys it has are left alone
+uz secret to-vault -f mail --reason 'uz mail reads and sends with these'
+                                         # move a top-level key from the file to the vault
+uz secret remove -f KEY                  # take a top-level key out of the file for good
+uz secret where [NAME]                   # where the store's vault password is kept
+uz secret move --to keyring [NAME]       # keep that password in gpg, keyring or command
+uz secret keyring check                  # which secrets uz's commands need, and where each comes from
+uz secret keyring sync                   # the vault passwords into the desktop keyring (asks the PIN)
 ```
+
+`set` and `add` take the value on stdin, never on the command line, where it
+would land in the shell's history. `remove` is for good: `ask: true`.
+Without a terminal, a vault password only gpg has is an error that names it,
+not a wait; `--pinentry` lets a desktop pinentry ask for the PIN.
 
 Never print a secret's value back to the user unless they asked for it; use
 it in the command (`HCLOUD_TOKEN=$(uz secret get -r -f hetzner.prod) ...`).
