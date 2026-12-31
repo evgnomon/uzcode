@@ -30,15 +30,19 @@ cli = ["server", "dep:uz"]
 server = [
     "dep:axum",
     "dep:base64",
+    "dep:chacha20poly1305",
+    "dep:data-encoding",
     "dep:dotenvy",
     "dep:hmac",
     "dep:mail-send",
     "dep:p256",
+    "dep:qrcodegen",
     "dep:rand",
     "dep:reqwest",
     "dep:rustls-graviola",
     "dep:scrypt",
     "dep:serde_json",
+    "dep:sha1",
     "dep:sha2",
     "dep:subtle",
     "dep:tokio",
@@ -63,6 +67,13 @@ uuid.workspace = true
 
 axum = { workspace = true, optional = true, features = ["default", "macros"] }
 base64 = { version = "0.22", optional = true }
+# The authenticator apps' secrets, encrypted in the database (#300), in
+# base32 for the app, and as a QR code.
+chacha20poly1305 = { version = "0.11", optional = true }
+data-encoding = { version = "2", optional = true }
+qrcodegen = { version = "1.8", optional = true }
+# TOTP's codes are HMAC-SHA-1: the one kind every authenticator app takes.
+sha1 = { version = "0.10", optional = true }
 dotenvy = { workspace = true, optional = true }
 hmac = { version = "0.12", optional = true }
 mail-send = { version = "0.6", optional = true, default-features = false, features = ["builder", "tls12"] }

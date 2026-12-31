@@ -6,7 +6,7 @@
 //! over as one JSON file, and `POST /account/delete` erases it.
 //!
 //! Erasing takes the `users` row, and with it (`ON DELETE CASCADE`) its
-//! sessions, passkeys, sign-in codes for sites, refresh tokens, grants,
+//! sessions, passkeys, authenticator app, recovery codes, sign-in codes for sites, refresh tokens, grants,
 //! group memberships and subscription row; the mailed codes waiting for
 //! its address go too. What the law makes us keep stays where it is:
 //! Stripe keeps the invoices (the Swedish Bookkeeping Act, seven years),
@@ -92,6 +92,16 @@ pub struct PendingCode {
     pub expires_at: DateTime<Utc>,
 }
 
+/// A login or reset that waits for the authenticator app's code, or for an
+/// app to be set up.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct PendingLogin {
+    pub purpose: String,
+    pub waits_for: String,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+}
+
 /// The billing record: which Stripe customer and subscription are the
 /// account's, as Stripe last told us.
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
@@ -163,6 +173,17 @@ impl Store {
         )
         .bind(user_id)
         .bind(email)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// The logins and resets of `user_id` that aren't done.
+    pub async fn pending_logins(&self, user_id: &Uuid) -> Result<Vec<PendingLogin>> {
+        Ok(sqlx::query_as(
+            "SELECT purpose, step AS waits_for, created_at, expires_at FROM login_steps
+              WHERE user_id = $1 ORDER BY created_at DESC",
+        )
+        .bind(user_id)
         .fetch_all(&self.pool)
         .await?)
     }

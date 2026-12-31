@@ -15,7 +15,13 @@
 #                       with nobody logged in
 #
 # It walks as an account kept for it, e2e@uzcode.ai, whose mailbox is on
-# our own mail server: the login codes are read from there over IMAP. Its
+# our own mail server: a mailed code is read from there over IMAP. The
+# codes its logins take come from an authenticator app of its own
+# (test/e2e/authenticator.py), set up by the first run that finds it has
+# none. Its secret is in the vault: the item e2e-uzcode-ai-app of the
+# collection console in `core`, which vault-sync keeps as the Secret of that
+# name. Should the secret be lost, or the app be gone, a run sets up another
+# (`uz-iam iam app` in IAM's pod takes a lost one away). Its
 # host is a container kept on this machine (real_host.KeptHost, rootful
 # podman), registered once and left running; no server is made for a run.
 #
@@ -41,6 +47,7 @@ ACCOUNT=${E2E_USER:-uzcode-e2e}
 IMAP=${E2E_IMAP:-mail.clusterlean.net}
 NS=console
 SECRET=e2e-uzcode-ai
+APP_SECRET=e2e-uzcode-ai-app
 STATE=${XDG_STATE_HOME:-$HOME/.local/state}/uz-e2e-site
 UNIT=uz-e2e-site
 read -ra podman <<<"${E2E_PODMAN:-sudo -n podman}"
@@ -76,6 +83,39 @@ setup() {
     fi
 }
 
+# app_secret: what the account's authenticator app makes its codes from,
+# empty when it has none yet.
+app_secret() {
+    kubectl -n "$NS" get secret "$APP_SECRET" -o 'jsonpath={.data.secret}' 2>/dev/null | base64 -d
+}
+
+# in_vault: whether vault-sync keeps the app's secret already.
+in_vault() {
+    [ "$(kubectl -n "$NS" get secret "$APP_SECRET" -o 'jsonpath={.metadata.labels.app\.kubernetes\.io/managed-by}' 2>/dev/null)" = vault-sync ]
+}
+
+# to_vault: hands the app's secret over to the vault, when it isn't there
+# yet; a run that can't leaves it to the next.
+to_vault() {
+    [ -n "$(app_secret)" ] && ! in_vault || return 0
+    say "handing $NS/$APP_SECRET over to the vault"
+    uz kube vault take "$NS/$APP_SECRET" --reason "the authenticator app of $EMAIL, for uzcode.ai's daily walk" >&2 ||
+        say "$NS/$APP_SECRET isn't in the vault yet; the next run tries again"
+}
+
+# keep_app FILE: keeps the secret of an app just set up. Its value is never
+# an argument or in the log.
+keep_app() {
+    if in_vault; then
+        say "changing the app's secret in the vault"
+        uz kube vault set core "$NS/$APP_SECRET" secret <"$1" >&2
+        return
+    fi
+    kubectl -n "$NS" delete secret "$APP_SECRET" --ignore-not-found >/dev/null
+    kubectl -n "$NS" create secret generic "$APP_SECRET" --from-file=secret="$1" >/dev/null
+    to_vault
+}
+
 # iam ARGS...: `uz-iam iam ARGS...` in IAM's pod.
 iam() { kubectl -n iam exec iam-0 -c iam -- uz-iam iam "$@"; }
 
@@ -97,11 +137,29 @@ walk() {
     member
     say "building the kept host's image"
     "${podman[@]}" build -q -t localhost/uz-e2e-host test/e2e/real_host >/dev/null
+    # The app IAM has and the secret kept here go together: with one of them
+    # missing, the walk sets up a new one.
+    local app has new
+    app=$(app_secret) || app=""
+    has=$(iam app "$EMAIL" 2>/dev/null) || has=""
+    case $has in
+    *"has no authenticator app"*) app="" ;;
+    *"has an authenticator app"*)
+        if [ -z "$app" ]; then
+            say "the app's secret is lost: taking the app away, to set up another"
+            iam app "$EMAIL" remove >/dev/null
+        fi
+        ;;
+    esac
+    new=$(mktemp)
     say "walking the journey on $SITE as $EMAIL"
     CONSOLE="$SITE" API="$API" IAM_URL="$IAM_URL" E2E_HOST=kept E2E_PODMAN="${podman[*]}" \
         E2E_USER="$(field user)" E2E_EMAIL="$(field email)" E2E_PASSWORD="$(field password)" E2E_SIGNUP="$signup" \
+        E2E_APP_SECRET="$app" E2E_APP_SECRET_FILE="$new" \
         E2E_IMAP="$IMAP" E2E_MAIL_PASSWORD="$(field mail-password)" SHOT="$STATE/shot.png" \
         python3 -u test/e2e/journey.py || walked=$?
+    if [ -s "$new" ]; then keep_app "$new"; else to_vault; fi
+    rm -f "$new"
     member
     return "${walked:-0}"
 }

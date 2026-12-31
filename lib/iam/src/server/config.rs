@@ -32,8 +32,10 @@ pub struct Settings {
     /// logo goes (`/home`), and a place IAM may send a browser back to.
     pub home_url: String,
     pub database_url: String,
-    /// What the token signing key is made from. Keep it stable: a new one
-    /// makes every token out there worthless.
+    /// What the token signing key is made from, and the keys the
+    /// authenticator apps' secrets are encrypted and the recovery codes
+    /// hashed with. Keep it stable: a new one makes every token out there
+    /// worthless, and every app and recovery code too.
     pub secret_key: String,
     /// Paying for membership, on once all three Stripe settings are there.
     pub stripe: Option<Stripe>,
@@ -46,6 +48,10 @@ pub struct Settings {
     /// holds `owner`, their account is made owner as soon as it's there,
     /// through the audited `uz-iam iam` path (`first_owner.rs`, #205).
     pub first_owner: Option<String>,
+    /// Whether every account has to have an authenticator app (#300,
+    /// `APP_REQUIRED=1`). Off while it's rolled out: an account sets one up
+    /// when it likes, and logs in as before until then.
+    pub app_required: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -136,6 +142,8 @@ impl Settings {
                 .and_then(|n| n.trim().parse().ok())
                 .unwrap_or(crate::server::captcha::MAX_NUMBER),
             first_owner: var("FIRST_OWNER").map(|e| e.trim().to_string()),
+            app_required: var("APP_REQUIRED")
+                .is_some_and(|v| matches!(v.trim().to_lowercase().as_str(), "1" | "true")),
             public_url,
         })
     }

@@ -56,13 +56,11 @@ alone when it isn't told one.
 The database is the API's setting (see `lib/api/README.md`); mail and
 Stripe are IAM's (`lib/iam`, kept by the `iam` kube role).
 
-Signing up and logging in both take the password and then a six digit code
-mailed to the address, good for 10 minutes and five guesses. The account is
-only made once the code is right. A forgotten password is reset at
-`/forgot`: the address and a new password, then the code. The new password
-only takes once the code is right, and it logs the account out everywhere
-else. An address without an account gets the same answers and no mail, so
-the page doesn't tell who has one.
+Signing up and logging in happen at IAM (see `lib/iam/README.md`): the
+password, then a code from the account's authenticator app. A new account
+confirms its address with a mailed code first, and a forgotten password
+takes the mailed code and the app's. An address without an account gets the
+same answers and no mail, so the page doesn't tell who has one.
 
 ## Ship it
 

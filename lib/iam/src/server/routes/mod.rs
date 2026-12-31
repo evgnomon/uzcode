@@ -12,6 +12,7 @@
 //! management API needs `iam.manage`.
 
 mod account;
+mod authenticator;
 mod billing;
 mod manage;
 mod oidc;
@@ -45,6 +46,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/health", get(health))
         .merge(pages::routes())
         .merge(account::routes())
+        .merge(authenticator::routes())
         .merge(billing::routes())
         .merge(oidc::routes())
         .merge(passkeys::routes())

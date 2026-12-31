@@ -34,9 +34,20 @@ roles and groups you hold, and your passkeys (their public half only; the
 private half never leaves your device). We need it to let you in and to
 know what you may do. It stays while your account does.
 
+**Your authenticator app**: once you set one up, the secret it makes its
+codes from, encrypted with a key we keep apart from the database; when you
+set it up; whether you want a code by mail at login too; and your recovery
+codes, only as hashes, which can't be turned back into the codes. We need
+them to check that it's you logging in or setting a new password. They stay
+until you replace the app or delete your account. We never learn which app
+or phone you use. We mail you when an app is set up or replaced, or a
+recovery code is used.
+
 **Sessions**: a cookie that keeps you logged in, and a record of it on our
 side. A session lasts at most 30 days. The one-time codes we mail you work
-for 10 minutes, and passkey challenges for 5.
+for 10 minutes, and passkey challenges for 5. A login or a new password that
+waits for your app's code is kept for 10 minutes, and one that waits for you
+to set an app up for 30.
 
 **API keys**: the hash of each key you make (never the key itself), its
 name and its permissions. They stay until you revoke them or delete your
@@ -74,7 +85,7 @@ log because keeping the service safe is our legitimate interest
 
 - **Stripe** takes payments and keeps the invoices.
 
-Our mail (the codes we send you) goes out from our own mail server, on
+Our mail (the codes and notices we send you) goes out from our own mail server, on
 our own servers; no mailing service sees it.
 
 uzcode.ai runs on servers we rent from **Hetzner Online** in Germany
@@ -113,4 +124,4 @@ complain to the Swedish Authority for Privacy Protection
 When this notice changes, the date below changes too, and we'll tell you
 by mail if it's something that matters to you.
 
-**Last changed: 26 December 2026**
+**Last changed: 31 December 2026**

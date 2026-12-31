@@ -6,7 +6,8 @@ against the real API and IAM built from this checkout (scripts/e2e.sh
 starts them with their databases, and the console, and says where with
 CONSOLE, API, IAM_URL, IAM_LOG and IAM): see the console's own IAM answer
 and the API send logins to it, sign up and log in at IAM through
-the console with the mailed codes (read from IAM's log), find the hosts page open in their 7-day trial, get a host by
+the console with the mailed code (read from IAM's log) and an
+authenticator app they set up on the way, find the hosts page open in their 7-day trial, get a host by
 its one command (fake_host.FakeHost runs it, or with E2E_HOST=real the
 uzcoded of this checkout in a container, real_host.RealHost), which
 runs workspaces as the page asks by default and says so while its
@@ -27,8 +28,11 @@ tell them to run `uz`.
 
 On a live site (scripts/e2e_site.sh walks uzcode.ai every day) it's an
 account that's kept, not a new one: E2E_USER, E2E_EMAIL and E2E_PASSWORD
-say which, it signs up only with E2E_SIGNUP=1, and its codes are read from
-its mailbox over IMAP (mailbox.py: E2E_IMAP, E2E_MAIL_PASSWORD). The host is
+say which, it signs up only with E2E_SIGNUP=1, and its mailed codes are read
+from its mailbox over IMAP (mailbox.py: E2E_IMAP, E2E_MAIL_PASSWORD). The
+codes a login takes come from its authenticator app (authenticator.py), whose
+secret is E2E_APP_SECRET; without one it sets an app up, and leaves the
+secret in the file E2E_APP_SECRET_FILE. The host is
 one kept for it on this machine (E2E_HOST=kept, real_host.KeptHost). What
 needs IAM's database or a stand-in cloud (an API key's 403, Forgejo's
 access page, a host made at a provider, the trial running out) is left out
@@ -44,6 +48,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from authenticator import App
 from browser import browser, check, failures
 from fake_cloud import TOKEN as CLOUD_TOKEN, FakeCloud
 from fake_host import FakeHost
@@ -62,6 +67,8 @@ IAM = os.environ.get("IAM", "")
 # checkout in a container (real_host.py), which takes minutes, or with
 # "kept" the one kept on this machine for a live site.
 HOST = os.environ.get("E2E_HOST", "fake")
+APP = App(os.environ.get("E2E_APP_SECRET", ""))
+APP_SECRET_FILE = os.environ.get("E2E_APP_SECRET_FILE", "")
 CTRL, SHIFT = 2, 8
 TAG = os.urandom(3).hex()
 if SITE:
@@ -195,24 +202,76 @@ async def main():
                 await cdp.js("document.querySelector('[data-group=workers]')?.innerText"))
 
         # Sign up, at IAM: the console's sign up goes there, the code comes
-        # by mail, and it lands back on the console's account page.
+        # by mail, an authenticator app is set up, and it lands back on the
+        # console's account page.
         # Once its page's script is there too, or a form would go out as a plain GET.
-        at_iam = lambda section: cdp.js(f"location.origin === {IAM_URL!r} && document.readyState === 'complete' && !document.querySelector('#{section}')?.hidden")
+        at_iam = lambda section: cdp.js(f"location.origin === {IAM_URL!r} && document.readyState === 'complete' && document.querySelector('#{section}')?.hidden === false")
         on_console = lambda path: cdp.js(f"location.origin === {CONSOLE!r} && location.pathname === {path!r}")
 
-        async def log_in(n):
-            """Logs in at IAM with the `n`th code mailed."""
+        codes_mailed = 0
+
+        async def mailed_code():
+            """Types in the next code mailed."""
+            nonlocal codes_mailed
+            codes_mailed += 1
+            code = await mailed(codes_mailed)
+            check("a code is mailed", bool(code))
+            await fill("#code input[name=code]", code or "")
+            await button("Go on", "document.querySelector('#code')")
+
+        async def set_up_app():
+            """Sets up the authenticator app IAM's page shows. The secret
+            and the recovery codes go off the page as soon as they're read:
+            a failed run's screenshot is attached to an issue."""
+            secret = await soon(lambda: cdp.js("document.querySelector('#appsetup [data-field=secret]').textContent"))
+            drawn = await cdp.js("document.querySelector('#appsetup [data-field=qr] path').getAttribute('d')?.length > 1000")
+            await cdp.js("(() => { const f = (n) => document.querySelector(`#appsetup [data-field=${n}]`); f('secret').textContent = ''; f('uri').href = '#'; f('qr').querySelector('path').removeAttribute('d'); })()")
+            check("setting up an authenticator app shows its secret and a QR code", bool(secret) and bool(drawn))
+            APP.secret = "".join((secret or "").split())
+            await fill("#appsetup input[name=code]", await APP.code())
+            await button("Turn it on", "document.querySelector('#appsetup')")
+            shown = await soon(lambda: cdp.js("document.querySelectorAll('#recovery [data-field=codes] li').length"))
+            await cdp.js("document.querySelector('#recovery [data-field=codes]').replaceChildren()")
+            if shown and APP_SECRET_FILE:
+                with open(APP_SECRET_FILE, "w") as f:
+                    f.write(APP.secret)
+            check("a first code of it turns it on, with ten recovery codes", shown == 10, str(shown))
+            await button("I've saved them", "document.querySelector('#recovery')")
+
+        async def log_in():
+            """Logs in at IAM: the password, then the app's code. An account
+            that has no app yet gets a code by mail, and sets one up: on the
+            way in, or on its account page while IAM doesn't insist."""
             await cdp("Page.navigate", url=f"{CONSOLE}/login")
             check("the console's login is IAM's", await soon(lambda: at_iam("login"), 30 if SITE else 15), await cdp.js("location.href"))
             await fill("#login input[name=email]", EMAIL)
             await fill("#login input[name=password]", PASSWORD)
             await button("Log in", "document.querySelector('#login')")
-            code = await mailed(n)
-            check("logging in mails a code", bool(code))
-            await soon(lambda: at_iam("code"))
-            await fill("#code input[name=code]", code or "")
-            await button("Go on", "document.querySelector('#code')")
-            check("the code logs in", await soon(lambda: on_console("/account"), 30 if SITE else 15), await cdp.js("location.href"))
+            if APP.secret:
+                check("logging in asks for the app's code", await soon(lambda: at_iam("appcode"), 30 if SITE else 15), await cdp.js("location.href"))
+                await fill("#appcode input[name=code]", await APP.code())
+                await button("Go on", "document.querySelector('#appcode')")
+                check("the app's code logs in", await soon(lambda: on_console("/account"), 30 if SITE else 15), await cdp.js("location.href"))
+                return
+            check("without an app, logging in mails a code", await soon(lambda: at_iam("code")), await cdp.js("location.href"))
+            await mailed_code()
+
+            async def either():
+                return await at_iam("appsetup") or await on_console("/account")
+
+            await soon(either, 30 if SITE else 15)
+            if await at_iam("appsetup"):
+                await set_up_app()
+                check("and logs in", await soon(lambda: on_console("/account"), 30 if SITE else 15), await cdp.js("location.href"))
+                return
+            await cdp("Page.navigate", url=f"{IAM_URL}/")
+            await soon(lambda: at_iam("account"))
+            await button("Set up your app", "document.querySelector('#account')")
+            await soon(lambda: at_iam("appsetup"))
+            await set_up_app()
+            check("the account page says it's set up", await soon(lambda: cdp.js("document.querySelector('#account [data-field=app]').textContent.startsWith('Set up ')")))
+            await cdp("Page.navigate", url=f"{CONSOLE}/account")
+            await soon(lambda: on_console("/account"))
 
         if SIGNUP:
             check("the console's sign up is IAM's", await soon(lambda: at_iam("signup"), 30 if SITE else 15), await cdp.js("location.href"))
@@ -220,14 +279,18 @@ async def main():
             await fill("#signup input[name=email]", EMAIL)
             await fill("#signup input[name=password]", PASSWORD)
             await button("Sign up", "document.querySelector('#signup')")
-            code = await mailed(1)
-            check("signing up mails a code", bool(code))
-            await soon(lambda: at_iam("code"))
-            await fill("#code input[name=code]", code or "")
-            await button("Go on", "document.querySelector('#code')")
-            check("the code makes the account, back on the console", await soon(lambda: on_console("/account"), 30 if SITE else 15), await cdp.js("location.href"))
+            check("signing up mails a code", await soon(lambda: at_iam("code")), await cdp.js("location.href"))
+            await mailed_code()
+
+            async def setup_or_in():
+                return await at_iam("appsetup") or await on_console("/account")
+
+            await soon(setup_or_in, 30 if SITE else 15)
+            if await at_iam("appsetup"):
+                await set_up_app()
+            check("the account is made, back on the console", await soon(lambda: on_console("/account"), 30 if SITE else 15), await cdp.js("location.href"))
         else:
-            await log_in(1)
+            await log_in()
         check("the account page knows them", await soon(has(USER)))
         await no_uz("the account page")
 
@@ -236,7 +299,7 @@ async def main():
         await click('summary[aria-label="Menu"]')
         check("the menu logs out", await button("Log out", "document.querySelector('nav[aria-label=\"Site\"]')"))
         check("out of IAM too, and back home", await soon(lambda: on_console("/")), await cdp.js("location.href"))
-        await log_in(2)
+        await log_in()
 
         if not SITE:
             # An API key for registering hosts (#166): it enrolls a host, and

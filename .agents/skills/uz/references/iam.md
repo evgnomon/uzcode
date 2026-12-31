@@ -28,3 +28,6 @@ Each takes `--host IAM_HOST` and `--context CONTEXT`.
 `uz iam serve`, `migrate`, `import-api` and `uz-iam iam ...` are the server's
 side, on its database. The last one is how the first owner is made, or gets
 back in; it stands above the rules here, so leave it to the user.
+`uz-iam iam app EMAIL` says whether an account has its authenticator app, and
+its `remove` and `allow-reset` let someone back in who lost the app and the
+recovery codes, or the password before there was an app.
