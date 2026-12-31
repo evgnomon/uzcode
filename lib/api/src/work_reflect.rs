@@ -650,6 +650,15 @@ mod tests {
             project: None,
             part_of: None,
             worker: None,
+            alive_at: None,
+            silent: false,
+            budget_ms: Some(1),
+            budget_tokens: None,
+            used_ms: 0,
+            used_tokens: 0,
+            left_ms: Some(1),
+            left_tokens: None,
+            over_budget: None,
             created_at: now,
             updated_at: now,
         };
@@ -763,7 +772,7 @@ mod tests {
             .await
             .unwrap();
         store
-            .next_work_package(&drive, "", &[])
+            .next_work_package(&drive, "", &[], None)
             .await
             .unwrap()
             .unwrap();
@@ -790,7 +799,7 @@ mod tests {
             .await
             .unwrap();
         store
-            .next_work_package(&drive, "", &[])
+            .next_work_package(&drive, "", &[], None)
             .await
             .unwrap()
             .unwrap();

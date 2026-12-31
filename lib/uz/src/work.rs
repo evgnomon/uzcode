@@ -31,6 +31,7 @@ use sha2::{Digest, Sha256};
 
 use crate::login::{self, Login};
 
+pub mod budget;
 pub mod draft;
 pub mod rewrite;
 pub mod stats;
@@ -589,7 +590,10 @@ fn list_line(answer: &Value, p: &Value, width: usize) -> String {
         out += "  drafted";
     }
     if let Some(worker) = worker(p) {
-        out += &format!("  [{worker}]");
+        out += &match p["silent"].as_bool() {
+            Some(true) => format!("  [{worker}, silent since {}]", when(&p["alive_at"])),
+            _ => format!("  [{worker}]"),
+        };
     }
     if let Some(whole) = p["part_of"].as_str() {
         out += &format!("  part of {whole}");
@@ -719,13 +723,23 @@ fn wrapped(text: &str, by: &str, width: usize) -> String {
 }
 
 /// How many uz are at work, and which packages each is on: those in
-/// progress. One without a name (an API or a uz from before they had
+/// progress, and which of them the board doesn't hear any more. One without a name (an API or a uz from before they had
 /// them) counts by its package, as a uz is on one at a time.
 pub fn at_work_text(answer: &Value) -> String {
     let mut named: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     let mut unnamed = Vec::new();
+    let mut silent = String::new();
     for p in answer["packages"].as_array().into_iter().flatten() {
         if p["state"] != "in_progress" {
+            continue;
+        }
+        if p["silent"] == true {
+            silent += &format!(
+                "Silent since {}: {} on {}. The board gives it to another uz soon.\n",
+                when(&p["alive_at"]),
+                worker(p).unwrap_or("one with no name"),
+                text(&p["key"])
+            );
             continue;
         }
         match worker(p) {
@@ -735,7 +749,7 @@ pub fn at_work_text(answer: &Value) -> String {
     }
     let count = named.len() + unnamed.len();
     if count == 0 {
-        return "No uz at work.\n".into();
+        return format!("No uz at work.\n{silent}");
     }
     let on: Vec<String> = named
         .iter()
@@ -746,7 +760,7 @@ pub fn at_work_text(answer: &Value) -> String {
                 .map(|key| format!("one with no name on {key}")),
         )
         .collect();
-    format!("{count} uz at work: {}\n", on.join(", "))
+    format!("{count} uz at work: {}\n{silent}", on.join(", "))
 }
 
 /// The uz whose work a package is: the one on it while it's in progress,
@@ -811,7 +825,17 @@ pub fn head_text(answer: &Value, people: &BTreeMap<String, String>) -> String {
     if let Some(worker) = worker(answer) {
         out += &match text(&answer["state"]) {
             "review" => format!("handed in by the uz on {worker}\n"),
-            _ => format!("the uz on {worker} is on it\n"),
+            _ => match (answer["alive_at"].is_string(), answer["silent"].as_bool()) {
+                (true, Some(true)) => format!(
+                    "the uz on {worker} was on it, and has gone silent: last sign of life {}\n",
+                    when(&answer["alive_at"])
+                ),
+                (true, _) => format!(
+                    "the uz on {worker} is on it, last sign of life {}\n",
+                    when(&answer["alive_at"])
+                ),
+                _ => format!("the uz on {worker} is on it\n"),
+            },
         };
     }
     if let Some(whole) = answer["part_of"].as_str() {
@@ -832,6 +856,9 @@ pub fn head_text(answer: &Value, people: &BTreeMap<String, String>) -> String {
     }
     if let Some(held) = held(answer, Utc::now()) {
         out += &format!("{held}\n");
+    }
+    if let Some(line) = budget::line(answer) {
+        out += &format!("{line}\n");
     }
     if let Some(model) = answer["drafted_with"].as_str() {
         out += &format!(
@@ -1406,6 +1433,29 @@ mod tests {
             list_text(&json!({"packages": [p]})),
             "WP-3  in_progress     5  uz work  (uzcode/uzcode)  [dev-1]\n"
         );
+        p["alive_at"] = json!("2026-12-31T12:00:00Z");
+        let out = show_text(&p);
+        assert!(
+            out.contains("the uz on dev-1 is on it, last sign of life 2026-12-31 12:00 UTC\n"),
+            "{out}"
+        );
+        p["silent"] = json!(true);
+        let out = list_text(&json!({"packages": [p]}));
+        assert!(
+            out.ends_with("  [dev-1, silent since 2026-12-31 12:00 UTC]\n"),
+            "{out}"
+        );
+        let out = show_text(&p);
+        assert!(
+            out.contains("dev-1 was on it, and has gone silent"),
+            "{out}"
+        );
+        assert_eq!(
+            at_work_text(&json!({"packages": [p]})),
+            "No uz at work.\nSilent since 2026-12-31 12:00 UTC: dev-1 on WP-3. The board gives \
+             it to another uz soon.\n"
+        );
+        (p["alive_at"], p["silent"]) = (Value::Null, json!(false));
         p["events"][1]["worker"] = json!("dev-1");
         let out = show_text(&p);
         assert!(out.contains("\nthe uz on dev-1 is on it\n"), "{out}");

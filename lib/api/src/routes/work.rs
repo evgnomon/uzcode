@@ -14,7 +14,8 @@
 //!   under another (`crate::work::projects`): `work.propose`;
 //! - approving (with the sha256 of the body the approver was shown, and of
 //!   each part's that goes with it) and dropping: `work.approve`; the priority, what an approved package
-//!   needs, and the time a package waits for: `work.plan`;
+//!   needs, the time a package waits for, its budget, and what a day may use
+//!   (`crate::work::budgets`): `work.plan`;
 //! - taking the next package the caller has all the needs of
 //!   (`crate::work::needs`), handing it back when it turns out to lack one
 //!   or can only go on after a set time (`crate::work::hold`), parking (one in progress, or a coming one
@@ -23,7 +24,8 @@
 //!   proposing what its triage and review found missing, under its own
 //!   name, putting waiting proposals in plain words and in their projects,
 //!   and attaching each turn's session and the commits it pushed
-//!   (#229): `work.run`, drive's own; reading a session back, and what the
+//!   (#229), saying what its turn has used so far, and parking the package
+//!   that's past its budget: `work.run`, drive's own; reading a session back, and what the
 //!   sessions took (`/work/stats`, and on each package): `work.read`;
 //!   Several uz may run as drive at a time, each naming itself in
 //!   `X-Uz-Worker`: the package says which one took it, and while it's in
@@ -31,9 +33,10 @@
 //!   any other);
 //! - pushing as drive's own forge account (`crate::work_forge`): whether
 //!   there is one, and for the package a uz is on, being let into a
-//!   repository it names: `work.run`. Handing in opens the pull requests,
-//!   and accepting merges them first: one that can't be merged is a 409,
-//!   and the package stays in review;
+//!   repository it names, and having its work merged on its approval, once
+//!   the checks pass: `work.run`. Handing in opens the pull requests that
+//!   aren't yet, and accepting merges those still open first: one that
+//!   can't be merged is a 409, and the package stays in review;
 //! - answering a parked decision, and commenting, which drive reads the
 //!   same way the next time it takes the package: `work.answer`;
 //!   accepting or reopening a review, which a comment on one does too:
@@ -64,6 +67,7 @@ use crate::routes::access::Api;
 use crate::work::{
     self, Action, By, Edit, Event, Link, LinkKind, NewPackage, Relation, SessionStats, Trace,
     WorkError, WorkPackage, WorkSession,
+    budgets::{Budget, Day},
     hold::Hold,
     needs::{self, Worker},
     projects::{Place, Project},
@@ -76,6 +80,7 @@ pub fn routes(api: Api) -> Api {
         .post("/work/drive-key", "work.approve", drive_key)
         .post("/work/next", iam::WORK_RUN, next)
         .post("/work/proposals", iam::WORK_RUN, suggest)
+        .post("/work/limits", "work.plan", limit_day)
         .get("/work/stats", "work.read", stats)
         .get("/work/forge", iam::WORK_RUN, forge)
         .get("/work/{key}", "work.read", show)
@@ -86,7 +91,12 @@ pub fn routes(api: Api) -> Api {
         .post("/work/{key}/park", iam::WORK_RUN, park)
         .post("/work/{key}/needs", iam::WORK_RUN, need)
         .post("/work/{key}/hold", iam::WORK_RUN, hold)
+        .post("/work/{key}/alive", iam::WORK_RUN, alive)
+        .post("/work/{key}/return", iam::WORK_RUN, give_back)
+        .post("/work/{key}/usage", iam::WORK_RUN, usage)
+        .post("/work/{key}/over-budget", iam::WORK_RUN, over_budget)
         .post("/work/{key}/forge", iam::WORK_RUN, let_in)
+        .post("/work/{key}/merge", iam::WORK_RUN, merge)
         .post("/work/{key}/review", iam::WORK_RUN, review)
         .post("/work/{key}/events", iam::WORK_RUN, update)
         .post("/work/{key}/title", iam::WORK_RUN, retitle)
@@ -225,7 +235,8 @@ async fn drive_key(
 
 /// The board: its packages and the projects they're in, first to go first
 /// and why, the open packages each waits for, the uz that ask for work, and
-/// what each package in the backlog waits for that no running uz has, by key.
+/// what each package in the backlog waits for that no running uz has, by key,
+/// and what today has used of its limit.
 #[derive(Serialize)]
 struct BoardOut {
     packages: Vec<WorkPackage>,
@@ -233,6 +244,7 @@ struct BoardOut {
     blocked_by: BTreeMap<String, Vec<String>>,
     workers: Vec<Worker>,
     waits_for: BTreeMap<String, Vec<String>>,
+    day: Day,
 }
 
 /// A package with its log and links, and who each person in it is.
@@ -294,6 +306,7 @@ async fn list(
         blocked_by: board.blocked_by,
         workers,
         waits_for,
+        day: app.store.work_day().await?,
     }))
 }
 
@@ -370,8 +383,25 @@ struct ProposeIn {
     /// What it links to from the start.
     #[serde(default)]
     links: Vec<LinkIn>,
+    /// What it may use, two hours without one. Setting it takes `work.plan`
+    /// too.
+    budget: Option<BudgetIn>,
     #[serde(flatten)]
     place: PlaceIn,
+}
+
+/// An amount of working time in milliseconds, of tokens, or both; one left
+/// out has no limit.
+#[derive(Clone, Copy, Deserialize)]
+struct BudgetIn {
+    ms: Option<i64>,
+    tokens: Option<i64>,
+}
+
+impl From<BudgetIn> for Budget {
+    fn from(BudgetIn { ms, tokens }: BudgetIn) -> Self {
+        Budget { ms, tokens }
+    }
 }
 
 /// Where a package belongs; an empty name takes it out.
@@ -399,7 +429,7 @@ async fn propose(
     client: Client,
     Json(input): Json<ProposeIn>,
 ) -> AppResult<(StatusCode, Json<WorkPackage>)> {
-    if input.priority != 0 {
+    if input.priority != 0 || input.budget.is_some() {
         client.require("work.plan")?;
     }
     let links = input
@@ -416,6 +446,7 @@ async fn propose(
         drafted_with: input.drafted_with.as_deref(),
         links: &links,
         place: input.place.place(),
+        budget: input.budget.map(Budget::from),
     };
     let package = app
         .store
@@ -466,6 +497,7 @@ async fn suggest(
         drafted_with: None,
         links: &links,
         place: input.place.place(),
+        budget: None,
     };
     let package = app.store.create_work_package(&client.user_id, new).await?;
     if links.iter().any(|l| l.kind == LinkKind::ForgejoIssue) {
@@ -640,6 +672,7 @@ struct PlanIn {
     held_until: Option<String>,
     #[serde(default)]
     held_for: String,
+    budget: Option<BudgetIn>,
 }
 
 /// `text` as a time, RFC 3339 with its zone.
@@ -653,8 +686,9 @@ fn time(text: &str) -> AppResult<DateTime<Utc>> {
         })
 }
 
-/// When a package goes, and to which uz: its priority, what it needs, the
-/// time it waits for, or several of them. Its approval stands.
+/// When a package goes, to which uz and for how long: its priority, what it
+/// needs, the time it waits for, its budget, or several of them. Its
+/// approval stands.
 async fn plan(
     State(app): State<Arc<App>>,
     Client(client, _): Client,
@@ -666,6 +700,13 @@ async fn plan(
         package = Some(
             app.store
                 .set_work_package_needs(&key, &client.user_id, needs)
+                .await?,
+        );
+    }
+    if let Some(budget) = input.budget {
+        package = Some(
+            app.store
+                .set_work_package_budget(&key, &client.user_id, budget.into())
                 .await?,
         );
     }
@@ -691,8 +732,30 @@ async fn plan(
         );
     }
     package.map(Json).ok_or_else(|| {
-        AppError::bad_request("planning sets a priority, needs, or a time to wait for")
+        AppError::bad_request("planning sets a priority, needs, a time to wait for, or a budget")
     })
+}
+
+#[derive(Deserialize)]
+struct LimitIn {
+    #[serde(flatten)]
+    limit: BudgetIn,
+    /// Where a day begins and ends, like `Europe/Berlin`.
+    zone: Option<String>,
+}
+
+/// What all packages together may use in a day; with neither amount, as
+/// much as they like.
+async fn limit_day(
+    State(app): State<Arc<App>>,
+    Client(client, _): Client,
+    Json(input): Json<LimitIn>,
+) -> AppResult<Json<Day>> {
+    let day = app
+        .store
+        .set_work_day_limit(&client.user_id, input.limit.into(), input.zone.as_deref())
+        .await?;
+    Ok(Json(day))
 }
 
 /// What the uz that asks for work has; one from before this sends nothing,
@@ -703,6 +766,8 @@ struct NextIn {
     has: Vec<String>,
     /// The machine or workspace it runs on, when that isn't its name.
     machine: Option<String>,
+    /// The package it was on before, which it takes before any other.
+    first: Option<String>,
 }
 
 /// Drive taking the top unblocked backlog package it has all the needs of,
@@ -721,7 +786,7 @@ async fn next(
         .unwrap_or_default();
     let taken = app
         .store
-        .next_work_package(drive.by(), machine, &input.has)
+        .next_work_package(drive.by(), machine, &input.has, input.first.as_deref())
         .await?;
     Ok(match taken {
         Some(package) => {
@@ -816,6 +881,87 @@ async fn hold(
     Ok(Json(package))
 }
 
+/// The uz on a package saying it still is, every minute.
+async fn alive(
+    State(app): State<Arc<App>>,
+    drive: Drive,
+    Path(key): Path<String>,
+) -> AppResult<StatusCode> {
+    if app.store.work_package_alive(&key, drive.by()).await? {
+        work_reflect::queue(&app, &drive.id, &key).await;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct ReturnIn {
+    /// How its turn ended, and where the work so far is.
+    why: String,
+}
+
+/// The uz on a package giving it back: its turn was stopped, failed or was
+/// cut off. It's in the backlog again, still approved.
+async fn give_back(
+    State(app): State<Arc<App>>,
+    drive: Drive,
+    Path(key): Path<String>,
+    Json(input): Json<ReturnIn>,
+) -> AppResult<Json<WorkPackage>> {
+    let package = app
+        .store
+        .return_work_package(&key, drive.by(), &input.why)
+        .await?;
+    work_reflect::queue(&app, &drive.id, &package.key).await;
+    Ok(Json(package))
+}
+
+#[derive(Deserialize)]
+struct UsageIn {
+    /// The turn's own name: what it says again replaces what it said.
+    turn: String,
+    /// The working time it took so far, and its tokens.
+    ms: i64,
+    tokens: i64,
+}
+
+/// Drive saying what its turn on the package has used so far; the package
+/// with what's left.
+async fn usage(
+    State(app): State<Arc<App>>,
+    _: Drive,
+    Path(key): Path<String>,
+    Json(input): Json<UsageIn>,
+) -> AppResult<Json<WorkPackage>> {
+    let package = app
+        .store
+        .use_work_package(&key, &input.turn, input.ms, input.tokens)
+        .await?;
+    Ok(Json(package))
+}
+
+#[derive(Deserialize)]
+struct OverBudgetIn {
+    /// Where the work so far is.
+    #[serde(default)]
+    kept: String,
+}
+
+/// Drive parking the package it's on, past its budget: a person says how it
+/// goes on.
+async fn over_budget(
+    State(app): State<Arc<App>>,
+    drive: Drive,
+    Path(key): Path<String>,
+    Json(input): Json<OverBudgetIn>,
+) -> AppResult<Json<WorkPackage>> {
+    let package = app
+        .store
+        .park_over_budget(&key, drive.by(), &input.kept)
+        .await?;
+    work_reflect::queue(&app, &drive.id, &package.key).await;
+    Ok(Json(package))
+}
+
 /// A link as it's asked for.
 #[derive(Deserialize)]
 struct LinkIn {
@@ -865,6 +1011,29 @@ async fn let_in(
     Ok(Json(
         work_forge::grant(&app, &package, input.repo.as_deref()).await?,
     ))
+}
+
+#[derive(Serialize)]
+struct MergedOut {
+    /// The pull requests merged now, `owner/name#N`.
+    merged: Vec<String>,
+}
+
+/// The work of the package drive is on, merged on its approval: that one
+/// was a person's yes to exactly this work, so nobody is asked again. A 409
+/// says what's in the way: a conflict, or checks that fail or still run.
+async fn merge(
+    State(app): State<Arc<App>>,
+    drive: Drive,
+    Path(key): Path<String>,
+) -> AppResult<Json<MergedOut>> {
+    let package = app
+        .store
+        .work_package_on(&key, drive.by(), "merged")
+        .await?;
+    let merged = work_forge::merge_approved(&app, &package, drive.by()).await?;
+    work_reflect::queue(&app, &drive.id, &package.key).await;
+    Ok(Json(MergedOut { merged }))
 }
 
 #[derive(Deserialize)]
@@ -1515,6 +1684,18 @@ mod tests {
             .await;
         let why = answer.body["detail"].as_str().unwrap();
         assert!(why.contains("no forge account"), "{why}");
+        let answer = b
+            .step(
+                "drive",
+                post.clone(),
+                &path("/merge"),
+                None,
+                iam::WORK_RUN,
+                StatusCode::CONFLICT,
+            )
+            .await;
+        let why = answer.body["detail"].as_str().unwrap();
+        assert!(why.contains("no forge account"), "{why}");
         let summary = json!({
             "summary": "added them",
             "links": [{"kind": "commit", "target": "uzcode/uzcode@bb9e5a17"}],
@@ -1627,6 +1808,91 @@ mod tests {
             .await;
         assert_eq!(answer.body["state"], "dropped");
         b.last_is(&other, "owner", K::Transition).await;
+    }
+
+    /// A person sets the budget and the day's limit, drive says what it used
+    /// and parks what's past it, and neither does the other's.
+    #[tokio::test]
+    async fn budgets_are_set_by_people_and_reported_by_drive() {
+        use work::EventKind as K;
+        let Some(t) = testing::app(|_| {}).await else {
+            return;
+        };
+        let b = board(&t.app).await;
+        let (get, post, ok) = (Method::GET, Method::POST, StatusCode::OK);
+        let minute = json!({"title": "A minute", "body": "do it", "budget": {"ms": 60_000}});
+        let answer = b
+            .call("reviewer", &post, "/work", Some(minute.clone()))
+            .await;
+        assert_eq!(answer.status, StatusCode::FORBIDDEN, "{}", answer.body);
+        let made = b.call("owner", &post, "/work", Some(minute)).await;
+        assert_eq!(made.body["budget_ms"], 60_000, "{}", made.body);
+        let key = made.body["key"].as_str().unwrap().to_string();
+        let path = |tail: &str| format!("/work/{key}{tail}");
+        let budget = json!({"budget": {"ms": 60_000, "tokens": 5000}});
+        let plan = path("/plan");
+        let answer = b
+            .step("owner", post.clone(), &plan, Some(budget), "work.plan", ok)
+            .await;
+        assert_eq!(answer.body["left_tokens"], 5000, "{}", answer.body);
+        b.last_is(&key, "owner", K::Edit).await;
+        let sha = json!({"sha": work::body_sha("do it")});
+        b.call("owner", &post, &path("/approve"), Some(sha)).await;
+        b.call("drive", &post, "/work/next", None).await;
+
+        let early = b
+            .call("drive", &post, &path("/over-budget"), Some(json!({})))
+            .await;
+        assert_eq!(early.status, StatusCode::CONFLICT, "{}", early.body);
+        let used = json!({"turn": "20261231-101500-dev", "ms": 61_000, "tokens": 4000});
+        let answer = b
+            .step(
+                "drive",
+                post.clone(),
+                &path("/usage"),
+                Some(used),
+                iam::WORK_RUN,
+                ok,
+            )
+            .await;
+        assert_eq!(answer.body["left_ms"], -1000, "{}", answer.body);
+        let answer = b
+            .step(
+                "drive",
+                post.clone(),
+                &path("/over-budget"),
+                Some(json!({"kept": "on wp-1"})),
+                iam::WORK_RUN,
+                ok,
+            )
+            .await;
+        assert_eq!(answer.body["state"], "parked", "{}", answer.body);
+        assert_eq!(answer.body["over_budget"], "asked");
+        b.last_is(&key, "drive", K::Decision).await;
+
+        let limit = json!({"ms": 60_000, "zone": "Europe/Berlin"});
+        let day = b
+            .step(
+                "owner",
+                post.clone(),
+                "/work/limits",
+                Some(limit),
+                "work.plan",
+                ok,
+            )
+            .await;
+        assert_eq!(day.body["paused"], true, "{}", day.body);
+        let listed = b.call("reviewer", &get, "/work", None).await.body;
+        assert_eq!(listed["day"]["used_ms"], 61_000, "{listed}");
+        assert_eq!(listed["day"]["limit_ms"], 60_000);
+        let again = json!({"answer": "1"});
+        b.call("owner", &post, &path("/answer"), Some(again)).await;
+        let none = b.call("drive", &post, "/work/next", None).await;
+        assert_eq!(none.status, StatusCode::NO_CONTENT, "{}", none.body);
+        b.call("owner", &post, "/work/limits", Some(json!({})))
+            .await;
+        let taken = b.call("drive", &post, "/work/next", None).await;
+        assert_eq!(taken.body["left_ms"], 60_000, "{}", taken.body);
     }
 
     /// Drive's runway and review (#228): it proposes under its own name,
@@ -1745,7 +2011,10 @@ mod tests {
             ("/review", json!({"summary": "done"})),
             ("/park", json!({"question": "which?"})),
             ("/title", json!({"title": "Better"})),
+            ("/return", json!({"why": "stopped"})),
+            ("/alive", json!({})),
             ("/forge", json!({})),
+            ("/merge", json!({})),
         ] {
             let refused = uz("dev-2", &path(tail), body.clone()).await;
             assert_eq!(
@@ -1765,6 +2034,17 @@ mod tests {
                 refused.body
             );
         }
+        let there = uz("dev-1", &path("/alive"), json!({})).await;
+        assert_eq!(there.status, StatusCode::NO_CONTENT, "{}", there.body);
+        let shown = b.call("owner", &Method::GET, &path(""), None).await;
+        assert!(shown.body["alive_at"].is_string(), "{}", shown.body);
+        assert_eq!(shown.body["silent"], false);
+        // Given back, and taken up again before the third by the one that had it.
+        let back = uz("dev-1", &path("/return"), json!({"why": "stopped"})).await;
+        assert_eq!(back.body["state"], "backlog", "{}", back.body);
+        let first = json!({"first": key});
+        let again = uz("dev-1", "/work/next", first).await;
+        assert_eq!(again.body["key"], key);
         // Anyone at drive may write in the log, which names them.
         let noted = uz("dev-2", &path("/events"), json!({"body": "seen"})).await;
         assert_eq!(noted.status, StatusCode::NO_CONTENT, "{}", noted.body);
@@ -1779,7 +2059,10 @@ mod tests {
             .into_iter()
             .map(|e| e.worker.unwrap_or_default())
             .collect();
-        assert_eq!(wrote, ["", "", "dev-1", "dev-2", "dev-1", "dev-1"]);
+        assert_eq!(
+            wrote,
+            ["", "", "dev-1", "dev-1", "dev-1", "dev-2", "dev-1", "dev-1"]
+        );
 
         // Reopened, whoever takes it next has it; one without a name leaves
         // it to any.
@@ -2306,8 +2589,9 @@ mod tests {
     }
 
     /// uz itself, driving on this API against a real forge: a package on a
-    /// scratch repository ends as a linked pull request, its primary branch
-    /// untouched until someone accepts it. It takes `make test-db`, `make
+    /// scratch repository arrives as a linked pull request and is merged on
+    /// its approval, in the same turn and with nobody asked, while the
+    /// primary branch takes no push. It takes `make test-db`, `make
     /// test-forge` and a built `uz` (UZCODE_AGENT_TEST_UZ).
     #[tokio::test]
     async fn uz_drives_a_package_to_a_pull_request_and_its_merge() {
@@ -2335,6 +2619,8 @@ mod tests {
                 bash("git push origin HEAD:trunk; echo hook $?"),
                 bash("git -c core.hooksPath=/dev/null push origin HEAD:trunk; echo forge $?"),
                 bash("git push -q origin wp-1; echo own $?"),
+                ("drive", json!({"action": "merge"})),
+                bash("git fetch -q && git show origin/trunk:hello && echo live $?"),
             ]
         })
         .await;
@@ -2359,14 +2645,20 @@ mod tests {
         let path = format!("/work/WP-1/sessions/{session}");
         let session = b.call("owner", &Method::GET, &path, None).await.body;
         let session = session.to_string();
-        for said in ["hook 1", "forge 1", "own 0"] {
+        let merged = format!("merged {repo}#1");
+        for said in ["hook 1", "forge 1", "own 0", &merged, "live 0"] {
             assert!(session.contains(said), "{said}: {session}");
         }
         assert!(
             !session.contains(real.token("drive")),
             "the token is on the board"
         );
-        assert_eq!(real.tip(&repo, "trunk").await, before, "trunk moved");
+        assert_ne!(real.tip(&repo, "trunk").await, before, "not merged");
+        let events = b.events("WP-1").await;
+        assert!(
+            !events.iter().any(|e| e.kind == work::EventKind::Decision),
+            "someone was asked: {events:?}"
+        );
         // Its own setup is as it was.
         let now = std::fs::read_to_string(home.path().join(".gitconfig")).unwrap();
         assert_eq!(now, Driving::own_git(&real));

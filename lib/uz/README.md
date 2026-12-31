@@ -859,13 +859,15 @@ uz work place WP-4 --part-of WP-3                # approved with WP-3, done befo
 uz work                                          # the board by project, and why each has its turn
 ```
 
-What drive made comes to you as a pull request. It works on a branch per
-package (`wp-3`), under a forge account of its own, `uz-drive`, and hands the
-package in with the pull request linked. Read it, then say what you think:
+Your approval is the only yes drive needs. It works on a branch per package
+(`wp-3`), under a forge account of its own, `uz-drive`, opens a pull request,
+merges it once its checks pass, puts it live, and shows you the result. No
+more "may I merge this?". Want to read one first? Say so in its brief, and
+that one waits for you:
 
 ```sh
 uz work show WP-3                       # its summary, its pull request, its commits
-uz work accept WP-3                     # merges it, and the package is done
+uz work accept WP-3                     # done; merges what still waited for you
 uz work reopen WP-3 'and a test for it' # another turn on the same branch
 ```
 
@@ -901,6 +903,24 @@ subagent with its own tokens and largest context, and the jobs it ran in the
 background. The package's page on the board has the same, so you can watch it
 add up after each turn. Sessions from before uz counted show their requests,
 tool calls and time.
+
+And you don't have to keep an eye on the clock. Each package has a budget,
+two hours of work unless you say otherwise, in time, in tokens or both:
+
+```sh
+uz work budget WP-3                          # what it may use, and what it used
+uz work budget WP-3 --time 4h                # give it longer
+uz work budget WP-3 --time none --tokens 5M  # or count tokens instead
+uz work limit --time 8h --tokens 50M         # all of them together, for a day
+```
+
+When a package runs out, uz stops there, pushes what it has to the package's
+branch, and asks you: the same again, or split the rest into smaller packages
+you can say yes or no to? Only work counts, so a package can wait for your
+answer all weekend and lose nothing. The limit for a day is there if you want
+one: once it's reached, uz finishes what it's on and starts nothing new until
+midnight. Every summary ends with the time and tokens it took. (Want to see
+it happen? `lib/uz/scripts/budget-test.py` gives a real uz one minute.)
 
 One uz takes one package at a time. More on the board than one can get
 through? Run a few, each in a workspace on your cluster:
@@ -962,7 +982,14 @@ data:
 Changed it? `uz ws up dev-1 --drive` again takes it there. `uz --drive` on your own machine joins in just the same, two side by side
 as well; it goes by the machine's name, or `--drive-name` (`UZ_DRIVE_NAME`,
 `drive_name:`). One that's restarted in the middle of a package picks it up
-again.
+again, and a summary it couldn't hand in yet is handed in then.
+
+In progress means a uz is on it right now: each says so every minute, and
+`uz work show WP-3` and the console tell you when that was last. A turn that's
+stopped, fails or crashes puts its package back in the backlog with the reason,
+still approved, for that uz or any other to take. And when a uz is gone for
+good, the board notices after a quarter of an hour and does the same, so you
+never have to go looking for stuck ones.
 
 Want a few on your own machine without a terminal for each? Ask for as many
 as you like, up to 64:

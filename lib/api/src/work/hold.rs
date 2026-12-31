@@ -206,7 +206,10 @@ mod tests {
     }
 
     async fn next(store: &Store, by: By<'_>) -> Option<WorkPackage> {
-        store.next_work_package(by, "desk", &[]).await.unwrap()
+        store
+            .next_work_package(by, "desk", &[], None)
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
