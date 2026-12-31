@@ -611,6 +611,8 @@ mod tests {
             body: "the body stays on the package".into(),
             repo: Some("uzcode/uzcode".into()),
             needs: Vec::new(),
+            held_until: None,
+            held_for: None,
             state: State::Done,
             priority: 0,
             created_by: Uuid::nil(),

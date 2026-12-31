@@ -259,5 +259,6 @@ The tests that need Postgres run against `make test-db` (podman, port
   uz may run as drive at a time, each naming itself in the `X-Uz-Worker` header.
   `src/work/projects.rs`: the packages for one result, a package's parts, and the score that says
   which project goes first. `src/work/needs.rs`: what a package needs, what each uz has, and who waits for what.
+  `src/work/hold.rs`: a package that waits until a set time.
 - `../cloud/` — Hetzner and UpCloud clients (the `cloud` crate, shared with the autoscaler).
 - `src/routes/` — the JSON API.

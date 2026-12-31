@@ -13,11 +13,11 @@
 //! - proposing and editing, linking, and putting a package in a project or
 //!   under another (`crate::work::projects`): `work.propose`;
 //! - approving (with the sha256 of the body the approver was shown, and of
-//!   each part's that goes with it) and dropping: `work.approve`; the priority, and what an approved package
-//!   needs: `work.plan`;
+//!   each part's that goes with it) and dropping: `work.approve`; the priority, what an approved package
+//!   needs, and the time a package waits for: `work.plan`;
 //! - taking the next package the caller has all the needs of
-//!   (`crate::work::needs`), handing it back when it turns out to lack one,
-//!   parking (one in progress, or a coming one
+//!   (`crate::work::needs`), handing it back when it turns out to lack one
+//!   or can only go on after a set time (`crate::work::hold`), parking (one in progress, or a coming one
 //!   from the backlog), handing in for review, writing updates, giving the
 //!   package in progress a better title and
 //!   proposing what its triage and review found missing, under its own
@@ -48,6 +48,7 @@ use axum::extract::{FromRequestParts, Path, Query, State};
 use axum::http::StatusCode;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -58,6 +59,7 @@ use crate::routes::access::Api;
 use crate::work::{
     self, Action, By, Edit, Event, Link, LinkKind, NewPackage, Relation, SessionStats, Trace,
     WorkError, WorkPackage, WorkSession,
+    hold::Hold,
     needs::{self, Worker},
     projects::{Place, Project},
 };
@@ -77,6 +79,7 @@ pub fn routes(api: Api) -> Api {
         .post("/work/{key}/plan", "work.plan", plan)
         .post("/work/{key}/park", iam::WORK_RUN, park)
         .post("/work/{key}/needs", iam::WORK_RUN, need)
+        .post("/work/{key}/hold", iam::WORK_RUN, hold)
         .post("/work/{key}/review", iam::WORK_RUN, review)
         .post("/work/{key}/events", iam::WORK_RUN, update)
         .post("/work/{key}/title", iam::WORK_RUN, retitle)
@@ -623,10 +626,26 @@ async fn drop(
 struct PlanIn {
     priority: Option<i32>,
     needs: Option<Vec<String>>,
+    /// The time it waits for (RFC 3339), with what it waits for in
+    /// `held_for`; empty to let it go now.
+    held_until: Option<String>,
+    #[serde(default)]
+    held_for: String,
 }
 
-/// When a package goes, and to which uz: its priority, what it needs, or
-/// both. Its approval stands.
+/// `text` as a time, RFC 3339 with its zone.
+fn time(text: &str) -> AppResult<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(text.trim())
+        .map(|at| at.with_timezone(&Utc))
+        .map_err(|_| {
+            AppError::bad_request(format!(
+                "a time to wait for is like 2027-01-31T14:30:00Z, not {text:?}"
+            ))
+        })
+}
+
+/// When a package goes, and to which uz: its priority, what it needs, the
+/// time it waits for, or several of them. Its approval stands.
 async fn plan(
     State(app): State<Arc<App>>,
     Client(client, _): Client,
@@ -648,9 +667,23 @@ async fn plan(
                 .await?,
         );
     }
-    package
-        .map(Json)
-        .ok_or_else(|| AppError::bad_request("planning sets a priority, needs, or both"))
+    if let Some(until) = &input.held_until {
+        let hold = match until.trim() {
+            "" => None,
+            until => Some(Hold {
+                until: time(until)?,
+                what: &input.held_for,
+            }),
+        };
+        package = Some(
+            app.store
+                .set_work_package_hold(&key, &client.user_id, hold)
+                .await?,
+        );
+    }
+    package.map(Json).ok_or_else(|| {
+        AppError::bad_request("planning sets a priority, needs, or a time to wait for")
+    })
 }
 
 /// What the uz that asks for work has; one from before this sends nothing,
@@ -738,6 +771,37 @@ async fn need(
             &input.note,
             input.has.as_deref(),
         )
+        .await?;
+    work_reflect::queue(&app, &drive.id, &package.key).await;
+    Ok(Json(package))
+}
+
+#[derive(Deserialize)]
+struct HoldIn {
+    /// RFC 3339.
+    until: String,
+    /// What it waits for, in a line.
+    what: String,
+    /// Where the work so far is.
+    #[serde(default)]
+    note: String,
+}
+
+/// Drive naming a time a package can only go on after: the one it's on goes
+/// back to the backlog, and `next` gives it to a uz again once it's then.
+async fn hold(
+    State(app): State<Arc<App>>,
+    drive: Drive,
+    Path(key): Path<String>,
+    Json(input): Json<HoldIn>,
+) -> AppResult<Json<WorkPackage>> {
+    let hold = Hold {
+        until: time(&input.until)?,
+        what: &input.what,
+    };
+    let package = app
+        .store
+        .hold_work_package(&key, drive.by(), hold, &input.note)
         .await?;
     work_reflect::queue(&app, &drive.id, &package.key).await;
     Ok(Json(package))
@@ -1709,6 +1773,59 @@ mod tests {
         );
         let has = json!({"has": ["kube:core", "os:linux"], "machine": "desk"});
         let taken = b.call("drive", &post, "/work/next", Some(has)).await;
+        assert_eq!(taken.body["key"], key.as_str(), "{}", taken.body);
+    }
+
+    /// A package held until a set time: who may hold it, and what the board
+    /// says of it meanwhile.
+    #[tokio::test]
+    async fn a_package_waits_until_a_set_time() {
+        let Some(t) = testing::app(|_| {}).await else {
+            return;
+        };
+        let b = board(&t.app).await;
+        let (get, post) = (Method::GET, Method::POST);
+        let body = json!({"body": "delete the old bastion"});
+        let made = b.call("owner", &post, "/work", Some(body)).await;
+        let key = made.body["key"].as_str().unwrap().to_string();
+        let path = |tail: &str| format!("/work/{key}{tail}");
+        let sha = json!({"sha": work::body_sha("delete the old bastion")});
+        b.call("owner", &post, &path("/approve"), Some(sha)).await;
+        b.call("drive", &post, "/work/next", None).await;
+
+        let until = (Utc::now() + chrono::Duration::hours(26)).to_rfc3339();
+        let hold = json!({"until": until, "what": "a day since it was switched off"});
+        let refused = b
+            .call("owner", &post, &path("/hold"), Some(hold.clone()))
+            .await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+        for bad in ["tomorrow", "2027-01-31", "2020-01-31T14:30:00Z"] {
+            let bad = json!({"until": bad, "what": "x"});
+            let refused = b.call("drive", &post, &path("/hold"), Some(bad)).await;
+            assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+        }
+        let held = b.call("drive", &post, &path("/hold"), Some(hold)).await;
+        assert_eq!(held.status, StatusCode::OK, "{}", held.body);
+        assert_eq!(held.body["state"], "backlog");
+        let none = b.call("drive", &post, "/work/next", None).await;
+        assert_eq!(none.status, StatusCode::NO_CONTENT, "{}", none.body);
+        let seen = b.call("owner", &get, "/work", None).await;
+        let shown = &seen.body["packages"][0];
+        assert_eq!(shown["held_for"], "a day since it was switched off");
+        assert!(shown["held_until"].is_string(), "{shown}");
+
+        // A person who plans sets it, and lets it go; drive doesn't.
+        let free = json!({"held_until": ""});
+        let refused = b
+            .call("drive", &post, &path("/plan"), Some(free.clone()))
+            .await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN);
+        let later = json!({"held_until": "2020-01-31T14:30:00Z", "held_for": "x"});
+        let refused = b.call("owner", &post, &path("/plan"), Some(later)).await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+        let freed = b.call("owner", &post, &path("/plan"), Some(free)).await;
+        assert_eq!(freed.body["held_until"], Value::Null, "{}", freed.body);
+        let taken = b.call("drive", &post, "/work/next", None).await;
         assert_eq!(taken.body["key"], key.as_str(), "{}", taken.body);
     }
 
