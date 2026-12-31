@@ -3,7 +3,11 @@
 ## uz work
 
 The board of work packages. A package has a body, which is all the uz that
-takes it gets to read, so it has to say everything the work needs. It goes
+takes it gets to read, and what a person says yes to: 120 plain words at most
+(the API refuses more), as Today (what's wrong), After (what's true once it's
+done), Limits (what must not happen) and Proof (how it shows), without file or
+function names. The packages for one result form a project, and a package can
+be part of another, approved with it and done before it. A package goes
 from proposal to backlog once approved, a uz that drives takes it, may park
 it with a question, and hands it in for review.
 
@@ -13,6 +17,10 @@ uz work list --state backlog
 uz work show WP-3                        # body, approval, open question, links and log
 uz work propose --repo uzcode/uzcode --title 'uz work' --body-file brief.md
 uz work propose --body 'Let uz work list the parked packages first'
+uz work propose --body-file brief.md --project 'Pages load fast'   # or P-3, one there is
+uz work place WP-3 --project 'Pages load fast'   # the approval stands
+uz work place WP-4 --part-of WP-3        # a part of it; '' takes it out
+uz work rewrite --dry-run                # long proposals in plain words, packages by result
 uz work propose --body-file deploy.md --needs kube:core,tool:podman
 uz work draft uzcode/uzcode#225 --dry-run  # a model writes proposals from issues
 uz work edit -h                          # a new title or body; a new body clears the approval
@@ -29,7 +37,7 @@ These decide something, so they are the user's to call. Run them only when
 they said so:
 
 ```bash
-uz work approve WP-3 --sha 3f2a9c01b4d7  # exactly the body with that sha256
+uz work approve WP-3 --sha 3f2a9c01b4d7  # exactly the body with that sha256; one --sha more for each part
 uz work answer WP-3 --option 2           # or the answer as text; without one, shows the question
 uz work accept WP-3                      # the review is done
 uz work reopen WP-3 the tests are missing
@@ -38,7 +46,7 @@ uz work drop WP-3
 
 Without `--sha`, `approve` prints the body and its sha256, and approves
 nothing from the agent, as there is no terminal to ask on. Show the user that
-body, and pass its sha once they said yes.
+body, and its parts' when it has any, and pass their shas once they said yes.
 
 A need is a kind and a name: `kube:` a kubeconfig context, `secret:` one that
 `uz secret keyring check` finds, `tool:` a command, `arch:amd64`/`arch:arm64`,
@@ -54,7 +62,9 @@ the new one: `ask: true`. Don't use `--print` unless asked.
 ## uz --drive
 
 A uz that works through the approved packages, a fresh context for each. It
-picks the next one itself; there is no flag to tell it which.
+picks the next one itself: from the project with the highest score (its
+highest priority, a point for each day it waited, 2 more once it's started).
+There is no flag to tell it which; `uz work` says why each has its turn.
 
 ```bash
 uz ws up dev-1 --drive                   # one in a workspace, around the clock
