@@ -161,9 +161,12 @@ pub(super) const NAMESPACE: &str = "console";
 /// answers, comments, drive's summaries) name commands and quote code, like
 /// a forge's, so their bodies aren't read either: a hand-in turned down here
 /// left its package in progress. Who may write them is the API's to check.
+/// That's on the API's names only (`api.`, the first rule of the chain): the
+/// console's own site has a page at `/work`, which takes no text.
 pub(super) const WAF_DIRECTIVES: &[&str] = &[
     r#"SecRule REQUEST_FILENAME "@streq /hosts/heartbeat" "id:10100,phase:1,pass,nolog,ctl:requestBodyAccess=Off""#,
-    r#"SecRule REQUEST_FILENAME "@rx ^/work(/|$)" "id:10102,phase:1,pass,nolog,ctl:requestBodyAccess=Off""#,
+    r#"SecRule REQUEST_HEADERS:Host "@rx (?i)^api\." "id:10102,phase:1,pass,nolog,chain""#,
+    r#"SecRule REQUEST_FILENAME "@rx ^/work(/|$)" "ctl:requestBodyAccess=Off""#,
     r#"SecAction "id:10101,phase:1,pass,nolog,setvar:'tx.allowed_methods=GET HEAD POST OPTIONS PUT PATCH DELETE'""#,
 ];
 const NAME: &str = "console";

@@ -312,6 +312,25 @@ pub fn forge() -> Result<String> {
     }
 }
 
+/// What to say when it wasn't the API that turned a call down but the web
+/// application firewall at the edge in front of it (#258): that one answers
+/// with a bare status, while the API's own refusals always have a `detail`.
+/// `None` when the answer is the API's.
+pub fn edge_refused(api: &str, status: StatusCode, answer: &Value) -> Option<String> {
+    let why = match status {
+        StatusCode::FORBIDDEN => "its firewall took something in it for an attack",
+        StatusCode::PAYLOAD_TOO_LARGE => "it's more than its firewall lets through",
+        _ => return None,
+    };
+    answer.is_null().then(|| {
+        format!(
+            "the edge in front of {api} refused this before it reached the work board: {why} \
+             ({}, with no detail). Nothing was written, and no permission is missing",
+            status.as_u16()
+        )
+    })
+}
+
 /// The board on one API, with the user's login at IAM.
 pub struct Board {
     api: String,
@@ -397,6 +416,9 @@ impl Board {
             }
             if status.is_success() {
                 return Ok(answer);
+            }
+            if let Some(why) = edge_refused(&self.api, status, &answer) {
+                bail!("{why}");
             }
             match answer["detail"].as_str() {
                 Some(detail) => bail!("{detail}"),
@@ -1463,6 +1485,18 @@ mod tests {
         p["state"] = json!("review");
         let out = show_text(&p);
         assert!(out.contains("\nhanded in by the uz on dev-1\n"), "{out}");
+    }
+
+    #[test]
+    fn a_refusal_from_the_edge_is_told_from_the_apis() {
+        let api = "https://api.example.com";
+        let edge = edge_refused(api, StatusCode::FORBIDDEN, &Value::Null).unwrap();
+        assert!(edge.contains("the edge in front of https://api.example.com refused"));
+        assert!(edge.contains("no permission is missing"), "{edge}");
+        assert!(edge_refused(api, StatusCode::PAYLOAD_TOO_LARGE, &Value::Null).is_some());
+        let missing = json!({"detail": "You need work.propose", "missing": "work.propose"});
+        assert_eq!(edge_refused(api, StatusCode::FORBIDDEN, &missing), None);
+        assert_eq!(edge_refused(api, StatusCode::NOT_FOUND, &Value::Null), None);
     }
 
     #[test]
