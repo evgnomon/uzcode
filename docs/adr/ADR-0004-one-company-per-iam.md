@@ -13,6 +13,13 @@ Copyright (C) The uzcode Authors (see AUTHORS)
 - **Related:** #204 (strategy notes), #205, #206, #207;
   [ADR-0003](ADR-0003-identity-and-access.md) (identity and access, which this follows),
   [ADR-0001](ADR-0001-network-zoning-and-cluster-topology.md) (the `staff` zone)
+- **Replaced in part by:** [ADR-0008](ADR-0008-no-environment-no-action.md).
+  uzcode.ai is for daily work too, not only for bootstrapping; what's on it
+  belongs to each environment's owner, not all to Clusterlean; a cluster gets
+  an IAM of its own with a deployment of its own, not from day one; and a grant
+  has a scope, the environment. The parts it replaces are marked below. The
+  rest stands: IAM found by its endpoint, your own domain, the owner tier, no
+  climbing, and the audit trail.
 - **Replaces:** the tenant design of the closed milestone "Tenants: every grant has a scope"
 
 ## Context
@@ -79,12 +86,22 @@ What's there today:
 
 ### Mono-tenant
 
+> **Replaced by [ADR-0008](ADR-0008-no-environment-no-action.md).** uzcode.ai
+> has environments, each its owner's, and Clusterlean's is one of them. What
+> stays: nobody gets into Clusterlean's without a grant from someone who has it,
+> and IAM itself has no tenants.
+
 uzcode.ai and iam.clusterlean.com belong to Clusterlean AB, and
 everything on them is Clusterlean's: its hosts, its clusters, its
 people. Nobody outside Clusterlean gets a shell on anything there, and
 iam.clusterlean.com hosts no other company's tenant.
 
 ### IDs on uzcode.ai are for bootstrapping and accountability
+
+> **Replaced by [ADR-0008](ADR-0008-no-environment-no-action.md).** An account
+> is for bootstrapping an environment, running it and working in it every day.
+> What stays: the account says who asked and who answers for it, and a cluster
+> keeps running without uzcode.ai.
 
 An identity on uzcode.ai (at iam.clusterlean.com) is what lets us
 bootstrap someone's cluster: they make an account, add their hosts and
@@ -95,6 +112,11 @@ It is not their cluster's identity. Once bootstrapped, their cluster
 doesn't need uzcode.ai at all.
 
 ### One company per IAM, pluggable
+
+> **Replaced in part by [ADR-0008](ADR-0008-no-environment-no-action.md).** This
+> is how it is for whoever runs a deployment of their own. On uzcode.ai the
+> account at iam.clusterlean.com is the default, and a cluster bootstrapped
+> there gets no IAM of its own: the third point below no longer holds for it.
 
 - A customer runs its own IAM, from the same free source, on its own
   endpoint (`iam.theircompany.com`). Nobody at Clusterlean can see into
@@ -123,6 +145,11 @@ one by one, when they come up (#205).
 
 ### No tenancy until someone needs it
 
+> **Replaced in part by [ADR-0008](ADR-0008-no-environment-no-action.md).**
+> Someone needs it now: a grant is in an environment, and that lives in the API.
+> `lib/iam` still has no tenants, no platform roles and no projects, and its own
+> roles have no scope.
+
 `lib/iam` may grow tenants, groups made at run time and service accounts
 later. Today nothing uses them, so we don't build them: no scope on a
 grant, no platform roles, no projects. One IAM holds one company's
@@ -147,8 +174,11 @@ needs.
   made and how one gets back in, says so when it makes a change only an
   owner could, and leaves a trace like every way in (below).
 - Seeded by migration, like the other roles. hamed.ghasemzadeh@clusterlean.com
-  holds `owner` on iam.clusterlean.com; in a customer's IAM, the person
-  who asked for the cluster does.
+  holds `owner` on iam.clusterlean.com; in another company's IAM, the person
+  it was set up for does.
+- An environment has an `owner` too, with the same rules inside it
+  ([ADR-0008](ADR-0008-no-environment-no-action.md)). It's another role: IAM's
+  `owner` opens no environment.
 
 ### Every way in leaves a trace
 
@@ -166,6 +196,12 @@ when every passkey is lost. It is audited like the management API (#207):
 There is no way in that leaves nothing behind.
 
 ### GDPR, only what's required
+
+> **Replaced in part by [ADR-0008](ADR-0008-no-environment-no-action.md).** A
+> provider key stays until an owner of its environment removes it, once the code
+> and the privacy notice say so together. Until then the retention below holds.
+> And people on uzcode.ai have their accounts with us, not in an IAM of their
+> own.
 
 Clusterlean is the controller of the account data on uzcode.ai and of
 what people give us to bootstrap their cluster (their hosts, their
@@ -189,6 +225,9 @@ so there is nothing more of theirs for us to govern.
    an account: a follow-up milestone, not this one's goal.
 
 ## Consequences
+
+For whoever runs their own deployment these still hold. On uzcode.ai, ADR-0008's
+do: we have its users' accounts and provider keys, and answer for them.
 
 ### Good
 
@@ -224,7 +263,9 @@ so there is nothing more of theirs for us to govern.
 ## Revisit when
 
 - Someone needs more than one company in one IAM (a reseller, a group of
-  companies): look at tenants again, built in `lib/iam`.
+  companies): look at tenants again, built in `lib/iam`. *People from many
+  companies have an account on uzcode.ai: ADR-0008 answers that with
+  environments, in the API.*
 - A customer needs service accounts or groups made at run time.
 - People want one identity across the companies they work with
   (federation between IAMs, rather than one shared IAM).

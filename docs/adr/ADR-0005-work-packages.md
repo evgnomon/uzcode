@@ -15,6 +15,9 @@ Copyright (C) The uzcode Authors (see AUTHORS)
   #226, #227, #228, #229, #230, #231 (drive on packages);
   [ADR-0003](ADR-0003-identity-and-access.md) (permissions, roles, groups),
   [ADR-0004](ADR-0004-one-company-per-iam.md) (one company per IAM, no climbing)
+- **Followed by:** [ADR-0008](ADR-0008-no-environment-no-action.md): a board per
+  environment, with the `work.*` permissions held there. The rules here don't
+  change.
 
 ## Context
 

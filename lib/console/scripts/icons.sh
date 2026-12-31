@@ -3,15 +3,14 @@
 # Copyright (C) The uzcode Authors (see AUTHORS)
 
 # Makes the icons from art/uzcode.svg: public/icon.svg, squared and run
-# through svgo (npx), the PNGs of the web app with rsvg-convert
-# (librsvg2-bin) and ImageMagick, and the copy the uzcode.ai site serves.
+# through svgo (npx), and the PNGs of the web app with rsvg-convert
+# (librsvg2-bin) and ImageMagick.
 # Run it after changing the art; the results are committed, so the build
 # needs none of these tools. lib/api and uz build icon.svg in from here.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 BG='#15181d' # the tile behind the mark where an icon has to be opaque
-SITE=../uzcode.ai/src/uzcode_ai_site/static
 
 # The art is 1864x1836: square it on the middle, then let svgo drop the
 # metadata and round to whole units (a 20th of a pixel at 100px).
@@ -23,7 +22,6 @@ npx -y svgo@3 --multipass -p 0 -q public/icon.raw.svg -o public/icon.min.svg
   echo
 } >public/icon.svg
 rm public/icon.raw.svg public/icon.min.svg
-cp public/icon.svg "$SITE/icon.svg"
 
 cd public
 png() { rsvg-convert -w "$1" -h "$1" icon.svg -o "$2"; }
