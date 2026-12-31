@@ -253,6 +253,18 @@ Its endpoint is the Floating IP, and what it passes on leaves from that
 IP (SNAT), so the allow-lists that name it (`api_from`, `ssh_via`) hold
 across a replacement without redelivering any.
 
+`uz bastion replace` needs no cluster, so nobody checks in: it asks the new
+server for a WireGuard handshake at its own address, which only the
+vault's key can answer, moves the IP, and then goes through its own
+machine's tunnel to the new server's SSH, with the vault's host keys. If
+that fails, the IP goes back to the old server, which ran all along; if it
+works, the old one is powered off and kept for a day at least
+(`uz bastion replace back`, `remove-old`). A kept server has none of the
+group's labels, so to the autoscaler the bastion is hand-made while the old
+one holds the IP, and the old one no concern of its own after: it touches
+neither. The vault runs on the cluster (ADR-0006), so when that's gone too,
+the keys come from the recovery kit (`--bastion-bundle`).
+
 It has no inventory host (#122): the group's `mesh` in groups.yaml keeps
 its mesh address, public key, gateway and firewall, and the vault its
 private keys under the group's name. `uz net mesh` takes it as a member

@@ -442,6 +442,38 @@ pub async fn power_off(credentials: &Value, server_id: &str) -> ProviderResult<(
     finish(&auth, &started).await
 }
 
+pub async fn power_on(credentials: &Value, server_id: &str) -> ProviderResult<()> {
+    let auth = auth(PROVIDER, credentials)?;
+    // One already running takes the action as a no-op.
+    let started = post(
+        &auth,
+        &format!("/servers/{server_id}/actions/poweron"),
+        None,
+        &[201],
+    )
+    .await?;
+    finish(&auth, &started).await
+}
+
+pub async fn set_labels(
+    credentials: &Value,
+    server_id: &str,
+    labels: &Labels,
+) -> ProviderResult<()> {
+    let auth = auth(PROVIDER, credentials)?;
+    call(Call {
+        provider: PROVIDER,
+        auth: &auth,
+        method: Method::PUT,
+        url: url(&format!("/servers/{server_id}")),
+        query: &[],
+        body: Some(&json!({"labels": labels})),
+        expect: &[200],
+    })
+    .await
+    .map(|_| ())
+}
+
 pub async fn delete_server(credentials: &Value, server_id: &str) -> ProviderResult<()> {
     let auth = auth(PROVIDER, credentials)?;
     // 404 means the server is already gone, which is the state this call

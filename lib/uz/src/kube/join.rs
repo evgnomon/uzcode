@@ -669,10 +669,8 @@ struct CheckInAt<'a> {
     expires: u64,
 }
 
-/// The bundle a new bastion `node` comes up with (#111): what `uz bastion
-/// apply` delivered for its group (`stored`: its mesh key and config, its
-/// firewall and SSH host keys), its name, the group's Floating IPs it can
-/// hold, and where it checks in once it's up: `cluster`'s API, trusting
+/// The bundle a new bastion `node` comes up with (#111): [`bastion_alone`],
+/// and where it checks in once it's up: `cluster`'s API, trusting
 /// its CA (`cacerts`) only, with `token` (its record's) until `now` +
 /// [`TOKEN_TTL_SECS`].
 pub fn bastion_bundle(
@@ -683,6 +681,29 @@ pub fn bastion_bundle(
     cacerts: &str,
     now: u64,
 ) -> Result<String> {
+    let mut bundle = alone(stored, node)?;
+    let checkin = CheckInAt {
+        server: &cluster.server,
+        token: format!("{}.{}", token.id, token.secret),
+        ca: cacerts,
+        name: &node.name,
+        namespace: crate::kube::groups::NAMESPACE,
+        configmap: crate::kube::groups::BASTION_READY,
+        expires: now + TOKEN_TTL_SECS,
+    };
+    bundle.insert("checkin".into(), toml::Value::try_from(checkin)?);
+    toml::to_string(&bundle).context("encode the bastion's bundle")
+}
+
+/// The bundle of a new bastion `node` that checks in nowhere (#127, `uz
+/// bastion replace`): what the vault has for its group (`stored`, `uz
+/// bastion bundle`: its mesh key and config, its firewall and SSH host
+/// keys), its name, and the group's Floating IPs it can hold.
+pub fn bastion_alone(stored: &str, node: &Node) -> Result<String> {
+    toml::to_string(&alone(stored, node)?).context("encode the bastion's bundle")
+}
+
+fn alone(stored: &str, node: &Node) -> Result<toml::Table> {
     let mut bundle: toml::Table = toml::from_str(stored)
         .with_context(|| format!("the stored bundle of {}", node.group_name))?;
     for section in ["mesh", "ssh"] {
@@ -695,6 +716,7 @@ pub fn bastion_bundle(
         }
     }
     bundle.remove("kube");
+    bundle.remove("checkin");
     bundle.insert("host".into(), toml::Value::String(node.name.clone()));
     let floating_ips = node.floating_ips();
     match floating_ips.is_empty() {
@@ -704,17 +726,7 @@ pub fn bastion_bundle(
             toml::Value::try_from(Address { floating_ips })?,
         ),
     };
-    let checkin = CheckInAt {
-        server: &cluster.server,
-        token: format!("{}.{}", token.id, token.secret),
-        ca: cacerts,
-        name: &node.name,
-        namespace: crate::kube::groups::NAMESPACE,
-        configmap: crate::kube::groups::BASTION_READY,
-        expires: now + TOKEN_TTL_SECS,
-    };
-    bundle.insert("checkin".into(), toml::Value::try_from(checkin)?);
-    toml::to_string(&bundle).context("encode the bastion's bundle")
+    Ok(bundle)
 }
 
 /// The join record of `node` (the bootstrap token's Secret), made at
@@ -1413,6 +1425,12 @@ ssh_host_ed25519_key = "PRIVATE"
             Some(1_800_000_000 + TOKEN_TTL_SECS as i64)
         );
         assert!(parsed.get("kube").is_none());
+        // Without the cluster (#127) it's the same one, checking in nowhere.
+        let mut alone: toml::Table =
+            toml::from_str(&bastion_alone(stored, &node).unwrap()).unwrap();
+        assert!(alone.get("checkin").is_none());
+        alone.insert("checkin".into(), checkin.clone());
+        assert_eq!(toml::Value::Table(alone), parsed);
         // Nothing to come up with, no bastion.
         assert!(bastion_bundle("host = \"bastion\"\n", &node, &c, &token, "PEM", 0).is_err());
         // Its record lets it check in, and nothing else.

@@ -10,6 +10,7 @@
 //! any task starts, and the [`roles`] change that cluster with kubectl and
 //! helm, both pinned to that context.
 
+pub mod bastion;
 pub mod bucket;
 pub mod cloudflare;
 pub mod cluster;

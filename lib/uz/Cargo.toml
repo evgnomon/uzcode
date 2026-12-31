@@ -150,6 +150,10 @@ name = "uz-kube-group"
 path = "src/bin/uz-kube-group.rs"
 
 [[bin]]
+name = "uz-bastion-replace"
+path = "src/bin/uz-bastion-replace.rs"
+
+[[bin]]
 name = "uz-kube-snapshot"
 path = "src/bin/uz-kube-snapshot.rs"
 
@@ -244,6 +248,10 @@ ratatui = { version = "0.30", default-features = false, features = ["crossterm_0
 crossterm = { version = "0.29", features = ["event-stream"] }
 unicode-width = "0.2"
 age = { version = "0.13", default-features = false }
+# WireGuard's handshake, to ask a new bastion whether it has its key (wg.rs).
+blake2 = "0.10"
+chacha20poly1305 = "0.11"
+x25519-dalek = { version = "3", features = ["static_secrets"] }
 # The key pairs of the password vault's accounts (bitwarden.rs).
 rsa = { version = "0.9", default-features = false, features = ["std", "getrandom"] }
 sha1 = "0.10"
