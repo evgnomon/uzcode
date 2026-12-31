@@ -361,8 +361,9 @@ async def main():
         # A new account is a member for its 7-day trial (#165): it gets a host.
         # Get a host: the hosts page gives one command, and the host it's run on shows up.
         # On a live site the host is kept from the runs before: the command
-        # only runs when it's new, and a new one's lost predecessor is
-        # removed from the page first.
+        # only runs when it isn't registered: it's new, or it was removed from
+        # the page (a walk from another machine puts its own there). The one
+        # that's listed is removed first.
         await goto("/hosts")
         host = RealHost(API) if HOST == "real" else KeptHost(API) if HOST == "kept" else FakeHost(API)
         if not SITE:
@@ -370,7 +371,7 @@ async def main():
         if HOST == "kept":
             await host.ready()
         row = lambda name: f"[...document.querySelectorAll('li > button[aria-expanded]')].find(b => b.innerText.includes({name!r}))"
-        if getattr(host, "made", False):
+        if HOST == "kept" and host.installs:
             await soon(lambda: cdp.js("!document.body.innerText.includes('Loading')"), 10)
             lost = False
             for _ in range(5):
@@ -383,6 +384,8 @@ async def main():
                 await soon(lambda: cdp.js(f"!{row('e2e-box')}"), 20)
             if lost:
                 check("the lost host before it is gone from the page", await cdp.js(f"!{row('e2e-box')}"))
+                # Read anew, so the page knows its cluster went with it.
+                await goto("/hosts")
         found = None
         if host.installs:
             # With hosts there already, the command is behind "Add a machine of your own".
