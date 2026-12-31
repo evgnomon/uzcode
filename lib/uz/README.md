@@ -1050,6 +1050,12 @@ The pod is made new on each start, so it runs with `--ephemeral`
 made again. Force pushes, other hosts and clusters, and dropping data still
 wait for your yes on the board.
 
+Your containers are safe with a uz that works alone, too. It builds, runs
+and removes its own by name as usual, but anything that would take everyone's
+at once (`podman system reset`, `podman rm --all`, `docker system prune`, or a
+loop over all of them) waits for your yes on the board, also when it points at
+a scratch folder.
+
 Already talked it through on an issue? Let a model turn it into a brief:
 
 ```sh

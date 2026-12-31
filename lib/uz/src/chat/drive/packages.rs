@@ -186,9 +186,13 @@ impl Runner {
         if status.is_success() {
             return Ok(Some(value));
         }
-        let said = match value["detail"].as_str() {
-            Some(detail) => format!("{}{path}: {detail}", self.api),
-            None => format!("{}{path} answered {status}: {value}", self.api),
+        let said = match (
+            crate::work::edge_refused(&self.api, status, &value),
+            value["detail"].as_str(),
+        ) {
+            (Some(why), _) => format!("{path}: {why}"),
+            (None, Some(detail)) => format!("{}{path}: {detail}", self.api),
+            (None, None) => format!("{}{path} answered {status}: {value}", self.api),
         };
         Err(Refused { status, said }.into())
     }
@@ -1424,6 +1428,24 @@ mod tests {
             "{more}"
         );
         assert_eq!(more.matches("Which table?").count(), 1, "{more}");
+    }
+
+    #[tokio::test]
+    async fn text_the_edge_drops_is_said_to_be() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let edge = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", edge.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut conn, _) = edge.accept().await.unwrap();
+            let _ = conn.read(&mut [0; 4096]).await;
+            let bare = "HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+            conn.write_all(bare.as_bytes()).await.unwrap();
+        });
+        let runner = Runner::new(api, "key".into(), "dev", "box");
+        let err = runner.note("WP-6", "Ran `make test`.").await.unwrap_err();
+        let said = format!("{err:#}");
+        assert!(said.starts_with("/work/WP-6/events: the edge"), "{said}");
+        assert!(said.contains("Nothing was written"), "{said}");
     }
 
     #[test]

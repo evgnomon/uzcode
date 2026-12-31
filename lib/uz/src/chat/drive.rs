@@ -93,14 +93,15 @@
 //!   a day that reached its limit, uz takes nothing new until the next one.
 //! - It doesn't leave what can't be undone to the model. While it runs
 //!   alone, the bash tool refuses, in code, force pushes, pushes to `main`,
-//!   `rm` outside the work tree, `kubectl delete`/`helm uninstall` and
-//!   dropping data (see [`guard`](super::guard)), and parks the package with
-//!   the command as the question. A yes there lets the next turn on it take
-//!   that kind of step, but for a push to `main`: that's no question, and
-//!   nobody's yes lets it through. In a throwaway machine (`--ephemeral`,
-//!   which the pod of `uz ws up NAME --drive` sets) removing files is no
-//!   question either: the pod is made again. Force pushes, other hosts and
-//!   clusters, and dropping data still are.
+//!   `rm` outside the work tree, `kubectl delete`/`helm uninstall`,
+//!   dropping data and wiping the machine's containers (see
+//!   [`guard`](super::guard)), and parks the package with the command as the
+//!   question. A yes there lets the next turn on it take that kind of step,
+//!   but for a push to `main`: that's no question, and nobody's yes lets it
+//!   through. In a throwaway machine (`--ephemeral`, which the pod of `uz ws
+//!   up NAME --drive` sets) removing files is no question either: the pod is
+//!   made again. Force pushes, other hosts and clusters, dropping data and
+//!   wiping the containers still are.
 //!
 //! With `--silent` (`UZ_SILENT`, `silent:` under `uz:`) uz only loops over
 //! the board: no "what next" turn, and a turn on the board prints nothing
