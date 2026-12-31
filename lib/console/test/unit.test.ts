@@ -49,6 +49,7 @@ import {
   WORK_STATES,
   byProject,
   proposedParts,
+  unapprovable,
   words,
   workerOf,
   workHref,
@@ -509,6 +510,16 @@ test("the board's columns go by priority, then age, and a package's moves by per
   assert.equal(workHref("WP-3"), "/work?wp=WP-3");
 });
 
+test("a package with no text, or a part with none, can't be approved, and it says which", () => {
+  const part = (key: string, state: WorkPackage["state"], body: string) => ({ key, state, body }) as WorkPackage;
+  assert.equal(unapprovable({ key: "WP-1", body: "Do it." }), null);
+  for (const body of ["", " \n\t"]) assert.match(unapprovable({ key: "WP-1", body })!, /^WP-1 has no text, so it can't be approved/);
+  const parts = [part("WP-2", "proposal", "This."), part("WP-3", "proposal", " ")];
+  assert.match(unapprovable({ key: "WP-1", body: "Do it.", parts })!, /^WP-3, a part of it, has no text/);
+  // One that was approved before doesn't go along.
+  assert.equal(unapprovable({ key: "WP-1", body: "Do it.", parts: [part("WP-3", "backlog", "")] }), null);
+});
+
 test("a card may be moved where its state and the person's permissions let it", () => {
   const owner = ["work.read", "work.propose", "work.approve", "work.plan", "work.answer", "work.accept"];
   const all = (permissions?: string[]) => Object.fromEntries(WORK_STATES.map((s) => [s, movesTo(s, permissions)]));
@@ -522,6 +533,10 @@ test("a card may be moved where its state and the person's permissions let it", 
     done: {},
     dropped: {},
   });
+  // What drive asked before its turn is answered back to an approval.
+  assert.deepEqual(movesTo("parked", owner, true), { proposal: "answer", dropped: "drop" });
+  assert.deepEqual(movesTo("parked", ["work.answer"], true), { proposal: "answer" });
+  assert.deepEqual(movesTo("parked", ["work.read"], true), {});
   // Each permission alone brings only its own moves.
   const drop = { dropped: "drop" };
   assert.deepEqual(all(["work.approve"]), {
@@ -669,6 +684,14 @@ test("a package's links go to the forge, its log says who did what", async () =>
     ({ id: 0, kind, from_state: from, to_state: to, body: "", options: null }) as unknown as WorkEvent;
   assert.equal(eventText(ev("transition", null, "proposal")), "proposed it");
   assert.equal(eventText(ev("transition", "proposal", "backlog")), "approved it");
+  const approvedVia = (via: string) => eventText({ ...ev("transition", "proposal", "backlog"), via });
+  assert.deepEqual(["console", "uz-work", "api-key", "uz-kube"].map(approvedVia), [
+    "approved it on the console",
+    "approved it with uz work",
+    "approved it with an API key",
+    "approved it with uz-kube",
+  ]);
+  assert.equal(eventText(ev("answer", "parked", "proposal")), "answered, back to be approved with the answer in it");
   assert.equal(eventText(ev("transition", "review", "done")), "accepted it");
   assert.equal(eventText(ev("answer", "review", "in_progress")), "reopened it");
   assert.equal(eventText(ev("answer", "parked", "backlog")), "answered");

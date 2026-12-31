@@ -205,6 +205,13 @@ async def need(request):
     return web.Response(status=204)
 
 
+async def fields(request):
+    """Packages with these fields changed: {"WP-1": {"body": ""}}."""
+    for key, changed in (await request.json()).items():
+        packages[key].update(changed)
+    return web.Response(status=204)
+
+
 async def group(request):
     """Packages in the project P-1, one a part of another, one blocking another: {"project": [], "part_of": {}, "blocks": {}}."""
     said = await request.json()
@@ -265,7 +272,9 @@ async def work_move(request):
             log.append(f"with {part['key']} {sha}")
             part.update(approved_by=ME, approved_at=AT, approved_sha=sha)
             moved(part["key"], "transition", ME, sha, "backlog")
+            events[part["key"]][-1]["via"] = "console"
         moved(key, "transition", ME, body["sha"], "backlog")
+        events[key][-1]["via"] = "console"
     elif act == "plan" and "needs" in body:
         log.append(f"needs {key} {' '.join(body['needs'])}")
         p["needs"] = body["needs"]
@@ -275,7 +284,13 @@ async def work_move(request):
         p["priority"] = body["priority"]
     elif act == "answer":
         log.append(f"answer {key} {body['answer']}")
-        moved(key, "answer", ME, body["answer"], "backlog")
+        if p.get("asked_ahead"):
+            question = [e["body"] for e in events[key] if e["kind"] == "decision"][-1]
+            p.update(asked_ahead=False, approved_by=None, approved_at=None, approved_sha=None,
+                     body=f"{p['body']}\n\nDrive asked: {question}\n\nThe answer: {body['answer']}")
+            moved(key, "answer", ME, body["answer"], "proposal")
+        else:
+            moved(key, "answer", ME, body["answer"], "backlog")
     elif act == "comments":
         log.append(f"comment {key} {body['body']}")
         if p["state"] == "review":
@@ -415,6 +430,7 @@ app.router.add_post("/_refuse", refuse)
 app.router.add_post("/_take", take)
 app.router.add_post("/_need", need)
 app.router.add_post("/_group", group)
+app.router.add_post("/_fields", fields)
 app.router.add_post("/_permissions", set_permissions)
 app.router.add_post("/_membership", set_membership)
 app.router.add_get("/_services", services)

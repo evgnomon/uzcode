@@ -15,7 +15,7 @@ use serde_json::json;
 
 use crate::App;
 use crate::error::{AppError, AppResult};
-use crate::store::ApiKeyRecord;
+use crate::store::{ApiKeyRecord, Carries};
 
 /// The cookie a browser's session is in. It is an API key that runs out,
 /// set for the console's domain so the console's own server sees it too.
@@ -73,7 +73,10 @@ impl Client {
                 .await?;
             record = app.store.identity_record(&access.user_id).await?;
         }
-        Ok(record.map(|record| Client(record, access.permissions)))
+        Ok(record.map(|mut record| {
+            record.client = Some(access.client);
+            Client(record, access.permissions)
+        }))
     }
 
     /// The caller of a request, or the 401 for one without a live
@@ -94,6 +97,17 @@ impl Client {
     /// Whether the caller holds `permission`.
     pub fn may(&self, permission: &str) -> bool {
         self.1.contains(permission)
+    }
+
+    /// Where the caller is calling from, by the credential it came with, so
+    /// not by anything it says of itself: `console` with a browser session,
+    /// `api-key`, or the IAM client its token was made out to (`uz-work`).
+    pub fn via(&self) -> &str {
+        match (&self.0.client, &self.0.carries) {
+            (Some(client), _) => client,
+            (None, Carries::All) => "console",
+            (None, Carries::Only(_)) => "api-key",
+        }
     }
 
     /// The 403 naming `permission` unless the caller holds it: one saying

@@ -648,6 +648,7 @@ mod tests {
             project: None,
             part_of: None,
             worker: None,
+            asked_ahead: false,
             created_at: now,
             updated_at: now,
         };
@@ -661,6 +662,7 @@ mod tests {
             from_state: from,
             to_state: Some(to),
             worker: None,
+            via: None,
             at: now,
         };
         let commits = ["uzcode/uzcode@0123456789abcdef"];

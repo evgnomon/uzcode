@@ -187,7 +187,9 @@ enum Command {
     /// one machine has, with the open packages that need it.
     Uz,
     /// Answer the decision a parked package waits on, sending it back to
-    /// the backlog; without an answer, show the question.
+    /// the backlog, or, when drive asked before its turn, back to be
+    /// approved with the answer in its body; without an answer, show the
+    /// question.
     Answer {
         key: String,
         /// The answer.
@@ -530,11 +532,10 @@ async fn run(cli: Cli) -> Result<()> {
                 }
                 None => text.join(" "),
             };
-            work::moved_text(
-                &board
-                    .post(&key, "answer", json!({"answer": answer}))
-                    .await?,
-            )
+            let answered = board
+                .post(&key, "answer", json!({"answer": answer}))
+                .await?;
+            work::answered_text(&answered)
         }
         Command::DriveKey { print } => {
             let issued = board

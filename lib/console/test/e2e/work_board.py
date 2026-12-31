@@ -4,8 +4,10 @@
 Drives headless Chromium over CDP through the work packages board (#223),
 against mock_api.py and the console served on :8080 (scripts/e2e.sh runs
 all three): the columns in priority order, a reorder, approving a
-proposal with the sha256 of the body shown, answering a parked decision
-with one of its options, reopening and accepting a review with its links
+proposal in a dialog with the whole body and its sha256, which a
+double-click doesn't get through and one with no text doesn't get, answering
+a parked decision with one of its options, one asked ahead back to be
+approved again, reopening and accepting a review with its links
 into the forge, accepting another, proposing a package, and none of the buttons for an
 account that may only read. Then (#259) each move again by dragging a card
 to another column, a refused one, one from the "Move to" menu by keyboard,
@@ -56,6 +58,10 @@ async def main():
             await cdp("Page.navigate", url=f"http://localhost:8080{path}")
             await asyncio.sleep(0.3)
 
+        async def at_mock(route, body=None):
+            async with http.post(f"http://localhost:8000/{route}", json=body) as r:
+                check(f"the mock takes {route}", r.status == 204)
+
         # The board: a column per state, the backlog first to go first.
         check("the board has its columns", await until(lambda: cdp.js("document.querySelectorAll('[data-column]').length"), 7) == 7)
         check("the backlog goes by priority", await until(lambda: column("backlog"), ["WP-2", "WP-3"]) == ["WP-2", "WP-3"], str(await column("backlog")))
@@ -85,15 +91,30 @@ async def main():
         check("a proposal shows its body", await until(lambda: cdp.js("document.querySelector('[data-testid=body]')?.innerText"), BODY) == BODY)
         check("says it isn't approved", await until(has("Not approved yet"), True))
         check("says a model drafted it", await until(has("Drafted by a-model (openrouter) from its issues"), True))
-        ready = "[...document.querySelectorAll('button')].some(b => b.innerText.trim() === 'Approve' && !b.disabled)"
-        check("Approve is there once the body's sha256 is", await until(lambda: cdp.js(ready), True))
-        check("Approve asks again", await button("Approve"))
         sha = hashlib.sha256(BODY.encode()).hexdigest()
-        check("then approves it", await button("Approve WP-1 as it reads"))
+        opener = "[...document.querySelectorAll('[data-testid=approval] button')].find(b => b.innerText.trim() === 'Approve…')"
+        await until(lambda: cdp.js(f"!!{opener}"), True)
+        x, y = await cdp.js(f"(() => {{ const b = {opener}; b.scrollIntoView({{ block: 'center' }}); const r = b.getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; }})()")
+        for count in (1, 2):
+            await cdp.mouse("mousePressed", x, y, clickCount=count)
+            await cdp.mouse("mouseReleased", x, y, clickCount=count)
+        yes = "[...document.querySelectorAll('dialog[open] button')].find(b => b.innerText.trim() === 'Approve WP-1 as it reads')"
+        check("a double-click on Approve only opens the dialog", await until(lambda: cdp.js(f"{yes}?.disabled === false"), True))
+        shown = await cdp.js("document.querySelector('dialog').innerText")
+        check("with the whole text and its sha256", BODY in shown and sha in shown, shown)
+        # As if the dialog's button had come up right under the pointer.
+        await cdp.js(f"{yes}.dispatchEvent(new MouseEvent('click', {{ bubbles: true, cancelable: true, detail: 2 }}))")
+        await asyncio.sleep(0.5)
+        check("the second click of a double one approves nothing", not any(line.startswith("approve") for line in await log(http)), str(await log(http)))
+        check("Cancel leaves it a proposal", await button("Cancel", "document.querySelector('dialog')") and await until(exists("dialog"), False) is False
+              and await exists("[data-package=WP-1][data-state=proposal]")())
+        await cdp.js(f"{opener}.click()")
+        await until(lambda: cdp.js(f"{yes}?.disabled === false"), True)
+        check("a click of its own approves it", await button("Approve WP-1 as it reads", "document.querySelector('dialog')"))
         check("with the sha256 of the body shown", await logged(http, f"approve WP-1 {sha}"), str(await log(http)))
         check("it's in the backlog", await until(exists("[data-package=WP-1][data-state=backlog]"), True))
         check("approved by you", await until(has("Approved by t"), True))
-        check("the log says so", await until(has("t approved it"), True))
+        check("the log says so, and where", await until(has("t approved it on the console"), True))
 
         # A parked decision: the question and its options.
         await goto("/work?wp=WP-4")
@@ -197,10 +218,6 @@ async def main():
 
         # Dragging (#259), on the board as it was at the start, wide enough
         # to have every column in view.
-        async def at_mock(route, body=None):
-            async with http.post(f"http://localhost:8000/{route}", json=body) as r:
-                check(f"the mock takes {route}", r.status == 204)
-
         await cdp("Emulation.setDeviceMetricsOverride", width=1900, height=1000, deviceScaleFactor=1, mobile=False)
         await at_mock("_permissions", ["work.read", "work.propose", "work.approve", "work.plan", "work.answer", "work.accept"])
         await at_mock("_board")
@@ -385,6 +402,46 @@ async def main():
         check("in the API", await logged(http, "needs WP-3 kube:core tool:podman"), str(await log(http)))
         want = "needs kube:core, tool:podman"
         check("and the page has them", await until(said("header [data-testid=needs]"), want) == want)
+
+        # Asked before its turn: the answer goes in the prompt, and the
+        # package back to be approved with it.
+        await at_mock("_board")
+        await at_mock("_fields", {"WP-4": {"asked_ahead": True, "body": "Go."}})
+        await goto("/work?wp=WP-4")
+        check("answering what was asked ahead says it takes a new approval", await until(has("back to be approved with it"), True))
+        check("one option answers it", await until(lambda: option("Right"), True) and await logged(http, "answer WP-4 Right"))
+        check("back to a proposal", await until(exists("[data-package=WP-4][data-state=proposal]"), True))
+        asked = "Go.\n\nDrive asked: Which way?\n\nThe answer: Right"
+        check("the answer in its prompt", await until(lambda: cdp.js("document.querySelector('[data-testid=body]')?.innerText"), asked) == asked)
+        check("not approved any more", await until(has("Not approved yet"), True))
+        await button("Approve…")
+        await until(exists("dialog[open] [data-testid=sha]"), True)
+        await until(lambda: button("Approve WP-4 as it reads", "document.querySelector('dialog')"), True)
+        check("approving it pins the answer too", await logged(http, f"approve WP-4 {hashlib.sha256(asked.encode()).hexdigest()}"), str(await log(http)))
+
+        # With no text there's nothing to approve, and the page says so.
+        await at_mock("_fields", {"WP-1": {"body": " \n"}})
+        await goto("/work?wp=WP-1")
+        empty = "WP-1 has no text, so it can't be approved"
+        check("a package with no text says it can't be approved", await until(has(empty), True))
+        check("and has no button for it", not await button("Approve…"))
+
+        # Asked ahead, it's answered back to the proposals; one with no text
+        # isn't approved by dragging either.
+        await at_mock("_board")
+        await at_mock("_fields", {"WP-4": {"asked_ahead": True}, "WP-1": {"body": ""}})
+        await goto(COLUMNS)
+        await until(lambda: column("backlog"), ["WP-2", "WP-3"])
+        await drag("WP-4", "[data-column=proposal]", lights={"proposal": "answer", "dropped": "drop"})
+        await until(dialog("answer"), True)
+        await until(exists("dialog textarea"), True)
+        await fill("dialog textarea", "Neither")
+        await post_by_key("dialog textarea")
+        check("what was asked ahead is answered into the proposals", await until(lambda: column("proposal"), ["WP-1", "WP-4"]) == ["WP-1", "WP-4"], str(await column("proposal")))
+        await drag("WP-1", "[data-column=backlog]")
+        refused = lambda: cdp.js(f"document.querySelector('dialog [data-testid=unapprovable]')?.innerText.startsWith({json.dumps(empty)}) ?? false")
+        check("the dialog says why one with no text can't be approved", await until(refused, True))
+        check("and has no button for it", not await cdp.js("[...document.querySelectorAll('dialog button')].some(b => b.innerText.includes('Approve'))"))
     sys.exit(1 if failures else 0)
 
 

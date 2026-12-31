@@ -82,8 +82,8 @@ class Cdp:
         await self("Input.dispatchKeyEvent", type="keyDown" if text is None else "keyDown", **base, **({"text": text} if text else {}))
         await self("Input.dispatchKeyEvent", type="keyUp", **base)
 
-    async def mouse(self, kind, x, y):
-        await self("Input.dispatchMouseEvent", type=kind, x=x, y=y, button="left", buttons=0 if kind == "mouseReleased" else 1, clickCount=1)
+    async def mouse(self, kind, x, y, clickCount=1):
+        await self("Input.dispatchMouseEvent", type=kind, x=x, y=y, button="left", buttons=0 if kind == "mouseReleased" else 1, clickCount=clickCount)
 
     async def pick_up(self, x, y):
         """Starts dragging what's at x, y with the mouse; what it carries,

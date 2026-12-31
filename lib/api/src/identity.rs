@@ -61,6 +61,9 @@ pub struct LoggedIn {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Access {
     pub user_id: Uuid,
+    /// The client it was made out to: the console, or a program on
+    /// someone's own machine (`uz-work`).
+    pub client: String,
     pub permissions: iam::Permissions,
 }
 
@@ -398,8 +401,12 @@ impl Identity {
                     .collect()
             })
             .unwrap_or_default();
+        let Some(client) = self.audience(&claims, true) else {
+            return Ok(None);
+        };
         Ok(Some(Access {
             user_id,
+            client: client.into(),
             permissions,
         }))
     }
@@ -427,17 +434,22 @@ impl Identity {
         let now = Utc::now().timestamp();
         let live = claims.get("exp").and_then(Value::as_i64) > Some(now);
         let ours = claims.get("iss").and_then(Value::as_str) == Some(&self.issuer);
-        let is_us = |aud: &Value| {
-            aud.as_str().is_some_and(|aud| {
-                aud == self.client_id || (cli && self.cli_clients.iter().any(|c| c == aud))
+        let for_us = self.audience(&claims, cli).is_some();
+        Ok((live && ours && for_us).then_some(claims))
+    }
+
+    /// The client of ours `claims` are made out to, one of the programs
+    /// people run on their own machines counting with `cli`.
+    fn audience<'a>(&self, claims: &'a Map<String, Value>, cli: bool) -> Option<&'a str> {
+        let ours = |aud: &'a Value| {
+            aud.as_str().filter(|aud| {
+                *aud == self.client_id || (cli && self.cli_clients.iter().any(|c| c == aud))
             })
         };
-        let for_us = match claims.get("aud") {
-            Some(Value::Array(auds)) => auds.iter().any(is_us),
-            Some(aud) => is_us(aud),
-            None => false,
-        };
-        Ok((live && ours && for_us).then_some(claims))
+        match claims.get("aud")? {
+            Value::Array(auds) => auds.iter().find_map(ours),
+            aud => ours(aud),
+        }
     }
 
     /// IAM's key `kid`, read from its jwks when we don't have it.
@@ -736,6 +748,7 @@ mod tests {
         };
         let access = iam.access(&token(&|_| {})).await.unwrap().unwrap();
         assert_eq!(access.user_id, ada);
+        assert_eq!(access.client, "uzcode-console");
         assert_eq!(
             access.permissions,
             iam::Permissions::from(["hosts.list".to_string()])
@@ -743,7 +756,8 @@ mod tests {
         // uz work's own client (#222) counts for an access token, not for
         // a login to the console.
         let cli = token(&|c| c["aud"] = json!("uz-work"));
-        assert_eq!(iam.access(&cli).await.unwrap().unwrap().user_id, ada);
+        let by_cli = iam.access(&cli).await.unwrap().unwrap();
+        assert_eq!((by_cli.user_id, by_cli.client.as_str()), (ada, "uz-work"));
         assert!(iam.verify(&cli).await.unwrap().is_none());
         for wrong in [
             &(|c: &mut Value| c["iss"] = json!("https://elsewhere")) as &dyn Fn(&mut Value),

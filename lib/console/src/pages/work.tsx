@@ -51,6 +51,7 @@ import {
   STATE_TEXT,
   stateColour,
   textPieces,
+  unapprovable,
   workerOf,
   workHref,
   words,
@@ -257,7 +258,7 @@ function Board({ permissions, byState }: { permissions?: string[]; byState: bool
 
   /** Moves `wp` to `to`: accepting goes straight to the API, the rest ask first. */
   const move = async (wp: WorkPackage, to: WorkState) => {
-    const act = movesTo(wp.state, permissions)[to];
+    const act = movesTo(wp.state, permissions, wp.asked_ahead)[to];
     if (!act || act === "order") return;
     const m: Moving = { wp, act, to };
     setRefusal("");
@@ -290,7 +291,7 @@ function Board({ permissions, byState }: { permissions?: string[]; byState: bool
     requestAnimationFrame(() => document.querySelector<HTMLElement>(`[data-package="${key}"] [data-move-to]`)?.focus());
   };
 
-  const goes = dragged ? movesTo(dragged.state, permissions) : {};
+  const goes = dragged ? movesTo(dragged.state, permissions, dragged.asked_ahead) : {};
 
   return (
     <>
@@ -498,7 +499,7 @@ const MOVE_TEXT: Record<Exclude<MoveAct, "order">, string> = {
 
 /** The moves dragging makes, for a keyboard or a phone; the arrows beside it have the order. */
 function MoveMenu({ wp, permissions, onMove }: { wp: WorkPackage; permissions?: string[]; onMove: (to: WorkState) => void }) {
-  const goes = movesTo(wp.state, permissions);
+  const goes = movesTo(wp.state, permissions, wp.asked_ahead);
   const items = WORK_STATES.flatMap((to) => {
     const act = goes[to];
     return act && act !== "order" ? [{ to, act }] : [];
@@ -624,26 +625,42 @@ function MoveDialog({
   );
 }
 
-/** The body, its sha256, and the button that approves that body and no other. */
+/** The whole body, its sha256, and the button that approves that body and no other. */
 function ApproveForm({ wp, onChanged, onCancel }: { wp: WorkDetail; onChanged: (ok: boolean) => void; onCancel: () => void }) {
   const approval = useApproval(wp);
+  const empty = unapprovable(wp);
   const { busy, error, act } = useAct(onChanged);
   return (
     <>
       {error ? <ErrorNote>{error}</ErrorNote> : null}
       <Drafted wp={wp} />
-      <Body wp={wp} className="max-h-[50dvh] overflow-y-auto rounded-md border bg-background" />
-      <PartsRead wp={wp} />
-      <p className="mt-3 text-xs text-muted-foreground">
-        Approving pins this body under your name; drive runs what you read here. Its sha256:{" "}
-        <code className="break-all" data-testid="sha">
-          {approval?.sha}
-        </code>
-      </p>
+      <Body wp={wp} className="rounded-md border bg-background" />
+      <PartsRead wp={wp} shas={approval?.parts} />
+      {empty ? (
+        <Unapprovable why={empty} />
+      ) : (
+        <p className="mt-3 text-xs text-muted-foreground">
+          Approving pins this body under your name; drive runs what you read here. Its sha256:{" "}
+          <code className="break-all" data-testid="sha">
+            {approval?.sha}
+          </code>
+        </p>
+      )}
       <div className="mt-3 flex gap-2">
-        <Button size="sm" disabled={busy || !approval} onClick={() => void act(() => post(path(wp, "approve"), approval))}>
-          {approveText(wp)}
-        </Button>
+        {empty ? null : (
+          <Button
+            size="sm"
+            disabled={busy || !approval}
+            onClick={(e) => {
+              // The second click of a double one was for the button that
+              // opened this, not a yes to what it shows.
+              if (e.detail > 1) return;
+              void act(() => post(path(wp, "approve"), approval));
+            }}
+          >
+            {approveText(wp)}
+          </Button>
+        )}
         <Button size="sm" variant="ghost" onClick={onCancel}>
           Cancel
         </Button>
@@ -1125,8 +1142,17 @@ function Parts({ wp }: { wp: WorkDetail }) {
   );
 }
 
-/** The parts approving a package approves with it, to read first. */
-function PartsRead({ wp }: { wp: WorkDetail }) {
+/** Why a package can't be approved, where its button would be. */
+function Unapprovable({ why }: { why: string }) {
+  return (
+    <p className="mt-3 text-xs text-failed" data-testid="unapprovable">
+      {why}
+    </p>
+  );
+}
+
+/** The parts approving a package approves with it, to read first; with `shas`, each one's sha256 too. */
+function PartsRead({ wp, shas }: { wp: WorkDetail; shas?: Record<string, string> }) {
   return proposedParts(wp).map((p) => (
     <section key={p.key} aria-label={`${p.key}, approved with it`} className="mt-3 rounded-md border bg-background text-foreground">
       <h3 className="border-b px-4 py-2 text-sm">
@@ -1136,8 +1162,13 @@ function PartsRead({ wp }: { wp: WorkDetail }) {
       </h3>
       <Drafted wp={p} />
       <div className="px-4 py-3 text-sm whitespace-pre-wrap">
-        <Named text={p.body} repo={p.repo} />
+        {p.body.trim() ? <Named text={p.body} repo={p.repo} /> : <span className="text-muted-foreground">No text.</span>}
       </div>
+      {shas?.[p.key] ? (
+        <p className="border-t px-4 py-2 text-xs text-muted-foreground">
+          Its sha256: <code className="break-all">{shas[p.key]}</code>
+        </p>
+      ) : null}
     </section>
   ));
 }
@@ -1153,7 +1184,7 @@ function approveText(wp: WorkDetail): string {
 function Body({ wp, className }: { wp: WorkPackage; className?: string }) {
   return (
     <div className={cn("px-4 py-3 text-sm whitespace-pre-wrap", className)} data-testid="body">
-      {wp.body ? <Named text={wp.body} repo={wp.repo} /> : <span className="text-muted-foreground">No body: the title is all of it.</span>}
+      {wp.body.trim() ? <Named text={wp.body} repo={wp.repo} /> : <span className="text-muted-foreground">No text: the title is all of it.</span>}
     </div>
   );
 }
@@ -1237,10 +1268,8 @@ function useApproval(wp: WorkDetail): { sha: string; parts: Record<string, strin
 function Approval({ wp, who, canApprove, onChanged }: { wp: WorkDetail; who: (id: string | null) => string; canApprove: boolean; onChanged: () => void }) {
   const approval = useApproval(wp);
   const sha = approval?.sha ?? "";
-  const [sure, setSure] = useState(false);
-  const { busy, error, act } = useAct(onChanged);
-  // What was shown is what's approved: the sha of the body on the page.
-  const approve = () => act(() => post(path(wp, "approve"), approval));
+  const [asking, setAsking] = useState(false);
+  const empty = unapprovable(wp);
   return (
     <div className="border-t px-4 py-3 text-xs" data-testid="approval">
       {wp.approved_by ? (
@@ -1258,27 +1287,27 @@ function Approval({ wp, who, canApprove, onChanged }: { wp: WorkDetail; who: (id
       ) : (
         <p className="text-muted-foreground">{wp.state === "dropped" ? "Dropped before anyone approved it." : "Not approved yet: nothing runs until it is."}</p>
       )}
-      {error ? (
-        <div className="mt-2">
-          <ErrorNote>{error}</ErrorNote>
+      {canApprove ? <PartsRead wp={wp} /> : null}
+      {canApprove && empty ? <Unapprovable why={empty} /> : null}
+      {canApprove && !empty ? (
+        <div className="mt-2 flex flex-wrap items-center gap-3">
+          <Button size="sm" variant="outline" onClick={() => setAsking(true)}>
+            Approve…
+          </Button>
+          <span className="text-muted-foreground">It shows you the whole text and its sha256 first; drive runs what you read there.</span>
         </div>
       ) : null}
-      {canApprove ? <PartsRead wp={wp} /> : null}
-      {canApprove ? (
-        <div className="mt-2 flex flex-wrap items-center gap-3">
-          <Button
-            size="sm"
-            variant={sure ? "default" : "outline"}
-            disabled={busy || !sha}
-            onClick={() => (sure ? void approve().then(() => setSure(false)) : setSure(true))}
-            onBlur={() => setSure(false)}
-          >
-            {sure ? approveText(wp) : "Approve"}
-          </Button>
-          <span className="text-muted-foreground">
-            Approving pins this body (sha256 <code>{sha.slice(0, 12)}</code>) under your name; drive runs what you read here.
-          </span>
-        </div>
+      {asking ? (
+        <MoveDialog
+          wp={wp}
+          act="approve"
+          onMoved={() => {
+            setAsking(false);
+            onChanged();
+          }}
+          onRefused={onChanged}
+          onClose={() => setAsking(false)}
+        />
       ) : null}
     </div>
   );
@@ -1439,7 +1468,11 @@ function Answer({ wp, decision, onChanged }: { wp: WorkDetail; decision: WorkEve
           <Button type="submit" size="sm" disabled={busy || !text.trim()} title="Ctrl+Enter">
             Answer
           </Button>
-          <span className="text-xs text-muted-foreground">It goes back to the backlog, your answer part of drive's input.</span>
+          <span className="text-xs text-muted-foreground">
+            {wp.asked_ahead
+              ? "Drive hasn't begun: your answer goes in the prompt, and the package back to be approved with it."
+              : "It goes back to the backlog, your answer part of drive's input."}
+          </span>
         </div>
       </form>
     </section>
