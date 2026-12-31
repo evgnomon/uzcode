@@ -188,9 +188,11 @@ machine's (a workspace's is the workspace's), or `--drive-name`.
   send any name.
 - Uz side by side on one machine each hold a lock (a seat); all but the
   first go by `NAME-2` and so on, and work in checkouts of their own.
-- A uz that was cut off (stopped, restarted, its pod moved) takes the
-  package it was on up again when it's back, told that the turn before was
-  cut off. One that never comes back leaves its package in progress.
+- A uz that was cut off (killed, restarted, its pod moved) gives back the
+  package it was on when it's there again, and takes it up before any other,
+  told that the turn before was cut off. One that never comes back goes
+  silent, and the board gives its package to any other (see "In progress
+  means a uz is on it now").
 - `uz --drive -j N` starts N on one machine and keeps them running
   (`lib/uz/src/chat/drive/many.rs`): processes of their own, so one that
   fails takes no other with it. When a new uz is installed, each takes
@@ -198,6 +200,44 @@ machine's (a workspace's is the workspace's), or `--drive-name`.
   new one. Only the first of them takes runway turns.
 - The uz that drive on one machine run cargo one at a time, through a
   `cargo` before the real one on their PATH that holds a lock.
+
+### In progress means a uz is on it now
+
+*Added 2026-12-31, for WP-13.*
+
+A turn that was stopped, failed or crashed left its package in progress.
+Nothing said why, only the uz that had it could take it up again, and a
+summary that couldn't be handed in was lost with the uz that held it.
+
+- **A turn that ends early gives its package back**
+  (`POST /work/{key}/return`, `work.run`, only the uz on it): `in_progress`
+  to `backlog`, still approved, with the reason and where the work so far is.
+  The next turn on it reads both. The uz that had it takes it up first
+  (`first` in `POST /work/next`), since what isn't pushed is in its
+  checkout, but any other may.
+- **It counts as a turn**, unlike handing back for a need: the event is an
+  `update` where that one is a `transition`. So a package whose turns keep
+  failing gets a triage turn at its third, also when the turn takes uz down
+  with it.
+- **A uz says every minute that it's on its package**
+  (`POST /work/{key}/alive`), from when it takes it until it's handed in,
+  parked or given back. `alive_at` keeps the last time. After five minutes
+  without, the board calls it silent; after fifteen, the API puts the package
+  back in the backlog, and the log says when its uz was last heard of
+  (`lib/api/src/work/alive.rs`).
+- **Never one a uz still reports on.** After it starts, or after its database
+  was away, the API waits those fifteen minutes before it takes anything
+  back, since nobody could report meanwhile. A uz that was only out of reach
+  says it's there again, and has its package back, if nobody did anything
+  with it since. A uz from before this never says anything: its package has a
+  day.
+- **A finished summary is kept on disk** until the board has it, so it's
+  handed in after a restart too. When the package moved on meanwhile, it goes
+  in the log. When the board refuses its words, the package is handed in
+  saying so.
+- **After a turn that failed, a uz rests** before the next: a minute, then 5,
+  15 and 60 for each more in a row. Else a model that doesn't answer would
+  fail every package in the backlog, one after the other.
 
 ### What a package needs, and what a uz has
 
@@ -334,6 +374,7 @@ proposal ──approve──▶ backlog ──next──▶ in_progress ──�
 
 backlog ──park (the runway asks ahead)──▶ parked
 in_progress ──hand back (this uz lacks a need)──▶ backlog
+in_progress ──return (the turn ended early, or its uz went silent)──▶ backlog
 dropped: from any state before done
 ```
 
@@ -341,7 +382,9 @@ dropped: from any state before done
 - **`backlog`**: approved. The approval pins the body by its sha256,
   with who approved it and when, and its parts with it.
 - **`in_progress`**: drive took it (`next`: from the project with the
-  highest score, its first backlog package with nothing blocking it).
+  highest score, its first backlog package with nothing blocking it), and is
+  on it now. When its turn ends early it's in `backlog` again, with the
+  reason.
 - **`parked`**: drive needs an answer, on its turn or asked ahead from
   `backlog` by the runway (#228). The question and its options are
   on the package. An answer sends it back to `backlog`, the answer becoming
@@ -372,7 +415,7 @@ Permissions in IAM (ADR-0003's `area.action`), first cut:
 | `work.propose` | create and edit proposals, link packages, and put them in a project or under another; drafts from issues land here under the proposer's name |
 | `work.approve` | `proposal` → `backlog`, pinning the body, and the same for its parts; `dropped` |
 | `work.plan` | priority and order in the backlog, and the needs of an approved package |
-| `work.run` | drive's own identity: `backlog` → `in_progress` by priority, `parked` (from `in_progress`, or from `backlog` ahead of its turn), `review`, appending updates, giving the package in progress a better title, proposing under its own name (#228), putting waiting proposals in plain words and packages in projects, adding a need and handing back the package it's on for it |
+| `work.run` | drive's own identity: `backlog` → `in_progress` by priority, `parked` (from `in_progress`, or from `backlog` ahead of its turn), `review`, appending updates, giving the package in progress a better title, proposing under its own name (#228), putting waiting proposals in plain words and packages in projects, adding a need and handing back the package it's on for it, saying it's still on a package, and giving it back when its turn ends early |
 | `work.answer` | answer a parked decision (`parked` → `backlog`), and comment on any package that isn't closed |
 | `work.accept` | `review` → `done`, or back to `backlog` with notes, which a comment by someone who also holds `work.answer` does too |
 

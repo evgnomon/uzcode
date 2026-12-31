@@ -621,6 +621,8 @@ mod tests {
             project: None,
             part_of: None,
             worker: None,
+            alive_at: None,
+            silent: false,
             created_at: now,
             updated_at: now,
         };
@@ -734,7 +736,7 @@ mod tests {
             .await
             .unwrap();
         store
-            .next_work_package(&drive, "", &[])
+            .next_work_package(&drive, "", &[], None)
             .await
             .unwrap()
             .unwrap();
@@ -761,7 +763,7 @@ mod tests {
             .await
             .unwrap();
         store
-            .next_work_package(&drive, "", &[])
+            .next_work_package(&drive, "", &[], None)
             .await
             .unwrap()
             .unwrap();

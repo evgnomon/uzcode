@@ -77,6 +77,8 @@ pub fn routes(api: Api) -> Api {
         .post("/work/{key}/plan", "work.plan", plan)
         .post("/work/{key}/park", iam::WORK_RUN, park)
         .post("/work/{key}/needs", iam::WORK_RUN, need)
+        .post("/work/{key}/alive", iam::WORK_RUN, alive)
+        .post("/work/{key}/return", iam::WORK_RUN, give_back)
         .post("/work/{key}/review", iam::WORK_RUN, review)
         .post("/work/{key}/events", iam::WORK_RUN, update)
         .post("/work/{key}/title", iam::WORK_RUN, retitle)
@@ -661,6 +663,8 @@ struct NextIn {
     has: Vec<String>,
     /// The machine or workspace it runs on, when that isn't its name.
     machine: Option<String>,
+    /// The package it was on before, which it takes before any other.
+    first: Option<String>,
 }
 
 /// Drive taking the top unblocked backlog package it has all the needs of,
@@ -679,7 +683,7 @@ async fn next(
         .unwrap_or_default();
     let taken = app
         .store
-        .next_work_package(drive.by(), machine, &input.has)
+        .next_work_package(drive.by(), machine, &input.has, input.first.as_deref())
         .await?;
     Ok(match taken {
         Some(package) => {
@@ -738,6 +742,40 @@ async fn need(
             &input.note,
             input.has.as_deref(),
         )
+        .await?;
+    work_reflect::queue(&app, &drive.id, &package.key).await;
+    Ok(Json(package))
+}
+
+/// The uz on a package saying it still is, every minute.
+async fn alive(
+    State(app): State<Arc<App>>,
+    drive: Drive,
+    Path(key): Path<String>,
+) -> AppResult<StatusCode> {
+    if app.store.work_package_alive(&key, drive.by()).await? {
+        work_reflect::queue(&app, &drive.id, &key).await;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct ReturnIn {
+    /// How its turn ended, and where the work so far is.
+    why: String,
+}
+
+/// The uz on a package giving it back: its turn was stopped, failed or was
+/// cut off. It's in the backlog again, still approved.
+async fn give_back(
+    State(app): State<Arc<App>>,
+    drive: Drive,
+    Path(key): Path<String>,
+    Json(input): Json<ReturnIn>,
+) -> AppResult<Json<WorkPackage>> {
+    let package = app
+        .store
+        .return_work_package(&key, drive.by(), &input.why)
         .await?;
     work_reflect::queue(&app, &drive.id, &package.key).await;
     Ok(Json(package))
@@ -1600,6 +1638,8 @@ mod tests {
             ("/review", json!({"summary": "done"})),
             ("/park", json!({"question": "which?"})),
             ("/title", json!({"title": "Better"})),
+            ("/return", json!({"why": "stopped"})),
+            ("/alive", json!({})),
         ] {
             let refused = uz("dev-2", &path(tail), body.clone()).await;
             assert_eq!(
@@ -1619,6 +1659,17 @@ mod tests {
                 refused.body
             );
         }
+        let there = uz("dev-1", &path("/alive"), json!({})).await;
+        assert_eq!(there.status, StatusCode::NO_CONTENT, "{}", there.body);
+        let shown = b.call("owner", &Method::GET, &path(""), None).await;
+        assert!(shown.body["alive_at"].is_string(), "{}", shown.body);
+        assert_eq!(shown.body["silent"], false);
+        // Given back, and taken up again before the third by the one that had it.
+        let back = uz("dev-1", &path("/return"), json!({"why": "stopped"})).await;
+        assert_eq!(back.body["state"], "backlog", "{}", back.body);
+        let first = json!({"first": key});
+        let again = uz("dev-1", "/work/next", first).await;
+        assert_eq!(again.body["key"], key);
         // Anyone at drive may write in the log, which names them.
         let noted = uz("dev-2", &path("/events"), json!({"body": "seen"})).await;
         assert_eq!(noted.status, StatusCode::NO_CONTENT, "{}", noted.body);
@@ -1633,7 +1684,10 @@ mod tests {
             .into_iter()
             .map(|e| e.worker.unwrap_or_default())
             .collect();
-        assert_eq!(wrote, ["", "", "dev-1", "dev-2", "dev-1", "dev-1"]);
+        assert_eq!(
+            wrote,
+            ["", "", "dev-1", "dev-1", "dev-1", "dev-2", "dev-1", "dev-1"]
+        );
 
         // Reopened, whoever takes it next has it; one without a name leaves
         // it to any.

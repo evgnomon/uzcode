@@ -32,14 +32,22 @@
 //!   with the question and its options, and it comes back only through an
 //!   answer on the board (`/answer`, by someone with `work.answer`). When
 //!   the turn ends with the package still in progress, uz hands it in for
-//!   review with the turn's last reply as the summary (`/review`).
+//!   review with the turn's last reply as the summary (`/review`). A
+//!   summary the board can't take right then is kept, over a restart too,
+//!   until it does.
+//! - In progress means a uz is on it now. While it's on a package, uz says
+//!   so every minute (see [`alive`]). A turn that is stopped, fails or is
+//!   cut off gives its package back to the backlog with the reason, and
+//!   counts as one; uz takes that one up first when it goes on. After a turn
+//!   that failed it rests before the next, longer each time in a row, so a
+//!   model that doesn't answer isn't tried on every package there is.
 //! - Around the packages, turns of its own keep the run going
 //!   (uzcode/uzcode#228). A runway turn goes first when two or more
 //!   approved packages are new to it: the questions they will need are
 //!   parked on them now, from the backlog, so the answers are in by the
 //!   time uz gets there. When a package comes back for a third turn (sent
-//!   back from review, or answered and taken again), a triage turn after
-//!   it proposes smaller packages to replace it. Once nothing approved is left, a review turn checks
+//!   back from review, answered and taken again, or its turns ended
+//!   early), a triage turn after it proposes smaller packages to replace it. Once nothing approved is left, a review turn checks
 //!   what the run handed in and proposes what's missing. uz proposes under
 //!   its own name (`POST /work/proposals`): a proposal waits for a person's
 //!   approval, like anyone's. Then the run's digest goes in the log of
@@ -79,7 +87,8 @@
 //! Any number of uz may drive from one board at a time, on other machines
 //! or in workspaces (`uz ws up NAME --drive`): each takes a package of its
 //! own, under a name the board shows (see [`seat`]). One that was cut off
-//! takes the package it was on up again when it's back. `-j 10` starts ten
+//! takes the package it was on up again when it's back; one that never comes
+//! back goes silent, and the board gives its package to any other. `-j 10` starts ten
 //! on this machine and keeps them running, on the new uz once one is
 //! installed (see [`many`]). The uz of one machine build one at a time.
 //!
@@ -103,6 +112,7 @@ use super::guard::{self, Kind, Refusal};
 use super::out;
 use crate::work::PLAIN;
 
+mod alive;
 mod has;
 mod many;
 mod packages;
@@ -110,7 +120,7 @@ mod seat;
 mod trace;
 
 pub use many::{drive_child, drive_jobs, drive_many};
-use seat::seat;
+use seat::{Seat, Todo, seat};
 pub(super) use trace::set_agent;
 
 /// `--drive` is on; set once at start.
@@ -175,6 +185,9 @@ static UNCOMMITTED_SAID: AtomicBool = AtomicBool::new(false);
 /// How long uz waits between looks at the board, when nothing on it is
 /// for uz.
 const POLL: Duration = Duration::from_secs(15);
+/// How many minutes uz rests after that many turns in a row failed, or more
+/// for the last.
+const RESTS: [i64; 5] = [0, 1, 5, 15, 60];
 
 /// What the model did on a package, for the digest.
 struct Logged {
@@ -355,23 +368,25 @@ pub(super) struct Drive {
     suggested: bool,
     /// The work package the last turn was on, and its title.
     package: Option<(String, String)>,
-    /// What couldn't be handed in, with its summary: tried again before
-    /// uz takes anything else, so it isn't left in progress.
-    unhanded: Vec<(String, String)>,
+    /// What outlives this uz: the summaries to hand in first of all, the
+    /// packages a triage turn is due for ([`STUCK_AFTER`]), and how the
+    /// last turns failed.
+    todo: Todo,
+    /// The package this uz was on before, to take before any other.
+    first: Option<String>,
     /// The run under way, if any.
     run: Option<Run>,
     /// The backlog packages a runway turn has looked at.
     planned: BTreeSet<String>,
-    /// Packages on their [`STUCK_AFTER`]th turn or later: a triage turn
-    /// follows.
-    again: Vec<String>,
-    /// The packages a triage turn has looked at.
-    triaged: BTreeSet<String>,
+    /// The packages the triage turn under way looks at.
+    triaging: Vec<String>,
     /// The user stopped uz: it takes nothing from the board until their
     /// next task is done.
     hold: bool,
     /// Why the board can't be read was said; not again until it can.
     board_said: bool,
+    /// uz said a summary can't be handed in; not again until one is.
+    unhanded_said: bool,
     /// uz said which one it is on the board.
     named: bool,
     /// uz said it waits for the board, and does.
@@ -388,12 +403,20 @@ pub(super) struct Drive {
 }
 
 impl Drive {
-    /// A driver that comes with a suggestion first.
+    /// A driver that comes with a suggestion first, and what the uz before
+    /// it on this seat had yet to do.
     pub(super) fn new() -> Self {
-        Self {
-            suggest: !silent(),
-            ..Self::default()
+        let todo = seat().todo();
+        for (key, _) in &todo.unhanded {
+            alive::hold(key);
         }
+        let drive = Self {
+            suggest: !silent(),
+            todo,
+            ..Self::default()
+        };
+        drive.say_rest();
+        drive
     }
 
     /// The user's own task is done: a suggestion comes next, and uz takes
@@ -408,49 +431,111 @@ impl Drive {
     /// for review with the reply as the summary.
     pub(super) async fn turn_over(&mut self, reply: &str, trail: Option<Trail>) {
         self.took("ended");
-        if let Some((key, title)) = self.package.take() {
-            if let (Some(trail), Ok(runner)) = (trail, packages::runner()) {
+        self.todo.triaged.extend(self.triaging.drain(..));
+        (self.todo.failed, self.todo.rests_until) = (0, 0);
+        self.keep_todo(seat());
+        if let Some((key, title)) = self.package.take()
+            && let Ok(runner) = packages::runner()
+        {
+            if let Some(trail) = trail {
                 attach(runner, &key, trail).await;
             }
-            self.after_package(&key, &title, Some(reply)).await;
+            self.after_package(runner, seat(), &key, &title, End::Done(reply))
+                .await;
         }
         set_package(None);
     }
 
-    /// The user stopped what uz sent, or it failed: the prompt is theirs.
-    /// The session so far goes on the package.
-    pub(super) async fn stopped(&mut self, trail: Option<Trail>) {
+    /// The user stopped what uz sent, or it `failed`, and how. The session so
+    /// far goes on the package, which goes back to the backlog. The prompt is
+    /// the user's, but for a silent uz that only failed: it rests, and goes
+    /// on.
+    pub(super) async fn stopped(&mut self, trail: Option<Trail>, failed: Option<&str>) {
         self.took("stopped");
-        self.hold = true;
+        self.hold = failed.is_none() || !silent();
         self.board_waiting = false;
         self.seen = None;
         self.suggest = false;
-        if let Some((key, title)) = self.package.take() {
-            if let (Some(trail), Ok(runner)) = (trail, packages::runner()) {
+        // Its triage turn is still due.
+        self.todo.again.append(&mut self.triaging);
+        let why = match failed {
+            Some(err) => {
+                self.failed(false);
+                format!("The turn failed: {}", cut(&redact(&one_line(err)), 500))
+            }
+            None => "The turn was stopped, by hand or with the uz it ran in".into(),
+        };
+        self.keep_todo(seat());
+        if let Some((key, title)) = self.package.take()
+            && let Ok(runner) = packages::runner()
+        {
+            if let Some(trail) = trail {
                 attach(runner, &key, trail).await;
             }
-            note(&format!(
-                "stopped working on {key}; it stays in progress on the board, and is the first \
-                 uz takes up when it goes on"
-            ));
-            self.record(&key, &title, "in_progress");
+            self.after_package(runner, seat(), &key, &title, End::Early(&why))
+                .await;
         }
         set_package(None);
         if let Some(run) = self.run.take() {
             digest(run).await;
         }
+        if failed.is_some() {
+            self.say_rest();
+        }
+    }
+
+    /// One more turn in a row that failed, or was `cut_off`: uz rests before
+    /// the next. The first cut off is a restart like any other, with no rest.
+    fn failed(&mut self, cut_off: bool) {
+        self.todo.failed += 1;
+        let nth = self.todo.failed - usize::from(cut_off);
+        let rest = RESTS[nth.min(RESTS.len() - 1)] * 60;
+        self.todo.rests_until = chrono::Utc::now().timestamp() + rest;
+    }
+
+    /// How long uz still rests after turns that failed.
+    fn rests(&self) -> Option<Duration> {
+        let left = self.todo.rests_until - chrono::Utc::now().timestamp();
+        // Never longer than there is a rest, whatever the clock did.
+        let most = RESTS[RESTS.len() - 1] * 60;
+        (left > 0).then(|| Duration::from_secs(left.min(most) as u64))
+    }
+
+    fn say_rest(&self) {
+        if let Some(rest) = self.rests() {
+            note(&format!(
+                "{} turn{} in a row failed; uz takes nothing for {}",
+                self.todo.failed,
+                if self.todo.failed == 1 { "" } else { "s" },
+                super::elapsed(rest.as_secs())
+            ));
+        }
+    }
+
+    /// Keeps what's yet to do for the uz after this one.
+    fn keep_todo(&self, seat: &Seat) {
+        if let Err(err) = seat.keep_todo(&self.todo) {
+            note(&format!(
+                "what's yet to do can't be kept for a restart: {err}"
+            ));
+        }
     }
 
     /// The line to send next, if uz has one; else the user's turn.
     pub(super) async fn next(&mut self) -> Option<Step> {
-        if let Some((key, title)) = self.package.take() {
-            self.after_package(&key, &title, None).await;
+        if let Ok(runner) = packages::runner() {
+            if let Some((key, title)) = self.package.take() {
+                let end = End::Early("The turn didn't get to its end");
+                self.after_package(runner, seat(), &key, &title, end).await;
+            }
+            self.hand_in(runner, seat()).await;
         }
         set_package(None);
-        self.hand_in_again().await;
         // A new uz is installed: this one ends its run and leaves for it.
-        let leaving = !self.hold && self.unhanded.is_empty() && many::replaced().await;
+        let leaving = !self.hold && self.todo.unhanded.is_empty() && many::replaced().await;
+        let rests = self.rests().is_some();
         if !self.hold
+            && !rests
             && let Some(step) = self.board_step(leaving).await
         {
             self.board_waiting = false;
@@ -483,6 +568,9 @@ impl Drive {
         // issued meanwhile (`uz work drive-key`) is taken on the next look.
         if self.hold || (!silent() && packages::runner().is_err()) {
             return None;
+        }
+        if self.rests().is_some() {
+            return Some(Step::wait());
         }
         if silent() {
             // Each change, for following a run later.
@@ -536,6 +624,17 @@ impl Drive {
             self.has = has.clone();
         }
         self.looked = Some(format!("{}{}", counts(&board), for_others(&board, &has)));
+        // First of all: what nobody works on isn't in progress.
+        if let Err(err) = self.take_back(runner, seat(), &board, &has).await {
+            if !std::mem::replace(&mut self.board_said, true) {
+                note(&format!("giving back what uz was on failed: {err:#}"));
+            }
+            return None;
+        }
+        if self.rests().is_some() {
+            self.say_rest();
+            return None;
+        }
         let column = |state: &str| -> Vec<Value> {
             board
                 .iter()
@@ -544,10 +643,11 @@ impl Drive {
                 .collect()
         };
         let backlog = column("backlog");
-        if !self.again.is_empty() {
-            let again = std::mem::take(&mut self.again);
+        if !self.todo.again.is_empty() {
+            // On disk it's due until its turn is over, whatever that does.
+            let again = std::mem::take(&mut self.todo.again);
+            self.triaging = again.clone();
             note(&format!("{} keep coming back; triage", again.join(", ")));
-            self.triaged.extend(again.iter().cloned());
             let again: Vec<Value> = again.iter().map(|k| json!({"key": k})).collect();
             let shown = shown(runner, &again).await;
             return Some(Step::turn(packages::triage_prompt(&shown, &board)));
@@ -572,7 +672,7 @@ impl Drive {
             let shown = shown(runner, &coming).await;
             return Some(Step::turn(packages::runway_prompt(&shown, &has)));
         }
-        if !leaving && let Some(step) = self.package_step(runner, &board, &has).await {
+        if !leaving && let Some(step) = self.package_step(runner, &has).await {
             return Some(step);
         }
         let run = self.run.as_mut()?;
@@ -594,61 +694,79 @@ impl Drive {
         Some(Step::turn(packages::review_prompt(&shown, &board)))
     }
 
-    /// The package this uz was on when it was cut off (stopped, restarted,
-    /// or its pod moved), if the board still has it in progress with it.
-    /// One whose turn is over and only waits to be handed in isn't.
-    fn cut_off(&self, board: &[Value]) -> Option<Value> {
-        let key = seat().kept()?;
-        if self.unhanded.iter().any(|(k, _)| *k == key) {
-            return None;
-        }
-        let found = board
-            .iter()
-            .find(|p| p["key"] == key.as_str() && p["state"] == "in_progress" && seat().has(p));
-        if found.is_none() {
-            seat().keep(None);
-        }
-        found.cloned()
-    }
-
-    /// The turn on the package uz was cut off on, else on the next approved
-    /// one, if the board has one. A package whose body isn't the one
-    /// approved is parked, not run.
-    async fn package_step(
+    /// Gives back the package this uz was on when it was cut off (killed,
+    /// restarted, or its pod moved), if the board still has it in progress
+    /// with it. That one is the [`first`](Drive::first) it takes, as is one
+    /// it gave back before: what isn't pushed of it is here.
+    async fn take_back(
         &mut self,
         runner: &packages::Runner,
+        seat: &Seat,
         board: &[Value],
         has: &[String],
-    ) -> Option<Step> {
+    ) -> Result<()> {
+        self.first = None;
+        let Some(key) = seat.kept() else {
+            return Ok(());
+        };
+        let package = match board.iter().find(|p| p["key"] == key.as_str()) {
+            // Its turn is over, and only the summary waits.
+            Some(_) if self.todo.unhanded.iter().any(|(k, _)| *k == key) => None,
+            Some(p) if p["state"] == "backlog" => {
+                self.first = Some(key);
+                return Ok(());
+            }
+            Some(p) if p["state"] == "in_progress" && seat.has(p) => Some(p),
+            _ => None,
+        };
+        let Some(package) = package else {
+            seat.keep(None);
+            return Ok(());
+        };
+        // It came back without what the package needs: a pod made anew on
+        // other keys, say.
+        let lacks = has::lacks(&has::needs(package), has);
+        if !lacks.is_empty() {
+            let why = format!(
+                "The turn on it was cut off, and {} came back without that. {}",
+                seat.name,
+                left_text(package, seat)
+            );
+            runner.need(&key, &lacks, why.trim(), has).await?;
+            note(&format!("{key} handed back: it takes {}", lacks.join(", ")));
+            seat.keep(None);
+            return Ok(());
+        }
+        let why = format!(
+            "The turn was cut off: {} crashed, was killed or was restarted. {}",
+            seat.name,
+            left_text(package, seat)
+        );
+        match runner.give_back(&key, why.trim()).await {
+            Ok(()) => {}
+            Err(err) if packages::moved(&err) => {
+                seat.keep(None);
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        }
+        note(&format!(
+            "{key} was cut off: back in the backlog, and the first uz takes"
+        ));
+        self.failed(true);
+        self.keep_todo(seat);
+        self.first = Some(key);
+        Ok(())
+    }
+
+    /// The turn on the package uz was on before, else on the next approved
+    /// one, if the board has one. A package whose body isn't the one
+    /// approved is parked, not run.
+    async fn package_step(&mut self, runner: &packages::Runner, has: &[String]) -> Option<Step> {
         // Each refused package is parked; a few in a row are enough.
         for _ in 0..8 {
-            let mut cut_off = self.cut_off(board);
-            // It came back without what the package needs: a pod made anew
-            // on other keys, say.
-            if let Some(package) = &cut_off
-                && let lacks = has::lacks(&has::needs(package), has)
-                && !lacks.is_empty()
-            {
-                let key = package["key"].as_str().unwrap_or_default();
-                let why = format!(
-                    "The turn on it was cut off, and {} came back without that. What it \
-                     hadn't pushed is in its checkout there.",
-                    seat().name
-                );
-                if let Err(err) = runner.need(key, &lacks, &why, has).await {
-                    note(&format!("handing {key} back failed: {err:#}"));
-                    return None;
-                }
-                note(&format!("{key} handed back: it takes {}", lacks.join(", ")));
-                seat().keep(None);
-                cut_off = None;
-            }
-            let again = cut_off.is_some();
-            let taken = match cut_off {
-                Some(package) => Ok(Some(package)),
-                None => runner.next(has).await,
-            };
-            let taken = match taken {
+            let first = self.first.take();
+            let taken = match runner.next(has, first.as_deref()).await {
                 Ok(Some(taken)) => taken,
                 Ok(None) => return None,
                 Err(err) => {
@@ -661,8 +779,10 @@ impl Drive {
             self.run.get_or_insert_with(Run::new);
             let key = taken["key"].as_str().unwrap_or_default().to_string();
             seat().keep(Some(&key));
+            alive::hold(&key);
+            let again = first.as_ref() == Some(&key);
             if again {
-                note(&format!("{key} was cut off; taking it up again"));
+                note(&format!("taking {key} up again"));
             }
             // Its log for the answers, and its links; what's checked is what
             // the turn gets.
@@ -684,6 +804,7 @@ impl Drive {
                 keep(&format!("refused {key}: {why}"));
                 log(&key, Did::Parked, &format!("refused: {why}"));
                 seat().keep(None);
+                alive::let_go(&key);
                 continue;
             }
             let title = package["title"].as_str().unwrap_or_default().to_string();
@@ -696,9 +817,14 @@ impl Drive {
                 }
             ));
             let turns = packages::turns(&package);
-            if turns >= STUCK_AFTER && !self.triaged.contains(&key) {
+            if turns >= STUCK_AFTER
+                && !self.todo.triaged.contains(&key)
+                && !self.todo.again.contains(&key)
+            {
                 note(&format!("{key}: its turn number {turns}"));
-                self.again.push(key.clone());
+                // Kept now: a turn that takes uz down with it is reviewed too.
+                self.todo.again.push(key.clone());
+                self.keep_todo(seat());
             }
             self.package = Some((key.clone(), title));
             set_package(Some(key));
@@ -719,87 +845,122 @@ impl Drive {
         None
     }
 
-    /// After a turn on a package: where it stands now. With the turn's last
-    /// reply, one still in progress is handed in for review, the reply its
-    /// summary; without (the turn didn't run to its end), it stays.
-    async fn after_package(&mut self, key: &str, title: &str, reply: Option<&str>) {
-        let Ok(runner) = packages::runner() else {
-            return;
-        };
+    /// After a turn on a package: where it stands now. One still in progress
+    /// is handed in for review with the turn's last reply as its summary, or
+    /// given back to the backlog when the turn ended early.
+    async fn after_package(
+        &mut self,
+        runner: &packages::Runner,
+        seat: &Seat,
+        key: &str,
+        title: &str,
+        end: End<'_>,
+    ) {
+        let mine = |todo: &Todo| todo.unhanded.iter().any(|(k, _)| k == key);
+        if let End::Done(reply) = end {
+            // Kept before anything can go wrong with it.
+            let summary = packages::summary(reply);
+            self.todo.unhanded.push((key.to_string(), summary));
+            self.keep_todo(seat);
+        }
         let package = match runner.show(key).await {
             Ok(package) => package,
-            Err(err) => return note(&format!("{key}: {err:#}")),
+            Err(err) => {
+                note(&format!("{key}: {err:#}"));
+                Value::Null
+            }
         };
-        let state = package["state"].as_str().unwrap_or_default().to_string();
         // The turn may have given it a better one.
         let title = package["title"].as_str().unwrap_or(title);
+        let state = package["state"].as_str().unwrap_or("in_progress");
         // Parked and answered while this turn still ran, another uz may be
         // on it by now: it's that one's to hand in.
-        if state == "in_progress"
-            && let Some(other) = seat().elsewhere(&package)
-        {
-            note(&format!("{key} is with {other} now"));
-            seat().keep(None);
-            return self.record(key, title, &format!("with {other}"));
-        }
-        let state = match (state.as_str(), reply) {
-            ("parked", _) => {
-                note(&format!(
-                    "{key} parked: it waits for an answer on the board"
-                ));
-                state
+        let other = match state {
+            "in_progress" => seat.elsewhere(&package),
+            _ => None,
+        };
+        // The board took it back if it didn't hear uz for a while: what's
+        // done is handed in all the same. One the turn handed back itself
+        // isn't done.
+        let lost = state == "backlog" && packages::went_silent(&package);
+        let state = match (state, end) {
+            _ if other.is_some() => {
+                let other = other.unwrap_or_default();
+                note(&format!("{key} is with {other} now"));
+                // The summary goes in its log.
+                self.hand_in(runner, seat).await;
+                seat.keep(None);
+                format!("with {other}")
             }
-            ("in_progress", Some(reply)) => {
-                let summary = packages::summary(reply);
-                match runner.review(key, &summary).await {
+            (_, End::Done(_)) if state == "in_progress" || lost => {
+                seat.keep(None);
+                self.hand_in(runner, seat).await;
+                match mine(&self.todo) {
+                    true => "in_progress".to_string(),
+                    false => "review".to_string(),
+                }
+            }
+            ("in_progress", End::Early(why)) => {
+                let why = format!("{why}. {}", left_text(&package, seat));
+                match runner.give_back(key, why.trim()).await {
                     Ok(()) => {
-                        note(&format!("{key} handed in for review"));
-                        keep(&format!("handed {key} in for review"));
-                        "review".to_string()
+                        note(&format!(
+                            "{key} is back in the backlog, and the first uz takes up when it \
+                             goes on"
+                        ));
+                        "backlog".to_string()
                     }
+                    // Kept on the seat, so it's given back later.
                     Err(err) => {
-                        note(&format!("handing {key} in failed, uz tries again: {err:#}"));
-                        self.unhanded.push((key.to_string(), summary));
-                        state
+                        note(&format!("giving {key} back failed: {err:#}"));
+                        state.to_string()
                     }
                 }
             }
-            ("in_progress", None) => {
-                note(&format!(
-                    "{key}'s turn didn't finish; it stays in progress on the board"
-                ));
-                state
-            }
-            (other, _) => {
-                note(&format!("{key} is {other} now"));
-                state
+            _ => {
+                note(&match state {
+                    "parked" => format!("{key} parked: it waits for an answer on the board"),
+                    _ => format!("{key} is {state} now"),
+                });
+                self.todo.unhanded.retain(|(k, _)| k != key);
+                self.keep_todo(seat);
+                if !lost {
+                    seat.keep(None);
+                }
+                state.to_string()
             }
         };
-        if state != "in_progress" {
-            seat().keep(None);
+        if !mine(&self.todo) {
+            alive::let_go(key);
         }
         self.record(key, title, &state);
     }
 
-    /// Hands in what couldn't be before, while it's still in progress.
-    async fn hand_in_again(&mut self) {
-        let Ok(runner) = packages::runner() else {
+    /// Hands in the packages whose turn is over, each with its summary. What
+    /// the board can't take now stays for the next time, and outlives uz.
+    async fn hand_in(&mut self, runner: &packages::Runner, seat: &Seat) {
+        if self.todo.unhanded.is_empty() {
             return;
-        };
-        for (key, summary) in std::mem::take(&mut self.unhanded) {
-            let waits = match runner.show(&key).await {
-                Ok(p) if p["state"] != "in_progress" || seat().elsewhere(&p).is_some() => continue,
-                Ok(_) => runner.review(&key, &summary).await,
-                Err(err) => Err(err),
-            };
-            match waits {
-                Ok(()) => {
-                    note(&format!("{key} handed in for review"));
-                    keep(&format!("handed {key} in for review"));
+        }
+        let mut left = Vec::new();
+        for (key, summary) in std::mem::take(&mut self.todo.unhanded) {
+            match hand_in(runner, seat, &key, &summary).await {
+                Ok(how) => {
+                    note(&format!("{key} {how}"));
+                    keep(&format!("{key} {how}"));
+                    alive::let_go(&key);
+                    self.unhanded_said = false;
                 }
-                Err(_) => self.unhanded.push((key, summary)),
+                Err(err) => {
+                    if !std::mem::replace(&mut self.unhanded_said, true) {
+                        note(&format!("handing {key} in failed, uz tries again: {err:#}"));
+                    }
+                    left.push((key, summary));
+                }
             }
         }
+        self.todo.unhanded = left;
+        self.keep_todo(seat);
     }
 
     /// Silent, how long the turn uz sent took, as it `ended` or was
@@ -828,6 +989,91 @@ impl Drive {
             .push((key.to_string(), title.to_string(), state.to_string()));
         run.reviewed = false;
     }
+}
+
+/// How a turn on a package ended.
+#[derive(Clone, Copy)]
+enum End<'a> {
+    /// At its end, with its last reply.
+    Done(&'a str),
+    /// Before it, and why.
+    Early(&'a str),
+}
+
+/// Hands `key` in with its `summary`, and says how that went. An error is
+/// one that may pass.
+async fn hand_in(
+    runner: &packages::Runner,
+    seat: &Seat,
+    key: &str,
+    summary: &str,
+) -> Result<&'static str> {
+    let package = runner.show(key).await?;
+    let ours = match package["state"].as_str().unwrap_or_default() {
+        "in_progress" => seat.elsewhere(&package).is_none(),
+        // Heard of again, uz has it, unless somebody did something with it
+        // since.
+        "backlog" => match runner.alive(key).await {
+            Ok(()) => true,
+            Err(err) if packages::moved(&err) => false,
+            Err(err) => return Err(err),
+        },
+        // The board had it, and only its answer didn't get here.
+        "review" | "done" | "dropped" => return Ok("is handed in"),
+        _ => false,
+    };
+    if !ours {
+        let said = format!(
+            "A turn on it on {} came to its end, but the package had moved on before it was \
+             handed in. Its summary:\n\n{summary}",
+            seat.name
+        );
+        return match runner.note(key, &said).await {
+            Err(err) if !packages::unfit(&err) && !packages::moved(&err) => Err(err),
+            _ => Ok("moved on before it was handed in; the summary is in its log"),
+        };
+    }
+    match runner.review(key, summary).await {
+        Ok(()) => Ok("handed in for review"),
+        // It never will take these words, and the work is done all the same.
+        Err(err) if packages::unfit(&err) => {
+            let instead = format!(
+                "The turn came to its end, but the board refused its summary. It's the last \
+                 reply of the turn's session, on the package or on {}.",
+                seat.machine
+            );
+            note(&format!("{key}'s summary was refused: {err:#}"));
+            runner.review(key, &instead).await?;
+            Ok("handed in for review, without its summary, which the board refused")
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Where the work on `package` is so far, for whoever takes it next.
+fn left_text(package: &Value, seat: &Seat) -> String {
+    let key = package["key"].as_str().unwrap_or_default();
+    let dirs: Vec<PathBuf> = package["repo"]
+        .as_str()
+        .map(|repo| packages::Checkouts::find(seat.nth).of(repo))
+        .into_iter()
+        .collect();
+    let left = trace::left(key, &dirs);
+    let mut out = Vec::new();
+    if !left.pushed.is_empty() {
+        out.push(format!("Pushed so far: {}.", left.pushed.join("; ")));
+    }
+    let mut here = left.unpushed;
+    if !left.uncommitted.is_empty() {
+        here.push(format!(
+            "changes nobody committed in {}",
+            left.uncommitted.join(", ")
+        ));
+    }
+    if !here.is_empty() {
+        out.push(format!("Only on {}: {}.", seat.machine, here.join("; ")));
+    }
+    out.join(" ")
 }
 
 /// Attaches a turn's session to `key`, with the commits it pushed and
@@ -1073,7 +1319,7 @@ async fn digest(run: Run) {
     let said = |state: &str| match state {
         "review" => "handed in for review".to_string(),
         "parked" => "parked, waiting for an answer".to_string(),
-        "in_progress" => "still in progress".to_string(),
+        "in_progress" => "done, and still to be handed in".to_string(),
         "backlog" => "back in the backlog".to_string(),
         other => format!("now {other}"),
     };
@@ -1751,6 +1997,10 @@ pub(super) fn asked(question: &str, options: &[String], answer: &str) {
 
 /// Where what uz learns about the user is kept.
 fn known_path() -> Option<PathBuf> {
+    // A test's words aren't the user's.
+    if cfg!(test) {
+        return None;
+    }
     super::state_dir().map(|d| d.join("drive.md"))
 }
 
@@ -2196,6 +2446,280 @@ mod tests {
         let mut idle = Drive::default();
         idle.record("WP-1", "one", "review");
         assert!(idle.run.is_none());
+    }
+
+    /// A board with one package, `WP-7`, that moves as the API moves it.
+    struct Board {
+        package: Mutex<Value>,
+        /// What it was sent: `return {"why":..}`.
+        got: Mutex<Vec<(String, Value)>>,
+        /// What it answers a call to a path that ends so with, instead.
+        refuses: Mutex<Option<(&'static str, u16)>>,
+    }
+
+    impl Board {
+        async fn start(state: &str, worker: &str) -> (std::sync::Arc<Board>, packages::Runner) {
+            let board = std::sync::Arc::new(Board {
+                package: Mutex::new(json!({
+                    "key": "WP-7", "title": "It", "state": state, "worker": worker, "events": [],
+                })),
+                got: Mutex::default(),
+                refuses: Mutex::default(),
+            });
+            let app = axum::Router::new()
+                .fallback(Board::answer)
+                .with_state(board.clone());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let api = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await });
+            (
+                board,
+                packages::Runner::new(api, "key".into(), "dev", "box"),
+            )
+        }
+
+        async fn answer(
+            axum::extract::State(board): axum::extract::State<std::sync::Arc<Board>>,
+            uri: axum::http::Uri,
+            body: String,
+        ) -> (axum::http::StatusCode, String) {
+            let code = |n| axum::http::StatusCode::from_u16(n).unwrap();
+            let what = uri.path().rsplit('/').next().unwrap().to_string();
+            let refuses = *board.refuses.lock().unwrap();
+            // A 403 is something before the API that reads the words.
+            let hit = |status| status != 403 || body.contains("Did it.");
+            if let Some((_, status)) = refuses.filter(|(path, s)| what == *path && hit(*s)) {
+                return (code(status), json!({"detail": "no"}).to_string());
+            }
+            let mut p = board.package.lock().unwrap();
+            if what == "WP-7" {
+                return (code(200), p.to_string());
+            }
+            let body: Value = serde_json::from_str(&body).unwrap_or_default();
+            board.got.lock().unwrap().push((what.clone(), body));
+            let (from, to) = match what.as_str() {
+                "events" => return (code(204), String::new()),
+                "return" => ("in_progress", "backlog"),
+                "review" => ("in_progress", "review"),
+                "alive" if p["state"] == "backlog" => ("backlog", "in_progress"),
+                "alive" => ("in_progress", "in_progress"),
+                other => panic!("the board has no {other} here"),
+            };
+            if p["state"] != from || p["worker"] != "dev" {
+                return (code(409), json!({"detail": "it moved"}).to_string());
+            }
+            p["state"] = json!(to);
+            (code(200), p.to_string())
+        }
+
+        fn set(&self, name: &str, to: Value) {
+            self.package.lock().unwrap()[name] = to;
+        }
+
+        fn refuse(&self, what: Option<(&'static str, u16)>) {
+            *self.refuses.lock().unwrap() = what;
+        }
+
+        fn state(&self) -> String {
+            let p = self.package.lock().unwrap();
+            p["state"].as_str().unwrap().to_string()
+        }
+
+        fn list(&self) -> Vec<Value> {
+            vec![self.package.lock().unwrap().clone()]
+        }
+
+        /// What it was sent since the last look.
+        fn got(&self) -> Vec<(String, Value)> {
+            std::mem::take(&mut self.got.lock().unwrap())
+        }
+
+        fn paths(&self) -> Vec<String> {
+            self.got().into_iter().map(|(what, _)| what).collect()
+        }
+    }
+
+    /// The uz on the first seat in `dir`, as it starts.
+    fn started(dir: &Path) -> (Drive, Seat) {
+        let seat = Seat::take("dev", Some(dir.to_path_buf()));
+        let drive = Drive {
+            todo: seat.todo(),
+            ..Drive::default()
+        };
+        (drive, seat)
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_ends_early_gives_its_package_back_with_the_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let (board, runner) = Board::start("in_progress", "dev").await;
+        let (mut d, seat) = started(dir.path());
+        seat.keep(Some("WP-7"));
+        let end = End::Early("The turn failed: no model answers");
+        d.after_package(&runner, &seat, "WP-7", "It", end).await;
+        assert_eq!(board.state(), "backlog");
+        let got = board.got();
+        assert_eq!(got.len(), 1, "{got:?}");
+        let why = got[0].1["why"].as_str().unwrap();
+        assert!(
+            why.starts_with("The turn failed: no model answers."),
+            "{why}"
+        );
+        // It's what this uz takes first when it goes on.
+        d.take_back(&runner, &seat, &board.list(), &[])
+            .await
+            .unwrap();
+        assert_eq!(d.first.as_deref(), Some("WP-7"));
+        assert!(board.got().is_empty());
+
+        // The board out of reach right then, uz gives it back later.
+        board.set("state", json!("in_progress"));
+        board.refuse(Some(("return", 503)));
+        d.after_package(&runner, &seat, "WP-7", "It", end).await;
+        let list = board.list();
+        assert!(d.take_back(&runner, &seat, &list, &[]).await.is_err());
+        assert_eq!(board.state(), "in_progress");
+        board.refuse(None);
+        d.take_back(&runner, &seat, &list, &[]).await.unwrap();
+        assert_eq!(board.state(), "backlog");
+
+        // Another uz on it by now keeps it.
+        board.set("state", json!("in_progress"));
+        board.set("worker", json!("dev-2"));
+        board.got();
+        d.after_package(&runner, &seat, "WP-7", "It", end).await;
+        assert!(board.got().is_empty());
+        assert_eq!(seat.kept(), None);
+    }
+
+    #[tokio::test]
+    async fn a_uz_that_was_killed_gives_back_what_it_was_on_as_it_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (board, runner) = Board::start("in_progress", "dev").await;
+        let (d, seat) = started(dir.path());
+        seat.keep(Some("WP-7"));
+        drop((d, seat));
+
+        let (mut d, seat) = started(dir.path());
+        d.take_back(&runner, &seat, &board.list(), &[])
+            .await
+            .unwrap();
+        assert_eq!(board.state(), "backlog");
+        let got = board.got();
+        assert!(
+            got[0].1["why"].as_str().unwrap().contains("was cut off"),
+            "{got:?}"
+        );
+        assert_eq!(d.first.as_deref(), Some("WP-7"));
+        // A restart is no reason to rest; one after another is.
+        assert_eq!(d.rests(), None);
+        drop((d, seat));
+        board.set("state", json!("in_progress"));
+        let (mut d, seat) = started(dir.path());
+        d.take_back(&runner, &seat, &board.list(), &[])
+            .await
+            .unwrap();
+        assert!(d.rests().is_some());
+
+        // One another uz took is that one's.
+        board.set("state", json!("in_progress"));
+        board.set("worker", json!("someone"));
+        d.take_back(&runner, &seat, &board.list(), &[])
+            .await
+            .unwrap();
+        assert_eq!((d.first, seat.kept()), (None, None));
+    }
+
+    #[test]
+    fn turns_that_fail_in_a_row_rest_longer_each_time() {
+        let mut d = Drive::default();
+        let mut minutes = Vec::new();
+        for _ in 0..5 {
+            d.failed(false);
+            minutes.push(d.rests().unwrap().as_secs().div_ceil(60));
+        }
+        assert_eq!(minutes, [1, 5, 15, 60, 60]);
+        // A clock set back doesn't make it rest for good.
+        d.todo.rests_until += 1_000_000;
+        assert_eq!(d.rests().unwrap().as_secs(), 3600);
+    }
+
+    #[tokio::test]
+    async fn a_summary_outlives_the_uz_that_couldnt_hand_it_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let (board, runner) = Board::start("in_progress", "dev").await;
+        let (mut d, seat) = started(dir.path());
+        seat.keep(Some("WP-7"));
+        board.refuse(Some(("review", 503)));
+        d.after_package(&runner, &seat, "WP-7", "It", End::Done("Did it."))
+            .await;
+        assert_eq!(board.state(), "in_progress");
+        d.hand_in(&runner, &seat).await;
+        assert_eq!(d.todo.unhanded.len(), 1);
+        drop((d, seat));
+
+        // It isn't taken for a turn that was cut off.
+        let (mut d, seat) = started(dir.path());
+        d.take_back(&runner, &seat, &board.list(), &[])
+            .await
+            .unwrap();
+        assert_eq!(board.state(), "in_progress");
+        board.refuse(None);
+        d.hand_in(&runner, &seat).await;
+        assert_eq!(board.state(), "review");
+        assert_eq!(
+            board.got(),
+            [("review".to_string(), json!({"summary": "Did it."}))]
+        );
+        assert_eq!(seat.todo(), Todo::default());
+    }
+
+    #[tokio::test]
+    async fn a_summary_gets_to_the_board_whatever_became_of_its_package() {
+        let dir = tempfile::tempdir().unwrap();
+        let (board, runner) = Board::start("backlog", "dev").await;
+        let (mut d, seat) = started(dir.path());
+        // Taken back while the board didn't hear uz: it's on it again.
+        board.set(
+            "events",
+            json!([{"kind": "update", "from_state": "in_progress", "to_state": "backlog",
+                    "worker": null, "body": "dev went silent"}]),
+        );
+        let done = End::Done("Did it.");
+        d.after_package(&runner, &seat, "WP-7", "It", done).await;
+        assert_eq!(board.state(), "review");
+        assert_eq!(board.paths(), ["alive", "review"]);
+
+        // Another uz took it: it's that one's, and the log has the summary.
+        board.set("state", json!("in_progress"));
+        board.set("worker", json!("dev-2"));
+        d.after_package(&runner, &seat, "WP-7", "It", done).await;
+        let got = board.got();
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].0, "events");
+        assert!(got[0].1["body"].as_str().unwrap().ends_with("Did it."));
+        assert_eq!(board.state(), "in_progress");
+        assert!(d.todo.unhanded.is_empty());
+
+        // The turn parked it itself.
+        board.set("state", json!("parked"));
+        d.after_package(&runner, &seat, "WP-7", "It", done).await;
+        assert!(board.got().is_empty() && d.todo.unhanded.is_empty());
+    }
+
+    #[tokio::test]
+    async fn words_the_board_refuses_dont_hold_a_package_in_progress() {
+        let (board, runner) = Board::start("in_progress", "dev").await;
+        board.refuse(Some(("review", 403)));
+        let seat = Seat::take("dev", None);
+        hand_in(&runner, &seat, "WP-7", "Did it.").await.unwrap();
+        assert_eq!(board.state(), "review");
+        let got = board.got();
+        let summary = got[0].1["summary"].as_str().unwrap();
+        assert!(
+            summary.contains("the board refused its summary"),
+            "{summary}"
+        );
     }
 
     #[tokio::test]

@@ -19,7 +19,7 @@
 //! is `--api` (`UZ_API`, `api:`), else `https://api.<console_host>` of the
 //! cluster in the user config, as for `uz work`.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -33,7 +33,49 @@ use crate::work::{PLAIN, body_sha, package_key};
 pub(super) struct Runner {
     api: String,
     key: String,
+    /// The name of this uz, and the machine it runs on.
+    worker: String,
+    machine: String,
     http: reqwest::Client,
+}
+
+/// The API's no, or whatever stands before it.
+#[derive(Debug)]
+struct Refused {
+    status: StatusCode,
+    said: String,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.said)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+fn status(err: &anyhow::Error) -> Option<StatusCode> {
+    err.downcast_ref::<Refused>().map(|r| r.status)
+}
+
+/// Whether the board said no because the package isn't where uz has it: it
+/// moved, or another uz is on it.
+pub(super) fn moved(err: &anyhow::Error) -> bool {
+    status(err) == Some(StatusCode::CONFLICT)
+}
+
+/// Whether what uz sent is what was refused, so that sending it again gets
+/// the same answer.
+pub(super) fn unfit(err: &anyhow::Error) -> bool {
+    matches!(
+        status(err),
+        Some(
+            StatusCode::BAD_REQUEST
+                | StatusCode::FORBIDDEN
+                | StatusCode::PAYLOAD_TOO_LARGE
+                | StatusCode::UNPROCESSABLE_ENTITY
+        )
+    )
 }
 
 /// The API, kept once found; an error says why drive can't take packages.
@@ -62,17 +104,20 @@ fn find_runner() -> Result<Runner> {
         Some(api) => crate::login::address(&api)?,
         None => crate::work::Where::find(None, None, None, None)?.api,
     };
-    Ok(Runner::new(api, key))
+    let seat = super::seat();
+    Ok(Runner::new(api, key, &seat.name, &seat.machine))
 }
 
 impl Runner {
-    fn new(api: String, key: String) -> Runner {
+    pub(super) fn new(api: String, key: String, worker: &str, machine: &str) -> Runner {
         // With the model lists cached, this is the first client uz makes, so
         // the provider is installed here too, see `kube::cloudflare::client`.
         let _ = rustls_graviola::default_provider().install_default();
         Runner {
             api,
             key,
+            worker: worker.into(),
+            machine: machine.into(),
             http: reqwest::Client::new(),
         }
     }
@@ -84,7 +129,7 @@ impl Runner {
             .request(method, format!("{}{path}", self.api))
             .header("x-api-key", &self.key)
             // Which uz is calling: they're all uz-drive to the API.
-            .header("x-uz-worker", &super::seat().name)
+            .header("x-uz-worker", &self.worker)
             .timeout(Duration::from_secs(30));
         if let Some(body) = body {
             request = request.json(&body);
@@ -106,17 +151,36 @@ impl Runner {
         if status.is_success() {
             return Ok(Some(value));
         }
-        match value["detail"].as_str() {
-            Some(detail) => bail!("{}{path}: {detail}", self.api),
-            None => bail!("{}{path} answered {status}: {value}", self.api),
-        }
+        let said = match value["detail"].as_str() {
+            Some(detail) => format!("{}{path}: {detail}", self.api),
+            None => format!("{}{path} answered {status}: {value}", self.api),
+        };
+        Err(Refused { status, said }.into())
     }
 
     /// The next package this uz `has` all the needs of, now `in_progress`;
-    /// `None` when nothing approved is ready for it.
-    pub(super) async fn next(&self, has: &[String]) -> Result<Option<Value>> {
-        let body = json!({"has": has, "machine": super::seat().machine});
+    /// `None` when nothing approved is ready for it. `first` goes before any
+    /// other: the one it was on before.
+    pub(super) async fn next(&self, has: &[String], first: Option<&str>) -> Result<Option<Value>> {
+        let body = json!({"has": has, "machine": self.machine, "first": first});
         self.call(Method::POST, "/work/next", Some(body)).await
+    }
+
+    /// Says this uz is still on a package.
+    pub(super) async fn alive(&self, key: &str) -> Result<()> {
+        let path = format!("/work/{}/alive", package_key(key)?);
+        self.call(Method::POST, &path, Some(json!({})))
+            .await
+            .map(drop)
+    }
+
+    /// Gives the package this uz is on back to the backlog, `why` its turn
+    /// ended early in its log.
+    pub(super) async fn give_back(&self, key: &str, why: &str) -> Result<()> {
+        let path = format!("/work/{}/return", package_key(key)?);
+        self.call(Method::POST, &path, Some(json!({"why": why})))
+            .await
+            .map(drop)
     }
 
     /// Adds what this uz lacks to a package's needs: one in progress goes
@@ -377,6 +441,40 @@ fn handed_back(package: &Value) -> String {
             "{said}\nCarry on from the work they pushed: fetch it, and when it's on a branch of \
              its own, finish there and bring it to where the work ends.\n"
         ),
+    }
+}
+
+/// Whether `event` is a turn that ended early: its uz gave the package back,
+/// or went silent. It counts as a turn, unlike [`hand_back`].
+fn returned(event: &Value) -> bool {
+    event["kind"] == "update"
+        && event["from_state"] == "in_progress"
+        && event["to_state"] == "backlog"
+}
+
+/// Whether the board took `package` back since its uz went silent: no uz
+/// said that.
+pub(super) fn went_silent(package: &Value) -> bool {
+    let mut events = package["events"].as_array().into_iter().flatten().rev();
+    events
+        .find(|e| e["to_state"].is_string())
+        .is_some_and(|e| returned(e) && e["worker"].is_null())
+}
+
+/// How the turn before this one ended, when it ended early.
+fn ended_early(package: &Value) -> String {
+    let events = package["events"].as_array().map_or(&[][..], Vec::as_slice);
+    let before = events
+        .iter()
+        .rfind(|e| e["to_state"].is_string() && e["to_state"] != "in_progress");
+    match before.filter(|e| returned(e)) {
+        Some(e) => format!(
+            "\nThe turn before this one ended early ({}): {}\n\nCarry on from what it pushed, \
+             if it did.\n",
+            date(&e["at"]),
+            text(&e["body"]).trim()
+        ),
+        None => String::new(),
     }
 }
 
@@ -659,7 +757,7 @@ pub(super) fn prompt(
         text(&package["approved_sha"]),
         text(&package["body"]).trim(),
         answers(package),
-        handed_back(package),
+        handed_back(package) + &ended_early(package),
         has.join(", "),
         branch = key.to_lowercase(),
     )
@@ -704,6 +802,16 @@ fn entry(package: &Value, body_max: usize) -> String {
         out.push_str(&format!(
             "\nAsked and answered on it before, which stands:\n{answered}"
         ));
+    }
+    let events = package["events"].as_array().map_or(&[][..], Vec::as_slice);
+    let early: Vec<&Value> = events.iter().filter(|e| returned(e)).collect();
+    if !early.is_empty() {
+        out.push_str("\nTurns on it that ended early:\n");
+        // The newest say enough.
+        for e in &early[early.len().saturating_sub(5)..] {
+            let why = super::cut(&super::one_line(text(&e["body"])), 600);
+            out.push_str(&format!("- {}: {why}\n", date(&e["at"])));
+        }
     }
     out
 }
@@ -777,7 +885,7 @@ pub(super) fn runway_prompt(coming: &[Value], has: &[String]) -> String {
 
 /// How many turns uz has taken on a package: each time it went to
 /// `in_progress`, but for those that handed it back for a uz that has what
-/// it needs.
+/// it needs. One that ended early counts, so what keeps failing is reviewed.
 pub(super) fn turns(package: &Value) -> usize {
     let events = || package["events"].as_array().into_iter().flatten();
     let taken = events()
@@ -786,17 +894,17 @@ pub(super) fn turns(package: &Value) -> usize {
     taken.saturating_sub(events().filter(|e| hand_back(e)).count())
 }
 
-/// The triage: packages that keep coming back, sent back from review or
-/// answered and taken again.
+/// The triage: packages that keep coming back, sent back from review,
+/// answered and taken again, or whose turns end early.
 pub(super) fn triage_prompt(again: &[Value], board: &[Value]) -> String {
     format!(
         "[uz --drive] Triage: the packages below keep coming back: uz just had its turn \
-         number {} or later on each, after reviews sent them back or answers brought them \
-         back. {BOARD_ALONE}\n\n\
+         number {} or later on each, after reviews sent them back, answers brought them \
+         back, or turns on them ended early. {BOARD_ALONE}\n\n\
          Find out why, without working on any package: read them, with what was asked and \
          answered on them, and their commits (git log --grep 'Work-Package: KEY' in their \
          repo). When the last turn settled one, say so and leave it. For one too big for a \
-         session, or that keeps coming back for the same thing, propose smaller packages \
+         session, or that keeps coming back or failing for the same thing, propose smaller packages \
          that replace it: drive propose with a title, a body, its repo, and the package it \
          comes from, whose project it then goes in. {PLAIN} Then write in that \
          package's log what the new ones cover (drive decide with package set to its key), \
@@ -957,6 +1065,48 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_that_ended_early_counts_and_the_next_one_reads_why() {
+        let body = "Deploy the site.";
+        let mut p = package(body, &body_sha(body));
+        let started = json!({"kind": "transition", "from_state": "backlog",
+                             "to_state": "in_progress"});
+        let mut events = Vec::new();
+        for (worker, why) in [
+            (json!("dev"), "the turn failed"),
+            (Value::Null, "dev went silent"),
+        ] {
+            events.push(started.clone());
+            events.push(json!({"kind": "update", "from_state": "in_progress",
+                "to_state": "backlog", "worker": worker, "at": "2026-12-31T16:00:00Z",
+                "body": why}));
+        }
+        p["events"] = json!(events);
+        assert!(went_silent(&p));
+        events.push(started.clone());
+        p["events"] = json!(events);
+        assert_eq!(turns(&p), 3, "so a triage turn follows");
+        let out = prompt(&p);
+        assert!(
+            out.contains("ended early (2026-12-31): dev went silent"),
+            "{out}"
+        );
+        assert!(!out.contains("the turn failed"), "{out}");
+        assert!(!out.contains("handed it back"), "{out}");
+        let triage = triage_prompt(std::slice::from_ref(&p), &[]);
+        assert!(
+            triage.contains("- 2026-12-31: the turn failed\n- 2026-12-31: dev went silent"),
+            "{triage}"
+        );
+        // Handed in and sent back since: that's what counts now.
+        events.push(json!({"kind": "summary", "from_state": "in_progress",
+                           "to_state": "review"}));
+        events.push(json!({"kind": "answer", "from_state": "review", "to_state": "backlog"}));
+        events.push(started);
+        p["events"] = json!(events);
+        assert!(!prompt(&p).contains("ended early") && !went_silent(&p));
+    }
+
+    #[test]
     fn a_turn_knows_what_its_package_belongs_to_by_key_only() {
         let body = "The whole.";
         let mut p = package(body, &body_sha(body));
@@ -1031,7 +1181,7 @@ mod tests {
     #[test]
     fn a_runner_needs_no_client_made_before_it() {
         // Panics when no TLS provider is installed.
-        let runner = Runner::new("https://api.example.com".into(), "key".into());
+        let runner = Runner::new("https://api.example.com".into(), "key".into(), "dev", "dev");
         assert_eq!(runner.api, "https://api.example.com");
     }
 

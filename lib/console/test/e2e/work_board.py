@@ -368,6 +368,14 @@ async def main():
         check("so does its page", await until(said("header [data-testid=worker]"), "on it: dev-1") == "on it: dev-1")
         check("and its log", await until(has("uz-drive on dev-1 started it"), True))
 
+        # When each was last heard of, and which has gone silent.
+        await at_mock("_hear", {"WP-2": 12, "WP-3": 2})
+        await goto(COLUMNS)
+        want = {"WP-2": "on it: platinum · gone silent, last heard of 12 min ago", "WP-3": "on it: dev-1 · heard of 2 min ago"}
+        check("the board says which uz went silent", await until(workers, want) == want, str(await workers()))
+        await goto("/work?wp=WP-2")
+        check("so does its page", await until(said("header [data-testid=life]"), "· gone silent, last heard of 12 min ago") == "· gone silent, last heard of 12 min ago")
+
         # A package that needs what no running uz has says so, until a
         # person changes what it needs.
         await at_mock("_board")

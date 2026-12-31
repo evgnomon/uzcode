@@ -51,6 +51,7 @@ import {
   STATE_TEXT,
   stateColour,
   textPieces,
+  lifeText,
   workerOf,
   workHref,
   words,
@@ -72,20 +73,20 @@ const SHOWN_CLOSED = 8;
 const TEXTAREA =
   "w-full min-w-0 rounded-md border border-input bg-transparent px-3 py-2 text-sm shadow-xs outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 dark:bg-input/30";
 
-/** A state's dot, in its colour; what's in progress pulses. */
-function StateDot({ state, className }: { state: WorkState; className?: string }) {
+/** A state's dot, in its colour; what's in progress pulses, unless its uz went silent. */
+function StateDot({ state, silent, className }: { state: WorkState; silent?: boolean; className?: string }) {
   return (
     <span
       aria-hidden="true"
       data-dot={state}
-      className={cn("inline-block size-2 shrink-0 rounded-full bg-(--wp)", state === "in_progress" && "animate-ring [--agent-glow:color-mix(in_srgb,var(--wp)_26%,transparent)]", className)}
+      className={cn("inline-block size-2 shrink-0 rounded-full bg-(--wp)", state === "in_progress" && !silent && "animate-ring [--agent-glow:color-mix(in_srgb,var(--wp)_26%,transparent)]", className)}
       style={{ "--wp": stateColour(state) } as CSSProperties}
     />
   );
 }
 
 /** Where a package is, in the colour of its column. */
-function StatePill({ state }: { state: WorkState }) {
+function StatePill({ state, silent }: { state: WorkState; silent?: boolean }) {
   return (
     <Badge
       variant="outline"
@@ -93,7 +94,7 @@ function StatePill({ state }: { state: WorkState }) {
       className="h-[22px] gap-1.5 border-(--wp)/35 bg-(--wp)/10 text-(--wp)"
       style={{ "--wp": stateColour(state) } as CSSProperties}
     >
-      <StateDot state={state} className="size-1.5" />
+      <StateDot state={state} silent={silent} className="size-1.5" />
       {STATE_TEXT[state].label}
     </Badge>
   );
@@ -419,17 +420,12 @@ function Projects({
                 <ul className="divide-y">
                   {rows.map(({ wp, depth }) => (
                     <li key={wp.key} data-package={wp.key} data-state={wp.state} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2 text-sm" style={{ paddingLeft: `${1 + depth * 1.5}rem` }}>
-                      <StatePill state={wp.state} />
+                      <StatePill state={wp.state} silent={wp.silent} />
                       <Link href={workHref(wp.key)} className="min-w-0 hover:underline">
                         <span className="mr-2 font-mono text-xs text-muted-foreground">{wp.key}</span>
                         {wp.title}
                       </Link>
-                      {workerOf(wp) ? (
-                        <span className="text-xs text-muted-foreground" data-testid="worker" title={onIt(wp)}>
-                          {wp.state === "in_progress" ? "on it: " : "by "}
-                          <span className="font-mono text-foreground">{workerOf(wp)}</span>
-                        </span>
-                      ) : null}
+                      <Worker wp={wp} className="text-xs text-muted-foreground" />
                       {blocked[wp.key] ? (
                         <span className="text-xs text-muted-foreground" data-testid="blocked">
                           after {blocked[wp.key]!.join(", ")}
@@ -472,7 +468,25 @@ function Needs({ needs = [], waits = [], className }: { needs?: string[]; waits?
 }
 
 /** Which uz is on a package, or handed it in, in a sentence. */
-const onIt = (p: WorkPackage) => (p.state === "in_progress" ? `The uz called ${workerOf(p)} is on it` : `The uz called ${workerOf(p)} handed it in`);
+const onIt = (p: WorkPackage) => (p.state === "in_progress" ? `The uz called ${workerOf(p)} ${p.silent ? "was" : "is"} on it` : `The uz called ${workerOf(p)} handed it in`);
+
+/** Which uz is on a package and when it was last heard of, or which handed it in. */
+function Worker({ wp, className }: { wp: WorkPackage; className?: string }) {
+  const life = lifeText(wp);
+  if (!workerOf(wp) && !life) return null;
+  return (
+    <span className={className} data-testid="worker" title={workerOf(wp) ? onIt(wp) : undefined}>
+      {wp.state === "in_progress" ? "on it: " : "by "}
+      <span className="font-mono text-foreground">{workerOf(wp) ?? "a uz with no name"}</span>
+      {life ? (
+        <span className={wp.silent ? "text-failed" : undefined} data-testid="life" title={new Date(wp.alive_at!).toLocaleString()}>
+          {" "}
+          · {life}
+        </span>
+      ) : null}
+    </span>
+  );
+}
 
 /** Why a move didn't happen, brought into view. */
 function Refusal({ children }: { children: ReactNode }) {
@@ -756,12 +770,7 @@ function Column({
               <span className="mr-2 font-mono text-xs text-muted-foreground">{p.key}</span>
               {p.title}
             </Link>
-            {workerOf(p) ? (
-              <p className="mt-1 truncate text-xs text-muted-foreground" data-testid="worker" title={onIt(p)}>
-                {p.state === "in_progress" ? "on it: " : "by "}
-                <span className="font-mono text-foreground">{workerOf(p)}</span>
-              </p>
-            ) : null}
+            <Worker wp={p} className="mt-1 block text-xs text-muted-foreground [overflow-wrap:anywhere]" />
             <Needs needs={p.needs} waits={waits[p.key]} className="mt-1 block text-xs text-muted-foreground [overflow-wrap:anywhere]" />
             <div className="mt-1 flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground">
               <span className="truncate font-mono" title={p.repo ? `Priority ${p.priority}, in ${p.repo}` : `Priority ${p.priority}`}>
@@ -936,13 +945,8 @@ function PackageView({ wp, permissions, onChanged }: { wp: WorkDetail; permissio
           {wp.title}
         </h1>
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
-          <StatePill state={wp.state} />
-          {workerOf(wp) ? (
-            <span data-testid="worker" title={onIt(wp)}>
-              {wp.state === "in_progress" ? "on it: " : "by "}
-              <span className="font-mono text-foreground">{workerOf(wp)}</span>
-            </span>
-          ) : null}
+          <StatePill state={wp.state} silent={wp.silent} />
+          <Worker wp={wp} />
           {wp.repo ? (
             <a href={`${FORGE}/${wp.repo}`} className="font-mono hover:underline">
               {wp.repo}
