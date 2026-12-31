@@ -34,7 +34,7 @@
 use std::time::Duration;
 
 use anyhow::{Context, anyhow};
-use chrono::Utc;
+use chrono::{DateTime, TimeDelta, Utc};
 use reqwest::{Method, StatusCode};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -66,6 +66,16 @@ const PATIENT_TRIES: usize = 120;
 /// How often, a second apart, a commit without checks is looked at again: a
 /// new pull request's are there a moment after it.
 const SETTLE: usize = 5;
+/// For how many minutes after a push a commit without checks, in a repository
+/// with workflows, is taken to be waiting for them: a busy forge took two to
+/// list them. After that none of its workflows is for this branch.
+const LISTED: i64 = 10;
+/// Where Forgejo looks for workflows.
+const WORKFLOWS: [&str; 3] = [
+    ".forgejo/workflows",
+    ".gitea/workflows",
+    ".github/workflows",
+];
 
 /// The branch drive's work on `key` is on.
 pub fn branch(key: &str) -> String {
@@ -277,8 +287,15 @@ impl<'a> Accounts<'a> {
     /// What the checks of commit `sha` of `repo` say against merging it into
     /// `base`; `None` when nothing does. One that fails on `base` too is no
     /// fault of this work, and a repository without checks has none to wait
-    /// for.
-    async fn unchecked(&self, repo: &str, base: &str, sha: &str) -> WorkResult<Option<String>> {
+    /// for. One with workflows has: that they aren't listed yet, for a pull
+    /// request last `touched` just now, doesn't mean that they passed.
+    async fn unchecked(
+        &self,
+        repo: &str,
+        base: &str,
+        sha: &str,
+        touched: &Value,
+    ) -> WorkResult<Option<String>> {
         let mut seen = Value::Null;
         for left in (0..SETTLE).rev() {
             let path = format!("/repos/{repo}/commits/{sha}/status");
@@ -288,6 +305,14 @@ impl<'a> Accounts<'a> {
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
+        if statuses(&seen).is_empty()
+            && awaited(touched, Utc::now())
+            && self.has_workflows(repo, sha).await?
+        {
+            return Ok(Some(
+                "its checks haven't started yet. Wait for them, and ask again".into(),
+            ));
+        }
         let path = format!("/repos/{repo}/commits/{}/status", path_of(base));
         let there = match statuses(&seen).iter().any(|(_, s)| !passed(s)) {
             true => self.get(&path).await?.unwrap_or_default(),
@@ -295,6 +320,32 @@ impl<'a> Accounts<'a> {
         };
         Ok(against(&seen, &there))
     }
+
+    /// Whether the forge has workflows to run for commit `sha` of `repo`.
+    async fn has_workflows(&self, repo: &str, sha: &str) -> WorkResult<bool> {
+        if self.repo(repo).await?["has_actions"] == false {
+            return Ok(false);
+        }
+        for dir in WORKFLOWS {
+            let path = format!("/repos/{repo}/contents/{dir}?ref={sha}");
+            let files = self.get(&path).await?.unwrap_or_default();
+            let mut files = files.as_array().into_iter().flatten();
+            if files.any(|f| {
+                let name = text(&f["name"]);
+                name.ends_with(".yaml") || name.ends_with(".yml")
+            }) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// Whether checks may still turn up `now` for a pull request last `touched`
+/// then, as the forge writes a time.
+fn awaited(touched: &Value, now: DateTime<Utc>) -> bool {
+    DateTime::parse_from_rfc3339(text(touched))
+        .map_or(true, |at| now - at.to_utc() < TimeDelta::minutes(LISTED))
 }
 
 /// The checks of a commit, each with where it stands: `build / test`, less
@@ -801,8 +852,11 @@ async fn bring_in(
         if !accounts.mergeable(&repo, n, tries).await? {
             return Err(clash(&what, base));
         }
-        if checked && let Some(why) = accounts.unchecked(&repo, base, &sha).await? {
-            return Err(WorkError::Forge(format!("{what} isn't merged yet: {why}")));
+        if checked {
+            let touched = &pull["updated_at"];
+            if let Some(why) = accounts.unchecked(&repo, base, &sha, touched).await? {
+                return Err(WorkError::Forge(format!("{what} isn't merged yet: {why}")));
+            }
         }
         open.push((repo, n, sha, base.to_string()));
     }
@@ -1282,6 +1336,51 @@ pub(crate) mod tests {
         let there_too = of(&[("ci / test (push)", "error")]);
         let bad = of(&[("ci / test (pull_request)", "failure")]);
         assert_eq!(against(&bad, &there_too), None);
+    }
+
+    #[test]
+    fn checks_that_never_turn_up_are_waited_for_ten_minutes() {
+        let now = "2026-12-31T19:30:00Z".parse().unwrap();
+        assert!(awaited(&json!("2026-12-31T19:29:00Z"), now));
+        assert!(awaited(&json!("2026-12-31T20:21:00+01:00"), now));
+        assert!(!awaited(&json!("2026-12-31T19:19:00Z"), now));
+        // No time, no telling: it waits.
+        assert!(awaited(&Value::Null, now));
+    }
+
+    /// The forge lists a push's checks a while after it: until then they
+    /// aren't there, which isn't the same as passed.
+    #[tokio::test]
+    async fn checks_that_are_not_listed_yet_hold_the_merge_up() {
+        let Some(real) = Real::find() else { return };
+        let Some(board) = Board::new(&real).await else {
+            return;
+        };
+        let org = org(&real).await;
+        let repo = real.repo(&org, "site", "main").await;
+        let package = board.taken(&repo, "Say hello.").await;
+        let granted = grant(&board.app, &package, None).await.unwrap();
+        let ask = || merge_approved(&board.app, &package, By::from(&board.drive));
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("work");
+        clone(&granted, &dir);
+        // Only for tags, so that the forge lists nothing for the branch.
+        std::fs::create_dir_all(dir.join(".forgejo/workflows")).unwrap();
+        let flow =
+            "on: {push: {tags: ['*']}}\njobs: {test: {runs-on: none, steps: [{run: 'true'}]}}\n";
+        commit(&dir, ".forgejo/workflows/ci.yaml", flow);
+        let to = format!("HEAD:refs/heads/{}", granted.branch);
+        done(git(&dir, &["push", "-q", "origin", &to]));
+        let before = real.tip(&repo, "main").await;
+        let held = ask().await.unwrap_err().to_string();
+        assert!(held.contains("haven't started yet"), "{held}");
+        assert_eq!(real.tip(&repo, "main").await, before, "main moved");
+
+        let sha = real.tip(&repo, &granted.branch).await;
+        let path = format!("/repos/{repo}/statuses/{sha}");
+        let check = json!({"state": "success", "context": "ci / test (push)"});
+        real.ok("boss", Method::POST, &path, check).await;
+        assert_eq!(ask().await.unwrap(), [format!("{repo}#1")]);
     }
 
     /// On the strength of the approval alone: held up by its checks and by
