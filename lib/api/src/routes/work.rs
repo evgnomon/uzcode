@@ -21,7 +21,8 @@
 //!   package in progress a better title and
 //!   proposing what its triage and review found missing, under its own
 //!   name, and attaching each turn's session and the commits it pushed
-//!   (#229): `work.run`, drive's own; reading a session back: `work.read`;
+//!   (#229): `work.run`, drive's own; reading a session back, and what the
+//!   sessions took (`/work/stats`, and on each package): `work.read`;
 //!   Several uz may run as drive at a time, each naming itself in
 //!   `X-Uz-Worker`: the package says which one took it, and while it's in
 //!   progress only that one parks it, titles it or hands it in (a 409 for
@@ -53,8 +54,8 @@ use crate::error::{AppError, AppResult};
 use crate::extract::Client;
 use crate::routes::access::Api;
 use crate::work::{
-    self, Action, By, Edit, Event, Link, LinkKind, NewPackage, Relation, Trace, WorkError,
-    WorkPackage, WorkSession,
+    self, Action, By, Edit, Event, Link, LinkKind, NewPackage, Relation, SessionStats, Trace,
+    WorkError, WorkPackage, WorkSession,
     needs::{self, Worker},
 };
 use crate::work_reflect;
@@ -65,6 +66,7 @@ pub fn routes(api: Api) -> Api {
         .post("/work/drive-key", "work.approve", drive_key)
         .post("/work/next", iam::WORK_RUN, next)
         .post("/work/proposals", iam::WORK_RUN, suggest)
+        .get("/work/stats", "work.read", stats)
         .get("/work/{key}", "work.read", show)
         .patch("/work/{key}", "work.propose", edit)
         .post("/work/{key}/approve", "work.approve", approve)
@@ -223,6 +225,8 @@ struct PackageOut {
     package: WorkPackage,
     events: Vec<Event>,
     links: Vec<Link>,
+    /// What each session on it took.
+    sessions: Vec<SessionStats>,
     /// The username (or else the email) of everyone the package names:
     /// its author, its approver and each event's actor.
     people: BTreeMap<Uuid, String>,
@@ -267,6 +271,7 @@ async fn show(State(app): State<Arc<App>>, Path(key): Path<String>) -> AppResult
     let package = app.store.work_package(&key).await?;
     let events = app.store.work_package_events(&key).await?;
     let links = app.store.work_package_links(&key).await?;
+    let sessions = app.store.work_session_stats(Some(&key)).await?;
     let mut people = BTreeMap::new();
     let named = std::iter::once(package.created_by)
         .chain(package.approved_by)
@@ -289,9 +294,21 @@ async fn show(State(app): State<Arc<App>>, Path(key): Path<String>) -> AppResult
         package,
         events,
         links,
+        sessions,
         people,
         waits_for,
     }))
+}
+
+#[derive(Serialize)]
+struct StatsOut {
+    sessions: Vec<SessionStats>,
+}
+
+/// What every session on the board's packages took.
+async fn stats(State(app): State<Arc<App>>) -> AppResult<Json<StatsOut>> {
+    let sessions = app.store.work_session_stats(None).await?;
+    Ok(Json(StatsOut { sessions }))
 }
 
 #[derive(Deserialize)]
@@ -1606,6 +1623,50 @@ mod tests {
             .call("reviewer", &Method::GET, &path("/sessions/nothing"), None)
             .await;
         assert_eq!(none.status, StatusCode::NOT_FOUND, "{}", none.body);
+        // What it took: counted from its messages when uz didn't, else as
+        // uz counted it, and no conversation with it.
+        let call = |name: &str| json!({"id": "a", "function": {"name": name, "arguments": "{}"}});
+        let old = json!({
+        "started": "2026-12-27T10:15:00+01:00", "effort": "high", "messages": [
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": "", "tool_calls": [call("bash"), call("bash")]},
+            {"role": "tool", "content": "ok"},
+            {"role": "assistant", "content": "Done.", "tool_calls": null},
+        ]});
+        let new = json!({
+            "started": "2026-12-27T10:15:00+01:00", "messages": [],
+            "stats": {"requests": 7, "output": 900, "context": {"max": 50_000}},
+        });
+        for (session, export) in [("20261227-101500", &old), ("20261227-120000", &new)] {
+            let trace = json!({"session": session, "agent": "uz m", "export": export});
+            let sent = b
+                .call("drive", &post, &path("/sessions"), Some(trace))
+                .await;
+            assert_eq!(sent.status, StatusCode::NO_CONTENT, "{}", sent.body);
+        }
+        let page = b.call("reviewer", &Method::GET, &path(""), None).await;
+        let took = page.body["sessions"].as_array().unwrap();
+        assert_eq!(took.len(), 2, "attached again, it's replaced");
+        assert_eq!(took[0]["stats"]["requests"], 2);
+        assert_eq!(took[0]["stats"]["tools"], json!({"bash": {"calls": 2}}));
+        assert_eq!(took[0]["stats"]["effort"], "high");
+        assert!(took[0]["stats"]["ms"].is_u64(), "{}", took[0]);
+        assert!(took[0]["stats"]["output"].is_null());
+        assert_eq!(took[1]["stats"]["context"]["max"], 50_000);
+        assert_eq!(took[1]["stats"]["started"], new["started"]);
+        assert!(took[1]["export"].is_null());
+        let all = b
+            .step(
+                "reviewer",
+                Method::GET,
+                "/work/stats",
+                None,
+                "work.read",
+                StatusCode::OK,
+            )
+            .await;
+        assert!(all.body["sessions"].as_array().unwrap().contains(&took[1]));
+
         let bad = json!({"session": "s", "agent": "uz m", "export": {}, "commits": ["nope"]});
         let bad = b.call("drive", &post, &path("/sessions"), Some(bad)).await;
         assert_eq!(bad.status, StatusCode::BAD_REQUEST, "{}", bad.body);

@@ -305,6 +305,8 @@ pub(super) struct Used {
     pub(super) who: String,
     pub(super) tokens: Tokens,
     pub(super) transcript: Value,
+    /// Its line in the session's stats; none for what was no subagent.
+    pub(super) stats: Option<stats::Sub>,
 }
 
 /// The model a call asks for: its own, else the user's for the kind
@@ -615,6 +617,9 @@ struct Child {
     tools: Value,
     messages: Vec<Value>,
     tokens: Tokens,
+    stats: stats::Stats,
+    /// It ended without an answer.
+    failed: bool,
     started: Instant,
 }
 
@@ -648,6 +653,8 @@ impl Child {
             spec,
             messages: Vec::new(),
             tokens: Tokens::default(),
+            stats: stats::Stats::default(),
+            failed: false,
             started: Instant::now(),
         })
     }
@@ -661,6 +668,13 @@ impl Child {
             Ok(_slot) => self.work(prompt, hands).await,
             Err(err) => Err(anyhow!("waiting for room on the provider: {err}")),
         };
+        self.stats.ms = stats::ms(self.started);
+        self.failed = !matches!(outcome, Ok(Outcome::Answer(_)));
+        if self.stats.requests > 0
+            && let Ok(Some(window)) = model_info(&self.model).await
+        {
+            self.stats.context.window = window;
+        }
         let how = if outcome.is_ok() { "done" } else { "failed" };
         out::note(&format!("{} {how}: {}", self.who, self.tokens.sub_line()));
         outcome
@@ -696,6 +710,7 @@ impl Child {
             if takes_cache_key(&self.provider) {
                 body["prompt_cache_key"] = json!(self.cache_key);
             }
+            let asked = Instant::now();
             let stream = if first {
                 let gate = gate(&self.cache_key);
                 let mut warm = gate.lock().await;
@@ -711,6 +726,8 @@ impl Child {
                 stream_on(&self.provider, &body).await
             }?;
             let reply = read_reply(stream, |_| {}).await?;
+            self.stats.model_ms += stats::ms(asked);
+            self.stats.reply(reply.usage.as_ref());
             if let Some(usage) = &reply.usage {
                 self.tokens.add(usage);
             }
@@ -734,7 +751,11 @@ impl Child {
             if !text.is_empty() {
                 said = text;
             }
-            for (call, output) in calls.iter().zip(self.outputs(&calls, hands).await) {
+            let ran = Instant::now();
+            let outputs = self.outputs(&calls, hands).await;
+            self.stats.tool_ms += stats::ms(ran);
+            for (call, output) in calls.iter().zip(outputs) {
+                self.stats.tool(&name_of(call), &output);
                 self.messages.push(json!({
                     "role": "tool",
                     "tool_call_id": call["id"],
@@ -796,6 +817,12 @@ impl Child {
             who: self.who,
             tokens: self.tokens,
             transcript,
+            stats: Some(stats::Sub {
+                kind: self.spec.name.into(),
+                model: self.model,
+                failed: self.failed,
+                stats: self.stats,
+            }),
         }
     }
 }

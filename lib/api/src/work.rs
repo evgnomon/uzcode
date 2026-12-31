@@ -1477,10 +1477,11 @@ impl Store {
         let now = Utc::now();
         sqlx::query(
             "INSERT INTO work_package_sessions
-                 (package_id, session, agent, export, created_by, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6)
+                 (package_id, session, agent, export, created_by, created_at, stats)
+             VALUES ($1, $2, $3, $4, $5, $6, work_session_stats($4, $6))
              ON CONFLICT (package_id, session)
-             DO UPDATE SET agent = $3, export = $4, created_by = $5, created_at = $6",
+             DO UPDATE SET agent = $3, export = $4, created_by = $5, created_at = $6,
+                           stats = EXCLUDED.stats",
         )
         .bind(package.id)
         .bind(&session.target)
@@ -1524,6 +1525,46 @@ impl Store {
         .await?
         .ok_or_else(|| WorkError::NotFound(format!("{} session {session}", package.key)))
     }
+
+    /// What each session attached to `key` took, or with none each on the
+    /// whole board, oldest first; no conversation is read for it.
+    pub async fn work_session_stats(&self, key: Option<&str>) -> WorkResult<Vec<SessionStats>> {
+        let package = match key {
+            Some(key) => Some(self.work_package(key).await?.id),
+            None => None,
+        };
+        let pool = self.work_pool().await?;
+        Ok(sqlx::query_as(
+            "SELECT p.key, s.session, s.agent, s.stats, s.created_at,
+                    (SELECT e.worker FROM work_package_events e
+                     WHERE e.package_id = s.package_id AND e.kind = 'update'
+                       AND starts_with(e.body, 'session ' || s.session || ' on ')
+                     ORDER BY e.id DESC LIMIT 1) AS worker
+             FROM work_package_sessions s JOIN work_packages p ON p.id = s.package_id
+             WHERE $1::bigint IS NULL OR s.package_id = $1
+             ORDER BY s.created_at, s.session",
+        )
+        .bind(package)
+        .fetch_all(&pool)
+        .await?)
+    }
+}
+
+/// What a session on a package took.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow, Serialize)]
+pub struct SessionStats {
+    /// The package's.
+    pub key: String,
+    pub session: String,
+    /// `uz <model>`.
+    pub agent: String,
+    /// Which uz ran it, when it said so.
+    pub worker: Option<String>,
+    /// As uz counted it (`stats` in its export), with when it `started`;
+    /// one that didn't count has no `output` in it.
+    pub stats: serde_json::Value,
+    /// When it was attached.
+    pub created_at: DateTime<Utc>,
 }
 
 /// One turn of drive on a package, as it attaches it.

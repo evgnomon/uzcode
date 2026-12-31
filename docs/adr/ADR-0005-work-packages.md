@@ -148,6 +148,20 @@ and approved it, the body in their words, its log and links, and `uz
 work session WP-42` reads what ran (`GET /work/{key}/sessions/{id}`,
 `work.read`).
 
+*Added 2026-12-31.* What a session took is on its package too: uz counts
+its requests and their tokens, its largest context, the tools it called and
+how many failed, its jobs, each subagent with the same counts of its own,
+and the time that went to the model and to tools
+(`lib/uz/src/chat/stats.rs`). The counts are saved with the session, so one
+taken up again counts on, and go to the board in its export as `stats`; the
+API keeps them beside it (`work_package_sessions.stats`), so a package's
+page reads no conversation for them. They're numbers and names of tools and
+models only, nothing of what was said. `uz work stats WP-42` and the
+package's page show them, `uz work stats` compares the packages
+(`GET /work/stats`, `work.read`), and the update after each turn has them in
+a line. Of a session from before this, only its requests, its tool calls and
+its time are known. There's no price: a subscription has none.
+
 ### More than one uz at a time
 
 Any number of `uz --drive` may take work from one board: on several

@@ -196,6 +196,15 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// What the sessions on a package took: time, requests, tokens, the
+    /// context at its largest, tools, subagents and jobs, a session a row;
+    /// without a package, each package a session worked on.
+    Stats {
+        key: Option<String>,
+        /// The counts as they're kept, as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Issue uz-drive's API key (takes work.approve) and keep it as
     /// drive_api_key: in agent.yaml, where uz --drive reads it: from then
     /// on drive takes approved packages from the board. It can run work
@@ -233,6 +242,8 @@ const EXAMPLES: &str = "Examples:
   uz work link WP-3 issue uzcode/uzcode#222
   uz work link WP-3 blocks WP-4
   uz work session WP-3                      what ran in its latest session
+  uz work stats WP-3                        what its sessions took: tokens, context, subagents, jobs
+  uz work stats                             the same for every package, the biggest first
   uz work drive-key                         a new API key for uz --drive, kept in agent.yaml";
 
 fn main() -> ExitCode {
@@ -532,6 +543,19 @@ async fn run(cli: Cli) -> Result<()> {
             match json {
                 true => format!("{}\n", serde_json::to_string_pretty(&answer["export"])?),
                 false => work::session_text(&work::package_key(&key)?, &answer),
+            }
+        }
+        Command::Stats { key, json } => {
+            let answer = match &key {
+                Some(key) => board.show(key).await?,
+                None => board.stats().await?,
+            };
+            match (json, key) {
+                (true, _) => {
+                    format!("{}\n", serde_json::to_string_pretty(&answer["sessions"])?)
+                }
+                (false, Some(_)) => work::stats::package_text(&answer),
+                (false, None) => work::stats::board_text(&answer, &board.list(None).await?),
             }
         }
         Command::Login => {

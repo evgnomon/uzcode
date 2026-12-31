@@ -306,6 +306,24 @@ async def main():
         # On a review a comment is what's left: it reopens the package.
         await at_mock("_board")
         await goto("/work?wp=WP-5")
+
+        # What its sessions took, their subagents' with them.
+        tile = lambda name: cdp.js(f"document.querySelector('[data-tile=\"{name}\"]')?.innerText.replace(/\\s*\\n\\s*/g, '|')")
+        for name, want in {
+            "Tokens": "Tokens|1.3M|88% from the cache",
+            "Largest context": "Largest context|130k|13% of 1.0M",
+            "Subagents": "Subagents|1",
+            "Jobs": "Jobs|1|1 at once at most",
+            "Requests": "Requests|26|36 tool calls",
+        }.items():
+            check(f"what it took: {name}", await until(lambda: tile(name), want) == want, str(await tile(name)))
+        cells = lambda s: cdp.js(f"[...document.querySelectorAll('[data-session=\"{s}\"] td')].map(td => td.innerText.trim()).join(' ')")
+        want = "s-123 dev-1 claude-opus-5.6 5m 12s 23 32 1.3M 88% 15k 130k 1 1"
+        check("a row for each session", await cells("s-123") == want, str(await cells("s-123")))
+        want = "s-122 – claude-sonnet-5.5 1m 00s 3 4 – – – – 0 –"
+        check("one from before uz counted says so", await cells("s-122") == want, str(await cells("s-122")))
+        check("the subagents by kind", await has("1 explore on claude-haiku-5.5: 9 requests, 300k in, 3.0k out, largest context 41k")())
+
         check("a review says a comment reopens it", await until(has("It reopens the package"), True))
         await fill(comment, "The docs too")
         check("commenting on it", await button("Comment", "document.querySelector('form[aria-label=Comment]')"))
