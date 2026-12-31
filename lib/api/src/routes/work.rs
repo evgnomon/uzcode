@@ -10,9 +10,10 @@
 //! as the change.
 //!
 //! - reading the board and a package's log and links: `work.read`;
-//! - proposing and editing, and linking: `work.propose`;
-//! - approving (with the sha256 of the body the approver was shown) and
-//!   dropping: `work.approve`; the priority, and what an approved package
+//! - proposing and editing, linking, and putting a package in a project or
+//!   under another (`crate::work::projects`): `work.propose`;
+//! - approving (with the sha256 of the body the approver was shown, and of
+//!   each part's that goes with it) and dropping: `work.approve`; the priority, and what an approved package
 //!   needs: `work.plan`;
 //! - taking the next package the caller has all the needs of
 //!   (`crate::work::needs`), handing it back when it turns out to lack one,
@@ -20,7 +21,8 @@
 //!   from the backlog), handing in for review, writing updates, giving the
 //!   package in progress a better title and
 //!   proposing what its triage and review found missing, under its own
-//!   name, and attaching each turn's session and the commits it pushed
+//!   name, putting waiting proposals in plain words and in their projects,
+//!   and attaching each turn's session and the commits it pushed
 //!   (#229): `work.run`, drive's own; reading a session back, and what the
 //!   sessions took (`/work/stats`, and on each package): `work.read`;
 //!   Several uz may run as drive at a time, each naming itself in
@@ -57,6 +59,7 @@ use crate::work::{
     self, Action, By, Edit, Event, Link, LinkKind, NewPackage, Relation, SessionStats, Trace,
     WorkError, WorkPackage, WorkSession,
     needs::{self, Worker},
+    projects::{Place, Project},
 };
 use crate::work_reflect;
 
@@ -77,6 +80,7 @@ pub fn routes(api: Api) -> Api {
         .post("/work/{key}/review", iam::WORK_RUN, review)
         .post("/work/{key}/events", iam::WORK_RUN, update)
         .post("/work/{key}/title", iam::WORK_RUN, retitle)
+        .post("/work/{key}/rewrite", iam::WORK_RUN, rewrite)
         .post("/work/{key}/sessions", iam::WORK_RUN, trace)
         .get("/work/{key}/sessions/{session}", "work.read", session)
         .post("/work/{key}/answer", "work.answer", answer)
@@ -209,11 +213,14 @@ async fn drive_key(
     ))
 }
 
-/// The board: its packages, the uz that ask for work, and what each package
-/// in the backlog waits for that no running uz has, by key.
+/// The board: its packages and the projects they're in, first to go first
+/// and why, the open packages each waits for, the uz that ask for work, and
+/// what each package in the backlog waits for that no running uz has, by key.
 #[derive(Serialize)]
 struct BoardOut {
     packages: Vec<WorkPackage>,
+    projects: Vec<Project>,
+    blocked_by: BTreeMap<String, Vec<String>>,
     workers: Vec<Worker>,
     waits_for: BTreeMap<String, Vec<String>>,
 }
@@ -232,6 +239,13 @@ struct PackageOut {
     people: BTreeMap<Uuid, String>,
     /// In the backlog: what it needs that no running uz has.
     waits_for: Vec<String>,
+    /// The project it's in, or it alone with its parts, and why that goes
+    /// when it does.
+    in_project: Option<Project>,
+    /// The open packages it waits for.
+    blockers: Vec<WorkPackage>,
+    /// Its parts and theirs. Those still proposals are approved with it.
+    parts: Vec<WorkPackage>,
 }
 
 #[derive(Serialize)]
@@ -257,11 +271,17 @@ async fn list(
         })?),
         None => None,
     };
-    let packages = app.store.work_packages(state).await?;
+    let mut board = app.store.work_board().await?;
+    if let Some(state) = state {
+        board.packages.retain(|p| p.state == state);
+    }
+    let packages = board.packages;
     let workers = app.store.work_workers().await?;
     let waits_for = needs::waiting(&packages, &workers);
     Ok(Json(BoardOut {
         packages,
+        projects: board.projects,
+        blocked_by: board.blocked_by,
         workers,
         waits_for,
     }))
@@ -290,7 +310,16 @@ async fn show(State(app): State<Arc<App>>, Path(key): Path<String>) -> AppResult
     let waits_for = needs::waiting(std::slice::from_ref(&package), &workers)
         .remove(&package.key)
         .unwrap_or_default();
+    let parts = app.store.work_package_parts(&package).await?;
+    let mut board = app.store.work_board().await?;
+    let blocked_by = board.blocked_by.remove(&package.key).unwrap_or_default();
+    let in_project = board.project_of(&package.key).cloned();
+    let mut blockers = board.packages;
+    blockers.retain(|p| blocked_by.contains(&p.key));
     Ok(Json(PackageOut {
+        in_project,
+        blockers,
+        parts,
         package,
         events,
         links,
@@ -331,6 +360,26 @@ struct ProposeIn {
     /// What it links to from the start.
     #[serde(default)]
     links: Vec<LinkIn>,
+    #[serde(flatten)]
+    place: PlaceIn,
+}
+
+/// Where a package belongs; an empty name takes it out.
+#[derive(Default, Deserialize)]
+struct PlaceIn {
+    /// A project's key, or the result it's for: a new one makes the project.
+    project: Option<String>,
+    /// The package it's part of, whose project it's then in.
+    part_of: Option<String>,
+}
+
+impl PlaceIn {
+    fn place(&self) -> Place<'_> {
+        Place {
+            project: self.project.as_deref(),
+            part_of: self.part_of.as_deref(),
+        }
+    }
 }
 
 /// A new proposal under the caller's name, with its first links; one
@@ -356,6 +405,7 @@ async fn propose(
         priority: input.priority,
         drafted_with: input.drafted_with.as_deref(),
         links: &links,
+        place: input.place.place(),
     };
     let package = app
         .store
@@ -379,6 +429,8 @@ struct SuggestIn {
     needs: Vec<String>,
     #[serde(default)]
     links: Vec<LinkIn>,
+    #[serde(flatten)]
+    place: PlaceIn,
 }
 
 /// Drive proposing what its triage or review found missing (#228): a
@@ -403,6 +455,7 @@ async fn suggest(
         priority: 0,
         drafted_with: None,
         links: &links,
+        place: input.place.place(),
     };
     let package = app.store.create_work_package(&client.user_id, new).await?;
     if links.iter().any(|l| l.kind == LinkKind::ForgejoIssue) {
@@ -416,16 +469,29 @@ struct EditIn {
     title: Option<String>,
     body: Option<String>,
     needs: Option<Vec<String>>,
+    #[serde(flatten)]
+    place: PlaceIn,
 }
 
-/// A new title or body, or a proposal's needs; a new body on an approved
-/// package sends it back to `proposal`, its approval cleared.
+/// A new title or body, a proposal's needs, or where a package belongs; a
+/// new body on an approved package sends it back to `proposal`, its approval
+/// cleared.
 async fn edit(
     State(app): State<Arc<App>>,
     Client(client, _): Client,
     Path(key): Path<String>,
     Json(input): Json<EditIn>,
 ) -> AppResult<Json<WorkPackage>> {
+    let place = input.place.place();
+    if !place.is_empty() {
+        let placed = app
+            .store
+            .place_work_package(&key, &client.user_id, place)
+            .await?;
+        if input.title.is_none() && input.body.is_none() && input.needs.is_none() {
+            return Ok(Json(placed));
+        }
+    }
     let edit = Edit {
         title: input.title.as_deref(),
         body: input.body.as_deref(),
@@ -459,6 +525,35 @@ async fn retitle(
     Ok(Json(package))
 }
 
+#[derive(Deserialize)]
+struct RewriteIn {
+    title: Option<String>,
+    body: Option<String>,
+    #[serde(flatten)]
+    place: PlaceIn,
+}
+
+/// Drive putting a waiting proposal in plain words, and in the project it's
+/// for. What someone approved stays as it is: of that, only the project.
+async fn rewrite(
+    State(app): State<Arc<App>>,
+    drive: Drive,
+    Path(key): Path<String>,
+    Json(input): Json<RewriteIn>,
+) -> AppResult<Json<WorkPackage>> {
+    let package = app
+        .store
+        .rewrite_work_package(
+            &key,
+            drive.by(),
+            input.title.as_deref(),
+            input.body.as_deref(),
+            input.place.place(),
+        )
+        .await?;
+    Ok(Json(package))
+}
+
 /// `key` moved by `action`, made by the caller.
 async fn advance(
     app: &Arc<App>,
@@ -484,6 +579,9 @@ async fn advance_by(
 struct ApproveIn {
     /// The sha256 of the body the approver was shown.
     sha: String,
+    /// The same for each of its parts that goes with it, by key.
+    #[serde(default)]
+    parts: BTreeMap<String, String>,
 }
 
 async fn approve(
@@ -492,7 +590,15 @@ async fn approve(
     Path(key): Path<String>,
     Json(input): Json<ApproveIn>,
 ) -> AppResult<Json<WorkPackage>> {
-    advance(&app, &client, &key, Action::Approve { sha: input.sha }).await
+    let action = Action::Approve {
+        sha: input.sha,
+        parts: input.parts.clone(),
+    };
+    let package = advance(&app, &client, &key, action).await?;
+    for part in input.parts.keys() {
+        work_reflect::queue(&app, &client.0.user_id, part).await;
+    }
+    Ok(package)
 }
 
 #[derive(Deserialize)]
@@ -1102,6 +1208,49 @@ mod tests {
             .await;
         assert_eq!(answer.body["body"], "add them all");
         b.last_is(&key, "reviewer", K::Edit).await;
+
+        // Drive puts it in plain words, for the result it's for.
+        let plain = json!({"body": "add all routes", "project": "Work packages have an API"});
+        let answer = b
+            .step(
+                "drive",
+                post.clone(),
+                &path("/rewrite"),
+                Some(plain),
+                iam::WORK_RUN,
+                ok,
+            )
+            .await;
+        assert_eq!(answer.body["body"], "add all routes");
+        assert_eq!(answer.body["project"], "P-1");
+        b.last_is(&key, "drive", K::Edit).await;
+        let back = json!({"body": "add them all"});
+        b.call("reviewer", &Method::PATCH, &path(""), Some(back))
+            .await;
+        // A part of it shows on its page and holds it up on the board.
+        let part = json!({"body": "add one", "part_of": key});
+        let part = b.call("reviewer", &post, "/work", Some(part)).await;
+        let part = part.body["key"].as_str().unwrap().to_string();
+        let shown = b.call("reviewer", &get, &path(""), None).await.body;
+        assert_eq!(shown["parts"][0]["key"], part.as_str(), "{shown}");
+        assert_eq!(shown["blockers"][0]["key"], part.as_str(), "{shown}");
+        assert_eq!(
+            shown["in_project"]["title"], "Work packages have an API",
+            "{shown}"
+        );
+        let listed = b.call("reviewer", &get, "/work", None).await.body;
+        assert_eq!(listed["blocked_by"][&key], json!([part]), "{listed}");
+        assert_eq!(
+            listed["projects"][0]["why"],
+            "nothing in it is approved yet"
+        );
+        let unread = json!({"sha": work::body_sha("add them all")});
+        let answer = b
+            .call("owner", &post, &path("/approve"), Some(unread))
+            .await;
+        assert_eq!(answer.status, StatusCode::CONFLICT, "{}", answer.body);
+        let gone = format!("/work/{part}/drop");
+        b.call("owner", &post, &gone, Some(json!({}))).await;
 
         // Approving pins the body it was shown: the old one is refused.
         let stale = json!({"sha": work::body_sha("add them")});

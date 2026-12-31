@@ -293,6 +293,11 @@ pub const TABLES: &[Table] = &[
         placement: Placement::WholeSpace("a few rows, read together with the board"),
     },
     Table {
+        // The results packages are for.
+        name: "work_projects",
+        placement: Placement::WholeSpace("a few rows, read together with the board"),
+    },
+    Table {
         // How far each linked issue has been told of its package's moves.
         name: "work_package_reflections",
         placement: Placement::InheritsFrom {
