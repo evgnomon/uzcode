@@ -1046,7 +1046,7 @@ async fn apply(
             }
         }
         Action::Start { .. } => {
-            let blockers = projects::blockers(&mut **tx, Some(package.id)).await?;
+            let blockers = projects::blockers(tx, Some(package.id)).await?;
             if let Some((_, by)) = blockers.into_iter().next() {
                 return Err(WorkError::Blocked {
                     key: package.key.clone(),
