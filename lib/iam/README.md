@@ -67,9 +67,10 @@ reset through, within the hour.
   so a stranger can't lock anyone out.
 - Neither secrets nor codes are in a log or in the file an account downloads.
 
-`UZ_IAM_APP_REQUIRED=1` makes the app mandatory for every account. Without
-it, an account can set one up and logs in with it from then on, and the others
-log in with a mailed code as before.
+The app is mandatory for every account. If you run your own IAM and your
+people need time to get there, `UZ_IAM_APP_REQUIRED=0` makes it optional for a
+while: who sets one up logs in with it from then on, and the others log in with
+a mailed code. Take it out once everyone has theirs.
 
 ## Trying it
 

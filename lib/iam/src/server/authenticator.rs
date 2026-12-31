@@ -982,7 +982,7 @@ mod tests {
                 p.app
             );
         }
-        // Not mandatory yet: as it was for who has no app, but for the
+        // Where it isn't mandatory: a mailed code for who has no app, but for the
         // guarded reset.
         assert_eq!(next(&at(Login, true, false), none, false), Next::LetIn);
         assert_eq!(next(&at(Signup, true, false), none, false), Next::LetIn);
