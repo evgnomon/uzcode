@@ -46,7 +46,9 @@
 //!   only, and the ones drive had before are revoked.
 //!
 //! A write that may have moved a package, or linked it to an issue, queues
-//! telling its Forgejo issues (`crate::work_reflect`, #224) once it's made.
+//! labelling its Forgejo issues (`crate::work_reflect`, #224) once it's made.
+//! One that parks a package also queues the board's one mail, to whoever
+//! approved it (`crate::work_mail`).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -72,7 +74,7 @@ use crate::work::{
     needs::{self, Worker},
     projects::{Place, Project},
 };
-use crate::{work_forge, work_reflect};
+use crate::{work_forge, work_mail, work_reflect};
 
 pub fn routes(api: Api) -> Api {
     api.get("/work", "work.read", list)
@@ -814,7 +816,9 @@ async fn park(
         question: input.question,
         options: input.options,
     };
-    advance_by(&app, drive.by(), &key, action).await
+    let parked = advance_by(&app, drive.by(), &key, action).await?;
+    work_mail::queue(&app, &parked).await;
+    Ok(parked)
 }
 
 #[derive(Deserialize)]
@@ -958,6 +962,7 @@ async fn over_budget(
         .store
         .park_over_budget(&key, drive.by(), &input.kept)
         .await?;
+    work_mail::queue(&app, &package).await;
     work_reflect::queue(&app, &drive.id, &package.key).await;
     Ok(Json(package))
 }
@@ -1237,6 +1242,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::config::Mail;
     use crate::testing::{self, Answer};
 
     /// Someone calling, with the roles they hold.
@@ -1350,6 +1356,21 @@ mod tests {
             );
             assert_eq!(event.kind, kind, "{key}'s last event: {event:?}");
         }
+    }
+
+    /// Of all that was done so far, only `key`'s park is mailed, to the owner,
+    /// who approved it.
+    async fn only_mail_is_to_the_approver(outbox: &work_mail::Shared, key: &str) {
+        for _ in 0..250 {
+            if !outbox.lock().unwrap().sent.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let sent = outbox.lock().unwrap().sent.clone();
+        assert_eq!(sent.len(), 1, "{sent:#?}");
+        assert_eq!(sent[0].to, "owner@example.com");
+        assert!(sent[0].subject.starts_with(key), "{sent:#?}");
     }
 
     async fn board(app: &Arc<App>) -> Board {
@@ -1815,7 +1836,8 @@ mod tests {
     #[tokio::test]
     async fn budgets_are_set_by_people_and_reported_by_drive() {
         use work::EventKind as K;
-        let Some(t) = testing::app(|_| {}).await else {
+        let outbox = work_mail::Shared::default();
+        let Some(t) = testing::app(|s| s.mail = Mail::Memory(outbox.clone())).await else {
             return;
         };
         let b = board(&t.app).await;
@@ -1869,6 +1891,7 @@ mod tests {
         assert_eq!(answer.body["state"], "parked", "{}", answer.body);
         assert_eq!(answer.body["over_budget"], "asked");
         b.last_is(&key, "drive", K::Decision).await;
+        only_mail_is_to_the_approver(&outbox, &key).await;
 
         let limit = json!({"ms": 60_000, "zone": "Europe/Berlin"});
         let day = b
@@ -1901,7 +1924,8 @@ mod tests {
     #[tokio::test]
     async fn drive_proposes_and_asks_ahead_but_approves_nothing() {
         use work::EventKind as K;
-        let Some(t) = testing::app(|_| {}).await else {
+        let outbox = work_mail::Shared::default();
+        let Some(t) = testing::app(|s| s.mail = Mail::Memory(outbox.clone())).await else {
             return;
         };
         let b = board(&t.app).await;
@@ -1949,6 +1973,7 @@ mod tests {
         assert_eq!(answer.status, ok, "{}", answer.body);
         assert_eq!(answer.body["state"], "parked");
         b.last_is(&key, "drive", K::Decision).await;
+        only_mail_is_to_the_approver(&outbox, &key).await;
         let none = b.call("drive", &post, "/work/next", None).await;
         assert_eq!(none.status, StatusCode::NO_CONTENT, "{}", none.body);
         let answer = b

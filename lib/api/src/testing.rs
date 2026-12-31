@@ -15,7 +15,7 @@ use sqlx::Connection;
 use sqlx::postgres::{PgConnectOptions, PgConnection};
 use tower::ServiceExt;
 
-use crate::config::Settings;
+use crate::config::{Mail, Settings};
 use crate::db::Db;
 use crate::identity::Identity;
 use crate::store::Store;
@@ -74,6 +74,8 @@ pub async fn app(change: impl FnOnce(&mut Settings)) -> Option<TestApp> {
     settings.cookie_domain = None;
     settings.iam_url = "http://iam.test".into();
     settings.iam_client_id = "uzcode-console".into();
+    // No test mails anyone.
+    settings.mail = Mail::Off;
     change(&mut settings);
     migrate::run(&settings).await.unwrap();
     let db = Arc::new(Db::connect(&settings).await.unwrap());

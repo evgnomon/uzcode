@@ -6742,6 +6742,7 @@ dependencies = [
  "futures",
  "hmac 0.12.1",
  "iam",
+ "mail-send",
  "p256 0.13.2",
  "rand 0.9.5",
  "reqwest",

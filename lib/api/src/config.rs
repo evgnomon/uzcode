@@ -9,6 +9,26 @@ use std::env;
 
 use anyhow::{Context, Result, bail};
 
+/// The mail account the board's mail goes out from.
+#[derive(Debug, Clone)]
+pub struct Smtp {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub password: String,
+}
+
+/// How mail goes out.
+#[derive(Debug, Clone)]
+pub enum Mail {
+    /// It doesn't: there's no account to send from.
+    Off,
+    Smtp(Smtp),
+    /// Kept in memory, for the tests.
+    #[cfg(test)]
+    Memory(crate::work_mail::Shared),
+}
+
 #[derive(Debug, Clone)]
 pub struct Settings {
     // -- Instance identity -------------------------------------------------
@@ -63,10 +83,9 @@ pub struct Settings {
     pub iam_cache_seconds: u64,
 
     // -- The forge ---------------------------------------------------------
-    // Where work packages tell their linked issues how they move (#224):
+    // Where work packages label their linked issues with their state (#224):
     // Forgejo's address, e.g. https://git.clusterlean.com, and the token of
-    // the account that labels and comments. Unless both are set, nothing
-    // is reflected.
+    // the account that labels. Unless both are set, nothing is reflected.
     pub forgejo_url: Option<String>,
     pub forgejo_token: Option<String>,
     // Drive's own account there (`work_forge`): the token of `uz-drive`,
@@ -75,6 +94,13 @@ pub struct Settings {
     // stays here. Unless both are set, drive has no way to the forge.
     pub forgejo_drive_token: Option<String>,
     pub forgejo_merge_token: Option<String>,
+
+    // -- Mail --------------------------------------------------------------
+    // The account a parked work package is mailed from to the person who
+    // approved it (`work_mail`): SMTP_HOST, SMTP_PORT (465 unless set),
+    // SMTP_USER, its address too, and SMTP_PASSWORD. Without a host, a user
+    // or a password nothing is mailed.
+    pub mail: Mail,
 
     // The repository whose releases the install script (`GET
     // /hosts/install`) takes uzcoded from: REPO_URL, else uzcode's own.
@@ -208,6 +234,25 @@ impl Settings {
             forgejo_token: non_empty("FORGEJO_TOKEN").map(|t| t.trim().to_string()),
             forgejo_drive_token: non_empty("FORGEJO_DRIVE_TOKEN").map(|t| t.trim().to_string()),
             forgejo_merge_token: non_empty("FORGEJO_MERGE_TOKEN").map(|t| t.trim().to_string()),
+            mail: match (
+                non_empty("SMTP_HOST"),
+                non_empty("SMTP_USER"),
+                non_empty("SMTP_PASSWORD"),
+            ) {
+                (Some(host), Some(user), Some(password)) => Mail::Smtp(Smtp {
+                    host,
+                    port: match non_empty("SMTP_PORT") {
+                        Some(port) => port
+                            .trim()
+                            .parse()
+                            .with_context(|| format!("{PREFIX}SMTP_PORT is no port: {port:?}"))?,
+                        None => 465,
+                    },
+                    user,
+                    password,
+                }),
+                _ => Mail::Off,
+            },
             repo: match non_empty("REPO_URL") {
                 Some(url) => endpoints::Repo::parse(&url)
                     .with_context(|| format!("reading {PREFIX}REPO_URL"))?,

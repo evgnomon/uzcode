@@ -605,28 +605,42 @@ model's, written from text anyone could have put there.
 
 ### Back to Forgejo, one way
 
-When a package linked to issues changes state, the API updates each issue
-(#224): a `work:<state>` label and one comment per transition naming the
-package, its state and, at `review` and `done`, its commits. Nothing
-flows back: the board never reads issue text or comments.
+When a package linked to issues changes state, the API updates each
+issue's `work:<state>` label (#224). Nothing flows back: the board never
+reads issue text or comments.
 
 As built: a `reflect_work` task per write that may have moved a package
-or linked an issue. The package's log is the outbox and
-`work_package_reflections` keeps how far each issue has been told, so a
-task stopped half way says only what's left, and an advisory lock per
-package keeps two tasks from both saying it. An issue carries one
-`work:*` label per package linking it; one linked late hears only where
-the package is now. It's said as the Forgejo account `uz-work`, a site
+or linked an issue puts each issue's labels to what the packages are now,
+one `work:*` label per package linking it, so a task stopped half way
+does what's left when it runs again. An advisory lock per package makes
+two tasks take turns. It's done as the Forgejo account `uz-work`, a site
 admin (so private repos' issues are in reach) whose only token may touch
 issues alone (`write:issue`); the console's kube role makes both on a
 cluster with `forgejo_host` and keeps the token in console/forgejo-work.
+
+It used to comment on each issue at every transition too. Forgejo mails a
+comment to everyone watching the repository, so a package's way to `done`
+was half a dozen mails nobody had to act on. It doesn't comment any more.
+
+### The one mail
+
+A parked package waits for a person, so that is what the board mails, and
+all it mails: the question and its options, with where to answer, to the
+person who approved the package. Its other moves are on the board for
+whoever looks.
+
+As built: the routes that park a package queue a `mail_parked` task, one
+per park, which sends it through the console's mail account
+(`console_smtp_*`) to the address IAM gave for the approver. While the
+mail server can't be reached it's tried again, less and less often, until
+it went out or the package was answered.
 
 ### Where the code lives
 
 - **`lib/api`**: the tables (`work_packages`, `work_projects`,
   `work_package_events`, `work_package_links`, `work_package_sessions`) and the store with the state machine (#219), the
-  routes under `/work` (#221), and the Forgejo reflection as a resumable
-  task (`lib/api/src/tasks.rs`).
+  routes under `/work` (#221), and the Forgejo labels and the mail for a
+  parked package as resumable tasks (`lib/api/src/tasks.rs`).
 - **`lib/iam`**: the `work.*` permissions and their roles (#220).
 - **`lib/console`**: the board, columns per state, actions shown only to
   whoever holds the permission (#223).
@@ -662,7 +676,7 @@ cluster with `forgejo_host` and keeps the token in console/forgejo-work.
   approved, who accepted" from one place.
 - Drive keeps running unattended: people show up to approve, answer and
   accept, not to watch.
-- Forgejo gets quieter: status and links, not drive's working notes.
+- Forgejo gets quieter: a label with the state, not drive's working notes.
 - Packages and issues don't have to line up one to one, so work can be
   cut the way it's best done.
 
