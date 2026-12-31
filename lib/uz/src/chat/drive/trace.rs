@@ -447,7 +447,7 @@ fn git(dir: &str, args: &[&str]) -> Option<String> {
 }
 
 /// `owner/name` of the repo at `dir`, from its `origin`.
-fn repo_of(dir: &str) -> Option<String> {
+pub(super) fn repo_of(dir: &str) -> Option<String> {
     let url = git(dir, &["config", "--get", "remote.origin.url"])?;
     let (_, owner, name) = super::parse_scope(&url)?;
     Some(format!("{}/{}", owner?, name?))
@@ -501,9 +501,8 @@ pub(super) struct Left {
     pub uncommitted: Vec<String>,
 }
 
-/// What the turns on `key` left in the checkouts `dirs` are in, and in
-/// those this turn committed in.
-pub(super) fn left(key: &str, dirs: &[PathBuf]) -> Left {
+/// The checkouts `dirs` are in, and those this turn committed in, each once.
+pub(super) fn tops(dirs: &[PathBuf]) -> Vec<String> {
     let noted = commits_file()
         .and_then(|f| std::fs::read_to_string(f).ok())
         .unwrap_or_default();
@@ -518,8 +517,14 @@ pub(super) fn left(key: &str, dirs: &[PathBuf]) -> Left {
         .collect();
     tops.sort_unstable();
     tops.dedup();
+    tops
+}
+
+/// What the turns on `key` left in the checkouts `dirs` are in, and in
+/// those this turn committed in.
+pub(super) fn left(key: &str, dirs: &[PathBuf]) -> Left {
     let mut left = Left::default();
-    for top in &tops {
+    for top in &tops(dirs) {
         left_in(top, key, &mut left);
     }
     left

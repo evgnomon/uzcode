@@ -31,6 +31,7 @@ use sha2::{Digest, Sha256};
 
 use crate::login::{self, Login};
 
+pub mod budget;
 pub mod draft;
 pub mod rewrite;
 pub mod stats;
@@ -107,6 +108,46 @@ pub fn needs_of<S: AsRef<str>>(given: &[S]) -> Result<Vec<String>> {
         }
     }
     Ok(needs)
+}
+
+/// How a time to wait for is written, for whoever writes one.
+pub const UNTIL_HOW: &str = "how long from now (90m, 26h, 2d), or a moment with its zone \
+     (2027-01-31T14:30:00Z, 2027-01-31T15:30:00+01:00)";
+
+/// The time `given` names, at `now`: see [`UNTIL_HOW`].
+pub fn until_of(given: &str, now: DateTime<Utc>) -> Result<DateTime<Utc>> {
+    let given = given.trim();
+    let bad = || format!("{given:?} is no time to wait for: {UNTIL_HOW}");
+    let until = match given.strip_suffix(['m', 'h', 'd']) {
+        Some(n) if (1..=6).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()) => {
+            let seconds = crate::kube::groups::parse_duration(given)?;
+            now + chrono::Duration::seconds(seconds.try_into()?)
+        }
+        _ => DateTime::parse_from_rfc3339(given)
+            .with_context(bad)?
+            .with_timezone(&Utc),
+    };
+    if until <= now {
+        bail!(
+            "{given} has passed: it's {} now",
+            now.format("%Y-%m-%d %H:%M UTC")
+        );
+    }
+    Ok(until)
+}
+
+/// Until when a package waits, and for what, at `now`: `waits until
+/// 2027-01-31 14:30 UTC, for: ...`. `None` once that time has come.
+pub fn held(package: &Value, now: DateTime<Utc>) -> Option<String> {
+    let until = DateTime::parse_from_rfc3339(package["held_until"].as_str()?).ok()?;
+    let closed = matches!(text(&package["state"]), "done" | "dropped");
+    (until > now && !closed).then(|| {
+        format!(
+            "waits until {}, for: {}",
+            when(&package["held_until"]),
+            text(&package["held_for"])
+        )
+    })
 }
 
 /// The most words a proposal's body has, as the API has it.
@@ -549,7 +590,10 @@ fn list_line(answer: &Value, p: &Value, width: usize) -> String {
         out += "  drafted";
     }
     if let Some(worker) = worker(p) {
-        out += &format!("  [{worker}]");
+        out += &match p["silent"].as_bool() {
+            Some(true) => format!("  [{worker}, silent since {}]", when(&p["alive_at"])),
+            _ => format!("  [{worker}]"),
+        };
     }
     if let Some(whole) = p["part_of"].as_str() {
         out += &format!("  part of {whole}");
@@ -562,7 +606,19 @@ fn list_line(answer: &Value, p: &Value, width: usize) -> String {
         waits if waits.is_empty() => {}
         waits => out += &format!("  waits for {waits}: no running uz has it"),
     }
+    if let Some(held) = held(p, Utc::now()) {
+        out += &format!("  {held}");
+    }
     out + "\n"
+}
+
+/// The time a package waits for, in a line.
+pub fn wait_text(package: &Value) -> String {
+    let key = text(&package["key"]);
+    match held(package, Utc::now()) {
+        Some(held) => format!("{key} {held}\n"),
+        None => format!("{key} waits for no time\n"),
+    }
 }
 
 /// What a package needs, in a line.
@@ -667,13 +723,23 @@ fn wrapped(text: &str, by: &str, width: usize) -> String {
 }
 
 /// How many uz are at work, and which packages each is on: those in
-/// progress. One without a name (an API or a uz from before they had
+/// progress, and which of them the board doesn't hear any more. One without a name (an API or a uz from before they had
 /// them) counts by its package, as a uz is on one at a time.
 pub fn at_work_text(answer: &Value) -> String {
     let mut named: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     let mut unnamed = Vec::new();
+    let mut silent = String::new();
     for p in answer["packages"].as_array().into_iter().flatten() {
         if p["state"] != "in_progress" {
+            continue;
+        }
+        if p["silent"] == true {
+            silent += &format!(
+                "Silent since {}: {} on {}. The board gives it to another uz soon.\n",
+                when(&p["alive_at"]),
+                worker(p).unwrap_or("one with no name"),
+                text(&p["key"])
+            );
             continue;
         }
         match worker(p) {
@@ -683,7 +749,7 @@ pub fn at_work_text(answer: &Value) -> String {
     }
     let count = named.len() + unnamed.len();
     if count == 0 {
-        return "No uz at work.\n".into();
+        return format!("No uz at work.\n{silent}");
     }
     let on: Vec<String> = named
         .iter()
@@ -694,7 +760,7 @@ pub fn at_work_text(answer: &Value) -> String {
                 .map(|key| format!("one with no name on {key}")),
         )
         .collect();
-    format!("{count} uz at work: {}\n", on.join(", "))
+    format!("{count} uz at work: {}\n{silent}", on.join(", "))
 }
 
 /// The uz whose work a package is: the one on it while it's in progress,
@@ -759,7 +825,17 @@ pub fn head_text(answer: &Value, people: &BTreeMap<String, String>) -> String {
     if let Some(worker) = worker(answer) {
         out += &match text(&answer["state"]) {
             "review" => format!("handed in by the uz on {worker}\n"),
-            _ => format!("the uz on {worker} is on it\n"),
+            _ => match (answer["alive_at"].is_string(), answer["silent"].as_bool()) {
+                (true, Some(true)) => format!(
+                    "the uz on {worker} was on it, and has gone silent: last sign of life {}\n",
+                    when(&answer["alive_at"])
+                ),
+                (true, _) => format!(
+                    "the uz on {worker} is on it, last sign of life {}\n",
+                    when(&answer["alive_at"])
+                ),
+                _ => format!("the uz on {worker} is on it\n"),
+            },
         };
     }
     if let Some(whole) = answer["part_of"].as_str() {
@@ -777,6 +853,12 @@ pub fn head_text(answer: &Value, people: &BTreeMap<String, String>) -> String {
     match listed(&answer["waits_for"]) {
         waits if waits.is_empty() => {}
         waits => out += &format!("waits for {waits}: no running uz has it\n"),
+    }
+    if let Some(held) = held(answer, Utc::now()) {
+        out += &format!("{held}\n");
+    }
+    if let Some(line) = budget::line(answer) {
+        out += &format!("{line}\n");
     }
     if let Some(model) = answer["drafted_with"].as_str() {
         out += &format!(
@@ -841,7 +923,10 @@ fn blockers_text(answer: &Value) -> String {
             "parked" => format!("uz work answer {key}"),
             "review" => format!("uz work accept {key}"),
             "in_progress" => "uz is on it".into(),
-            _ => "approved, uz takes it by itself".into(),
+            _ => match held(p, Utc::now()) {
+                Some(held) => format!("approved, {held}"),
+                None => "approved, uz takes it by itself".into(),
+            },
         };
         out += &format!(
             "  {key}  {}  ({}: {what})\n",
@@ -1419,6 +1504,29 @@ mod tests {
             list_text(&json!({"packages": [p]})),
             "WP-3  in_progress     5  uz work  (uzcode/uzcode)  [dev-1]\n"
         );
+        p["alive_at"] = json!("2026-12-31T12:00:00Z");
+        let out = show_text(&p);
+        assert!(
+            out.contains("the uz on dev-1 is on it, last sign of life 2026-12-31 12:00 UTC\n"),
+            "{out}"
+        );
+        p["silent"] = json!(true);
+        let out = list_text(&json!({"packages": [p]}));
+        assert!(
+            out.ends_with("  [dev-1, silent since 2026-12-31 12:00 UTC]\n"),
+            "{out}"
+        );
+        let out = show_text(&p);
+        assert!(
+            out.contains("dev-1 was on it, and has gone silent"),
+            "{out}"
+        );
+        assert_eq!(
+            at_work_text(&json!({"packages": [p]})),
+            "No uz at work.\nSilent since 2026-12-31 12:00 UTC: dev-1 on WP-3. The board gives \
+             it to another uz soon.\n"
+        );
+        (p["alive_at"], p["silent"]) = (Value::Null, json!(false));
         p["events"][1]["worker"] = json!("dev-1");
         let out = show_text(&p);
         assert!(out.contains("\nthe uz on dev-1 is on it\n"), "{out}");
@@ -1459,6 +1567,52 @@ mod tests {
             "{}",
             list_text(&board)
         );
+    }
+
+    #[test]
+    fn a_time_to_wait_for_is_from_now_or_a_moment() {
+        let now = "2027-01-30T14:30:00Z".parse::<DateTime<Utc>>().unwrap();
+        for (given, at) in [
+            ("90m", "2027-01-30T16:00:00Z"),
+            ("26h", "2027-01-31T16:30:00Z"),
+            (" 2d ", "2027-02-01T14:30:00Z"),
+            ("2027-01-31T15:30:00+01:00", "2027-01-31T14:30:00Z"),
+            ("2027-01-31 14:30:00Z", "2027-01-31T14:30:00Z"),
+        ] {
+            assert_eq!(
+                until_of(given, now).unwrap(),
+                at.parse::<DateTime<Utc>>().unwrap(),
+                "{given}"
+            );
+        }
+        for bad in [
+            "",
+            "0m",
+            "d",
+            "2027",
+            "tomorrow",
+            "99999999999d",
+            "2027-01-31T14:30",
+            "2026-01-31T14:30:00Z",
+        ] {
+            assert!(until_of(bad, now).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn says_until_when_a_package_waits_and_for_what() {
+        let mut p = package();
+        p["state"] = json!("backlog");
+        p["held_for"] = json!("the old bastion off for a day");
+        p["held_until"] = json!("2126-01-31T14:30:00Z");
+        let said = "waits until 2126-01-31 14:30 UTC, for: the old bastion off for a day\n";
+        assert!(show_text(&p).contains(&format!("\n{said}")));
+        assert!(list_text(&json!({"packages": [p]})).ends_with(&format!("  {said}")));
+        assert_eq!(wait_text(&p), format!("WP-3 {said}"));
+        // Its time has come: nothing to wait for.
+        p["held_until"] = json!("2026-01-31T14:30:00Z");
+        assert!(!show_text(&p).contains("waits until"));
+        assert_eq!(wait_text(&p), "WP-3 waits for no time\n");
     }
 
     #[test]

@@ -165,6 +165,26 @@ async def main():
         check("and it's done", await until(exists("[data-package=WP-7][data-state=done]"), True))
         check("the log says who accepted it", await until(has("t accepted it"), True))
 
+        # A package's budget, and the limit for a day.
+        await goto("/work?wp=WP-3")
+        used = lambda: cdp.js("document.querySelector('[data-testid=used]')?.innerText")
+        said = "1h 12m and 23.4M tokens used, 48m 00s left of 2h 00m"
+        check("a package says what it used of its budget", await until(used, said) == said, str(await used()))
+        await fill("form[aria-label=Budget] input[aria-label='Working time']", "")
+        check("a budget needs an amount", await until(has("one of them at least"), True))
+        await fill("form[aria-label=Budget] input[aria-label='Working time']", "1h30m")
+        await fill("form[aria-label=Budget] input[aria-label=Tokens]", "5M")
+        await button("Set", "document.querySelector('form[aria-label=Budget]')")
+        check("another budget goes to the API", await logged(http, "budget WP-3 5400000 5000000"), str(await log(http)))
+        await goto(COLUMNS)
+        today = lambda: cdp.js("document.querySelector('[data-testid=today]')?.innerText")
+        check("the board says what today used", await until(has("Today: 3h 05m and 60.2M tokens, with no limit."), True), str(await today()))
+        check("a day's limit has a form", await button("Daily limit…"))
+        await fill("form[aria-label='Daily limit'] input[aria-label='Working time']", "3h")
+        await button("Set", "document.querySelector('form[aria-label=\"Daily limit\"]')")
+        check("the limit goes to the API", await logged(http, "limit 10800000 None True"), str(await log(http)))
+        check("past it, the board says new packages wait", await until(has("limit of 3h 00m is reached: new packages wait until"), True), str(await today()))
+
         # Proposing: a form, then the new package's page.
         await goto(COLUMNS)
         check("Propose opens a form", await until(lambda: button("Propose a package"), True))
@@ -385,6 +405,14 @@ async def main():
         check("so does its page", await until(said("header [data-testid=worker]"), "on it: dev-1") == "on it: dev-1")
         check("and its log", await until(has("uz-drive on dev-1 started it"), True))
 
+        # When each was last heard of, and which has gone silent.
+        await at_mock("_hear", {"WP-2": 12, "WP-3": 2})
+        await goto(COLUMNS)
+        want = {"WP-2": "on it: platinum · gone silent, last heard of 12 min ago", "WP-3": "on it: dev-1 · heard of 2 min ago"}
+        check("the board says which uz went silent", await until(workers, want) == want, str(await workers()))
+        await goto("/work?wp=WP-2")
+        check("so does its page", await until(said("header [data-testid=worker]"), want["WP-2"]) == want["WP-2"])
+
         # A package that needs what no running uz has says so, until a
         # person changes what it needs.
         await at_mock("_board")
@@ -442,6 +470,25 @@ async def main():
         refused = lambda: cdp.js(f"document.querySelector('dialog [data-testid=unapprovable]')?.innerText.startsWith({json.dumps(empty)}) ?? false")
         check("the dialog says why one with no text can't be approved", await until(refused, True))
         check("and has no button for it", not await cdp.js("[...document.querySelectorAll('dialog button')].some(b => b.innerText.includes('Approve'))"))
+
+        # A package held until a set time says until when and for what, until
+        # a person lets it go.
+        await at_mock("_board")
+        await at_mock("_hold", {"WP-3": ["2127-01-31T14:30:00Z", "the old bastion off for a day"]})
+        held = lambda of: cdp.js(f"(document.querySelector('{of} [data-testid=held]')?.innerText ?? '').replace(/until .*2127.*, for/, 'until then, for')")
+        want = "waits until then, for: the old bastion off for a day"
+        for page, of in ((COLUMNS, "[data-package=WP-3]"), ("/work", "[data-package=WP-3]"), ("/work?wp=WP-3", "header")):
+            await goto(page)
+            check(f"{page} says until when it waits, and for what", await until(lambda: held(of), want) == want, str(await held(of)))
+        check("a person lets it go", await until(lambda: button("Stop waiting"), True))
+        check("in the API too", await logged(http, "hold WP-3  "), str(await log(http)))
+        check("and it waits no more", await until(exists("header [data-testid=held]"), False) is False)
+        wait = "form[aria-label=Wait]"
+        await fill(f"{wait} input[type=datetime-local]", "2127-02-01T10:00")
+        await fill(f"{wait} input:not([type=datetime-local])", "the new one up for a week")
+        check("or has it wait", await until(lambda: button("Set", f"document.querySelector('{wait}')"), True))
+        want = "waits until then, for: the new one up for a week"
+        check("and the page says so", await until(lambda: held("header"), want) == want, str(await held("header")))
     sys.exit(1 if failures else 0)
 
 

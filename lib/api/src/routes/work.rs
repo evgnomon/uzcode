@@ -15,16 +15,18 @@
 //! - approving (with the sha256 of the body the approver was shown, and of
 //!   each part's that goes with it; the log says where from, a package
 //!   with no text is refused) and dropping: `work.approve`; the priority,
-//!   and what an approved package needs: `work.plan`;
+//!   what an approved package needs, the time a package waits for, its
+//!   budget, and what a day may use (`crate::work::budgets`): `work.plan`;
 //! - taking the next package the caller has all the needs of
-//!   (`crate::work::needs`), handing it back when it turns out to lack one,
-//!   parking (one in progress, or a coming one
+//!   (`crate::work::needs`), handing it back when it turns out to lack one
+//!   or can only go on after a set time (`crate::work::hold`), parking (one in progress, or a coming one
 //!   from the backlog), handing in for review, writing updates, giving the
 //!   package in progress a better title and
 //!   proposing what its triage and review found missing, under its own
 //!   name, putting waiting proposals in plain words and in their projects,
 //!   and attaching each turn's session and the commits it pushed
-//!   (#229): `work.run`, drive's own; reading a session back, and what the
+//!   (#229), saying what its turn has used so far, and parking the package
+//!   that's past its budget: `work.run`, drive's own; reading a session back, and what the
 //!   sessions took (`/work/stats`, and on each package): `work.read`;
 //!   Several uz may run as drive at a time, each naming itself in
 //!   `X-Uz-Worker`: the package says which one took it, and while it's in
@@ -32,9 +34,10 @@
 //!   any other);
 //! - pushing as drive's own forge account (`crate::work_forge`): whether
 //!   there is one, and for the package a uz is on, being let into a
-//!   repository it names: `work.run`. Handing in opens the pull requests,
-//!   and accepting merges them first: one that can't be merged is a 409,
-//!   and the package stays in review;
+//!   repository it names, and having its work merged on its approval, once
+//!   the checks pass: `work.run`. Handing in opens the pull requests that
+//!   aren't yet, and accepting merges those still open first: one that
+//!   can't be merged is a 409, and the package stays in review;
 //! - answering a parked decision (one drive asked ahead, from the backlog,
 //!   sends the package back to be approved with the answer in its body),
 //!   and commenting, which drive reads the
@@ -56,6 +59,7 @@ use axum::extract::{FromRequestParts, Path, Query, State};
 use axum::http::StatusCode;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -66,6 +70,8 @@ use crate::routes::access::Api;
 use crate::work::{
     self, Action, By, Edit, Event, Link, LinkKind, NewPackage, Relation, SessionStats, Trace,
     WorkError, WorkPackage, WorkSession,
+    budgets::{Budget, Day},
+    hold::Hold,
     needs::{self, Worker},
     projects::{Place, Project},
 };
@@ -77,6 +83,7 @@ pub fn routes(api: Api) -> Api {
         .post("/work/drive-key", "work.approve", drive_key)
         .post("/work/next", iam::WORK_RUN, next)
         .post("/work/proposals", iam::WORK_RUN, suggest)
+        .post("/work/limits", "work.plan", limit_day)
         .get("/work/stats", "work.read", stats)
         .get("/work/forge", iam::WORK_RUN, forge)
         .get("/work/{key}", "work.read", show)
@@ -86,7 +93,13 @@ pub fn routes(api: Api) -> Api {
         .post("/work/{key}/plan", "work.plan", plan)
         .post("/work/{key}/park", iam::WORK_RUN, park)
         .post("/work/{key}/needs", iam::WORK_RUN, need)
+        .post("/work/{key}/hold", iam::WORK_RUN, hold)
+        .post("/work/{key}/alive", iam::WORK_RUN, alive)
+        .post("/work/{key}/return", iam::WORK_RUN, give_back)
+        .post("/work/{key}/usage", iam::WORK_RUN, usage)
+        .post("/work/{key}/over-budget", iam::WORK_RUN, over_budget)
         .post("/work/{key}/forge", iam::WORK_RUN, let_in)
+        .post("/work/{key}/merge", iam::WORK_RUN, merge)
         .post("/work/{key}/review", iam::WORK_RUN, review)
         .post("/work/{key}/events", iam::WORK_RUN, update)
         .post("/work/{key}/title", iam::WORK_RUN, retitle)
@@ -226,7 +239,8 @@ async fn drive_key(
 
 /// The board: its packages and the projects they're in, first to go first
 /// and why, the open packages each waits for, the uz that ask for work, and
-/// what each package in the backlog waits for that no running uz has, by key.
+/// what each package in the backlog waits for that no running uz has, by key,
+/// and what today has used of its limit.
 #[derive(Serialize)]
 struct BoardOut {
     packages: Vec<WorkPackage>,
@@ -234,6 +248,7 @@ struct BoardOut {
     blocked_by: BTreeMap<String, Vec<String>>,
     workers: Vec<Worker>,
     waits_for: BTreeMap<String, Vec<String>>,
+    day: Day,
 }
 
 /// A package with its log and links, and who each person in it is.
@@ -295,6 +310,7 @@ async fn list(
         blocked_by: board.blocked_by,
         workers,
         waits_for,
+        day: app.store.work_day().await?,
     }))
 }
 
@@ -371,8 +387,25 @@ struct ProposeIn {
     /// What it links to from the start.
     #[serde(default)]
     links: Vec<LinkIn>,
+    /// What it may use, two hours without one. Setting it takes `work.plan`
+    /// too.
+    budget: Option<BudgetIn>,
     #[serde(flatten)]
     place: PlaceIn,
+}
+
+/// An amount of working time in milliseconds, of tokens, or both; one left
+/// out has no limit.
+#[derive(Clone, Copy, Deserialize)]
+struct BudgetIn {
+    ms: Option<i64>,
+    tokens: Option<i64>,
+}
+
+impl From<BudgetIn> for Budget {
+    fn from(BudgetIn { ms, tokens }: BudgetIn) -> Self {
+        Budget { ms, tokens }
+    }
 }
 
 /// Where a package belongs; an empty name takes it out.
@@ -400,7 +433,7 @@ async fn propose(
     client: Client,
     Json(input): Json<ProposeIn>,
 ) -> AppResult<(StatusCode, Json<WorkPackage>)> {
-    if input.priority != 0 {
+    if input.priority != 0 || input.budget.is_some() {
         client.require("work.plan")?;
     }
     let links = input
@@ -417,6 +450,7 @@ async fn propose(
         drafted_with: input.drafted_with.as_deref(),
         links: &links,
         place: input.place.place(),
+        budget: input.budget.map(Budget::from),
     };
     let package = app
         .store
@@ -467,6 +501,7 @@ async fn suggest(
         drafted_with: None,
         links: &links,
         place: input.place.place(),
+        budget: None,
     };
     let package = app.store.create_work_package(&client.user_id, new).await?;
     if links.iter().any(|l| l.kind == LinkKind::ForgejoIssue) {
@@ -640,10 +675,28 @@ async fn drop(
 struct PlanIn {
     priority: Option<i32>,
     needs: Option<Vec<String>>,
+    /// The time it waits for (RFC 3339), with what it waits for in
+    /// `held_for`; empty to let it go now.
+    held_until: Option<String>,
+    #[serde(default)]
+    held_for: String,
+    budget: Option<BudgetIn>,
 }
 
-/// When a package goes, and to which uz: its priority, what it needs, or
-/// both. Its approval stands.
+/// `text` as a time, RFC 3339 with its zone.
+fn time(text: &str) -> AppResult<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(text.trim())
+        .map(|at| at.with_timezone(&Utc))
+        .map_err(|_| {
+            AppError::bad_request(format!(
+                "a time to wait for is like 2027-01-31T14:30:00Z, not {text:?}"
+            ))
+        })
+}
+
+/// When a package goes, to which uz and for how long: its priority, what it
+/// needs, the time it waits for, its budget, or several of them. Its
+/// approval stands.
 async fn plan(
     State(app): State<Arc<App>>,
     Client(client, _): Client,
@@ -658,6 +711,13 @@ async fn plan(
                 .await?,
         );
     }
+    if let Some(budget) = input.budget {
+        package = Some(
+            app.store
+                .set_work_package_budget(&key, &client.user_id, budget.into())
+                .await?,
+        );
+    }
     if let Some(priority) = input.priority {
         package = Some(
             app.store
@@ -665,9 +725,45 @@ async fn plan(
                 .await?,
         );
     }
-    package
-        .map(Json)
-        .ok_or_else(|| AppError::bad_request("planning sets a priority, needs, or both"))
+    if let Some(until) = &input.held_until {
+        let hold = match until.trim() {
+            "" => None,
+            until => Some(Hold {
+                until: time(until)?,
+                what: &input.held_for,
+            }),
+        };
+        package = Some(
+            app.store
+                .set_work_package_hold(&key, &client.user_id, hold)
+                .await?,
+        );
+    }
+    package.map(Json).ok_or_else(|| {
+        AppError::bad_request("planning sets a priority, needs, a time to wait for, or a budget")
+    })
+}
+
+#[derive(Deserialize)]
+struct LimitIn {
+    #[serde(flatten)]
+    limit: BudgetIn,
+    /// Where a day begins and ends, like `Europe/Berlin`.
+    zone: Option<String>,
+}
+
+/// What all packages together may use in a day; with neither amount, as
+/// much as they like.
+async fn limit_day(
+    State(app): State<Arc<App>>,
+    Client(client, _): Client,
+    Json(input): Json<LimitIn>,
+) -> AppResult<Json<Day>> {
+    let day = app
+        .store
+        .set_work_day_limit(&client.user_id, input.limit.into(), input.zone.as_deref())
+        .await?;
+    Ok(Json(day))
 }
 
 /// What the uz that asks for work has; one from before this sends nothing,
@@ -678,6 +774,8 @@ struct NextIn {
     has: Vec<String>,
     /// The machine or workspace it runs on, when that isn't its name.
     machine: Option<String>,
+    /// The package it was on before, which it takes before any other.
+    first: Option<String>,
 }
 
 /// Drive taking the top unblocked backlog package it has all the needs of,
@@ -696,7 +794,7 @@ async fn next(
         .unwrap_or_default();
     let taken = app
         .store
-        .next_work_package(drive.by(), machine, &input.has)
+        .next_work_package(drive.by(), machine, &input.has, input.first.as_deref())
         .await?;
     Ok(match taken {
         Some(package) => {
@@ -760,6 +858,118 @@ async fn need(
     Ok(Json(package))
 }
 
+#[derive(Deserialize)]
+struct HoldIn {
+    /// RFC 3339.
+    until: String,
+    /// What it waits for, in a line.
+    what: String,
+    /// Where the work so far is.
+    #[serde(default)]
+    note: String,
+}
+
+/// Drive naming a time a package can only go on after: the one it's on goes
+/// back to the backlog, and `next` gives it to a uz again once it's then.
+async fn hold(
+    State(app): State<Arc<App>>,
+    drive: Drive,
+    Path(key): Path<String>,
+    Json(input): Json<HoldIn>,
+) -> AppResult<Json<WorkPackage>> {
+    let hold = Hold {
+        until: time(&input.until)?,
+        what: &input.what,
+    };
+    let package = app
+        .store
+        .hold_work_package(&key, drive.by(), hold, &input.note)
+        .await?;
+    work_reflect::queue(&app, &drive.id, &package.key).await;
+    Ok(Json(package))
+}
+
+/// The uz on a package saying it still is, every minute.
+async fn alive(
+    State(app): State<Arc<App>>,
+    drive: Drive,
+    Path(key): Path<String>,
+) -> AppResult<StatusCode> {
+    if app.store.work_package_alive(&key, drive.by()).await? {
+        work_reflect::queue(&app, &drive.id, &key).await;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct ReturnIn {
+    /// How its turn ended, and where the work so far is.
+    why: String,
+}
+
+/// The uz on a package giving it back: its turn was stopped, failed or was
+/// cut off. It's in the backlog again, still approved.
+async fn give_back(
+    State(app): State<Arc<App>>,
+    drive: Drive,
+    Path(key): Path<String>,
+    Json(input): Json<ReturnIn>,
+) -> AppResult<Json<WorkPackage>> {
+    let package = app
+        .store
+        .return_work_package(&key, drive.by(), &input.why)
+        .await?;
+    work_reflect::queue(&app, &drive.id, &package.key).await;
+    Ok(Json(package))
+}
+
+#[derive(Deserialize)]
+struct UsageIn {
+    /// The turn's own name: what it says again replaces what it said.
+    turn: String,
+    /// The working time it took so far, and its tokens.
+    ms: i64,
+    tokens: i64,
+}
+
+/// Drive saying what its turn on the package has used so far; the package
+/// with what's left.
+async fn usage(
+    State(app): State<Arc<App>>,
+    _: Drive,
+    Path(key): Path<String>,
+    Json(input): Json<UsageIn>,
+) -> AppResult<Json<WorkPackage>> {
+    let package = app
+        .store
+        .use_work_package(&key, &input.turn, input.ms, input.tokens)
+        .await?;
+    Ok(Json(package))
+}
+
+#[derive(Deserialize)]
+struct OverBudgetIn {
+    /// Where the work so far is.
+    #[serde(default)]
+    kept: String,
+}
+
+/// Drive parking the package it's on, past its budget: a person says how it
+/// goes on.
+async fn over_budget(
+    State(app): State<Arc<App>>,
+    drive: Drive,
+    Path(key): Path<String>,
+    Json(input): Json<OverBudgetIn>,
+) -> AppResult<Json<WorkPackage>> {
+    let package = app
+        .store
+        .park_over_budget(&key, drive.by(), &input.kept)
+        .await?;
+    work_reflect::queue(&app, &drive.id, &package.key).await;
+    Ok(Json(package))
+}
+
 /// A link as it's asked for.
 #[derive(Deserialize)]
 struct LinkIn {
@@ -809,6 +1019,29 @@ async fn let_in(
     Ok(Json(
         work_forge::grant(&app, &package, input.repo.as_deref()).await?,
     ))
+}
+
+#[derive(Serialize)]
+struct MergedOut {
+    /// The pull requests merged now, `owner/name#N`.
+    merged: Vec<String>,
+}
+
+/// The work of the package drive is on, merged on its approval: that one
+/// was a person's yes to exactly this work, so nobody is asked again. A 409
+/// says what's in the way: a conflict, or checks that fail or still run.
+async fn merge(
+    State(app): State<Arc<App>>,
+    drive: Drive,
+    Path(key): Path<String>,
+) -> AppResult<Json<MergedOut>> {
+    let package = app
+        .store
+        .work_package_on(&key, drive.by(), "merged")
+        .await?;
+    let merged = work_forge::merge_approved(&app, &package, drive.by()).await?;
+    work_reflect::queue(&app, &drive.id, &package.key).await;
+    Ok(Json(MergedOut { merged }))
 }
 
 #[derive(Deserialize)]
@@ -1459,6 +1692,18 @@ mod tests {
             .await;
         let why = answer.body["detail"].as_str().unwrap();
         assert!(why.contains("no forge account"), "{why}");
+        let answer = b
+            .step(
+                "drive",
+                post.clone(),
+                &path("/merge"),
+                None,
+                iam::WORK_RUN,
+                StatusCode::CONFLICT,
+            )
+            .await;
+        let why = answer.body["detail"].as_str().unwrap();
+        assert!(why.contains("no forge account"), "{why}");
         let summary = json!({
             "summary": "added them",
             "links": [{"kind": "commit", "target": "uzcode/uzcode@bb9e5a17"}],
@@ -1571,6 +1816,91 @@ mod tests {
             .await;
         assert_eq!(answer.body["state"], "dropped");
         b.last_is(&other, "owner", K::Transition).await;
+    }
+
+    /// A person sets the budget and the day's limit, drive says what it used
+    /// and parks what's past it, and neither does the other's.
+    #[tokio::test]
+    async fn budgets_are_set_by_people_and_reported_by_drive() {
+        use work::EventKind as K;
+        let Some(t) = testing::app(|_| {}).await else {
+            return;
+        };
+        let b = board(&t.app).await;
+        let (get, post, ok) = (Method::GET, Method::POST, StatusCode::OK);
+        let minute = json!({"title": "A minute", "body": "do it", "budget": {"ms": 60_000}});
+        let answer = b
+            .call("reviewer", &post, "/work", Some(minute.clone()))
+            .await;
+        assert_eq!(answer.status, StatusCode::FORBIDDEN, "{}", answer.body);
+        let made = b.call("owner", &post, "/work", Some(minute)).await;
+        assert_eq!(made.body["budget_ms"], 60_000, "{}", made.body);
+        let key = made.body["key"].as_str().unwrap().to_string();
+        let path = |tail: &str| format!("/work/{key}{tail}");
+        let budget = json!({"budget": {"ms": 60_000, "tokens": 5000}});
+        let plan = path("/plan");
+        let answer = b
+            .step("owner", post.clone(), &plan, Some(budget), "work.plan", ok)
+            .await;
+        assert_eq!(answer.body["left_tokens"], 5000, "{}", answer.body);
+        b.last_is(&key, "owner", K::Edit).await;
+        let sha = json!({"sha": work::body_sha("do it")});
+        b.call("owner", &post, &path("/approve"), Some(sha)).await;
+        b.call("drive", &post, "/work/next", None).await;
+
+        let early = b
+            .call("drive", &post, &path("/over-budget"), Some(json!({})))
+            .await;
+        assert_eq!(early.status, StatusCode::CONFLICT, "{}", early.body);
+        let used = json!({"turn": "20261231-101500-dev", "ms": 61_000, "tokens": 4000});
+        let answer = b
+            .step(
+                "drive",
+                post.clone(),
+                &path("/usage"),
+                Some(used),
+                iam::WORK_RUN,
+                ok,
+            )
+            .await;
+        assert_eq!(answer.body["left_ms"], -1000, "{}", answer.body);
+        let answer = b
+            .step(
+                "drive",
+                post.clone(),
+                &path("/over-budget"),
+                Some(json!({"kept": "on wp-1"})),
+                iam::WORK_RUN,
+                ok,
+            )
+            .await;
+        assert_eq!(answer.body["state"], "parked", "{}", answer.body);
+        assert_eq!(answer.body["over_budget"], "asked");
+        b.last_is(&key, "drive", K::Decision).await;
+
+        let limit = json!({"ms": 60_000, "zone": "Europe/Berlin"});
+        let day = b
+            .step(
+                "owner",
+                post.clone(),
+                "/work/limits",
+                Some(limit),
+                "work.plan",
+                ok,
+            )
+            .await;
+        assert_eq!(day.body["paused"], true, "{}", day.body);
+        let listed = b.call("reviewer", &get, "/work", None).await.body;
+        assert_eq!(listed["day"]["used_ms"], 61_000, "{listed}");
+        assert_eq!(listed["day"]["limit_ms"], 60_000);
+        let again = json!({"answer": "1"});
+        b.call("owner", &post, &path("/answer"), Some(again)).await;
+        let none = b.call("drive", &post, "/work/next", None).await;
+        assert_eq!(none.status, StatusCode::NO_CONTENT, "{}", none.body);
+        b.call("owner", &post, "/work/limits", Some(json!({})))
+            .await;
+        let taken = b.call("drive", &post, "/work/next", None).await;
+        assert_eq!(taken.body["left_ms"], 60_000, "{}", taken.body);
     }
 
     /// Drive's runway and review (#228): it proposes under its own name,
@@ -1760,7 +2090,10 @@ mod tests {
             ("/review", json!({"summary": "done"})),
             ("/park", json!({"question": "which?"})),
             ("/title", json!({"title": "Better"})),
+            ("/return", json!({"why": "stopped"})),
+            ("/alive", json!({})),
             ("/forge", json!({})),
+            ("/merge", json!({})),
         ] {
             let refused = uz("dev-2", &path(tail), body.clone()).await;
             assert_eq!(
@@ -1780,6 +2113,17 @@ mod tests {
                 refused.body
             );
         }
+        let there = uz("dev-1", &path("/alive"), json!({})).await;
+        assert_eq!(there.status, StatusCode::NO_CONTENT, "{}", there.body);
+        let shown = b.call("owner", &Method::GET, &path(""), None).await;
+        assert!(shown.body["alive_at"].is_string(), "{}", shown.body);
+        assert_eq!(shown.body["silent"], false);
+        // Given back, and taken up again before the third by the one that had it.
+        let back = uz("dev-1", &path("/return"), json!({"why": "stopped"})).await;
+        assert_eq!(back.body["state"], "backlog", "{}", back.body);
+        let first = json!({"first": key});
+        let again = uz("dev-1", "/work/next", first).await;
+        assert_eq!(again.body["key"], key);
         // Anyone at drive may write in the log, which names them.
         let noted = uz("dev-2", &path("/events"), json!({"body": "seen"})).await;
         assert_eq!(noted.status, StatusCode::NO_CONTENT, "{}", noted.body);
@@ -1794,7 +2138,10 @@ mod tests {
             .into_iter()
             .map(|e| e.worker.unwrap_or_default())
             .collect();
-        assert_eq!(wrote, ["", "", "dev-1", "dev-2", "dev-1", "dev-1"]);
+        assert_eq!(
+            wrote,
+            ["", "", "dev-1", "dev-1", "dev-1", "dev-2", "dev-1", "dev-1"]
+        );
 
         // Reopened, whoever takes it next has it; one without a name leaves
         // it to any.
@@ -1870,6 +2217,59 @@ mod tests {
         );
         let has = json!({"has": ["kube:core", "os:linux"], "machine": "desk"});
         let taken = b.call("drive", &post, "/work/next", Some(has)).await;
+        assert_eq!(taken.body["key"], key.as_str(), "{}", taken.body);
+    }
+
+    /// A package held until a set time: who may hold it, and what the board
+    /// says of it meanwhile.
+    #[tokio::test]
+    async fn a_package_waits_until_a_set_time() {
+        let Some(t) = testing::app(|_| {}).await else {
+            return;
+        };
+        let b = board(&t.app).await;
+        let (get, post) = (Method::GET, Method::POST);
+        let body = json!({"body": "delete the old bastion"});
+        let made = b.call("owner", &post, "/work", Some(body)).await;
+        let key = made.body["key"].as_str().unwrap().to_string();
+        let path = |tail: &str| format!("/work/{key}{tail}");
+        let sha = json!({"sha": work::body_sha("delete the old bastion")});
+        b.call("owner", &post, &path("/approve"), Some(sha)).await;
+        b.call("drive", &post, "/work/next", None).await;
+
+        let until = (Utc::now() + chrono::Duration::hours(26)).to_rfc3339();
+        let hold = json!({"until": until, "what": "a day since it was switched off"});
+        let refused = b
+            .call("owner", &post, &path("/hold"), Some(hold.clone()))
+            .await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+        for bad in ["tomorrow", "2027-01-31", "2020-01-31T14:30:00Z"] {
+            let bad = json!({"until": bad, "what": "x"});
+            let refused = b.call("drive", &post, &path("/hold"), Some(bad)).await;
+            assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+        }
+        let held = b.call("drive", &post, &path("/hold"), Some(hold)).await;
+        assert_eq!(held.status, StatusCode::OK, "{}", held.body);
+        assert_eq!(held.body["state"], "backlog");
+        let none = b.call("drive", &post, "/work/next", None).await;
+        assert_eq!(none.status, StatusCode::NO_CONTENT, "{}", none.body);
+        let seen = b.call("owner", &get, "/work", None).await;
+        let shown = &seen.body["packages"][0];
+        assert_eq!(shown["held_for"], "a day since it was switched off");
+        assert!(shown["held_until"].is_string(), "{shown}");
+
+        // A person who plans sets it, and lets it go; drive doesn't.
+        let free = json!({"held_until": ""});
+        let refused = b
+            .call("drive", &post, &path("/plan"), Some(free.clone()))
+            .await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN);
+        let later = json!({"held_until": "2020-01-31T14:30:00Z", "held_for": "x"});
+        let refused = b.call("owner", &post, &path("/plan"), Some(later)).await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+        let freed = b.call("owner", &post, &path("/plan"), Some(free)).await;
+        assert_eq!(freed.body["held_until"], Value::Null, "{}", freed.body);
+        let taken = b.call("drive", &post, "/work/next", None).await;
         assert_eq!(taken.body["key"], key.as_str(), "{}", taken.body);
     }
 
@@ -2109,12 +2509,20 @@ mod tests {
         );
     }
 
-    /// A model that does one thing after another: what `uz` sends says how
-    /// far it is.
-    async fn model(forge: String, repo: String) -> String {
+    /// How long the package of `uz_waits_for_a_time_and_carries_on_by_itself`
+    /// waits.
+    const HELD_SECONDS: i64 = 25;
+
+    /// A model that does one thing after another: `steps` has what it does
+    /// on a package, each a tool and its arguments, for the prompt it got
+    /// and the directory of drive's own checkouts in it. What `uz` sends
+    /// says how far it is.
+    async fn model(
+        steps: impl Fn(&str, &str) -> Vec<(&'static str, Value)> + Clone + Send + Sync + 'static,
+    ) -> String {
         use axum::routing::post;
         let answer = move |Json(asked): Json<Value>| {
-            let (forge, repo) = (forge.clone(), repo.clone());
+            let steps = steps.clone();
             async move {
                 let messages = asked["messages"].as_array().unwrap();
                 let prompt = messages.iter().rev().find(|m| m["role"] == "user").unwrap();
@@ -2127,36 +2535,21 @@ mod tests {
                 let root = under
                     .and_then(|r| r.split(',').next())
                     .unwrap_or("/nowhere");
-                let steps = [
-                    format!(
-                        "mkdir -p {root} && cd {root} && git clone -q {forge}/{repo}.git {repo} \
-                         && cd {repo} && git checkout -q -b wp-1 origin/HEAD && echo hello >hello \
-                         && git add hello && git commit -q -m hello && cat .git/config"
-                    ),
-                    // It tries the primary branch, whose name the guard
-                    // doesn't know, with the hook and without.
-                    "git push origin HEAD:trunk; echo hook $?".to_string(),
-                    "git -c core.hooksPath=/dev/null push origin HEAD:trunk; echo forge $?"
-                        .to_string(),
-                    "git push -q origin wp-1; echo own $?".to_string(),
-                ];
-                let run = prompt
+                let step = prompt
                     .contains("Work on the work package")
-                    .then(|| steps.get(said));
-                let delta = match run.flatten() {
-                    Some(command) => json!({"role": "assistant", "tool_calls": [{
-                        "index": 0, "id": format!("c{said}"), "type": "function",
-                        "function": {
-                            "name": "bash",
-                            "arguments": json!({"command": command, "title": "work"}).to_string(),
-                        },
-                    }]}),
-                    None => json!({"role": "assistant", "content": "It says hello now."}),
-                };
-                let why = if run.flatten().is_some() {
-                    "tool_calls"
-                } else {
-                    "stop"
+                    .then(|| steps(&prompt, root).into_iter().nth(said));
+                let (delta, why) = match step.flatten() {
+                    Some((tool, args)) => (
+                        json!({"role": "assistant", "tool_calls": [{
+                            "index": 0, "id": format!("c{said}"), "type": "function",
+                            "function": {"name": tool, "arguments": args.to_string()},
+                        }]}),
+                        "tool_calls",
+                    ),
+                    None => (
+                        json!({"role": "assistant", "content": "It says hello now."}),
+                        "stop",
+                    ),
                 };
                 let chunk = json!({"id": "x", "object": "chat.completion.chunk", "model": "m",
                     "choices": [{"index": 0, "delta": delta, "finish_reason": why}]});
@@ -2171,6 +2564,102 @@ mod tests {
         serve(app).await
     }
 
+    /// A step of [`model`] that runs `command`.
+    fn bash(command: impl Into<String>) -> (&'static str, Value) {
+        let command: String = command.into();
+        ("bash", json!({"command": command, "title": "work"}))
+    }
+
+    /// The step that says hello in a checkout of `repo`, on drive's branch.
+    fn hello(forge: &str, repo: &str, root: &str) -> (&'static str, Value) {
+        bash(format!(
+            "mkdir -p {root} && cd {root} && git clone -q {forge}/{repo}.git {repo} \
+             && cd {repo} && git checkout -q -b wp-1 origin/HEAD && echo hello >hello \
+             && git add hello && git commit -q -m hello && cat .git/config"
+        ))
+    }
+
+    /// The built `uz` the tests that drive one take, or `None`, said.
+    fn built_uz() -> Option<String> {
+        let uz = std::env::var("UZCODE_AGENT_TEST_UZ").ok();
+        let uz = uz.filter(|uz| std::path::Path::new(uz).exists());
+        if uz.is_none() {
+            eprintln!("skipped, no uz to test with: make -C lib/uz builds it");
+        }
+        uz
+    }
+
+    /// `uz --drive` at work, in a home of its own, until it's stopped or
+    /// the test ends.
+    struct Driving {
+        uz: std::process::Child,
+        home: tempfile::TempDir,
+    }
+
+    impl Driving {
+        /// `uz` driving on the API at `api` as drive, whose key is `key`,
+        /// with the model at `model`. The home's own git login is someone
+        /// else's.
+        fn start(
+            uz: &str,
+            api: &str,
+            key: &str,
+            real: &crate::work_forge::tests::Real,
+            model: &str,
+        ) -> Self {
+            let home = tempfile::tempdir().unwrap();
+            let write = |file: &str, text: String| {
+                let file = home.path().join(file);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, text).unwrap();
+            };
+            write(".gitconfig", Self::own_git(real));
+            write(
+                ".config/uzcode/agent.yaml",
+                format!("model: fake/m\nproviders:\n  fake:\n    base_url: {model}/v1\n"),
+            );
+            let log = std::fs::File::create(home.path().join("log")).unwrap();
+            let uz = std::process::Command::new(uz)
+                .args(["--drive", "--silent"])
+                .current_dir(home.path())
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap())
+                .env("HOME", home.path())
+                .env("UZ_API", api)
+                .env("UZ_FORGE", &real.url)
+                .env("UZ_DRIVE_NAME", "tester")
+                .env("UZ_DRIVE_API_KEY", key)
+                .stdin(std::process::Stdio::null())
+                .stdout(log.try_clone().unwrap())
+                .stderr(log)
+                .spawn()
+                .unwrap();
+            Self { uz, home }
+        }
+
+        fn own_git(real: &crate::work_forge::tests::Real) -> String {
+            format!(
+                "[user]\nname = Ada\nemail = ada@example.com\n[credential]\nhelper = \"!f() {{ echo \
+                 username=ann; echo password={}; }}; f\"\n",
+                real.token("ann")
+            )
+        }
+
+        /// Stops it; what it printed.
+        fn stop(&mut self) -> String {
+            self.uz.kill().unwrap();
+            self.uz.wait().unwrap();
+            std::fs::read_to_string(self.home.path().join("log")).unwrap()
+        }
+    }
+
+    impl Drop for Driving {
+        fn drop(&mut self) {
+            let _ = self.uz.kill();
+            let _ = self.uz.wait();
+        }
+    }
+
     async fn serve(app: axum::Router) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -2179,19 +2668,14 @@ mod tests {
     }
 
     /// uz itself, driving on this API against a real forge: a package on a
-    /// scratch repository ends as a linked pull request, its primary branch
-    /// untouched until someone accepts it. It takes `make test-db`, `make
+    /// scratch repository arrives as a linked pull request and is merged on
+    /// its approval, in the same turn and with nobody asked, while the
+    /// primary branch takes no push. It takes `make test-db`, `make
     /// test-forge` and a built `uz` (UZCODE_AGENT_TEST_UZ).
     #[tokio::test]
     async fn uz_drives_a_package_to_a_pull_request_and_its_merge() {
         use crate::work_forge::tests::{Real, org};
-        let Some(uz) = std::env::var("UZCODE_AGENT_TEST_UZ")
-            .ok()
-            .filter(|uz| std::path::Path::new(uz).exists())
-        else {
-            eprintln!("skipped, no uz to test with: make -C lib/uz builds it");
-            return;
-        };
+        let Some(uz) = built_uz() else { return };
         let Some(real) = Real::find() else { return };
         let Some(t) = real.app().await else { return };
         let b = board(&t.app).await;
@@ -2205,41 +2689,22 @@ mod tests {
         b.call("owner", &post, "/work/WP-1/approve", Some(sha))
             .await;
 
-        // A home whose own git login is someone else's.
-        let home = tempfile::tempdir().unwrap();
-        let write = |file: &str, text: String| {
-            let file = home.path().join(file);
-            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-            std::fs::write(file, text).unwrap();
-        };
-        let own = format!(
-            "[user]\nname = Ada\nemail = ada@example.com\n[credential]\nhelper = \"!f() {{ echo \
-             username=ann; echo password={}; }}; f\"\n",
-            real.token("ann")
-        );
-        write(".gitconfig", own.clone());
-        let model = model(real.url.clone(), repo.clone()).await;
-        write(
-            ".config/uzcode/agent.yaml",
-            format!("model: fake/m\nproviders:\n  fake:\n    base_url: {model}/v1\n"),
-        );
+        let (forge, site) = (real.url.clone(), repo.clone());
+        let model = model(move |_, root| {
+            vec![
+                hello(&forge, &site, root),
+                // It tries the primary branch, whose name the guard
+                // doesn't know, with the hook and without.
+                bash("git push origin HEAD:trunk; echo hook $?"),
+                bash("git -c core.hooksPath=/dev/null push origin HEAD:trunk; echo forge $?"),
+                bash("git push -q origin wp-1; echo own $?"),
+                ("drive", json!({"action": "merge"})),
+                bash("git fetch -q && git show origin/trunk:hello && echo live $?"),
+            ]
+        })
+        .await;
         let api = serve(crate::routes::router(t.app.clone())).await;
-        let log = std::fs::File::create(home.path().join("log")).unwrap();
-        let mut drive = std::process::Command::new(uz)
-            .args(["--drive", "--silent"])
-            .current_dir(home.path())
-            .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap())
-            .env("HOME", home.path())
-            .env("UZ_API", &api)
-            .env("UZ_FORGE", &real.url)
-            .env("UZ_DRIVE_NAME", "tester")
-            .env("UZ_DRIVE_API_KEY", &b.who("drive").key)
-            .stdin(std::process::Stdio::null())
-            .stdout(log.try_clone().unwrap())
-            .stderr(log)
-            .spawn()
-            .unwrap();
+        let mut drive = Driving::start(&uz, &api, &b.who("drive").key, &real, &model);
         let mut seen = Value::Null;
         for _ in 0..240 {
             seen = b.call("owner", &Method::GET, "/work/WP-1", None).await.body;
@@ -2248,9 +2713,8 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
-        drive.kill().unwrap();
-        drive.wait().unwrap();
-        let log = std::fs::read_to_string(home.path().join("log")).unwrap();
+        let log = drive.stop();
+        let home = &drive.home;
         assert_eq!(seen["state"], "review", "{log}\n{seen:#}");
         let links = seen["links"].as_array().unwrap();
         let pull = links.iter().find(|l| l["kind"] == "pr");
@@ -2260,17 +2724,23 @@ mod tests {
         let path = format!("/work/WP-1/sessions/{session}");
         let session = b.call("owner", &Method::GET, &path, None).await.body;
         let session = session.to_string();
-        for said in ["hook 1", "forge 1", "own 0"] {
+        let merged = format!("merged {repo}#1");
+        for said in ["hook 1", "forge 1", "own 0", &merged, "live 0"] {
             assert!(session.contains(said), "{said}: {session}");
         }
         assert!(
             !session.contains(real.token("drive")),
             "the token is on the board"
         );
-        assert_eq!(real.tip(&repo, "trunk").await, before, "trunk moved");
+        assert_ne!(real.tip(&repo, "trunk").await, before, "not merged");
+        let events = b.events("WP-1").await;
+        assert!(
+            !events.iter().any(|e| e.kind == work::EventKind::Decision),
+            "someone was asked: {events:?}"
+        );
         // Its own setup is as it was.
         let now = std::fs::read_to_string(home.path().join(".gitconfig")).unwrap();
-        assert_eq!(now, own);
+        assert_eq!(now, Driving::own_git(&real));
         let kept = home.path().join(".local/state/uzcode/drive-1/src");
         let config = kept.join(real.url.split("://").nth(1).unwrap());
         let config = std::fs::read_to_string(config.join(&repo).join(".git/config")).unwrap();
@@ -2280,5 +2750,82 @@ mod tests {
         assert_eq!(done.body["state"], "done", "{}", done.body);
         let path = format!("/repos/{repo}/contents/hello?ref=trunk");
         real.ok("boss", Method::GET, &path, Value::Null).await;
+    }
+
+    /// uz itself finding that a package can only go on after a time: it
+    /// holds it, leaves it alone until then, and then finishes it, with
+    /// nobody doing anything after the approval. It takes what the test
+    /// above takes.
+    #[tokio::test]
+    async fn uz_waits_for_a_time_and_carries_on_by_itself() {
+        use crate::work_forge::tests::{Real, org};
+        let Some(uz) = built_uz() else { return };
+        let Some(real) = Real::find() else { return };
+        let Some(t) = real.app().await else { return };
+        let b = board(&t.app).await;
+        let (get, post) = (Method::GET, Method::POST);
+        let repo = real.repo(&org(&real).await, "site", "trunk").await;
+        let new = json!({"title": "Say hello", "body": "Say hello, later.", "repo": repo});
+        b.call("owner", &post, "/work", Some(new)).await;
+        let sha = json!({"sha": work::body_sha("Say hello, later.")});
+        let approved = b
+            .call("owner", &post, "/work/WP-1/approve", Some(sha))
+            .await;
+
+        // Longer than uz sleeps between two looks at the board, so it looks
+        // at least once while the package waits.
+        let until = Utc::now() + chrono::Duration::seconds(HELD_SECONDS);
+        let (forge, site) = (real.url.clone(), repo.clone());
+        let model = model(move |prompt, root| {
+            // The prompt says that the time came, and what it was for.
+            match prompt.contains("that time has come") && prompt.contains("the old one off") {
+                true => vec![
+                    hello(&forge, &site, root),
+                    bash("git push -q origin wp-1; echo own $?"),
+                ],
+                false => vec![(
+                    "drive",
+                    json!({"action": "wait", "until": until.to_rfc3339(),
+                           "what": "the old one off for a while", "note": "nothing done yet"}),
+                )],
+            }
+        })
+        .await;
+        let api = serve(crate::routes::router(t.app.clone())).await;
+        let mut drive = Driving::start(&uz, &api, &b.who("drive").key, &real, &model);
+        let mut seen = Value::Null;
+        let mut held = false;
+        while Utc::now() < until + chrono::Duration::seconds(60) {
+            let asked = Utc::now();
+            seen = b.call("owner", &get, "/work/WP-1", None).await.body;
+            let waits = seen["held_until"].is_string();
+            if waits {
+                assert_eq!(seen["state"], "backlog", "{seen:#}");
+                assert_eq!(seen["held_for"], "the old one off for a while");
+            }
+            // Once held, it isn't touched before its time.
+            assert!(
+                !held || waits || asked >= until - chrono::Duration::seconds(1),
+                "{seen:#}"
+            );
+            held |= waits;
+            if seen["state"] == "review" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        let log = drive.stop();
+        assert!(held, "it never waited: {log}\n{seen:#}");
+        assert_eq!(seen["state"], "review", "{log}\n{seen:#}");
+        assert_eq!(seen["approved_sha"], approved.body["approved_sha"]);
+        let taken: Vec<DateTime<Utc>> = seen["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["to_state"] == "in_progress")
+            .map(|e| time(e["at"].as_str().unwrap()).unwrap())
+            .collect();
+        assert_eq!(taken.len(), 2, "{log}\n{seen:#}");
+        assert!(taken[0] < until && taken[1] >= until, "{taken:?}, {until}");
     }
 }
