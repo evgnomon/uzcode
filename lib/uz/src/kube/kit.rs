@@ -174,7 +174,7 @@ pub fn unlock(locked: &[u8], passphrase: SecretString) -> Result<SecretString> {
 }
 
 /// The private key in an age key file: its one line that isn't a comment.
-fn key_in(file: &Path) -> Result<SecretString> {
+pub fn key_in(file: &Path) -> Result<SecretString> {
     let text =
         std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
     text.lines()

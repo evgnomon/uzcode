@@ -418,7 +418,7 @@ mod tests {
         let file = dir.path().join("k");
         write_new(&file, b"# a comment\nAGE-SECRET-KEY-PQ-1X\n").unwrap();
         assert_eq!(
-            key_in(&file).unwrap().expose_secret(),
+            kit::key_in(&file).unwrap().expose_secret(),
             "AGE-SECRET-KEY-PQ-1X"
         );
         // One that's there is never written over.

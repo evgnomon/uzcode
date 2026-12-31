@@ -340,7 +340,7 @@ labels = ["uzcode.ai/group=controllers"]
         assert!(kube.runs_etcd() && kube.server.is_empty());
         let config = crate::kube::k3s_config(&kube, &crate::config::Config::default()).unwrap();
         assert!(config.contains("cluster-init: true"), "{config}");
-        assert!(!config.contains("server:"), "{config}");
+        assert!(!config.contains("\nserver:"), "{config}");
     }
 
     /// A group's bastion (#111): its mesh delivery, firewall and SSH host

@@ -227,7 +227,12 @@ async fn open_kit(dir: &Path, key: Option<&Path>) -> Result<(Part, Part)> {
         )
     })?;
     let key = kit::private_key(dir, key)?;
-    let outside = kit::open_part(dir, OUTSIDE, &key)?;
+    // The keys it has can come from the environment and the local kit.
+    let outside = if dir.join(OUTSIDE).exists() {
+        kit::open_part(dir, OUTSIDE, &key)?
+    } else {
+        Part::default()
+    };
     let newest = async {
         let read = outside
             .values

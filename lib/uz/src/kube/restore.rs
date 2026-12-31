@@ -27,7 +27,6 @@ use super::groups::{
 };
 use super::join::{self, ControllerJoin, PUBLISHED, Release};
 use super::kit::Part;
-use super::roles::autoscaler;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,6 +37,9 @@ const PEER_PORT: u16 = 2380;
 /// `uz_daemon::daemon::quorum::RESET_ANNOTATION`: this controller reset
 /// etcd, so the ones made before are no members any more.
 const RESET_ANNOTATION: &str = "uzcode.ai/etcd-reset";
+/// The taint of a node that's gone, `decide::OUT_OF_SERVICE` of the
+/// autoscaler: its pods and volumes move at once.
+const OUT_OF_SERVICE: &str = "node.kubernetes.io/out-of-service=nodeshutdown:NoExecute";
 /// The comment of the key this gets in with, taken off again after.
 const KEY_COMMENT: &str = "uz-kube-restore";
 
@@ -89,12 +91,17 @@ impl Target {
             .filter(|v| !v.is_empty())
             .min_by_key(|v| join::version_key(v))
             .context("the snapshot has no controller that says which k3s it ran")?;
-        // It goes into a shell script.
-        if !version
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || ".+-".contains(c))
-        {
-            bail!("the snapshot says its controllers ran {version:?}, which is no k3s release");
+        // They go into a shell script.
+        let odd = controllers
+            .iter()
+            .map(|n| &n.name)
+            .chain([&version, &contents.cluster_id])
+            .find(|t| {
+                !t.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || ".+-".contains(c))
+            });
+        if let Some(odd) = odd {
+            bail!("the snapshot has {odd:?} for a node's name, a k3s release or its id");
         }
         let name = format!("{NAMESPACE}/{CONTROLLER_JOIN}");
         let entries: BTreeMap<String, ControllerJoin> = kit
@@ -206,7 +213,7 @@ impl Target {
         };
         format!(
             "cluster      {context}, {}\n\
-             controllers  {} (gone; one is made, the autoscaler makes the rest)\n\
+             controllers  {}: one new one is made, the autoscaler makes the rest\n\
              other nodes  {}\n\
              holds        {} namespaces, {} Secrets\n\
              k3s          {}\n\
@@ -378,9 +385,13 @@ pub const KUBECTL: &str =
 ///
 /// etcd is reset first, by k3s alone; uzcoded then finds its data and runs
 /// k3s on it with the settings a controller of the cluster has, so nothing
-/// ever runs on the snapshot with other ones. The autoscaler's pods and its
-/// Lease are on controllers that are gone: they go, so it starts here now
-/// (as `uz_daemon::daemon::quorum::revive` does).
+/// ever runs on the snapshot with other ones.
+///
+/// The controllers the snapshot knows are gone, but Kubernetes would only
+/// see that in minutes, and give what ran there minutes more: CoreDNS among
+/// it, without which the autoscaler finds no provider. So they're fenced as
+/// the autoscaler fences a dead node (tainted out-of-service, their pods
+/// deleted), and its Lease goes, so it starts here now.
 pub fn script(
     target: &Target,
     node: &join::Node,
@@ -388,6 +399,7 @@ pub fn script(
     snapshot: &str,
 ) -> Result<String> {
     let bundle = join::founding_bundle(node, &target.version, &target.join)?;
+    let gone: Vec<&str> = target.controllers.iter().map(|n| n.name.as_str()).collect();
     let config = serde_yaml::to_string(&json!({
         "token": target.join.token,
         "node-name": node.name,
@@ -420,7 +432,10 @@ done
 id=$(k get namespace kube-system -o 'jsonpath={{.metadata.uid}}')
 [ "$id" = '{id}' ] || {{ echo "this is cluster $id, not {id}"; exit 1; }}
 k annotate --overwrite node '{name}' {RESET_ANNOTATION}=$(date +%s) >/dev/null
-k -n {NAMESPACE} delete pod -l app.kubernetes.io/name={autoscaler} --field-selector 'spec.nodeName!={name}' --force --grace-period=0 --ignore-not-found --wait=false >/dev/null
+for gone in {gone}; do
+  k taint --overwrite node "$gone" {OUT_OF_SERVICE} >/dev/null
+  k delete pod -A --field-selector "spec.nodeName=$gone" --force --grace-period=0 --wait=false >/dev/null
+done
 k -n {NAMESPACE} delete lease {LEASE} --ignore-not-found >/dev/null
 }}
 restore </dev/null
@@ -429,7 +444,7 @@ restore </dev/null
         join = join::user_data(&bundle, release),
         name = node.name,
         id = target.cluster_id,
-        autoscaler = autoscaler::NAME,
+        gone = gone.join(" "),
     ))
 }
 
@@ -744,6 +759,8 @@ mod tests {
         assert!(at("sh /root/uz-restore-join.sh") < at("uzcode.ai/etcd-reset="));
         assert!(at("secrets-encryption: true") < at("k3s server --cluster-reset"));
         assert!(s.contains("[ \"$id\" = 'uid-1' ]"));
+        // The lost controllers are fenced, and only they.
+        assert!(s.contains("for gone in cp-1 cp-2; do"), "{s}");
         // The bucket isn't in it: nothing there is written or read.
         assert!(!s.contains("etcd-s3"));
         assert_eq!(

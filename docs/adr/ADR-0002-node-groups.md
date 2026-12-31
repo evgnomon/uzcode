@@ -179,7 +179,14 @@ Lost quorum recovers by itself (#104): a controller that sees no quorum for
 10 minutes and is the only one left resets the cluster on its own data,
 or from the newest etcd snapshot in object storage outside the cluster
 (#103); the autoscaler then brings the rest back. With no controller left,
-`uz kube restore` on the control node makes one from the newest snapshot.
+`uz kube restore` on the control node makes one from the newest snapshot
+(#126): the same cluster id, API address and allow-list, with the server
+token from the recovery kit. It reads which cluster the snapshot is before it
+makes anything, and refuses while a controller of it is still there: a server
+its provider says is on, silent or not. Nodes that joined through the lost
+controllers know no other, and more than half the nodes missing at once looks
+like a network fault to the autoscaler, so the restore deletes the Nodes that
+aren't back in 3 minutes and the autoscaler replaces them.
 
 The snapshots (#103) are k3s's own: every controller takes one every hour
 and uploads it to a bucket in UpCloud's object storage (europe-1, off

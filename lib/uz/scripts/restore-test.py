@@ -14,8 +14,9 @@ fails; `restore-test.py clean` does that alone, for a run that was killed.
   restore-test.py clean    delete what a run left
 
 It needs HCLOUD_TOKEN and UPCLOUD_TOKEN, kubectl, ssh, and the static
-binaries built: cargo build -p uz -p uzcode-autoscaler --target
-x86_64-unknown-linux-musl. BIN names their directory.
+binaries of this checkout: cargo build -p uz -p uz-daemon -p
+uzcode-autoscaler --target x86_64-unknown-linux-musl. BIN names their
+directory. Its nodes run this uzcoded, from a bucket of the test's own.
 
 The Hetzner project may have other clusters in it. Everything this makes is
 labelled, only that is deleted, and the autoscaler here runs with
@@ -43,7 +44,6 @@ from pathlib import Path
 
 HCLOUD = "https://api.hetzner.cloud/v1"
 UPCLOUD = "https://api.upcloud.com/1.3"
-RELEASES = "https://git.clusterlean.com/uzcode/uzcode/releases"
 LABEL = "uzcode-test"
 VALUE = "restore"
 NAME = "uz-restore-test"
@@ -133,7 +133,7 @@ def everything():
 # S3, as much of it as this needs.
 
 
-def s3_sign(state, method, path, query, headers, payload, access, secret, now):
+def s3_sign(method, path, query, headers, payload, secret, now):
     date, stamp = now[:8], now
     signed = ";".join(sorted(headers))
     canonical = "\n".join(
@@ -164,7 +164,7 @@ def s3(state, keys, method, path, query=None, body=b""):
     payload = hashlib.sha256(body).hexdigest()
     host, query = state["endpoint"], query or {}
     headers = {"host": host, "x-amz-content-sha256": payload, "x-amz-date": now}
-    signed, scope, sig = s3_sign(state, method, path, query, headers, payload, *keys, now)
+    signed, scope, sig = s3_sign(method, path, query, headers, payload, keys[1], now)
     url = f"https://{host}{urllib.parse.quote(path)}?{urllib.parse.urlencode(query)}"
     req = urllib.request.Request(url, method=method, data=body or None)
     for k, v in headers.items():
@@ -175,22 +175,6 @@ def s3(state, keys, method, path, query=None, body=b""):
     )
     with urllib.request.urlopen(req, timeout=120) as r:
         return r.read()
-
-
-def s3_link(state, keys, path, seconds):
-    now = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-    query = {
-        "X-Amz-Algorithm": "AWS4-HMAC-SHA256",
-        "X-Amz-Credential": f"{keys[0]}/{now[:8]}/{REGION}/s3/aws4_request",
-        "X-Amz-Date": now,
-        "X-Amz-Expires": str(seconds),
-        "X-Amz-SignedHeaders": "host",
-    }
-    headers = {"host": state["endpoint"]}
-    _, _, sig = s3_sign(
-        state, "GET", path, query, headers, "UNSIGNED-PAYLOAD", *keys, now
-    )
-    return f"https://{state['endpoint']}{path}?{urllib.parse.urlencode(query)}&X-Amz-Signature={sig}"
 
 
 def s3_names(state, keys, bucket):
@@ -329,8 +313,55 @@ def storage(state):
         return True
 
     wait("its keys work", usable, 300)
-    binary = gzip.compress((BIN / "uzcode-autoscaler").read_bytes(), 6)
-    s3(state, state["writer"], "PUT", f"/{NAME}-files/uzcode-autoscaler.gz", body=binary)
+    public(state, base)
+
+
+def public(state, base):
+    """The builds the nodes run, where anyone can download them."""
+    files = f"{NAME}-files"
+    up(f"{base}/users", "POST", {"username": "setup"})
+    allow = {
+        "Effect": "Allow",
+        "Action": ["s3:PutBucketPolicy"],
+        "Resource": [f"arn:aws:s3:::{files}"],
+    }
+    up(
+        f"{base}/users/setup/inline-policies",
+        "POST",
+        {"name": "test", "document": json.dumps({"Version": "2012-10-17", "Statement": [allow]})},
+    )
+    key = up(f"{base}/users/setup/access-keys", "POST")
+    keys = [key["access_key_id"], key["secret_access_key"]]
+    anyone = {
+        "Effect": "Allow",
+        "Principal": "*",
+        "Action": ["s3:GetObject"],
+        "Resource": [f"arn:aws:s3:::{files}/*"],
+    }
+    policy = json.dumps({"Version": "2012-10-17", "Statement": [anyone]}).encode()
+
+    def opened():
+        s3(state, keys, "PUT", f"/{files}", {"policy": ""}, policy)
+        return True
+
+    wait("the files are public", opened, 180)
+    upload(state)
+
+
+def upload(state):
+    files = f"{NAME}-files"
+    daemon = (BIN / "uzcoded").read_bytes()
+    state["uzcoded"] = hashlib.sha256(daemon).hexdigest()
+    sums = f"{state['uzcoded']}  uzcoded-x86_64\n".encode()
+    scaler = gzip.compress((BIN / "uzcode-autoscaler").read_bytes(), 6)
+    for name, body in [
+        ("uzcoded-x86_64", daemon),
+        ("SHA256SUMS", sums),
+        ("uzcode-autoscaler.gz", scaler),
+    ]:
+        s3(state, state["writer"], "PUT", f"/{files}/{name}", body=body)
+    state["files"] = f"https://{state['endpoint']}/{files}"
+    save(state)
 
 
 def groups(state):
@@ -377,15 +408,6 @@ def found(state):
         "provider": "hetzner",
         "hetzner-location": places[0],
     }
-    latest = json.loads(
-        urllib.request.urlopen(
-            RELEASES.replace("/uzcode/uzcode", "/api/v1/repos/uzcode/uzcode") + "/latest",
-            timeout=30,
-        ).read()
-    )["tag_name"]
-    base = f"{RELEASES}/download/{latest}"
-    sums = urllib.request.urlopen(f"{base}/SHA256SUMS", timeout=30).read().decode()
-    digest = re.search(r"^(\w+)\s+\*?uzcoded-x86_64$", sums, re.M)[1]
     lines = ", ".join(f'"{k}={v}"' for k, v in labels.items())
     script = f"""#!/bin/sh
 set -eu
@@ -411,8 +433,8 @@ labels = [{lines}]
 [address]
 floating_ips = ["{state["ip"]}"]
 UZ_BUNDLE
-curl -fsSL --retry 5 -o /tmp/uzcoded {base}/uzcoded-x86_64
-echo "{digest}  /tmp/uzcoded" | sha256sum -c -
+curl -fsSL --retry 5 -o /tmp/uzcoded {state["files"]}/uzcoded-x86_64
+echo "{state["uzcoded"]}  /tmp/uzcoded" | sha256sum -c -
 chmod 755 /tmp/uzcoded
 /tmp/uzcoded setup
 /usr/local/bin/uzcoded join /etc/uz/join.toml
@@ -434,7 +456,7 @@ rm -f /etc/uz/join.toml /tmp/uzcoded
         },
     )["server"]
     ip = made["public_net"]["ipv4"]["ip"]
-    say(f"made {name} ({ip}), uzcoded {latest}")
+    say(f"made {name} ({ip})")
 
     def attached():
         hz(
@@ -524,7 +546,6 @@ def fill(state):
         "-e", "autoscaler_image=gcr.io/distroless/static-debian12:nonroot",
     )  # fmt: skip
     say(out.stdout.strip().splitlines()[-1])
-    link = s3_link(state, state["reader"], f"/{NAME}-files/uzcode-autoscaler.gz", 6 * 3600)
     mount = [{"name": "bin", "mountPath": "/autoscaler"}]
     fetch = {
         "name": "fetch",
@@ -533,7 +554,7 @@ def fill(state):
         "args": [
             'curl -fsSL --retry 5 "$LINK" | gunzip > /autoscaler/run && chmod 755 /autoscaler/run'
         ],
-        "env": [{"name": "LINK", "value": link}],
+        "env": [{"name": "LINK", "value": f"{state['files']}/uzcode-autoscaler.gz"}],
         "volumeMounts": mount,
         "securityContext": {
             "allowPrivilegeEscalation": False,
@@ -586,6 +607,16 @@ def fill(state):
                 "secret-key": state["writer"][1],
             },
         ),
+        {
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "uzcoded", "namespace": "uz-autoscaler"},
+            "data": {
+                "version": "test",
+                "base": state["files"],
+                "SHA256SUMS": f"{state['uzcoded']}  uzcoded-x86_64\n",
+            },
+        },
         {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "orchard"}},
         secret("orchard", "apples", {"password": secrets.token_hex(16)}),
     )
@@ -668,6 +699,12 @@ def test(state):
 
     refuses("every controller up")
     servers = ours(state)
+    # Hetzner gives a freed address to the next server, and the worker would
+    # find the new controller by luck. Kept, no new one has an old address.
+    for s in servers:
+        if s["name"].startswith("controllers-"):
+            path = f"/primary_ips/{s['public_net']['ipv4']['id']}"
+            hz(path, "PUT", {"auto_delete": False, "labels": {LABEL: VALUE}})
     left, *gone = [s for s in servers if s["name"].startswith("controllers-")]
     rest = [s for s in servers if not s["name"].startswith("controllers-")]
     for s in gone:
@@ -703,8 +740,14 @@ def test(state):
     for what in ["cluster", "namespaces"]:
         if before[what] != after[what]:
             wrong.append(f"{what}: {before[what]} before, {after[what]} after")
-    # What each controller or node keeps for itself changes with the nodes.
-    own = [r"^kube-system/.*\.node-password\.k3s$", r"^uz-autoscaler/controller-join$"]
+    # What each node keeps for itself changes with the nodes, and so does the
+    # API's certificate, which names every controller's address. The CA that
+    # signs it doesn't, or the kubeconfig from before wouldn't work.
+    own = [
+        r"^kube-system/.*\.node-password\.k3s$",
+        r"^kube-system/k3s-serving$",
+        r"^uz-autoscaler/controller-join$",
+    ]
     for name, digest in before["secrets"].items():
         if any(re.match(p, name) for p in own):
             continue
@@ -743,8 +786,17 @@ def clean(state):
         quiet = 0 if found else quiet + 1
         time.sleep(8)
     for ip in hz_all("floating_ips", f"&label_selector={LABEL}={VALUE}"):
-        say(f"deleting the Floating IP {ip['ip']}")
-        hz(f"/floating_ips/{ip['id']}", "DELETE", ok404=True)
+        # Not while Hetzner still counts it to the server just deleted.
+        path = f"/floating_ips/{ip['id']}"
+        wait(
+            f"the Floating IP {ip['ip']} is deleted",
+            lambda p=path: hz(p, "DELETE", ok404=True) is None or hz(p, ok404=True) is None,
+            180,
+            5,
+        )
+    for ip in hz_all("primary_ips", f"&label_selector={LABEL}={VALUE}"):
+        say(f"deleting the address {ip['ip']}")
+        hz(f"/primary_ips/{ip['id']}", "DELETE", ok404=True)
     for s in up("/object-storage-2"):
         if s["name"].startswith(f"{NAME}-"):
             say(f"deleting the object storage {s['name']}")
