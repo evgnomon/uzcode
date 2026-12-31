@@ -6,7 +6,7 @@
 // small thin box after its label, and the footer at the bottom of the page
 // lists them all.
 
-import { useEffect, useMemo } from "react";
+import { useEffect, useMemo, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { navigate, useLocation } from "@/lib/router";
 import { useMe, useServicesUrl, type Me } from "@/lib/api";
 import { lockedPage, UPGRADE } from "@/lib/membership";
@@ -110,4 +110,16 @@ export function useHotkeys() {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [path, me, theme, setTheme, keys]);
+}
+
+/**
+ * Ctrl+Enter (Cmd+Enter on a Mac) in any box of a form posts it, as pressing
+ * its button does: for the form's onKeyDown. While that button can't be
+ * pressed, nothing is posted.
+ */
+export function postsOnCtrlEnter(e: ReactKeyboardEvent<HTMLFormElement>) {
+  if (e.key !== "Enter" || !(e.ctrlKey || e.metaKey) || !typing(e.target)) return;
+  e.preventDefault();
+  const send = e.currentTarget.querySelector<HTMLButtonElement>("button[type=submit]");
+  if (!e.repeat && send && !send.disabled) e.currentTarget.requestSubmit(send);
 }

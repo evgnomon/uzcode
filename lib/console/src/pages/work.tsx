@@ -13,14 +13,15 @@
 // decision, accept or reopen a review, propose. The API decides all of it
 // and names you in the log; this only shows it.
 
-import { useEffect, useId, useMemo, useRef, useState, type DragEvent, type FormEvent, type ReactNode } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type CSSProperties, type DragEvent, type FormEvent, type ReactNode } from "react";
 import { ArrowDown, ArrowLeft, ArrowUp, ChevronDown, ExternalLink, Plus, X } from "lucide-react";
 import { DropdownMenu } from "radix-ui";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Pill } from "@/components/console";
 import { ErrorNote, Notice, problem, Section } from "@/components/layout";
 import { get, post, useMe } from "@/lib/api";
+import { postsOnCtrlEnter } from "@/lib/keys";
 import { Link, navigate, useLocation } from "@/lib/router";
 import { cn } from "@/lib/utils";
 import { Sessions } from "@/pages/work-stats";
@@ -47,8 +48,8 @@ import {
   REORDERED,
   reorder,
   sha256,
-  STATE_LOOK,
   STATE_TEXT,
+  stateColour,
   textPieces,
   workerOf,
   workHref,
@@ -70,6 +71,33 @@ const SHOWN_CLOSED = 8;
 
 const TEXTAREA =
   "w-full min-w-0 rounded-md border border-input bg-transparent px-3 py-2 text-sm shadow-xs outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 dark:bg-input/30";
+
+/** A state's dot, in its colour; what's in progress pulses. */
+function StateDot({ state, className }: { state: WorkState; className?: string }) {
+  return (
+    <span
+      aria-hidden="true"
+      data-dot={state}
+      className={cn("inline-block size-2 shrink-0 rounded-full bg-(--wp)", state === "in_progress" && "animate-ring [--agent-glow:color-mix(in_srgb,var(--wp)_26%,transparent)]", className)}
+      style={{ "--wp": stateColour(state) } as CSSProperties}
+    />
+  );
+}
+
+/** Where a package is, in the colour of its column. */
+function StatePill({ state }: { state: WorkState }) {
+  return (
+    <Badge
+      variant="outline"
+      data-pill={state}
+      className="h-[22px] gap-1.5 border-(--wp)/35 bg-(--wp)/10 text-(--wp)"
+      style={{ "--wp": stateColour(state) } as CSSProperties}
+    >
+      <StateDot state={state} className="size-1.5" />
+      {STATE_TEXT[state].label}
+    </Badge>
+  );
+}
 
 /** Runs `look` now, every REFRESH_MS while the page is in view, and when it comes back into view. */
 function useLooking(look: () => void, deps: unknown[]) {
@@ -391,7 +419,7 @@ function Projects({
                 <ul className="divide-y">
                   {rows.map(({ wp, depth }) => (
                     <li key={wp.key} data-package={wp.key} data-state={wp.state} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2 text-sm" style={{ paddingLeft: `${1 + depth * 1.5}rem` }}>
-                      <Pill state={STATE_LOOK[wp.state]}>{STATE_TEXT[wp.state].label}</Pill>
+                      <StatePill state={wp.state} />
                       <Link href={workHref(wp.key)} className="min-w-0 hover:underline">
                         <span className="mr-2 font-mono text-xs text-muted-foreground">{wp.key}</span>
                         {wp.title}
@@ -499,7 +527,10 @@ function MoveMenu({ wp, permissions, onMove }: { wp: WorkPackage; permissions?: 
               onSelect={() => onMove(to)}
               className="flex cursor-pointer items-baseline justify-between gap-4 rounded-sm px-2 py-1.5 outline-none data-highlighted:bg-accent data-highlighted:text-accent-foreground"
             >
-              {STATE_TEXT[to].label}
+              <span className="flex items-center gap-2">
+                <StateDot state={to} />
+                {STATE_TEXT[to].label}
+              </span>
               <span className="text-xs text-muted-foreground">{MOVE_TEXT[act]}</span>
             </DropdownMenu.Item>
           ))}
@@ -694,9 +725,10 @@ function Column({
       )}
     >
       <header className="border-b px-3 py-2">
-        <h2 className="flex items-baseline justify-between gap-2 text-sm">
+        <h2 className="flex items-center gap-2 text-sm">
+          <StateDot state={state} />
           {STATE_TEXT[state].label}
-          <span className="text-xs text-muted-foreground">{packages.length}</span>
+          <span className="ml-auto text-xs text-muted-foreground">{packages.length}</span>
         </h2>
         <p className="text-xs text-muted-foreground">{STATE_TEXT[state].hint}</p>
       </header>
@@ -809,7 +841,7 @@ function ProposeForm({ repos, projects, onCancel }: { repos: string[]; projects:
     }
   };
   return (
-    <form aria-label="Propose a package" onSubmit={(e) => void submit(e)} className="mb-6 max-w-[760px] space-y-3 rounded-lg border bg-card p-4">
+    <form aria-label="Propose a package" onKeyDown={postsOnCtrlEnter} onSubmit={(e) => void submit(e)} className="mb-6 max-w-[760px] space-y-3 rounded-lg border bg-card p-4">
       <h2 className="text-base">Propose a package</h2>
       {error ? <ErrorNote>{error}</ErrorNote> : null}
       <label className="block text-xs text-muted-foreground">
@@ -851,7 +883,7 @@ function ProposeForm({ repos, projects, onCancel }: { repos: string[]; projects:
         </Button>
       )}
       <div className="flex gap-2">
-        <Button type="submit" size="sm" disabled={busy}>
+        <Button type="submit" size="sm" disabled={busy} title="Ctrl+Enter">
           Propose it
         </Button>
         <Button type="button" size="sm" variant="ghost" onClick={onCancel}>
@@ -904,7 +936,7 @@ function PackageView({ wp, permissions, onChanged }: { wp: WorkDetail; permissio
           {wp.title}
         </h1>
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
-          <Pill state={STATE_LOOK[wp.state]}>{STATE_TEXT[wp.state].label}</Pill>
+          <StatePill state={wp.state} />
           {workerOf(wp) ? (
             <span data-testid="worker" title={onIt(wp)}>
               {wp.state === "in_progress" ? "on it: " : "by "}
@@ -1030,7 +1062,7 @@ function Blocker({ of, permissions, onChanged }: { of: WorkPackage; permissions?
   return (
     <div data-blocker={of.key} data-state={state} className="rounded-md border bg-card p-3">
       <h3 className="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
-        <Pill state={STATE_LOOK[state]}>{STATE_TEXT[state].label}</Pill>
+        <StatePill state={state} />
         <Link href={workHref(of.key)} className="hover:underline">
           <span className="mr-2 font-mono text-xs text-muted-foreground">{of.key}</span>
           {b?.title ?? of.title}
@@ -1081,7 +1113,7 @@ function Parts({ wp }: { wp: WorkDetail }) {
       <ul className="space-y-1 text-sm">
         {parts.map((p) => (
           <li key={p.key} data-part={p.key} className="flex flex-wrap items-center gap-x-3">
-            <Pill state={STATE_LOOK[p.state]}>{STATE_TEXT[p.state].label}</Pill>
+            <StatePill state={p.state} />
             <Link href={workHref(p.key)} className="hover:underline">
               <span className="mr-2 font-mono text-xs text-muted-foreground">{p.key}</span>
               {p.title}
@@ -1262,6 +1294,7 @@ function Plan({ wp, onChanged }: { wp: WorkDetail; onChanged: () => void }) {
     <form
       aria-label="Priority"
       className="text-xs"
+      onKeyDown={postsOnCtrlEnter}
       onSubmit={(e) => {
         e.preventDefault();
         if (ok && n !== wp.priority) void act(() => post(path(wp, "plan"), { priority: n }));
@@ -1293,6 +1326,7 @@ function PlanNeeds({ wp, onChanged }: { wp: WorkDetail; onChanged: () => void })
     <form
       aria-label="Needs"
       className="text-xs"
+      onKeyDown={postsOnCtrlEnter}
       onSubmit={(e) => {
         e.preventDefault();
         if (needs && !same) void act(() => post(path(wp, "plan"), { needs }));
@@ -1333,6 +1367,7 @@ function DropForm({ wp, onChanged, onCancel }: FormProps) {
     <form
       aria-label="Drop"
       className="min-w-[18rem] flex-1 text-xs"
+      onKeyDown={postsOnCtrlEnter}
       onSubmit={(e) => {
         e.preventDefault();
         void act(() => post(path(wp, "drop"), { reason: reason.trim() }));
@@ -1386,6 +1421,7 @@ function Answer({ wp, decision, onChanged }: { wp: WorkDetail; decision: WorkEve
         </div>
       ) : null}
       <form
+        onKeyDown={postsOnCtrlEnter}
         onSubmit={(e) => {
           e.preventDefault();
           if (text.trim()) void answer(text.trim());
@@ -1400,7 +1436,7 @@ function Answer({ wp, decision, onChanged }: { wp: WorkDetail; decision: WorkEve
           className={TEXTAREA}
         />
         <div className="mt-2 flex items-center gap-3">
-          <Button type="submit" size="sm" disabled={busy || !text.trim()}>
+          <Button type="submit" size="sm" disabled={busy || !text.trim()} title="Ctrl+Enter">
             Answer
           </Button>
           <span className="text-xs text-muted-foreground">It goes back to the backlog, your answer part of drive's input.</span>
@@ -1440,6 +1476,7 @@ function ReopenForm({ wp, onChanged, onCancel }: FormProps) {
   return (
     <form
       aria-label="Reopen"
+      onKeyDown={postsOnCtrlEnter}
       onSubmit={(e) => {
         e.preventDefault();
         if (notes.trim()) void act(() => post(path(wp, "reopen"), { notes: notes.trim() }));
@@ -1456,7 +1493,7 @@ function ReopenForm({ wp, onChanged, onCancel }: FormProps) {
         autoFocus
       />
       <div className="mt-2 flex gap-2">
-        <Button type="submit" size="sm" disabled={busy || !notes.trim()}>
+        <Button type="submit" size="sm" disabled={busy || !notes.trim()} title="Ctrl+Enter">
           Reopen {wp.key}
         </Button>
         <Button type="button" size="sm" variant="ghost" onClick={onCancel}>
@@ -1513,7 +1550,11 @@ function Log({ wp, who }: { wp: WorkDetail; who: (id: string | null) => string }
       <ol className="space-y-3 border-l pl-4 text-sm">
         {wp.events.map((e) => (
           <li key={e.id} data-kind={e.kind} className="relative">
-            <span className="absolute top-2 -left-[1.3rem] size-1.5 rounded-full bg-border-strong" aria-hidden="true" />
+            {e.to_state && e.to_state !== e.from_state ? (
+              <StateDot state={e.to_state} className="absolute top-2 -left-[1.3rem] size-1.5 animate-none" />
+            ) : (
+              <span className="absolute top-2 -left-[1.3rem] size-1.5 rounded-full bg-border-strong" aria-hidden="true" />
+            )}
             <p className="text-xs text-muted-foreground">
               <span className="text-foreground">{who(e.actor)}</span>
               {e.worker ? (
@@ -1541,6 +1582,7 @@ function Comment({ wp, reopens, onChanged }: { wp: WorkDetail; reopens: boolean;
     <form
       aria-label="Comment"
       className="mt-6"
+      onKeyDown={postsOnCtrlEnter}
       onSubmit={(e) => {
         e.preventDefault();
         if (!busy && text.trim()) void act(() => post(path(wp, "comments"), { body: text.trim() })).then((ok) => ok && setText(""));
@@ -1551,11 +1593,6 @@ function Comment({ wp, reopens, onChanged }: { wp: WorkDetail; reopens: boolean;
         aria-label="Your comment"
         value={text}
         onChange={(e) => setText(e.target.value)}
-        onKeyDown={(e) => {
-          if (e.key !== "Enter" || !(e.ctrlKey || e.metaKey) || e.repeat) return;
-          e.preventDefault();
-          e.currentTarget.form?.requestSubmit();
-        }}
         rows={3}
         placeholder="Say something on this package"
         className={TEXTAREA}

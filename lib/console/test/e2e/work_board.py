@@ -48,6 +48,10 @@ async def main():
             " t.dispatchEvent(new Event('input', { bubbles: true })); return true; })()"
         )
 
+        async def post_by_key(box):
+            await cdp.js(f"document.querySelector({json.dumps(box)}).focus()")
+            await cdp.key("Enter", "Enter", mods=2)
+
         async def goto(path):
             await cdp("Page.navigate", url=f"http://localhost:8080{path}")
             await asyncio.sleep(0.3)
@@ -55,8 +59,21 @@ async def main():
         # The board: a column per state, the backlog first to go first.
         check("the board has its columns", await until(lambda: cdp.js("document.querySelectorAll('[data-column]').length"), 7) == 7)
         check("the backlog goes by priority", await until(lambda: column("backlog"), ["WP-2", "WP-3"]) == ["WP-2", "WP-3"], str(await column("backlog")))
+        dots = lambda: cdp.js("Object.fromEntries([...document.querySelectorAll('[data-column] h2 [data-dot]')].map(d => [d.dataset.dot, getComputedStyle(d).backgroundColor]))")
+        colours = await dots()
+        check("each column has a colour of its own", len(colours) == 7 and len(set(colours.values())) == 7, str(colours))
         check("a drafted proposal is marked so", await until(exists("[data-column=proposal] [data-package=WP-1] [data-testid=drafted-mark]"), True))
         check("the menu has the board", await cdp.js("!!document.querySelector('nav[aria-label=Site] a[href=\"/work\"]')"))
+
+        # The same colours by result, and on a package's page.
+        pills = lambda: cdp.js("[...document.querySelectorAll('[data-pill]')].map(p => [p.dataset.pill, getComputedStyle(p).color])")
+        for path in ("/work", "/work?wp=WP-4"):
+            await goto(path)
+            await until(exists("[data-pill=parked]"), True)
+            got = await pills()
+            check(f"{path} has the columns' colours", bool(got) and all(colours[state] == colour for state, colour in got), str(got))
+        await goto(COLUMNS)
+        await until(lambda: column("backlog"), ["WP-2", "WP-3"])
 
         # Reorder: up past one with a higher priority takes one more.
         check("a package moves up", await click('[aria-label="Move WP-3 up"]'))
@@ -155,8 +172,8 @@ async def main():
             " Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(el, 'Just this.');"
             " el.dispatchEvent(new Event('input', { bubbles: true })); })()"
         )
-        check("a prompt alone can be proposed", await button("Propose it", f"document.querySelector({json.dumps(form)})"))
-        check("without a title or a repository", await logged(http, "propose None None"), str(await log(http)))
+        await post_by_key(f"{form} textarea")
+        check("Ctrl+Enter proposes a prompt alone, without a title or a repository", await logged(http, "propose None None"), str(await log(http)))
         check("its first line is its title", await until(lambda: cdp.js("document.querySelector('[data-package=WP-9] h1')?.innerText.includes('Just this.')"), True))
         check("and it links to no repository", not await cdp.js("!!document.querySelector('[data-package=WP-9] header a')"))
 
@@ -236,8 +253,10 @@ async def main():
 
         await drag("WP-4", "[data-column=backlog]", lights={"backlog": "answer", "dropped": "drop"})
         check("parked to backlog asks the question", await until(said("dialog [data-testid=question]"), "Which way?") == "Which way?")
-        check("with its options", await option("Left"))
-        check("one is the answer", await logged(http, "answer WP-4 Left"), str(await log(http)))
+        check("with its options", await exists("dialog [aria-label=Options] button")())
+        await fill("dialog textarea", "Neither")
+        await post_by_key("dialog textarea")
+        check("Ctrl+Enter answers in your own words", await logged(http, "answer WP-4 Neither"), str(await log(http)))
         check("and it's in the backlog", await until(lambda: cdp.js("!!document.querySelector('[data-column=backlog] [data-package=WP-4]')"), True))
 
         await drag("WP-5", "[data-column=backlog]", lights={"backlog": "reopen", "done": "accept", "dropped": "drop"})
@@ -248,8 +267,8 @@ async def main():
         check("a refusal shows in the dialog", await until(lambda: cdp.js("document.querySelector('dialog [role=alert]')?.innerText.trim()"), "WP-5 can't be reopened now.") == "WP-5 can't be reopened now.")
         check("the card is back", await until(lambda: column("review"), ["WP-5", "WP-7"]) == ["WP-5", "WP-7"])
         check("the notes are kept", await cdp.js("document.querySelector('dialog textarea').value") == "Docs too")
-        await button("Reopen WP-5", "document.querySelector('dialog')")
-        check("asked again, it reopens with them", await logged(http, "reopen WP-5 Docs too"), str(await log(http)))
+        await post_by_key("dialog textarea")
+        check("asked again with Ctrl+Enter, it reopens with them", await logged(http, "reopen WP-5 Docs too"), str(await log(http)))
         check("in the backlog", await until(lambda: cdp.js("!!document.querySelector('[data-column=backlog] [data-package=WP-5]')"), True))
 
         await at_mock("_refuse", "Someone was there first.")

@@ -25,16 +25,8 @@ export const STATE_TEXT: Record<WorkState, { label: string; hint: string }> = {
   dropped: { label: "Dropped", hint: "Given up." },
 };
 
-/** As the console's dots and pills have it (components/console.tsx). */
-export const STATE_LOOK: Record<WorkState, "desired" | "reconciling" | "settled" | "drift" | "failed"> = {
-  proposal: "desired",
-  backlog: "desired",
-  in_progress: "reconciling",
-  parked: "drift",
-  review: "drift",
-  done: "settled",
-  dropped: "desired",
-};
+/** A state's colour, the same wherever the state shows: src/index.css has them, one for each theme. */
+export const stateColour = (state: WorkState) => `var(--wp-${state})`;
 
 /** A package as GET /work lists it. */
 export type WorkPackage = {
