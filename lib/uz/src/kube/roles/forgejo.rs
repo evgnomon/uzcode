@@ -398,8 +398,10 @@ const IDLE_TIMEOUT: &str = "60s";
 const STREAMS: u32 = 100;
 /// The policy on the Gateway with them, and the connection limit.
 const CLIENT_POLICY: &str = "forgejo-client";
-/// Forgejo's share of a worker's two cores.
-const CPU_LIMIT: &str = "1";
+/// Forgejo's share of a worker's two cores: the most it gets, and what it
+/// is sure of when the others on the node want them too. At 100m, a busy
+/// node left its pages waiting for seconds (#305).
+const CPU: &str = "1";
 
 /// The files of the `forgejo-brand` ConfigMap, with uzcode's own.
 const BRAND_FILES: [(&str, &[u8]); 5] = [
@@ -989,10 +991,11 @@ impl Settings {
                 {"name": "brand", "mountPath": BRAND_DIR, "readOnly": true},
                 {"name": "theme", "mountPath": THEME_DIR, "readOnly": true},
             ],
-            // One busy request can't take the node's every core.
+            // One busy request can't take the node's every core, and a busy
+            // node can't take Forgejo's.
             "resources": {
-                "requests": {"cpu": "100m", "memory": "256Mi"},
-                "limits": {"cpu": CPU_LIMIT, "memory": "1Gi"},
+                "requests": {"cpu": CPU, "memory": "256Mi"},
+                "limits": {"cpu": CPU, "memory": "1Gi"},
             },
             // Restricted Pod Security; the chart's init containers take the
             // container's context too.
@@ -3290,6 +3293,8 @@ mod tests {
                 == 1
         );
         assert_eq!(v["resources"]["limits"]["cpu"], "1");
+        // And it is sure of that much on a busy node (#305).
+        assert_eq!(v["resources"]["requests"]["cpu"], "1");
         assert_eq!(
             v["gitea"]["config"]["repository"]["DISABLE_DOWNLOAD_SOURCE_ARCHIVES"],
             true
