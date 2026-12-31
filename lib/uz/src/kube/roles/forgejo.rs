@@ -92,8 +92,8 @@
 //! * `forgejo_rate_limit`: how many requests a minute one address may make
 //!   (default: 300; 0 for no limit). Past it, Envoy answers 429.
 //! * `forgejo_rate_limit_expensive`: how many of them may go to the pages
-//!   that cost the most to make: blame, compare, search, explore, source
-//!   archives (default: 30; 0 for no limit).
+//!   that cost the most to make: files, commits, blame, compare, search,
+//!   explore, source archives (default: 30; 0 for no limit).
 //!
 //! Crawlers that collect pages for AI get a 403 from Envoy, by the name in
 //! their user agent ([`AI_CRAWLERS`]), on every path: Meta's alone made
@@ -303,9 +303,11 @@ const SMTP_PASSWORD: &str = "FORGEJO_SMTP_PASSWORD";
 const RATE_LIMIT: u32 = 300;
 const RATE_LIMIT_EXPENSIVE: u32 = 30;
 /// The pages that cost Forgejo the most to make, which crawlers love:
-/// source archives, blame, compare, search, explore. Matched on the path,
-/// with or without its query.
-const EXPENSIVE: &str = r"/([^/]+/[^/]+/((archive|blame|compare)/.*|search([/?].*)?)|explore([/?].*)?|api/v1/repos/search([/?].*)?)";
+/// source archives, blame, compare, files and commits (git reads each from
+/// history), search, explore. Matched on the path, with or without its
+/// query. Someone reading code opens a handful a minute: the most anyone
+/// did in a day was 5 (#305).
+const EXPENSIVE: &str = r"/([^/]+/[^/]+/((archive|blame|compare|src|commits?)/.*|search([/?].*)?)|explore([/?].*)?|api/v1/repos/search([/?].*)?)";
 /// The crawlers that collect pages for AI, as their user agents name them
 /// (#305), in any case. Not the agents that fetch one page for a person who
 /// asked (`ChatGPT-User`, `Claude-User`, `facebookexternalhit`), and not
@@ -3243,6 +3245,10 @@ mod tests {
             "/uzcode/uzcode/archive/main.tar.gz",
             "/uzcode/uzcode/blame/branch/main/README.md",
             "/uzcode/uzcode/compare/main...dev",
+            "/uzcode/uzcode/src/branch/main/README.md",
+            "/uzcode/uzcode/src/commit/7dfc227547e7/lib?display=source",
+            "/uzcode/uzcode/commit/7dfc227547e7",
+            "/uzcode/uzcode/commits/branch/main",
             "/uzcode/uzcode/search?q=x",
             "/explore/repos",
             "/explore",
@@ -3253,6 +3259,8 @@ mod tests {
         for page in [
             "/uzcode/uzcode",
             "/uzcode/uzcode/issues",
+            "/uzcode/uzcode/pulls/7/files",
+            "/api/v1/repos/uzcode/uzcode/commits/main/status",
             "/explorers/repo",
             "/user/login",
         ] {
