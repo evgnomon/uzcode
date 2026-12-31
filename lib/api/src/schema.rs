@@ -305,6 +305,14 @@ pub const TABLES: &[Table] = &[
             parent: WORK_PACKAGES,
         },
     },
+    Table {
+        // The repositories drive's forge account is let into for a package.
+        name: "work_package_repos",
+        placement: Placement::InheritsFrom {
+            column: "package_id",
+            parent: WORK_PACKAGES,
+        },
+    },
 ];
 
 pub fn placement_of(table: &str) -> Option<Placement> {

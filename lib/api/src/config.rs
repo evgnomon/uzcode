@@ -69,6 +69,12 @@ pub struct Settings {
     // is reflected.
     pub forgejo_url: Option<String>,
     pub forgejo_token: Option<String>,
+    // Drive's own account there (`work_forge`): the token of `uz-drive`,
+    // which each uz on a package gets, and the one of `uz-work` that lets
+    // it into the package's repositories and merges what's accepted, which
+    // stays here. Unless both are set, drive has no way to the forge.
+    pub forgejo_drive_token: Option<String>,
+    pub forgejo_merge_token: Option<String>,
 
     // The repository whose releases the install script (`GET
     // /hosts/install`) takes uzcoded from: REPO_URL, else uzcode's own.
@@ -200,6 +206,8 @@ impl Settings {
             forgejo_url: non_empty("FORGEJO_URL")
                 .map(|u| u.trim().trim_end_matches('/').to_string()),
             forgejo_token: non_empty("FORGEJO_TOKEN").map(|t| t.trim().to_string()),
+            forgejo_drive_token: non_empty("FORGEJO_DRIVE_TOKEN").map(|t| t.trim().to_string()),
+            forgejo_merge_token: non_empty("FORGEJO_MERGE_TOKEN").map(|t| t.trim().to_string()),
             repo: match non_empty("REPO_URL") {
                 Some(url) => endpoints::Repo::parse(&url)
                     .with_context(|| format!("reading {PREFIX}REPO_URL"))?,

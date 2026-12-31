@@ -33,6 +33,14 @@
 //!   answer on the board (`/answer`, by someone with `work.answer`). When
 //!   the turn ends with the package still in progress, uz hands it in for
 //!   review with the turn's last reply as the summary (`/review`).
+//! - It works as itself. Each package's work goes on a branch of its own
+//!   (`wp-7`), in checkouts that are drive's, pushed as drive's forge
+//!   account, which the board has let into the repositories the package
+//!   names (`/forge`) and which can't write to their primary branch. The
+//!   token is in the commands' reach only while the turn runs (see
+//!   [`trace`]). Handing in opens a pull request for each branch, linked to
+//!   the package, and accepting the package merges it: the board does both.
+//!   A board with no such account gets no work done on it.
 //! - Around the packages, turns of its own keep the run going
 //!   (uzcode/uzcode#228). A runway turn goes first when two or more
 //!   approved packages are new to it: the questions they will need are
@@ -71,10 +79,11 @@
 //!   `rm` outside the work tree, `kubectl delete`/`helm uninstall` and
 //!   dropping data (see [`guard`](super::guard)), and parks the package with
 //!   the command as the question. A yes there lets the next turn on it take
-//!   that kind of step. In a throwaway machine (`--ephemeral`, which the pod
-//!   of `uz ws up NAME --drive` sets) a push to `main` and removing files
-//!   there are no question: a push is reverted and the pod made again. Force
-//!   pushes, other hosts and clusters, and dropping data still are.
+//!   that kind of step, but for a push to `main`: that's no question, and
+//!   nobody's yes lets it through. In a throwaway machine (`--ephemeral`,
+//!   which the pod of `uz ws up NAME --drive` sets) removing files is no
+//!   question either: the pod is made again. Force pushes, other hosts and
+//!   clusters, and dropping data still are.
 //!
 //! With `--silent` (`UZ_SILENT`, `silent:` under `uz:`) uz only loops over
 //! the board: no "what next" turn, and a turn on the board prints nothing
@@ -130,8 +139,7 @@ pub static SILENT: AtomicBool = AtomicBool::new(false);
 /// `--ephemeral` (`UZ_EPHEMERAL`, `ephemeral:` under `uz:`): uz runs in a
 /// throwaway machine, like the pod of `uz ws up NAME --drive`, which is made
 /// new on each start and whose work goes back to the forge. The guard lets
-/// it push to `main` and remove files there; a push can be reverted and
-/// the pod made again. Set once at start.
+/// it remove files there, as the pod is made again. Set once at start.
 pub static EPHEMERAL: AtomicBool = AtomicBool::new(false);
 
 /// Whether uz runs in a throwaway machine ([`EPHEMERAL`]).
@@ -397,6 +405,8 @@ pub(super) struct Drive {
     hold: bool,
     /// Why the board can't be read was said; not again until it can.
     board_said: bool,
+    /// Why drive can't push from this board was said; not again until it can.
+    account_said: bool,
     /// uz said which one it is on the board.
     named: bool,
     /// uz said it waits for the board, and does.
@@ -652,6 +662,9 @@ impl Drive {
         board: &[Value],
         has: &[String],
     ) -> Option<Step> {
+        if !self.has_account(runner).await {
+            return None;
+        }
         // Each refused package is parked; a few in a row are enough.
         for _ in 0..8 {
             let mut cut_off = self.cut_off(board);
@@ -718,6 +731,28 @@ impl Drive {
                 seat().keep(None);
                 continue;
             }
+            // Its own repository now; another it names once the turn asks.
+            let way = match package["repo"].as_str() {
+                None => None,
+                Some(repo) => match runner.let_in(&key, Some(repo)).await {
+                    Ok(way) => Some(way),
+                    Err(err) if err.is::<packages::Refused>() => {
+                        note(&format!("{key}: no way to push to {repo}: {err}"));
+                        let (question, options) = packages::shut_out(repo, &err);
+                        if let Err(err) = runner.park(&key, &question, &options).await {
+                            note(&format!("parking {key} failed: {err:#}"));
+                        }
+                        log(&key, Did::Parked, &format!("no way to push to {repo}"));
+                        seat().keep(None);
+                        continue;
+                    }
+                    // It stays with this uz, which takes it up again.
+                    Err(err) => {
+                        note(&format!("{key}: asking to be let into {repo}: {err:#}"));
+                        return None;
+                    }
+                },
+            };
             let title = package["title"].as_str().unwrap_or_default().to_string();
             note(&format!(
                 "{key} {title} (approved by {}{})",
@@ -733,8 +768,14 @@ impl Drive {
                 self.again.push(key.clone());
             }
             self.package = Some((key.clone(), title));
-            set_package(Some(key));
-            trace::begin(&package);
+            set_package(Some(key.clone()));
+            let checkouts = packages::Checkouts::find(seat().nth);
+            trace::begin(&package, &checkouts.forge);
+            if let Some(way) = &way
+                && let Err(err) = trace::let_in(way)
+            {
+                note(&format!("{key}: keeping what it pushes with: {err:#}"));
+            }
             let yes = granted(&packages::exchanges(&package));
             if !yes.is_empty() {
                 let what: Vec<&str> = yes.iter().map(|k| k.what()).collect();
@@ -742,13 +783,29 @@ impl Drive {
             }
             *GRANTED.lock().unwrap_or_else(|e| e.into_inner()) = yes;
             return Some(Step::turn(packages::prompt(
-                &package,
-                &packages::Checkouts::find(seat().nth),
-                again,
-                has,
+                &package, &checkouts, again, has,
             )));
         }
         None
+    }
+
+    /// Whether the board has the account drive works under. Without it
+    /// nothing uz made could get to a person, so it takes nothing.
+    async fn has_account(&mut self, runner: &packages::Runner) -> bool {
+        let why = match runner.has_account().await {
+            Ok(true) => {
+                self.account_said = false;
+                return true;
+            }
+            Ok(false) => "the board has no forge account for drive yet; uz kube sync -t console \
+                          on its cluster makes one"
+                .to_string(),
+            Err(err) => format!("asking the board for drive's forge account: {err:#}"),
+        };
+        if !std::mem::replace(&mut self.account_said, true) {
+            note(&format!("not taking work packages: {why}"));
+        }
+        false
     }
 
     /// After a turn on a package: where it stands now. With the turn's last
@@ -782,10 +839,21 @@ impl Drive {
                 state
             }
             ("in_progress", Some(reply)) => {
-                let summary = packages::summary(reply);
+                let mut summary = trace::hide(&packages::summary(reply));
+                let left = trace::left(key, &checkouts_of(&package));
+                if !left.unpushed.is_empty() {
+                    summary.push_str(&format!(
+                        "\n\nNot pushed, so in no pull request, only on {}: {}",
+                        seat().machine,
+                        left.unpushed.join("; ")
+                    ));
+                }
                 match runner.review(key, &summary).await {
                     Ok(()) => {
-                        note(&format!("{key} handed in for review"));
+                        note(&format!(
+                            "{key} handed in for review{}",
+                            pulls(runner, key).await
+                        ));
                         keep(&format!("handed {key} in for review"));
                         "review".to_string()
                     }
@@ -826,7 +894,10 @@ impl Drive {
             };
             match waits {
                 Ok(()) => {
-                    note(&format!("{key} handed in for review"));
+                    note(&format!(
+                        "{key} handed in for review{}",
+                        pulls(runner, &key).await
+                    ));
                     keep(&format!("handed {key} in for review"));
                 }
                 Err(_) => self.unhanded.push((key, summary)),
@@ -859,6 +930,30 @@ impl Drive {
         run.turns
             .push((key.to_string(), title.to_string(), state.to_string()));
         run.reviewed = false;
+    }
+}
+
+/// The checkouts a turn on `package` worked in: where it is now, and its
+/// repository's.
+fn checkouts_of(package: &Value) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::current_dir().into_iter().collect();
+    if let Some(repo) = package["repo"].as_str() {
+        dirs.push(packages::Checkouts::find(seat().nth).of(repo));
+    }
+    dirs
+}
+
+/// The pull requests `key` was handed in with, for the line that says so.
+async fn pulls(runner: &packages::Runner, key: &str) -> String {
+    let package = runner.show(key).await.unwrap_or_default();
+    let links = package["links"].as_array().into_iter().flatten();
+    let list: Vec<&str> = links
+        .filter(|l| l["kind"] == "pr")
+        .filter_map(|l| l["target"].as_str())
+        .collect();
+    match list.is_empty() {
+        true => String::new(),
+        false => format!(": {}", list.join(", ")),
     }
 }
 
@@ -937,8 +1032,21 @@ pub(super) async fn refuses(command: &str) -> Option<String> {
     let granted = GRANTED.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let refusal = guard::check(command, &cwd, &guard::Disk)
         .into_iter()
-        .find(|r| !granted.contains(&r.kind))?;
+        .find(|r| r.kind == Kind::Main || !granted.contains(&r.kind))?;
     note(&format!("refused {}: {}", refusal.kind.what(), refusal.why));
+    // No question: the answer is the same for everyone.
+    if refusal.kind == Kind::Main {
+        let branch = current_package().map_or("the package's own branch".into(), |key| {
+            format!("git push origin HEAD:refs/heads/{}", packages::branch(&key))
+        });
+        return Some(format!(
+            "refused in code: {}. The primary branch takes nothing from drive directly, and no \
+             yes on the board changes that. Push the work to its own branch instead ({branch}): \
+             handing in the package opens a pull request from it, and accepting the package \
+             merges that.",
+            refusal.why
+        ));
+    }
     let head = format!(
         "refused in code: {} ({}). uz drives on its own and this can't be undone without a \
          person.",
@@ -1247,12 +1355,8 @@ async fn with_work(runner: &packages::Runner, key: &str, args: &Value) -> Result
         return Ok(why);
     }
     let package = runner.show(key).await?;
-    let mut dirs: Vec<PathBuf> = std::env::current_dir().into_iter().collect();
-    if let Some(repo) = package["repo"].as_str() {
-        dirs.push(packages::Checkouts::find(seat().nth).of(repo));
-    }
-    let left = trace::left(key, &dirs);
-    let branch = key.to_lowercase();
+    let left = trace::left(key, &checkouts_of(&package));
+    let branch = packages::branch(key);
     if !left.unpushed.is_empty() {
         bail!(
             "{key} isn't handed back yet: these commits are only on this machine, where \
@@ -1311,8 +1415,8 @@ async fn wait(key: &str, args: &Value) -> Result<String> {
     })
 }
 
-/// The `drive` tool: `remember`, `decide`, `park`, `needs`, `wait`, `title`
-/// and `propose`.
+/// The `drive` tool: `remember`, `decide`, `park`, `needs`, `wait`, `title`,
+/// `repo` and `propose`.
 pub(super) async fn tool(args: &Value) -> Result<String> {
     let arg = |k: &str| args[k].as_str().unwrap_or_default().trim().to_string();
     match arg("action").as_str() {
@@ -1347,10 +1451,23 @@ pub(super) async fn tool(args: &Value) -> Result<String> {
             note(&format!("{key} is titled {title}"));
             Ok(format!("{key} is called \"{title}\" now; carry on"))
         }
+        "repo" => {
+            let key =
+                current_package().context("no turn on a package, so none to be let in for")?;
+            let repo = Some(arg("repo")).filter(|r| !r.is_empty());
+            let way = packages::runner()?.let_in(&key, repo.as_deref()).await?;
+            trace::let_in(&way)?;
+            note(&format!("{key}: let into {}", way.repo));
+            Ok(format!(
+                "git may push to {0} now, as {1}, on the branch {2}; its primary branch is {3}. \
+                 Its address is {4}/{0}.git",
+                way.repo, way.login, way.branch, way.base, way.forge
+            ))
+        }
         "propose" => propose(args).await,
         other => Err(anyhow!(
             "there is no drive action '{other}'; one of remember, decide, park, needs, wait, \
-             title, propose"
+             title, repo, propose"
         )),
     }
 }
@@ -1470,13 +1587,15 @@ pub(super) fn tool_spec() -> Value {
                         never sit it out. All four act on the package \
                         the turn is on, or on the one package names (the runway handles \
                         coming packages that way). title gives the package the turn is on a better \
-                        title. propose makes a new package under uz's name \
+                        title. repo has drive's forge account let into another \
+                        repository the package names (repo), so git can push its branch \
+                        there. propose makes a new package under uz's name \
                         (title, body, repo, and the packages and issues it comes from), which \
                         waits as a proposal until a person approves it: uz never approves.",
         "parameters": {"type": "object", "properties": {
             "action": {
                 "type": "string",
-                "enum": ["remember", "decide", "park", "needs", "wait", "title", "propose"],
+                "enum": ["remember", "decide", "park", "needs", "wait", "title", "repo", "propose"],
                 "description": "what to do",
             },
             "package": string("for decide, park, needs and wait, the package's key (WP-7); without \
@@ -1507,7 +1626,7 @@ pub(super) fn tool_spec() -> Value {
             "part_of": string("for propose, the key of the package it is a part of: it goes in \
                                that one's project, and that one waits for it"),
             "repo": string("for propose, owner/name of the repo the work is done in; left out only \
-                            when it can't be told"),
+                            when it can't be told; for repo, the one to be let into"),
             "packages": strings("for propose, the keys of the packages it comes from"),
             "issues": strings("for propose, the Forgejo issues it is for, as owner/name#N"),
         }, "required": ["action"]},
