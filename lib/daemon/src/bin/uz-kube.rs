@@ -194,7 +194,8 @@ starts it, and keeps it running.
                               vaultwarden_host), every hour to a bucket of
                               its own there, encrypted to a key the
                               cluster doesn't have. `uz kube vault -h`
-  kit [keys|apply|pull|open]  the recovery kit: what brings the cluster
+  kit [keys|apply|access|pull|open]
+                              the recovery kit: what brings the cluster
                               back when it's gone, outside it and opened
                               by you only. `uz kube kit -h`
   egress                      the egress Floating IPs (#113): who holds

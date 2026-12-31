@@ -4,7 +4,7 @@
 //! The recovery kit (#156), behind `uz kube kit`: what brings a cluster
 //! back when it's gone, somewhere that doesn't go with it.
 //!
-//! It comes in two parts, each a JSON of names and values ([`Part`]),
+//! It comes in three parts, each a JSON of names and values ([`Part`]),
 //! encrypted with [age](https://age-encryption.org):
 //!
 //! * [`CLUSTER`]: the Secrets that only live in the cluster ([`SECRETS`]).
@@ -13,8 +13,13 @@
 //! * [`OUTSIDE`]: what the cluster must never have (the keys that read its
 //!   snapshots and open the vault's backups). `uz kube kit apply` writes it,
 //!   beside the user's config.
+//! * [`ACCESS`]: the way in that takes no login: a kubeconfig with an admin
+//!   certificate, and what other files the owner adds. `uz kube kit access`
+//!   writes it. Sealing takes the public keys only, so it needs neither
+//!   the vault nor the passphrase, and `apply` leaves it as it is: once the
+//!   kubeconfig holds no certificate, this is where it still is (#153).
 //!
-//! Both are encrypted to two public keys, and either's private key opens
+//! All are encrypted to two public keys, and either's private key opens
 //! them: one is in [`LOCKED`], locked with a passphrase, and the other in a
 //! file kept offline. The cluster has the public keys only, and a key to
 //! the bucket that can't read it.
@@ -66,6 +71,7 @@ pub const WRITE_FIELD: &str = "recovery_kit";
 pub const SETTINGS: &str = "kit.yaml";
 pub const CLUSTER: &str = "cluster.age";
 pub const OUTSIDE: &str = "outside.age";
+pub const ACCESS: &str = "access.age";
 pub const LOCKED: &str = "key.age";
 
 /// `~/.config/uzcode/kube/<context>/kit`.
@@ -99,6 +105,52 @@ pub fn read_settings(dir: &Path) -> Result<Option<Settings>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
     }
+}
+
+/// What the access part calls the admin's kubeconfig, and the key it's under.
+pub const KUBECONFIG: &str = "kubeconfig";
+pub const CONFIG: &str = "config";
+/// The key a file the owner adds to the access part is under.
+pub const FILE: &str = "file";
+
+/// The access part: `config`, one context's kubeconfig (YAML, as `kubectl
+/// config view --minify --flatten --raw` has it), and `files` by name. The
+/// kubeconfig has to let someone in by itself: one that logs in with a
+/// command or names files of this machine is no way in on another.
+pub fn access(
+    context: &str,
+    made: u64,
+    config: &str,
+    files: Vec<(String, String)>,
+) -> Result<Part> {
+    let parsed: Value = serde_yaml::from_str(config).context("reading the kubeconfig")?;
+    let users = parsed["users"].as_array().map(Vec::as_slice);
+    let has = |user: &Value, key: &str| user[key].as_str().is_some_and(|v| !v.is_empty());
+    match users {
+        Some([one])
+            if has(&one["user"], "client-certificate-data")
+                && has(&one["user"], "client-key-data") => {}
+        _ => bail!("the context {context} has no certificate of its own in the kubeconfig"),
+    }
+    let mut part = Part {
+        context: context.to_string(),
+        made,
+        ..Default::default()
+    };
+    part.values.insert(
+        KUBECONFIG.into(),
+        BTreeMap::from([(CONFIG.to_string(), config.to_string())]),
+    );
+    for (name, text) in files {
+        if name.is_empty() || name.contains(':') {
+            bail!("{name:?} can't name a file in the kit");
+        }
+        let one = BTreeMap::from([(FILE.to_string(), text)]);
+        if part.values.insert(name.clone(), one).is_some() {
+            bail!("{name} is in the kit's access part twice");
+        }
+    }
+    Ok(part)
 }
 
 /// What a value that isn't text starts with, its base64 after it.
@@ -246,6 +298,31 @@ mod tests {
         }
         assert!(open(&sealed, &c).is_err());
         assert!(seal(&part(), &[]).is_err());
+    }
+
+    #[test]
+    fn the_access_part_lets_someone_in_by_itself() {
+        let certificate = "users:\n- name: core\n  user:\n    client-certificate-data: YQ==\n    \
+                           client-key-data: Yg==\n";
+        let files = |names: &[&str]| -> Vec<(String, String)> {
+            names.iter().map(|n| (n.to_string(), "x".into())).collect()
+        };
+        let part = access("core", 5, certificate, files(&["cloudfleet"])).unwrap();
+        assert_eq!(part.values[KUBECONFIG][CONFIG], certificate);
+        assert_eq!(part.values["cloudfleet"][FILE], "x");
+        // A login, a file of this machine or nobody isn't a way in.
+        for user in [
+            "exec: {command: uz}",
+            "client-certificate: /home/me/a.crt",
+            "client-certificate-data: YQ==",
+        ] {
+            let config = format!("users:\n- name: core\n  user:\n    {user}\n");
+            assert!(access("core", 5, &config, vec![]).is_err(), "{user}");
+        }
+        assert!(access("core", 5, "users: []", vec![]).is_err());
+        for names in [&["kubeconfig"][..], &["a", "a"], &["a:b"], &[""]] {
+            assert!(access("core", 5, certificate, files(names)).is_err());
+        }
     }
 
     #[test]

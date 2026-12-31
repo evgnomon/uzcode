@@ -511,9 +511,15 @@ it. So `uz kube kit` keeps them in one more place, which opens with nothing but 
 ```bash
 uz kube kit keys --offline /media/me/usb/core-kit.key   # once: a window asks for a passphrase
 uz kube kit apply                                       # its bucket, and what the cluster never has
+uz kube kit access --add old-cluster=FILE               # your admin certificate, and any file you like
 uz kube kit pull                                        # the newest kit, beside your config
 uz kube kit open                                        # what's in it, by name
 ```
+
+`access` is your way in when no login works: the kubeconfig of your context with its
+admin certificate, sealed with the kit's public keys, so it asks for nothing. `apply`
+writes it the first time and leaves it alone after, so it's still there once your
+kubeconfig holds no certificate. `uz kube kit open -f kubeconfig:config` prints it.
 
 The autoscaler writes a new kit within a minute of a key changing, and once a day
 anyway, with obs's `RecoveryKitStale` telling you if it stops. It's encrypted to two

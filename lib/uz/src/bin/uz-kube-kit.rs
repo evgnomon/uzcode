@@ -15,7 +15,9 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uz::kube::bucket::{self, Setup};
 use uz::kube::cluster::current_context;
-use uz::kube::kit::{self, CLUSTER, LOCKED, OUTSIDE, Part, READ_FIELD, Settings, WRITE_FIELD};
+use uz::kube::kit::{
+    self, ACCESS, CLUSTER, LOCKED, OUTSIDE, Part, READ_FIELD, Settings, WRITE_FIELD,
+};
 use uz::kube::remote::{kubectl, kubectl_stdin};
 use uz::kube::snapshot::{Keys, age as old};
 use uz::kube::vault;
@@ -44,6 +46,8 @@ const EXAMPLES: &str = "Examples:
   uz kube kit keys --offline /media/me/usb/core-kit.key
                                      the two keys that open it, once
   uz kube kit apply                  the bucket, and what the cluster writes with
+  uz kube kit access --add cloudfleet=FILE
+                                     your admin certificate, and that file
   uz kube kit pull                   the newest one, beside your config
   uz kube kit open                   what's in it, by name (asks for the passphrase)
   uz kube kit open --key FILE        the same, with the offline key
@@ -62,6 +66,15 @@ enum Command {
     /// Make the bucket, deliver what the autoscaler writes the kit with, and
     /// write the part the cluster doesn't have.
     Apply,
+    /// Write the part that lets you in with no login: the kubeconfig of the
+    /// context, admin certificate and all, and any file you add. It takes
+    /// the public keys only: no passphrase and no vault. Each run writes the
+    /// part anew, so name every file again.
+    Access {
+        /// A file to keep in it, under a name: `cloudfleet=~/.kube/other`.
+        #[arg(long, value_name = "NAME=FILE")]
+        add: Vec<String>,
+    },
     /// Bring the newest kit of the bucket beside the user's config, and say
     /// how old it is. With the vault gone too, the key that reads the bucket
     /// comes from the kit itself, opened as `open` does.
@@ -112,6 +125,10 @@ async fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Keys { offline } => keys(&context, &dir, &offline),
         Command::Apply => apply(&context, &dir).await,
+        Command::Access { add } => {
+            let settings = need_settings(&dir)?;
+            access(&context, &dir, &settings, &add).await
+        }
         Command::Pull { key } => pull(&context, &dir, key.as_deref()).await,
         Command::Open { key, field } => open(&dir, key.as_deref(), field.as_deref()),
     }
@@ -309,22 +326,39 @@ async fn outside(context: &str, dir: &Path, settings: &Settings, all: &Value) ->
             _ => missing.push(path),
         }
     }
-    // The way in without a login of anyone's: this context, certificate and
-    // all.
-    let config = kubectl(
-        context,
-        &["config", "view", "--minify", "--flatten", "--raw"],
-    )
-    .await?;
-    part.values.insert(
-        "kubeconfig".into(),
-        BTreeMap::from([("config".to_string(), config)]),
-    );
     if !missing.is_empty() {
         bail!("the default store has no {}", missing.join(", "));
     }
     let names: Vec<&str> = part.values.keys().map(String::as_str).collect();
     let path = dir.join(OUTSIDE);
+    std::fs::write(&path, kit::seal(&part, &settings.recipients)?)?;
+    println!("{}: {}", path.display(), names.join(", "));
+    // The way in is written once, and stays when the kubeconfig has no
+    // certificate any more.
+    if dir.join(ACCESS).exists() {
+        return Ok(());
+    }
+    access(context, dir, settings, &[]).await
+}
+
+/// Writes the part that lets someone in with no login.
+async fn access(context: &str, dir: &Path, settings: &Settings, add: &[String]) -> Result<()> {
+    let config = kubectl(
+        context,
+        &["config", "view", "--minify", "--flatten", "--raw"],
+    )
+    .await?;
+    let mut files = Vec::new();
+    for given in add {
+        let (name, file) = given
+            .split_once('=')
+            .with_context(|| format!("{given:?} isn't <name>=<file>"))?;
+        let text = std::fs::read_to_string(file).with_context(|| format!("reading {file}"))?;
+        files.push((name.to_string(), text));
+    }
+    let part = kit::access(context, now(), &config, files)?;
+    let names: Vec<&str> = part.values.keys().map(String::as_str).collect();
+    let path = dir.join(ACCESS);
     std::fs::write(&path, kit::seal(&part, &settings.recipients)?)?;
     println!("{}: {}", path.display(), names.join(", "));
     Ok(())
@@ -413,7 +447,11 @@ fn open_part(dir: &Path, file: &str, key: &SecretString) -> Result<Part> {
 fn open(dir: &Path, key: Option<&Path>, field: Option<&str>) -> Result<()> {
     let key = private_key(dir, key)?;
     let mut values = BTreeMap::new();
-    for file in [CLUSTER, OUTSIDE] {
+    for file in [CLUSTER, OUTSIDE, ACCESS] {
+        // A kit from before it had this part.
+        if file == ACCESS && !dir.join(file).exists() {
+            continue;
+        }
         let part = open_part(dir, file, &key)?;
         if field.is_none() {
             println!(
