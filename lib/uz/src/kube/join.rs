@@ -246,7 +246,7 @@ pub fn cluster(nodes: &Value) -> Result<Cluster> {
 }
 
 /// `v1.36.5+k3s1` as numbers to order by.
-fn version_key(v: &str) -> Vec<u64> {
+pub(crate) fn version_key(v: &str) -> Vec<u64> {
     v.trim_start_matches('v')
         .split(|c: char| !c.is_ascii_digit())
         .filter_map(|p| p.parse().ok())
@@ -461,6 +461,9 @@ struct Bundle<'a> {
 struct Kube<'a> {
     enabled: bool,
     agent: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    cluster_init: bool,
+    #[serde(skip_serializing_if = "str::is_empty")]
     server: &'a str,
     token: &'a str,
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
@@ -508,6 +511,23 @@ pub fn controller_bundle(node: &Node, cluster: &Cluster, join: &ControllerJoin) 
     encode(node, cluster, &join.token, Some(join))
 }
 
+/// The bundle of a controller `node` that joins none: the first one of a
+/// cluster, on the etcd it has, which `uz kube restore` put there from a
+/// snapshot (#126), or on a new one. The token and the API's allow-list
+/// are `join`'s, and it runs the k3s `version`.
+pub fn founding_bundle(node: &Node, version: &str, join: &ControllerJoin) -> Result<String> {
+    if version.is_empty() {
+        bail!("the k3s version the cluster ran isn't known");
+    }
+    let alone = Cluster {
+        server: String::new(),
+        controllers: Vec::new(),
+        version: version.to_string(),
+        hardened: join.hardened,
+    };
+    controller_bundle(node, &alone, join)
+}
+
 fn encode(
     node: &Node,
     cluster: &Cluster,
@@ -520,6 +540,7 @@ fn encode(
         kube: Kube {
             enabled: true,
             agent: controller.is_none(),
+            cluster_init: cluster.server.is_empty(),
             server: &cluster.server,
             token,
             tls_san: controller.map(|c| c.tls_san.as_slice()).unwrap_or_default(),
@@ -1338,6 +1359,19 @@ floating_ips:
             parsed["address"]["floating_ips"][0].as_str(),
             Some("203.0.113.9")
         );
+        assert!(parsed["kube"].get("cluster_init").is_none());
+        // The first controller of a cluster joins none, and keeps the
+        // allow-list and the names (#126).
+        let parsed: toml::Value =
+            toml::from_str(&founding_bundle(&node, "v1.36.5+k3s1", &join).unwrap()).unwrap();
+        let kube = &parsed["kube"];
+        assert_eq!(kube["cluster_init"].as_bool(), Some(true));
+        assert!(kube.get("server").is_none());
+        assert_eq!(kube["version"].as_str(), Some("v1.36.5+k3s1"));
+        assert_eq!(kube["token"].as_str(), Some("K10ca::server:secret"));
+        assert_eq!(kube["api_from"].as_array().unwrap().len(), 2);
+        assert_eq!(kube["tls_san"].as_array().unwrap().len(), 3);
+        assert!(founding_bundle(&node, "", &join).is_err());
         // Open: the allow-list is left out.
         let open = ControllerJoin {
             api_from: None,

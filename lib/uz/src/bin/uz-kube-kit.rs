@@ -3,7 +3,7 @@
 
 //! `uz-kube-kit`: `uz kube kit`, see [`uz::kube::kit`].
 
-use age::secrecy::{ExposeSecret, SecretString};
+use age::secrecy::ExposeSecret;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use serde_json::Value;
@@ -15,7 +15,9 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uz::kube::bucket::{self, Setup};
 use uz::kube::cluster::current_context;
-use uz::kube::kit::{self, CLUSTER, LOCKED, OUTSIDE, Part, READ_FIELD, Settings, WRITE_FIELD};
+use uz::kube::kit::{
+    self, CLUSTER, ETCD_IN_KIT, IN_KIT, LOCKED, OUTSIDE, Part, READ_FIELD, Settings, WRITE_FIELD,
+};
 use uz::kube::remote::{kubectl, kubectl_stdin};
 use uz::kube::snapshot::{Keys, age as old};
 use uz::kube::vault;
@@ -82,9 +84,6 @@ enum Command {
         field: Option<String>,
     },
 }
-
-/// What the outside part calls the key that reads the kits' bucket.
-const IN_KIT: &str = "recovery-kit-read";
 
 fn main() -> ExitCode {
     if std::env::args().nth(1).as_deref() == Some("--summary") {
@@ -283,10 +282,7 @@ async fn outside(context: &str, dir: &Path, settings: &Settings, all: &Value) ->
     let mut missing = Vec::new();
     // The dotted path in the default store, and its name in the kit.
     for (path, name) in [
-        (
-            format!("etcd_snapshots_read.{context}"),
-            "etcd-snapshots-read",
-        ),
+        (format!("etcd_snapshots_read.{context}"), ETCD_IN_KIT),
         (format!("{READ_FIELD}.{context}"), IN_KIT),
         (format!("vault_backup_read.{context}"), "vault-backup-read"),
         (format!("vault_backup_key.{context}"), "vault-backup-key"),
@@ -339,7 +335,7 @@ async fn pull(context: &str, dir: &Path, key: Option<&Path>) -> Result<()> {
             if let Err(e) = other {
                 eprintln!("uz kube kit: the bucket's key is taken from the kit: {e:#}");
             }
-            let part = open_part(dir, OUTSIDE, &private_key(dir, key)?)?;
+            let part = kit::open_part(dir, OUTSIDE, &kit::private_key(dir, key)?)?;
             part.values
                 .get(IN_KIT)
                 .and_then(|v| Keys::from_vault(&serde_json::json!(v)))
@@ -375,46 +371,11 @@ async fn pull(context: &str, dir: &Path, key: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-/// The private key in an age key file: its one line that isn't a comment.
-fn key_in(file: &Path) -> Result<SecretString> {
-    let text =
-        std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
-    text.lines()
-        .map(str::trim)
-        .find(|l| l.starts_with("AGE-SECRET-KEY"))
-        .map(|l| SecretString::from(l.to_string()))
-        .with_context(|| format!("{} has no key in it", file.display()))
-}
-
-/// The key that opens the kit: the offline one in `key`, else the one the
-/// passphrase unlocks.
-fn private_key(dir: &Path, key: Option<&Path>) -> Result<SecretString> {
-    match key {
-        Some(file) => key_in(file),
-        None => {
-            let locked = std::fs::read(dir.join(LOCKED))
-                .with_context(|| format!("reading {}", dir.join(LOCKED).display()))?;
-            let given = pinentry::ask(
-                "uz: the recovery kit",
-                &format!("The passphrase of the recovery kit in\n{}", dir.display()),
-                false,
-            )?;
-            kit::unlock(&locked, given)
-        }
-    }
-}
-
-fn open_part(dir: &Path, file: &str, key: &SecretString) -> Result<Part> {
-    let path = dir.join(file);
-    let sealed = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-    kit::open(&sealed, key).with_context(|| path.display().to_string())
-}
-
 fn open(dir: &Path, key: Option<&Path>, field: Option<&str>) -> Result<()> {
-    let key = private_key(dir, key)?;
+    let key = kit::private_key(dir, key)?;
     let mut values = BTreeMap::new();
     for file in [CLUSTER, OUTSIDE] {
-        let part = open_part(dir, file, &key)?;
+        let part = kit::open_part(dir, file, &key)?;
         if field.is_none() {
             println!(
                 "{file}: {}, made {} ago",

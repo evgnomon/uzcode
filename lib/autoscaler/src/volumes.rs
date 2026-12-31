@@ -13,6 +13,9 @@
 //! listed starts its count again. Each deletion is said on the log, with
 //! the volume's name, id, size, location, age and labels, and counted on
 //! `/metrics`. `uz vm volumes` shows the same from a terminal.
+//!
+//! It takes every volume of the account for this cluster's. With another
+//! cluster in the same account, run it with `--no-volume-sweep`.
 
 use crate::metrics::Metrics;
 use anyhow::{Context, Result};

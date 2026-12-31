@@ -312,6 +312,37 @@ floating_ips = ["203.0.113.9"]
         assert!(kube.zone.is_empty());
     }
 
+    /// The bundle of a restored cluster's first controller (`uz kube
+    /// restore`, `uz::kube::join::founding_bundle`): it joins none, and runs
+    /// etcd on the data it finds.
+    #[test]
+    fn a_founding_controllers_bundle_decodes() {
+        let text = r#"
+host = "controllers-x1y2z3"
+
+[kube]
+enabled = true
+agent = false
+cluster_init = true
+token = "K10ca::server:secret"
+tls_san = ["203.0.113.9"]
+version = "v1.36.5+k3s1"
+peers = []
+controllers = []
+api_from = ["81.27.109.188"]
+hardened = true
+node_name = "controllers-x1y2z3"
+labels = ["uzcode.ai/group=controllers"]
+"#;
+        let bundle: Bundle = toml::from_str(text).unwrap();
+        let kube = bundle.kube.unwrap();
+        kube.validate().unwrap();
+        assert!(kube.runs_etcd() && kube.server.is_empty());
+        let config = crate::kube::k3s_config(&kube, &crate::config::Config::default()).unwrap();
+        assert!(config.contains("cluster-init: true"), "{config}");
+        assert!(!config.contains("server:"), "{config}");
+    }
+
     /// A group's bastion (#111): its mesh delivery, firewall and SSH host
     /// keys, which `uz bastion apply` delivers; the autoscaler appends its
     /// Floating IP and where it checks in (`uz::kube::join::

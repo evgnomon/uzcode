@@ -11,7 +11,9 @@
 //! `/healthz` on [`PORT`].
 //!
 //! `uzcode-autoscaler --dry-run` looks once, with your kubeconfig, and
-//! prints what it would do, changing nothing.
+//! prints what it would do, changing nothing. `--no-volume-sweep` (or
+//! `UZ_NO_VOLUME_SWEEP=1`) keeps it from deleting leftover volumes, for a
+//! cluster that shares its provider account with another one.
 
 mod api;
 mod bastion;
@@ -142,12 +144,19 @@ async fn run() -> Result<()> {
     tokio::spawn(snapshots::watch(client.clone(), metrics.clone()));
     // What brings the cluster back, outside it (#156).
     tokio::spawn(kit::watch(client.clone(), leader.clone(), metrics.clone()));
-    // Volumes attached to no server that no PV names, deleted (#18).
-    tokio::spawn(volumes::sweep(
-        client.clone(),
-        leader.clone(),
-        metrics.clone(),
-    ));
+    // Volumes attached to no server that no PV names, deleted (#18). Not
+    // where another cluster's volumes are in the same account: this
+    // cluster's PVs don't name those, detached or not (#126).
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if uz::flag::on(&args, "--no-volume-sweep") {
+        println!("{identity}: leftover volumes are left alone (--no-volume-sweep)");
+    } else {
+        tokio::spawn(volumes::sweep(
+            client.clone(),
+            leader.clone(),
+            metrics.clone(),
+        ));
+    }
 
     println!("{identity}: watching the node groups in {NAMESPACE}");
     let mut scaler =

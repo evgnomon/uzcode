@@ -62,6 +62,11 @@ pub const NEWEST_METRIC: &str = "uz_recovery_kit_newest_timestamp_seconds";
 pub const READ_FIELD: &str = "recovery_kit_read";
 pub const WRITE_FIELD: &str = "recovery_kit";
 
+/// What the outside part calls the key that reads the kits' bucket, and
+/// the one that reads etcd's snapshots.
+pub const IN_KIT: &str = "recovery-kit-read";
+pub const ETCD_IN_KIT: &str = "etcd-snapshots-read";
+
 /// The files in [`dir`].
 pub const SETTINGS: &str = "kit.yaml";
 pub const CLUSTER: &str = "cluster.age";
@@ -166,6 +171,41 @@ pub fn unlock(locked: &[u8], passphrase: SecretString) -> Result<SecretString> {
     Ok(SecretString::from(
         String::from_utf8(plain)?.trim().to_string(),
     ))
+}
+
+/// The private key in an age key file: its one line that isn't a comment.
+fn key_in(file: &Path) -> Result<SecretString> {
+    let text =
+        std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
+    text.lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("AGE-SECRET-KEY"))
+        .map(|l| SecretString::from(l.to_string()))
+        .with_context(|| format!("{} has no key in it", file.display()))
+}
+
+/// The key that opens the kit: the offline one in `key`, else the one the
+/// passphrase unlocks.
+pub fn private_key(dir: &Path, key: Option<&Path>) -> Result<SecretString> {
+    match key {
+        Some(file) => key_in(file),
+        None => {
+            let locked = std::fs::read(dir.join(LOCKED))
+                .with_context(|| format!("reading {}", dir.join(LOCKED).display()))?;
+            let given = crate::pinentry::ask(
+                "uz: the recovery kit",
+                &format!("The passphrase of the recovery kit in\n{}", dir.display()),
+                false,
+            )?;
+            unlock(&locked, given)
+        }
+    }
+}
+
+pub fn open_part(dir: &Path, file: &str, key: &SecretString) -> Result<Part> {
+    let path = dir.join(file);
+    let sealed = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+    open(&sealed, key).with_context(|| path.display().to_string())
 }
 
 /// The object's key for a kit made at `made`.

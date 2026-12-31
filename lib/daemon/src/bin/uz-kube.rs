@@ -197,6 +197,12 @@ starts it, and keeps it running.
   kit [keys|apply|pull|open]  the recovery kit: what brings the cluster
                               back when it's gone, outside it and opened
                               by you only. `uz kube kit -h`
+  restore                     the cluster with every controller gone, back
+                              from its newest snapshot and the kit: one
+                              new controller, on the same API address,
+                              and the autoscaler brings the rest. Refuses
+                              while a controller is still there. `uz
+                              kube restore -h`
   egress                      the egress Floating IPs (#113): who holds
                               each, and what leaves the cluster from it.
                               `uz kube egress -h`
@@ -250,8 +256,8 @@ fn run(args: &[String]) -> Result<()> {
             println!("{USAGE}");
             Ok(())
         }
-        // sync, logs, usage, group, snapshot, egress, exposure, outsider and
-        // volume answer -h themselves.
+        // sync, logs, usage, group, snapshot, kit, restore, egress, exposure,
+        // outsider and volume answer -h themselves.
         "enable" | "connect" | "config" | "status" | "disable" | "lock" | "unlock" | "remove"
         | "replace" | "traefik"
             if wants_help(rest) =>
@@ -278,6 +284,7 @@ fn run(args: &[String]) -> Result<()> {
         "snapshot" => hand_over("uz-kube-snapshot", rest),
         "vault" => hand_over("uz-kube-vault", rest),
         "kit" => hand_over("uz-kube-kit", rest),
+        "restore" => hand_over("uz-kube-restore", rest),
         "egress" => hand_over("uz-kube-egress", rest),
         "exposure" => hand_over("uz-kube-exposure", rest),
         "outsider" => hand_over("uz-kube-outsider", rest),
