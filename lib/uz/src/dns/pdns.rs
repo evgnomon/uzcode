@@ -165,33 +165,43 @@ impl Pdns {
         if changes.is_empty() {
             return Ok(());
         }
-        let rrsets: Vec<Value> = changes
-            .iter()
-            .map(|((name, kind), set)| match set {
-                Some(set) => {
-                    let mut rrset = json!({
-                        "name": name,
-                        "type": kind,
-                        "ttl": set.ttl,
-                        "changetype": "REPLACE",
-                        "records": set.records.iter().map(|c| json!({"content": c, "disabled": false})).collect::<Vec<_>>(),
-                    });
-                    if let Some(c) = comment {
-                        rrset["comments"] = json!([{"content": c, "account": "uz"}]);
-                    }
-                    rrset
-                }
-                None => json!({"name": name, "type": kind, "changetype": "DELETE"}),
-            })
-            .collect();
         self.call(
             Method::PATCH,
             &format!("/zones/{zone}"),
-            Some(&json!({"rrsets": rrsets})),
+            Some(&json!({"rrsets": rrsets(changes, comment)})),
         )
         .await?;
         Ok(())
     }
+}
+
+/// `changes` as the API takes them. What goes comes first: PowerDNS takes
+/// them in order, and refuses an A record while the name's CNAME is still
+/// there.
+fn rrsets(
+    changes: &BTreeMap<(String, String), Option<RRset>>,
+    comment: Option<&str>,
+) -> Vec<Value> {
+    let (gone, set): (Vec<_>, Vec<_>) = changes.iter().partition(|(_, set)| set.is_none());
+    gone.into_iter()
+        .chain(set)
+        .map(|((name, kind), set)| match set {
+            Some(set) => {
+                let mut rrset = json!({
+                    "name": name,
+                    "type": kind,
+                    "ttl": set.ttl,
+                    "changetype": "REPLACE",
+                    "records": set.records.iter().map(|c| json!({"content": c, "disabled": false})).collect::<Vec<_>>(),
+                });
+                if let Some(c) = comment {
+                    rrset["comments"] = json!([{"content": c, "account": "uz"}]);
+                }
+                rrset
+            }
+            None => json!({"name": name, "type": kind, "changetype": "DELETE"}),
+        })
+        .collect()
 }
 
 /// The TTL of the SOA records `uz` makes.
@@ -307,6 +317,22 @@ mod tests {
 
     fn ns(zone: &str, servers: &[&str]) -> Records {
         Records::from([(key(zone, "NS"), set(3600, servers))])
+    }
+
+    #[test]
+    fn a_cname_goes_before_the_address_that_takes_its_place() {
+        let changes = BTreeMap::from([
+            (
+                key("www.example.com.", "A"),
+                Some(set(300, &["192.0.2.10"])),
+            ),
+            (key("www.example.com.", "CNAME"), None),
+        ]);
+        let sent = rrsets(&changes, None);
+        assert_eq!(sent[0]["type"], "CNAME");
+        assert_eq!(sent[0]["changetype"], "DELETE");
+        assert_eq!(sent[1]["type"], "A");
+        assert_eq!(sent[1]["records"][0]["content"], "192.0.2.10");
     }
 
     #[test]

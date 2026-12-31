@@ -50,7 +50,7 @@ our name servers. The name servers' own records (`@` NS) aren't listed here.
 
 | Name | Record | For | |
 |---|---|---|---|
-| `@`, `www` | A, CNAME | The domain seller's parking page, until our site takes its place (WP-47) | Stays, to be moved |
+| `@`, `www` | A | Our site, at the edge; `www` is sent to the apex. `uz kube sync` keeps them there (`static_site`) | Stays |
 | `@` | MX, TXT (SPF) | Mail forwarding at the domain seller | Stays |
 
 ## Removed

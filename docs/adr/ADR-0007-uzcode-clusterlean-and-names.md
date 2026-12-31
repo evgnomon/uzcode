@@ -140,7 +140,7 @@ on ours.
 
 1. This ADR.
 2. clusterlean.org: the site (WP-46), then live on core instead of the
-   parking page (WP-47).
+   parking page (WP-47). *Done on 2026-12-31.*
 3. clusterlean.com offers everything we charge for, with uzcode as the open
    platform (WP-48). Then the prices leave uzcode.ai (WP-49).
 4. clusterlean.net stops serving a test page to the public (WP-50).

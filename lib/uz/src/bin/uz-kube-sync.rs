@@ -124,6 +124,10 @@ both:
       vault_sync_namespaces: [my-app]      where the vault's `core` items
                                            become Secrets by themselves
 
+A site that is only pages needs none of that: label a namespace
+uzcode.ai/static-site=true, say its host and image in the ConfigMap `site`
+there, and `-t static_site` puts it on the internet.
+
 `-t smoke` makes a 10Gi test volume (-t failover moves it, -t smoke-clean
 deletes it).
 

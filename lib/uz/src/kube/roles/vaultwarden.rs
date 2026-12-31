@@ -62,7 +62,7 @@ use crate::kube::roles::console::{registry_login, secret_field};
 use crate::kube::roles::envoy_gateway::{self, Exposure, ISSUER, Site};
 use crate::kube::roles::forgejo::{bytes, check_resolves, volume_workers};
 use crate::kube::roles::hcloud_csi::{GENERIC_CLASS, PROVIDER, PROVIDER_KEY};
-use crate::kube::roles::{clusterlean, mesh, netpol, sandbox};
+use crate::kube::roles::{mesh, netpol, sandbox, web};
 use crate::kube::{
     apply, get_json, kubectl, restricted_container, restricted_pod, unset, var, vault,
 };
@@ -493,9 +493,7 @@ pub fn tasks(
             settings.dns,
             "vaultwarden_dns is not set; the name is yours to point at the edge",
         )
-        .run(move |ctx| async move {
-            clusterlean::keep_names(&ctx, &c, s.zone(), &[s.host()]).await
-        }),
+        .run(move |ctx| async move { web::keep_names(&ctx, &c, s.zone(), &[s.host()]).await }),
     );
 
     let (c, s) = (cluster.clone(), settings.clone());
