@@ -413,6 +413,25 @@ async def main():
         check("in the API", await logged(http, "needs WP-3 kube:core tool:podman"), str(await log(http)))
         want = "needs kube:core, tool:podman"
         check("and the page has them", await until(said("header [data-testid=needs]"), want) == want)
+
+        # A package held until a set time says until when and for what, until
+        # a person lets it go.
+        await at_mock("_board")
+        await at_mock("_hold", {"WP-3": ["2127-01-31T14:30:00Z", "the old bastion off for a day"]})
+        held = lambda of: cdp.js(f"(document.querySelector('{of} [data-testid=held]')?.innerText ?? '').replace(/until .*2127.*, for/, 'until then, for')")
+        want = "waits until then, for: the old bastion off for a day"
+        for page, of in ((COLUMNS, "[data-package=WP-3]"), ("/work", "[data-package=WP-3]"), ("/work?wp=WP-3", "header")):
+            await goto(page)
+            check(f"{page} says until when it waits, and for what", await until(lambda: held(of), want) == want, str(await held(of)))
+        check("a person lets it go", await until(lambda: button("Stop waiting"), True))
+        check("in the API too", await logged(http, "hold WP-3  "), str(await log(http)))
+        check("and it waits no more", await until(exists("header [data-testid=held]"), False) is False)
+        wait = "form[aria-label=Wait]"
+        await fill(f"{wait} input[type=datetime-local]", "2127-02-01T10:00")
+        await fill(f"{wait} input:not([type=datetime-local])", "the new one up for a week")
+        check("or has it wait", await until(lambda: button("Set", f"document.querySelector('{wait}')"), True))
+        want = "waits until then, for: the new one up for a week"
+        check("and the page says so", await until(lambda: held("header"), want) == want, str(await held("header")))
     sys.exit(1 if failures else 0)
 
 

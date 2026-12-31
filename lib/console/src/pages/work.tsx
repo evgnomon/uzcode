@@ -42,6 +42,7 @@ import {
   movesTo,
   NEEDS_HINT,
   packageKey,
+  heldOf,
   parseNeeds,
   personName,
   PROPOSAL_WORDS,
@@ -436,6 +437,7 @@ function Projects({
                         </span>
                       ) : null}
                       <Needs needs={waits[wp.key] ? wp.needs : []} waits={waits[wp.key]} className="text-xs text-muted-foreground" />
+                      <Held wp={wp} className="text-xs text-muted-foreground" />
                       <span className="ml-auto">
                         <MoveMenu wp={wp} permissions={permissions} onMove={(to) => onMove(wp, to)} />
                       </span>
@@ -467,6 +469,17 @@ function Needs({ needs = [], waits = [], className }: { needs?: string[]; waits?
           · no running uz has {waits.join(", ")}
         </span>
       ) : null}
+    </span>
+  );
+}
+
+/** Until when a package waits, and for what. */
+function Held({ wp, className }: { wp: WorkPackage; className?: string }) {
+  const held = heldOf(wp);
+  if (!held) return null;
+  return (
+    <span className={className} data-testid="held" title="uz takes it up by itself after that">
+      waits until <time dateTime={held.until.toISOString()} className="text-foreground">{moment(held.until)}</time>, for: {held.what}
     </span>
   );
 }
@@ -776,6 +789,7 @@ function Column({
             </Link>
             <Worker wp={p} className="mt-1 block text-xs text-muted-foreground [overflow-wrap:anywhere]" />
             <Needs needs={p.needs} waits={waits[p.key]} className="mt-1 block text-xs text-muted-foreground [overflow-wrap:anywhere]" />
+            <Held wp={p} className="mt-1 block text-xs text-muted-foreground [overflow-wrap:anywhere]" />
             <div className="mt-1 flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground">
               <span className="truncate font-mono" title={p.repo ? `Priority ${p.priority}, in ${p.repo}` : `Priority ${p.priority}`}>
                 {p.repo ? `${p.repo} · ` : ""}
@@ -963,6 +977,7 @@ function PackageView({ wp, permissions, onChanged }: { wp: WorkDetail; permissio
             </span>
           ) : null}
           <Needs needs={wp.needs} waits={wp.waits_for} />
+          <Held wp={wp} />
           <span title={new Date(wp.created_at).toLocaleString()}>
             proposed by {who(wp.created_by)} {when(wp.created_at)}
           </span>
@@ -1014,6 +1029,7 @@ function PackageView({ wp, permissions, onChanged }: { wp: WorkDetail; permissio
         <div className="mb-6 flex flex-wrap items-start gap-6">
           {may.plan ? <Plan wp={wp} onChanged={onChanged} /> : null}
           {may.plan ? <PlanNeeds wp={wp} onChanged={onChanged} /> : null}
+          {may.plan ? <PlanWait wp={wp} onChanged={onChanged} /> : null}
           {may.plan && usedText(wp) ? <PlanBudget wp={wp} onChanged={onChanged} /> : null}
           {may.drop ? <Drop wp={wp} onChanged={onChanged} /> : null}
         </div>
@@ -1197,6 +1213,9 @@ function Question({ decision, repo }: { decision: WorkEvent; repo: string | null
   );
 }
 
+/** "31 Jan 2027, 14:30" as the reader's clock and language have it. */
+const moment = (at: Date) => at.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+
 /** "3 min ago", from an RFC 3339 time. */
 function when(at: string): string {
   const s = Math.max(0, Math.round((Date.now() - Date.parse(at)) / 1000));
@@ -1356,6 +1375,50 @@ function PlanNeeds({ wp, onChanged }: { wp: WorkDetail; onChanged: () => void })
         </span>
       </label>
       {needs ? null : <p className="mt-1 text-failed">Each is kind:name, like {NEEDS_HINT}.</p>}
+      {error ? <ErrorNote>{error}</ErrorNote> : null}
+    </form>
+  );
+}
+
+/** The time it waits for: drive leaves it alone until then. It stands in for no approval and no answer. */
+function PlanWait({ wp, onChanged }: { wp: WorkDetail; onChanged: () => void }) {
+  const [until, setUntil] = useState("");
+  const [what, setWhat] = useState("");
+  const { busy, error, act } = useAct(onChanged);
+  // Under way or handed in, there's nothing left to hold.
+  if (wp.state === "in_progress" || wp.state === "review") return null;
+  if (heldOf(wp))
+    return (
+      <div className="text-xs">
+        <Button size="sm" variant="outline" className="mt-5" disabled={busy} onClick={() => void act(() => post(path(wp, "plan"), { held_until: "" }))}>
+          Stop waiting
+        </Button>
+        {error ? <ErrorNote>{error}</ErrorNote> : null}
+      </div>
+    );
+  // As typed it's the reader's own time; the API gets the moment.
+  const at = new Date(until);
+  const ok = !Number.isNaN(at.getTime()) && what.trim() !== "";
+  return (
+    <form
+      aria-label="Wait"
+      className="text-xs"
+      onKeyDown={postsOnCtrlEnter}
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (ok) void act(() => post(path(wp, "plan"), { held_until: at.toISOString(), held_for: what.trim() }));
+      }}
+    >
+      <label className="block text-muted-foreground">
+        Wait until (uz takes it up by itself after)
+        <Input type="datetime-local" value={until} onChange={(e) => setUntil(e.target.value)} className="mt-1 h-8 w-64" />
+      </label>
+      <span className="mt-2 flex gap-2">
+        <Input value={what} onChange={(e) => setWhat(e.target.value)} aria-label="What it waits for" placeholder="What it waits for" maxLength={200} className="h-8 w-64" />
+        <Button type="submit" size="sm" variant="outline" disabled={busy || !ok}>
+          Set
+        </Button>
+      </span>
       {error ? <ErrorNote>{error}</ErrorNote> : null}
     </form>
   );

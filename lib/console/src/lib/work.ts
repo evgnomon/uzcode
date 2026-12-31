@@ -44,6 +44,10 @@ export type WorkPackage = Budgeted & {
   repo: string | null;
   /** What a uz has to have to take it, `kind:name` each: `kube:core`. */
   needs?: string[];
+  /** Drive leaves it alone until then, and takes it up by itself after. */
+  held_until?: string | null;
+  /** What it waits for until then, in a line. */
+  held_for?: string | null;
   state: WorkState;
   /** Higher goes first; the older package wins a tie. */
   priority: number;
@@ -163,6 +167,13 @@ export function byProject(packages: WorkPackage[], projects: WorkProject[]): { p
     for (const p of own) if (!p.part_of || !keys.has(p.part_of)) add(p, 0);
     return rows.length > 0 ? [{ project, rows }] : [];
   });
+}
+
+/** Until when a package waits, and for what; null once that time has come, or when it's over. */
+export function heldOf(wp: Pick<WorkPackage, "held_until" | "held_for" | "state">, now = Date.now()): { until: Date; what: string } | null {
+  if (!wp.held_until || wp.state === "done" || wp.state === "dropped") return null;
+  const until = new Date(wp.held_until);
+  return until.getTime() > now ? { until, what: wp.held_for ?? "" } : null;
 }
 
 /** What a need is, for whoever types one. */

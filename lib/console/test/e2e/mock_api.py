@@ -9,7 +9,7 @@ moves as it's told. GET /_log tells what it saw; POST /_permissions sets
 what the account holds, POST /_refuse has the next move refused with a
 reason, POST /_take has drive take packages, POST /_hear says when
 their uz were last heard of, POST /_need has packages need
-what no running uz has, POST /_group puts packages in a project, under one
+what no running uz has, POST /_hold has them wait until a time, POST /_group puts packages in a project, under one
 another and before one another, and POST /_board puts the
 board back as it was. POST /_membership sets the account's membership, and
 the price Stripe would name (null: paying is off); IAM's membership page
@@ -217,6 +217,13 @@ async def need(request):
     return web.Response(status=204)
 
 
+async def hold(request):
+    """A package waits until a time: {"WP-2": ["2127-01-31T14:30:00Z", "a day off"]}."""
+    for key, (until, what) in (await request.json()).items():
+        packages[key].update(held_until=until, held_for=what)
+    return web.Response(status=204)
+
+
 async def group(request):
     """Packages in the project P-1, one a part of another, one blocking another: {"project": [], "part_of": {}, "blocks": {}}."""
     said = await request.json()
@@ -294,6 +301,9 @@ async def work_move(request):
         log.append(f"needs {key} {' '.join(body['needs'])}")
         p["needs"] = body["needs"]
         waits.pop(key, None)
+    elif act == "plan" and "held_until" in body:
+        log.append(f"hold {key} {body['held_until']} {body.get('held_for', '')}")
+        p.update(held_until=body["held_until"] or None, held_for=body.get("held_for"))
     elif act == "plan" and "budget" in body:
         budget = body["budget"]
         log.append(f"budget {key} {budget['ms']} {budget['tokens']}")
@@ -443,6 +453,7 @@ app.router.add_post("/_board", board_again)
 app.router.add_post("/_refuse", refuse)
 app.router.add_post("/_take", take)
 app.router.add_post("/_need", need)
+app.router.add_post("/_hold", hold)
 app.router.add_post("/_hear", hear)
 app.router.add_post("/_group", group)
 app.router.add_post("/_permissions", set_permissions)

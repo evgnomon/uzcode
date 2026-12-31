@@ -190,6 +190,22 @@ enum Command {
         #[arg(long, value_name = "NEEDS", value_delimiter = ',')]
         remove: Vec<String>,
     },
+    /// Hold a package until a set time: uz leaves it alone until then, and
+    /// takes it up by itself after (takes work.plan). An approval or an
+    /// answer it still lacks, it waits for all the same. Without a time,
+    /// say what it waits for now.
+    Wait {
+        key: String,
+        /// How long from now (90m, 26h, 2d), or a moment with its zone
+        /// (2027-01-31T14:30:00Z).
+        #[arg(conflicts_with = "over", requires = "what")]
+        until: Option<String>,
+        /// What it waits for, in a line.
+        what: Vec<String>,
+        /// It waits no longer: uz may take it now.
+        #[arg(long)]
+        over: bool,
+    },
     /// What a package may use before uz parks it and asks how to go on, and
     /// what it used so far: working time, tokens or both, whichever is gone
     /// first. --time and --tokens change it (that takes work.plan).
@@ -312,6 +328,8 @@ const EXAMPLES: &str = "Examples:
   uz work place WP-4 --part-of WP-3         approved with WP-3, and done before it
   uz work rewrite --dry-run                 the waiting proposals in plain words, by result
   uz work needs WP-3 --add kube:core        only a uz that reaches core takes it
+  uz work wait WP-3 26h the old server off for a day   uz takes it up by itself after that
+  uz work wait WP-3 --over                  or sooner
   uz work budget WP-3 --time 4h             parked once it worked that long; 2h when nobody says
   uz work limit --time 8h --tokens 50M      no new package today past that
   uz work uz                                which uz ask for work, and what each has
@@ -541,6 +559,25 @@ async fn run(cli: Cli) -> Result<()> {
                 };
             }
             work::needs_text(&package)
+        }
+        Command::Wait {
+            key,
+            until,
+            what,
+            over,
+        } => {
+            let until = match until {
+                Some(until) => Some(work::until_of(&until, chrono::Utc::now())?.to_rfc3339()),
+                None => over.then(String::new),
+            };
+            let package = match until {
+                Some(until) => {
+                    let hold = json!({"held_until": until, "held_for": what.join(" ")});
+                    board.post(&key, "plan", hold).await?
+                }
+                None => board.show(&key).await?,
+            };
+            work::wait_text(&package)
         }
         Command::Budget { key, time, tokens } => {
             let mut package = board.show(&key).await?;

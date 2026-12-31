@@ -26,6 +26,7 @@ uz work draft uzcode/uzcode#225 --dry-run  # a model writes proposals from issue
 uz work edit -h                          # a new title or body; a new body clears the approval
 uz work plan WP-3 10                     # priority, higher first
 uz work needs WP-3 --add secret:cloudflare   # who can take it; the approval stands
+uz work wait WP-3 26h the old server off for a day   # uz takes it up by itself after; --over ends the wait
 uz work budget WP-3                      # what it may use before it's parked, and what it used
 uz work limit                            # what today used, and the limit for a day
 uz work comment WP-3 mind the docs too   # drive reads it the next time it takes WP-3

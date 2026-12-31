@@ -15,7 +15,7 @@
 //!    │                    └──────answer──── parked ◀──park
 //!    └─── editing an approved body (from backlog, parked)
 //!
-//! in_progress ──hand back, for a uz that has what it needs──▶ backlog
+//! in_progress ──hand back, for a uz that has what it needs, or until a time──▶ backlog
 //! in_progress ──return: the turn ended early, or its uz went silent──▶ backlog
 //! dropped: from any state before done
 //! ```
@@ -39,8 +39,9 @@
 //! Who may make which move (`work.*`, #220) is the routes' to check
 //! (#221); this module only refuses moves no one may make.
 //!
-//! Drive takes the project with the highest score first ([`projects`]). Each
-//! package has a budget, past which it's parked, and a day may have a limit
+//! Drive takes the project with the highest score first ([`projects`]), and
+//! leaves a package that waits for a set time alone until then ([`hold`]).
+//! Each package has a budget, past which it's parked, and a day may have a limit
 //! ([`budgets`]).
 //!
 //! The board is one table on the main database (`schema::WORK_PACKAGES`
@@ -63,6 +64,7 @@ use crate::store::{self, Store};
 
 pub mod alive;
 pub mod budgets;
+pub mod hold;
 pub mod needs;
 pub mod projects;
 
@@ -290,7 +292,8 @@ pub enum Action {
         parts: BTreeMap<String, String>,
     },
     /// `backlog` → `in_progress`, unless a package that isn't closed
-    /// blocks it, or a part of it isn't handed in. Drive takes packages with
+    /// blocks it, a part of it isn't handed in, or the time it waits for
+    /// hasn't come. Drive takes packages with
     /// [`Store::next_work_package`], `why` saying what put this one first.
     Start { why: String },
     /// `in_progress` → `parked`: drive needs an answer. Or `backlog` →
@@ -305,7 +308,9 @@ pub enum Action {
     /// `in_progress` → `review`, with drive's summary.
     Finish { summary: String },
     /// `in_progress` → `backlog`: the uz on it lacks what it needs, which
-    /// [`Store::need_for_work_package`] adds to it in the same transaction.
+    /// [`Store::need_for_work_package`] adds to it in the same transaction,
+    /// or it can only go on after a time, which
+    /// [`Store::hold_work_package`] sets the same way.
     HandBack { note: String },
     /// `in_progress` → `backlog`: the turn on it ended before its end, as
     /// the uz on it says, `why` telling how.
@@ -476,6 +481,12 @@ pub enum WorkError {
     },
     #[error("{key} is blocked by {by}, which isn't done yet")]
     Blocked { key: String, by: String },
+    #[error("{key} waits until {until}, for: {what}")]
+    Held {
+        key: String,
+        until: String,
+        what: String,
+    },
     #[error(
         "approving {key} approves its parts too, and {part} isn't as you were shown it: read \
          {key} again"
@@ -512,6 +523,7 @@ impl From<WorkError> for AppError {
             WorkError::NotFound(_) => StatusCode::NOT_FOUND,
             WorkError::Refused { .. }
             | WorkError::Blocked { .. }
+            | WorkError::Held { .. }
             | WorkError::Elsewhere { .. }
             | WorkError::Unread { .. }
             | WorkError::WithinBudget(_)
@@ -540,6 +552,10 @@ pub struct WorkPackage {
     pub repo: Option<String>,
     /// The capabilities a uz has to have to take it ([`needs`]).
     pub needs: Vec<String>,
+    /// It isn't taken before this time ([`hold`]).
+    pub held_until: Option<DateTime<Utc>>,
+    /// What it waits for until then, in a line.
+    pub held_for: Option<String>,
     pub state: State,
     /// Higher goes first; the older package wins a tie.
     pub priority: i32,
@@ -581,7 +597,8 @@ pub struct WorkPackage {
 }
 
 /// A uz says every minute that it's there, so five without a word is silent.
-const PACKAGE: &str = "id, key, title, auto_title, body, repo, needs, state, priority, created_by, \
+const PACKAGE: &str = "id, key, title, auto_title, body, repo, needs, held_until, held_for, state, \
+                       priority, created_by, \
                        approved_by, approved_at, approved_sha, drafted_with, worker, alive_at, \
                        COALESCE(state = 'in_progress' \
                            AND alive_at < now() - interval '5 minutes', FALSE) AS silent, \
@@ -1110,11 +1127,22 @@ async fn apply(
                     by,
                 });
             }
-            sqlx::query("UPDATE work_packages SET worker = $2, alive_at = NULL WHERE id = $1")
-                .bind(package.id)
-                .bind(actor.worker)
-                .execute(&mut **tx)
-                .await?;
+            if let (true, Some(until)) = (hold::waits(package, now), package.held_until) {
+                return Err(WorkError::Held {
+                    key: package.key.clone(),
+                    until: hold::said(until),
+                    what: package.held_for.clone().unwrap_or_default(),
+                });
+            }
+            sqlx::query(
+                "UPDATE work_packages SET worker = $2, held_until = NULL, held_for = NULL,
+                     alive_at = NULL
+                 WHERE id = $1",
+            )
+            .bind(package.id)
+            .bind(actor.worker)
+            .execute(&mut **tx)
+            .await?;
         }
         _ => {}
     }
@@ -1319,8 +1347,8 @@ impl Store {
     /// Drive taking its next package, now `in_progress` with the uz that
     /// asked, on `machine`, as its `worker`; `None` when there's none. It's
     /// from the project with the highest score ([`projects`]) that has one in
-    /// the backlog with nothing blocking it and all it needs in what that uz
-    /// `has`: there the first by priority, and at one priority the one that
+    /// the backlog with nothing blocking it, no time to wait for still to
+    /// come, and all it needs in what that uz `has`: there the first by priority, and at one priority the one that
     /// needs more, so a uz that can do much isn't on what any other could do.
     /// `first` goes before all of those when it's ready: the package that uz
     /// was on before, whose work so far is in its checkout.
@@ -1346,11 +1374,12 @@ impl Store {
             return Ok(None);
         }
         let board = self.work_board().await?;
+        let now = Utc::now();
         let mut ready: Vec<(i64, &projects::Project, &WorkPackage)> = board
             .packages
             .iter()
             .filter(|p| p.state == State::Backlog && !board.blocked_by.contains_key(&p.key))
-            .filter(|p| p.needs.iter().all(|n| has.contains(n)))
+            .filter(|p| p.needs.iter().all(|n| has.contains(n)) && !hold::waits(p, now))
             .filter_map(|p| {
                 let project = board.project_of(&p.key)?;
                 Some((project.score?.score, project, p))
@@ -1398,7 +1427,7 @@ impl Store {
             };
             match apply(&mut tx, &package, actor, &Action::Start { why }).await {
                 Ok(()) => return self.commit_and_read(tx, &package.key).await.map(Some),
-                Err(WorkError::Blocked { .. }) => continue,
+                Err(WorkError::Blocked { .. } | WorkError::Held { .. }) => continue,
                 Err(err) => return Err(err),
             }
         }
