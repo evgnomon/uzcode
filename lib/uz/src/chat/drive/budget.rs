@@ -254,7 +254,7 @@ pub(super) async fn save(key: &str, repo: Option<&str>) -> String {
     for top in trace::tops(&dirs) {
         let dir = Path::new(&top);
         if own.as_deref().is_some_and(|own| dir.starts_with(own)) {
-            said.extend(save_in(dir, key).await);
+            said.extend(save_in(dir, key, &trace::goes_to(key)).await);
         } else {
             said.extend(leave_in(dir, key));
         }
@@ -310,18 +310,16 @@ async fn git(dir: &Path, args: &[&str]) -> anyhow::Result<String> {
 }
 
 /// Commits what's changed in `dir`, one of uz's own checkouts, and pushes it
-/// to `key`'s branch, together with what that got elsewhere meanwhile.
+/// to `branch`, `key`'s, together with what that got elsewhere meanwhile.
 /// `None` when there's nothing to keep.
-async fn save_in(dir: &Path, key: &str) -> Option<String> {
-    let branch = key.to_lowercase();
+async fn save_in(dir: &Path, key: &str, branch: &str) -> Option<String> {
     let mut left_out = Vec::new();
     if git(dir, &["status", "--porcelain"])
         .await
         .is_ok_and(|s| !s.is_empty())
     {
         let on = git(dir, &["symbolic-ref", "--short", "-q", "HEAD"]).await;
-        if on.ok().as_deref() != Some(branch.as_str())
-            && git(dir, &["switch", "-c", &branch]).await.is_err()
+        if on.ok().as_deref() != Some(branch) && git(dir, &["switch", "-c", branch]).await.is_err()
         {
             // There's one by that name, or it's halfway a rebase: it's
             // committed on none, and pushed to the right one.
@@ -353,7 +351,7 @@ async fn save_in(dir: &Path, key: &str) -> Option<String> {
     }
     let spec = format!("HEAD:refs/heads/{branch}");
     let mut pushed = git(dir, &["push", "origin", &spec]).await;
-    if pushed.is_err() && join(dir, &branch).await {
+    if pushed.is_err() && join(dir, branch).await {
         pushed = git(dir, &["push", "origin", &spec]).await;
     }
     let sha = git(dir, &["rev-parse", "--short", "HEAD"]).await;
@@ -535,6 +533,7 @@ mod tests {
     async fn work_cut_short_goes_on_the_packages_branch() {
         let dir = tempfile::tempdir().unwrap();
         let own = checkout(dir.path()).await;
+        let save_in = async |dir: &Path, key: &str| super::save_in(dir, key, "wp-7").await;
         assert_eq!(save_in(&own, "WP-7").await, None, "nothing to keep");
 
         std::fs::write(own.join("a"), "two\n").unwrap();

@@ -102,14 +102,19 @@ fn trailers(package: &Value, agent: &str) -> String {
 /// A turn on `package` starts: its commits carry its trailers, the ones it
 /// makes are noted afresh, and what it pushes to `forge` goes to its branch.
 pub(super) fn begin(package: &Value, forge: &str) {
-    let key = package["key"].as_str().unwrap_or_default();
     forget();
-    *GOES.lock().unwrap_or_else(|e| e.into_inner()) = Some((forge.to_string(), branch(key)));
+    *GOES.lock().unwrap_or_else(|e| e.into_inner()) = Some((forge.to_string(), branch(package)));
     if let Some(file) = commits_file() {
         let _ = std::fs::create_dir_all(file.parent().unwrap_or(Path::new("/")));
         let _ = std::fs::write(&file, "");
     }
     *TRAILERS.lock().unwrap_or_else(|e| e.into_inner()) = Some(trailers(package, &agent()));
+}
+
+/// The branch the work on `key`, the package the turn is on, goes to.
+pub(super) fn goes_to(key: &str) -> String {
+    let goes = GOES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    goes.map_or_else(|| key.to_lowercase(), |(_, branch)| branch)
 }
 
 /// The turn on a package is over: no trailers from here on, and nothing to
