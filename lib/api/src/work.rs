@@ -71,6 +71,7 @@ use crate::store::{self, Store};
 
 pub mod alive;
 pub mod budgets;
+pub mod documents;
 pub mod hold;
 pub mod needs;
 pub mod projects;
@@ -645,6 +646,8 @@ pub struct WorkPackage {
     pub left_tokens: Option<i64>,
     /// [`budgets::ASKED`] or [`budgets::SPLIT`] once it went past its budget.
     pub over_budget: Option<String>,
+    /// The latest document it handed in ([`documents`]); `None` without one.
+    pub document: Option<i32>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -658,7 +661,7 @@ const PACKAGE: &str = "id, key, title, auto_title, body, repo, branch, needs, he
                            AND alive_at < now() - interval '5 minutes', FALSE) AS silent, \
                        created_at, updated_at, 'P-' || project_id AS project, \
                        'WP-' || part_of AS part_of, \
-                       budget_ms, budget_tokens, used_ms, used_tokens, over_budget, \
+                       budget_ms, budget_tokens, used_ms, used_tokens, over_budget, document, \
                        budget_ms - (used_ms - budget_from_ms) AS left_ms, \
                        budget_tokens - (used_tokens - budget_from_tokens) AS left_tokens";
 
