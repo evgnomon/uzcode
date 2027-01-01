@@ -66,14 +66,18 @@ pub const CONTAINER: &str = "workspace";
 /// in there (sshd -i fails without it); ERROR so only what went wrong
 /// reaches ssh's stderr.
 pub const SSHD_INETD: [&str; 5] = ["/usr/sbin/sshd", "-i", "-e", "-o", "LogLevel=ERROR"];
-/// The RuntimeClass a workspace runs on once its nodes have gVisor, as
-/// `uz kube sync` makes it (`uz::kube::roles::sandbox::WORKSPACE_CLASS`):
+/// The RuntimeClass a workspace runs on once its nodes have gVisor
+/// ([`class_manifest`]), which a controller's `uzcoded` makes, and `uz kube
+/// sync` too (`uz::kube::roles::sandbox::WORKSPACE_CLASS`):
 /// gVisor with its own network stack, as the Envoys' `gvisor`, and setuid
 /// binaries, which gVisor ignores by default, so `sudo` works. Not
 /// `gvisor-hostnet`, which hands the host kernel's sockets to what runs in
 /// the pod; nothing needs it here since ssh comes through `kubectl exec`,
 /// not a port-forward.
 pub const RUNTIME_CLASS: &str = "gvisor-workspace";
+/// The runtime in k3s's containerd behind [`RUNTIME_CLASS`], which each
+/// node's `uzcoded` adds (`uz_daemon::daemon::sandbox::WORKSPACE_HANDLER`).
+pub const RUNTIME_HANDLER: &str = "runsc-workspace";
 /// The label `uzcoded` puts on a node whose containerd has
 /// [`RUNTIME_CLASS`]'s runtime (`uz::kube::roles::sandbox::WORKSPACE_LABEL`).
 pub const GVISOR_LABEL: &str = "uzcode.ai/gvisor-workspace";
@@ -310,6 +314,19 @@ pub fn without_gvisor(nodes: &[Node]) -> Vec<String> {
 pub fn runtime_class(nodes: &[Node]) -> Option<String> {
     let ready = !hosts(nodes).is_empty() && without_gvisor(nodes).is_empty();
     ready.then(|| RUNTIME_CLASS.to_string())
+}
+
+/// The [`RUNTIME_CLASS`] RuntimeClass: [`RUNTIME_HANDLER`], on the nodes
+/// that have it only ([`GVISOR_LABEL`]). Without it on the cluster, the API
+/// refuses every pod that names it.
+pub fn class_manifest() -> Value {
+    json!({
+        "apiVersion": "node.k8s.io/v1",
+        "kind": "RuntimeClass",
+        "metadata": {"name": RUNTIME_CLASS},
+        "handler": RUNTIME_HANDLER,
+        "scheduling": {"nodeSelector": {GVISOR_LABEL: "true"}},
+    })
 }
 
 /// The nodes the edge publishes its ports on: the ingress zone when there
@@ -815,6 +832,18 @@ mod tests {
         );
         // No controller known: no rule, rather than one to anywhere.
         assert!(drive_policy(&nodes[2..]).is_none());
+    }
+
+    #[test]
+    fn the_class_only_goes_where_its_runtime_is() {
+        let class = class_manifest();
+        assert_eq!(class["kind"], "RuntimeClass");
+        assert_eq!(class["metadata"]["name"], "gvisor-workspace");
+        assert_eq!(class["handler"], "runsc-workspace");
+        assert_eq!(
+            class["scheduling"]["nodeSelector"],
+            json!({"uzcode.ai/gvisor-workspace": "true"})
+        );
     }
 
     #[test]

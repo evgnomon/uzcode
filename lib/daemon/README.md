@@ -314,6 +314,9 @@ namespace, for the pods `uz` reaches with `kubectl port-forward`. Once
 containerd has them it labels the node `uzcode.ai/gvisor=true` and
 `uzcode.ai/gvisor-hostnet=true`. `uz kube sync` makes the `gvisor` and
 `gvisor-hostnet` RuntimeClasses, which only schedule onto those nodes.
+Workspaces have a third, `gvisor-workspace`, and a controller's daemon
+makes that one by itself, so they run on gVisor on a cluster you set up
+from uzcode.ai too, where you never have to run a sync.
 
 The edge pods move onto them on the next `uz kube sync` once every node
 is labelled: the Envoys onto `gvisor`, PowerDNS and Stalwart onto
