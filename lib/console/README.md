@@ -75,11 +75,13 @@ then the console. `make deploy` here ships only the console.
 That's `scripts/deploy.sh`: it builds the image at the latest push
 (origin/master, not the working tree, and it warns about anything local it
 leaves out), pushes it as `<sha>` and `latest`, points `console/console` at
-`<sha>`, waits for the rollout and checks `https://<host>/healthz` answers.
+`<sha>`, waits for the rollout, then until `https://<host>/version`
+says that one is live. Anyone may ask it: `{"version":"0.4.15-63-gc03ec057"}`,
+the release and the commit, and nothing else.
 The steps also run on their own: `make image`, `make push`, `make rollout`.
 
 `make push` reads the registry host from `CONTAINER_REGISTRY` (falling back
-to the `registry` Ingress's host if it's unset), logs podman in with the
+to the `registry` HTTPRoute's host if it's unset), logs podman in with the
 login the cluster keeps in the `registry-auth` secret (namespace `registry`)
 and pushes `<sha>` and `latest`.
 

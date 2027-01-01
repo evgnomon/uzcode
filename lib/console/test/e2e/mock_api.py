@@ -79,7 +79,8 @@ def iam_page(name):
             return web.FileResponse(IAM_PAGES / name)
         # As lib/iam's routes/pages.rs fills it in.
         page = (IAM_PAGES / name).read_text()
-        page = page.replace("{{site}}", ORIGINS[0]).replace("{{site_name}}", ORIGINS[0].split("://")[1])
+        for mark, ours in (("site", "https://uzcode.ai"), ("site_name", "uzcode.ai"), ("software", "https://clusterlean.com/uzcode/")):
+            page = page.replace("{{%s}}" % mark, ours)
         return web.Response(text=page, content_type="text/html")
     return send
 

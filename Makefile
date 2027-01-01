@@ -54,8 +54,10 @@ ci:
 
 # Ships uzcode.ai from the latest push: the API first, then the console
 # on it. The console's browser tests go before both: they run the API from
-# this checkout, so nothing ships when they fail.
+# this checkout, so nothing ships when they fail. The registry is looked up
+# before the tests, which build too.
 deploy:
+	@$(MAKE) -C lib/console registry
 	@$(MAKE) -C lib/console e2e
 	@$(MAKE) -C lib/api deploy
 	@$(MAKE) -C lib/console deploy E2E=

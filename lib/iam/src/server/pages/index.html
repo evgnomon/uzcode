@@ -29,7 +29,7 @@ Copyright (C) The uzcode Authors (see AUTHORS)
   <main class="wrap">
     <section id="login" class="card" hidden>
       <h1>Log in</h1>
-      <p class="sub">One account for everything Clusterlean makes.</p>
+      <p class="sub">Your Clusterlean account, for {{site_name}}, the service we run.</p>
       <form data-post="/auth/email/login">
         <label>Email <input name="email" type="email" autocomplete="email" required></label>
         <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
@@ -41,9 +41,12 @@ Copyright (C) The uzcode Authors (see AUTHORS)
     <section id="signup" class="card" hidden>
       <h1>Make an account</h1>
       <p class="sub">
-        One account for everything Clusterlean makes. We mail you a code, and then you set up an
-        authenticator app: a free app on your phone that shows a new code every half minute. Logging in
-        takes one, so your password or your mailbox alone lets nobody in.
+        One Clusterlean account, for {{site_name}}, the service we run. The software, uzcode, is
+        <a href="{{software}}">free to run yourself</a>, with or without an account.
+      </p>
+      <p class="sub">
+        We mail you a code, and then you set up an authenticator app: a free app on your phone that shows a
+        new code every half minute. Logging in takes one, so your password or your mailbox alone lets nobody in.
       </p>
       <form data-post="/auth/email/signup">
         <label>Username <input name="username" autocomplete="username" required minlength="2" maxlength="39"></label>
@@ -167,8 +170,9 @@ Copyright (C) The uzcode Authors (see AUTHORS)
       <h2>What you may do</h2>
       <ul data-field="permissions"></ul>
       <p data-field="nothing" hidden>
-        Nothing yet. A new account starts with no access at all: a membership gives it, or ask us for what you need.
-        Each of <a href="/home">our products</a> comes with a free trial too.
+        Nothing yet. A new account starts with no access at all. A membership opens {{site_name}}, the service we
+        run, with a free trial first; or ask us for what you need. The software, uzcode, is
+        <a href="{{software}}">free to run yourself</a>, without a membership.
       </p>
       <h2>Where you're logged in</h2>
       <ul data-field="sessions"></ul>
@@ -221,9 +225,13 @@ Copyright (C) The uzcode Authors (see AUTHORS)
       <h1>Membership</h1>
       <p class="price" data-field="price" hidden><strong data-field="amount"></strong> <span data-field="per"></span></p>
       <p class="sub">
-        Everything Clusterlean makes, for one person, starting with uzcode: your hosts, groups and workspaces,
-        and the API. Cancel any time; it runs to the end of the month you paid for. Your systems keep running
-        either way.
+        A membership pays for {{site_name}}, the service we run, for one person: your hosts, groups and workspaces
+        there, and the API. Cancel any time; it runs to the end of the month you paid for. Your systems keep
+        running either way.
+      </p>
+      <p class="sub">
+        The software, uzcode, is <a href="{{software}}">free to run yourself</a>, with
+        every feature and without a membership.
       </p>
       <p class="state" data-field="state"></p>
       <p data-field="renews" hidden></p>

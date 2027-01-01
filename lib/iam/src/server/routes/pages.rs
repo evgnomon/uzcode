@@ -54,12 +54,21 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/logo.jpeg", get(logo))
 }
 
-/// The page, its links to the console going to the one at `site`. `site` is a
-/// plain address ([`endpoints`] takes no other), so nothing in it needs
-/// escaping.
+/// Where our own pages say how to run the software yourself.
+const SOFTWARE: &str = "https://clusterlean.com/uzcode/";
+
+/// The page, its links to the console going to the one at `site`, and so does
+/// the one about the software, unless that's ours: an owner's people stay with
+/// them. `site` is a plain address ([`endpoints`] takes no other), so nothing
+/// in it needs escaping.
 fn page_for(site: &str) -> String {
     let name = site.split_once("://").map_or(site, |(_, name)| name);
+    let software = match site {
+        endpoints::SITE => SOFTWARE.to_string(),
+        theirs => format!("{theirs}/"),
+    };
     PAGE.replace("{{site}}", site)
+        .replace("{{software}}", &software)
         .replace("{{site_name}}", name)
 }
 
@@ -152,24 +161,32 @@ mod tests {
     #[test]
     fn the_pages_link_to_the_owners_console() {
         let ours = page_for(endpoints::SITE);
-        assert_eq!(
-            outside(&ours),
-            ["https://uzcode.ai/privacy", "https://uzcode.ai/hosts"]
-        );
+        let links = outside(&ours);
+        for to in [
+            "https://uzcode.ai/privacy",
+            "https://uzcode.ai/hosts",
+            "https://clusterlean.com/uzcode/",
+        ] {
+            assert!(links.contains(&to), "{to}: {links:?}");
+        }
         assert!(ours.contains(">uzcode.ai</a>") && ours.contains("On uzcode.ai, your"));
 
         let theirs = page_for("https://uz.acme.example");
-        assert_eq!(
-            outside(&theirs),
-            [
-                "https://uz.acme.example/privacy",
-                "https://uz.acme.example/hosts"
-            ]
-        );
+        let links = outside(&theirs);
+        for to in [
+            "https://uz.acme.example/privacy",
+            "https://uz.acme.example/hosts",
+            "https://uz.acme.example/",
+        ] {
+            assert!(links.contains(&to), "{to}: {links:?}");
+        }
         assert!(theirs.contains(">uz.acme.example</a>"));
+        // Whatever else the page comes to say, it sends nobody to us.
+        let ours_in = |to: &&&str| to.contains("uzcode.ai") || to.contains("clusterlean.");
+        assert_eq!(links.iter().find(ours_in), None);
+        assert!(!theirs.contains("uzcode.ai"));
         for page in [&ours, &theirs] {
             assert!(!page.contains("{{"), "nothing is left to fill in");
         }
-        assert!(!theirs.contains("uzcode.ai"));
     }
 }

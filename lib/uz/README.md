@@ -863,7 +863,9 @@ Nobody at the terminal? `uz work approve WP-3 --sha <sha256>` approves only
 if the body is still the one you read. And once your login has run out, a
 script stops right there and says so, instead of waiting for a browser nobody
 sees: `uz work login` in a terminal, and it goes on. Drive doesn't need you for
-looking things up: it reads the board with its own access. The API is `--api` (`UZ_API`,
+looking things up: it reads the board with its own access. Reading is all it
+does there: while it works alone, `uz work` won't approve, answer, accept or
+edit, even if your own login is still good on that machine. The API is `--api` (`UZ_API`,
 `api:`), else `api.<console_host>` of your cluster; IAM is `--iam-host`,
 else its `iam_host`.
 
@@ -889,6 +891,12 @@ uz work show WP-3                       # its summary, its pull request, its com
 uz work accept WP-3                     # done; merges what still waited for you
 uz work reopen WP-3 'and a test for it' # another turn on the same branch
 ```
+
+And when a summary says it's live, uz went and looked. It asks the server
+which version it runs (`https://api.example.com/version`, answering
+`{"version": "0.4.15-63-gc03ec057"}`), checks that the package's work is in
+that one, and puts the version in the summary. Give your own servers such a
+page and you get the same.
 
 Your `main` (or `master`, or whatever you call it) takes nothing from drive
 in any other way, and the forge itself sees to that: the account gets into a

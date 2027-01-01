@@ -26,6 +26,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=build /usr/local/bin/uz-agent-api /usr/local/bin/uz-agent-api
 
+# What /version says, as scripts/live.sh has it.
+ARG VERSION=dev
+ENV UZCODE_AGENT_VERSION=$VERSION
 ENV UZCODE_AGENT_BIND=0.0.0.0:8000
 EXPOSE 8000
 

@@ -437,7 +437,7 @@ pub(super) struct Made {
     pub pushed: bool,
 }
 
-fn git(dir: &str, args: &[&str]) -> Option<String> {
+pub(super) fn git(dir: &str, args: &[&str]) -> Option<String> {
     let out = Command::new("git")
         .arg("-C")
         .arg(dir)

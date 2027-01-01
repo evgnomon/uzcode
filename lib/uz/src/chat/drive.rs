@@ -52,6 +52,9 @@
 //!   merged by then gets its pull request on handing in, and accepting the
 //!   package merges it.
 //!   A board with no such account gets no work done on it.
+//! - "It's live" is something uz saw. After a deploy the turn has uz look
+//!   at the servers with `drive live`, and uz puts the version each one says
+//!   it runs in the summary itself (see [`live`]).
 //! - Around the packages, turns of its own keep the run going
 //!   (uzcode/uzcode#228). A runway turn goes first when two or more
 //!   approved packages are new to it: the questions they will need are
@@ -72,7 +75,8 @@
 //!   itself and writes in the package's log; what can't parks the package.
 //!   Nothing a command runs waits on a terminal either: no editor, no
 //!   password prompt, gpg never asks for a PIN (see [`quiet_env`]), and
-//!   `uz work` opens no browser: it reads the board as drive. The
+//!   `uz work` opens no browser: it reads the board as drive, and changes
+//!   nothing there, even where a login of the user's is still good. The
 //!   secrets the commands need come from the desktop keyring; the ones it
 //!   lacks (`uz secret keyring check`) go in the "what next" question while
 //!   the user is there.
@@ -140,6 +144,7 @@ use crate::work::PLAIN;
 mod alive;
 mod budget;
 mod has;
+mod live;
 mod many;
 mod packages;
 mod seat;
@@ -1278,10 +1283,11 @@ async fn park_past_budget(runner: &packages::Runner, key: &str, kept: &str) -> b
     true
 }
 
-/// What uz adds to the summary of a turn on `key`: what isn't in a pull
-/// request, as it isn't pushed, and what the package took of its budget.
+/// What uz adds to the summary of a turn on `key`: what it saw live, what
+/// isn't in a pull request, as it isn't pushed, and what the package took of
+/// its budget.
 fn after_summary(package: &Value, key: &str, seat: &Seat) -> String {
-    let mut out = String::new();
+    let mut out = live::seen(key);
     let left = trace::left(key, &checkouts_of(package, seat));
     if !left.unpushed.is_empty() {
         out.push_str(&format!(
@@ -1392,6 +1398,7 @@ fn set_package(key: Option<String>) {
     }
     GRANTED.lock().unwrap_or_else(|e| e.into_inner()).clear();
     REFUSED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    live::forget();
     UNCOMMITTED_SAID.store(false, Ordering::Relaxed);
     WARNED.store(false, Ordering::Relaxed);
     *PACKAGE.lock().unwrap_or_else(|e| e.into_inner()) = key;
@@ -1826,7 +1833,7 @@ async fn wait(key: &str, args: &Value) -> Result<String> {
 }
 
 /// The `drive` tool: `remember`, `decide`, `park`, `needs`, `wait`, `title`,
-/// `repo` and `propose`.
+/// `repo`, `merge`, `live` and `propose`.
 pub(super) async fn tool(args: &Value) -> Result<String> {
     let arg = |k: &str| args[k].as_str().unwrap_or_default().trim().to_string();
     match arg("action").as_str() {
@@ -1875,10 +1882,11 @@ pub(super) async fn tool(args: &Value) -> Result<String> {
             ))
         }
         "merge" => merge().await,
+        "live" => look_live(&strings_in(args, "urls")).await,
         "propose" => propose(args).await,
         other => Err(anyhow!(
             "there is no drive action '{other}'; one of remember, decide, park, needs, wait, \
-             title, repo, merge, propose"
+             title, repo, merge, live, propose"
         )),
     }
 }
@@ -1910,9 +1918,39 @@ async fn merge() -> Result<String> {
     log(&key, Did::Merged, &merged);
     Ok(format!(
         "merged {merged}. git fetch origin has it on the primary branch; carry on with what \
-         comes after: deploy, install, and prove it. For another change, commit on top of \
+         comes after: deploy, install, and prove it (drive live for what a server runs now). \
+         For another change, commit on top of \
          origin/HEAD, push the branch and merge again"
     ))
+}
+
+/// `drive live`: uz looks at each of `urls` itself, for the version the
+/// server says it runs, and puts what it saw in the summary.
+async fn look_live(urls: &[String]) -> Result<String> {
+    let key = current_package().context("no turn on a package, so no summary to put it in")?;
+    if urls.is_empty() {
+        bail!("live needs urls: the servers to look at, like https://example.com");
+    }
+    let package = packages::runner()?.show(&key).await?;
+    let tops = trace::tops(&checkouts_of(&package, seat()));
+    let (mut saw, mut not) = (Vec::new(), Vec::new());
+    for url in urls {
+        match live::look(url, &key, &tops).await {
+            Ok(line) => {
+                note(&format!("{key} live: {line}"));
+                saw.push(line);
+            }
+            Err(err) => not.push(format!("{err:#}")),
+        }
+    }
+    let saw = match saw.is_empty() {
+        true => String::new(),
+        false => format!("uz puts this in your summary:\n{}", saw.join("\n")),
+    };
+    if !not.is_empty() {
+        bail!("not seen live:\n{}\n{saw}", not.join("\n"));
+    }
+    Ok(saw)
 }
 
 /// `drive decide` and `drive park` on a work package: a decision goes in
@@ -2035,7 +2073,9 @@ pub(super) fn tool_spec() -> Value {
                         there. merge has the work pushed on the package's branch merged into \
                         the primary branch, once its checks pass: the package's approval is the \
                         yes to it, so never park to ask for a merge, a push, a deploy or an \
-                        install. propose makes a new package under uz's name \
+                        install. live has uz look at the servers a deploy went to (urls) \
+                        for the version each one says it runs, and puts what it saw in your \
+                        summary: only that makes a change live. propose makes a new package under uz's name \
                         (title, body, repo, and the packages and issues it comes from): first \
                         make sure that what it says is still true and that no open package \
                         covers it. It \
@@ -2045,7 +2085,7 @@ pub(super) fn tool_spec() -> Value {
                 "type": "string",
                 "enum": [
                     "remember", "decide", "park", "needs", "wait", "title", "repo", "merge",
-                    "propose",
+                    "live", "propose",
                 ],
                 "description": "what to do",
             },
@@ -2078,6 +2118,8 @@ pub(super) fn tool_spec() -> Value {
                                that one's project, and that one waits for it"),
             "repo": string("for propose, owner/name of the repo the work is done in; left out only \
                             when it can't be told; for repo, the one to be let into"),
+            "urls": strings("for live, the servers' addresses, like https://example.com; uz asks \
+                             each at /version, or at the path you give"),
             "packages": strings("for propose, the keys of the packages it comes from"),
             "issues": strings("for propose, the Forgejo issues it is for, as owner/name#N"),
         }, "required": ["action"]},
@@ -2229,7 +2271,8 @@ pub fn forge_token(base: &str) -> Result<String> {
 /// one: git asks no password and opens no editor, ssh no askpass, gpg's
 /// pinentry and sudo's askpass aren't pointed at the user's terminal. The
 /// commands already run in a session of their own, with no terminal to read
-/// a passphrase from (see `start` in chat.rs).
+/// a passphrase from (see `start` in chat.rs). And `uz work` only reads the
+/// board, whoever's login the machine still has.
 const QUIET: &[(&str, Option<&str>)] = &[
     ("GIT_TERMINAL_PROMPT", Some("0")),
     ("GIT_ASKPASS", Some("false")),
@@ -2240,6 +2283,7 @@ const QUIET: &[(&str, Option<&str>)] = &[
     ("VISUAL", Some("true")),
     ("GPG_TTY", None),
     ("SUDO_ASKPASS", None),
+    (crate::work::DRIVE_ALONE_VAR, Some("1")),
 ];
 
 /// Where the gpg that never asks lives, first on a lone command's PATH.
@@ -3205,6 +3249,8 @@ mod tests {
         assert_eq!(get(&env, "EDITOR"), Some(s("true")));
         assert_eq!(get(&env, "GIT_TERMINAL_PROMPT"), Some(s("0")));
         assert_eq!(get(&env, "GPG_TTY"), None);
+        let alone = crate::work::DRIVE_ALONE_VAR;
+        assert_eq!(get(&env, alone), Some(s("1")));
         let first = std::env::split_paths(&get(&env, "PATH").unwrap()).next();
         assert_eq!(first.as_deref(), Some(shims.as_path()));
         let shim = std::fs::read_to_string(shims.join("gpg")).unwrap();
@@ -3214,6 +3260,7 @@ mod tests {
         assert_eq!(get(&env, "EDITOR"), Some(s("vim")));
         assert_eq!(get(&env, "GPG_TTY"), Some(s("/dev/pts/1")));
         assert_eq!(get(&env, "GIT_TERMINAL_PROMPT"), None);
+        assert_eq!(get(&env, alone), None);
         assert_eq!(get(&env, "PATH"), Some(path));
         let _ = std::fs::remove_dir_all(&dir);
     }
