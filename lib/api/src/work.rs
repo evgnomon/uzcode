@@ -1135,12 +1135,14 @@ async fn apply(
                 });
             }
             sqlx::query(
+                // Taking it is its first sign of life.
                 "UPDATE work_packages SET worker = $2, held_until = NULL, held_for = NULL,
-                     alive_at = NULL
+                     alive_at = $3
                  WHERE id = $1",
             )
             .bind(package.id)
             .bind(actor.worker)
+            .bind(now)
             .execute(&mut **tx)
             .await?;
         }

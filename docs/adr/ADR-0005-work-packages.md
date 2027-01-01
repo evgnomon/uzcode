@@ -300,8 +300,8 @@ summary that couldn't be handed in was lost with the uz that held it.
   was away, the API waits those fifteen minutes before it takes anything
   back, since nobody could report meanwhile. A uz that was only out of reach
   says it's there again, and has its package back, if nobody did anything
-  with it since. A uz from before this never says anything: its package has a
-  day.
+  with it since. Taking a package is the first sign of life, so one whose uz
+  never says a word after that goes back just the same.
 - **A finished summary is kept on disk** until the board has it, so it's
   handed in after a restart too. When the package moved on meanwhile, it goes
   in the log. When the board refuses its words, the package is handed in
