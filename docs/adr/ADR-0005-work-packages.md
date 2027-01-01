@@ -445,9 +445,11 @@ any result.
   (`lib/api/src/work/projects.rs`), for `next` and for the board, which says
   it in words; the package's log keeps why it was taken.
 - **A proposal is 120 words at most**, which the API holds everyone to:
-  what's wrong today, what's true after, what must not happen, and how it
-  shows. Whoever approves it should be able to judge it at a glance; how
-  it's made is for the turn that does it.
+  what we want and what we miss, what a yes changes and risks, and a proof in
+  a few bullets. Each fact comes with why the approver has to know it, and
+  something is left to them only when nobody else can decide or do it.
+  Whoever approves it should be able to judge it at a glance; how it's made
+  is for the turn that does it (`PLAIN` in `lib/uz/src/work.rs`).
 - **Drive may rewrite what nobody approved** (`POST /work/{key}/rewrite`,
   `work.run`): the title and body of a proposal, and where it belongs. Of an
   approved package it sets only the project. The words before stay in the

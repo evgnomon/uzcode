@@ -155,14 +155,32 @@ pub const PROPOSAL_WORDS: usize = 120;
 /// The most characters of a title, or of a project's name.
 pub const TITLE_CHARS: usize = 80;
 
-/// How a proposal's body is written, for whoever writes one.
-pub const PLAIN: &str = "Write the body for the person who approves it, who is busy and not \
-     deep in the code: about 80 words, never more than 120, all of it, in short plain sentences. Four parts, each \
-     starting with its word on a line of its own paragraph: \"Today:\" what is wrong or missing, \
-     as they would notice it; \"After:\" what is true once it is done; \"Limits:\" what must not \
-     happen, and what needs a person first (leave it out when there is nothing); \"Proof:\" how \
-     anyone can see that it works. No file, function or flag names, no jargon, no list of steps: \
-     how it is made is worked out by whoever does it.";
+/// How a proposal's body is written, for whoever writes one: what we want and
+/// miss, what a yes changes, and a proof to check, each fact with why the
+/// reader has to know it.
+pub const PLAIN: &str = "Write the body for the person who approves it: a strong engineer who owns \
+     this system, is busy and won't open the code. 120 words at most, all of it, in short plain \
+     sentences, in three parts with an empty line between them. First what we want and what we \
+     miss (\"We want ... We miss that: ...\"), and what that costs them or their users. Then what \
+     their yes changes: the cause when it's known (say so when it's only likely, or not known), \
+     what stays as it is, the risk, above all what can't be undone, and the packages it needs \
+     first. Last a line \"Proof:\" and under it two to four bullets (\"- \"), each one check anyone \
+     can make, with the result they'd see. No other labels. Say with each fact why it matters to \
+     them, and leave out a fact that has no such reason; don't explain how the system works, they \
+     know. Name systems and concepts, not files, functions or scripts. Leave something to them \
+     only when it's a decision or an act nobody else can take, and say why it's theirs: merging, \
+     pushing and deploying never are, the approval covers them. Write only what you know to be \
+     true now. The title is the result they get, not the work. An example of a body:\n\n\
+     We want each company to decide what its members pay. We miss that when one connects Stripe \
+     without choosing a price: uzcode creates a \"Clusterlean membership\" at €10 a month in its \
+     account, so its members are offered our price under our name.\n\n\
+     Without a price, payment will stay off and say what is missing. Existing members keep their \
+     price and our own payments stay off, so your yes changes nobody's bill.\n\n\
+     Proof:\n\
+     - Stripe connected, no price set: nothing is created, payment is off\n\
+     - Price set: members see that amount under the company's own name\n\
+     - Existing member: same price as before\n\n\
+     That was the example.";
 
 /// How many words `text` has, as the API counts them.
 pub fn words(text: &str) -> usize {

@@ -2022,7 +2022,9 @@ pub(super) fn tool_spec() -> Value {
                         the primary branch, once its checks pass: the package's approval is the \
                         yes to it, so never park to ask for a merge, a push, a deploy or an \
                         install. propose makes a new package under uz's name \
-                        (title, body, repo, and the packages and issues it comes from), which \
+                        (title, body, repo, and the packages and issues it comes from): first \
+                        make sure that what it says is still true and that no open package \
+                        covers it. It \
                         waits as a proposal until a person approves it: uz never approves.",
         "parameters": {"type": "object", "properties": {
             "action": {

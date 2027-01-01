@@ -833,9 +833,10 @@ uz work answer WP-3 --option 2
 uz work accept WP-3
 ```
 
-Keep the brief to 120 words, which is all the board takes: what's wrong
-today, what's true once it's done, what must not happen, and how you'll see it
-works. uz works out the rest, and you can say yes or no at a glance. Leave out the title and the package goes by its
+Keep the brief to 120 words, which is all the board takes: what you want and
+what you miss, what a yes changes and risks, and a few bullets of proof anyone
+can check. uz writes its own proposals that way too, and works out the rest, so
+you can say yes or no at a glance. Leave out the title and the package goes by its
 first line until drive gives it a better one; leave out the repository and
 drive works it out from the brief, as long as that names it as `owner/name`:
 it can push only where the package says.
