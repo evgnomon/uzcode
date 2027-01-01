@@ -206,6 +206,8 @@ function useWorkspaces(enabled: boolean, tick: number) {
   const [clusters, setClusters] = useState<WorkspaceCluster[]>([]);
   const [bastions, setBastions] = useState<Bastion[]>([]);
   const [error, setError] = useState<ReactNode>("");
+  /** Counts the answers, a failed one too, for whoever looks again after each. */
+  const [answers, setAnswers] = useState(0);
   useEffect(() => {
     if (!enabled) return;
     const ctl = new AbortController();
@@ -218,10 +220,13 @@ function useWorkspaces(enabled: boolean, tick: number) {
       })
       .catch((err: Error) => {
         if (!ctl.signal.aborted) setError(problem(err));
+      })
+      .finally(() => {
+        if (!ctl.signal.aborted) setAnswers((n) => n + 1);
       });
     return () => ctl.abort();
   }, [enabled, tick]);
-  return { list, clusters, bastions, error };
+  return { list, clusters, bastions, error, answers };
 }
 
 /** What a shell is in, as the page says it: its workspace, or "admin" for an admin shell on its host. */
@@ -268,7 +273,7 @@ export function Workspaces() {
     else if (me && !member) navigate(UPGRADE, { replace: true });
   }, [me, member, query]);
 
-  const { list, clusters, bastions, error } = useWorkspaces(member, listTick);
+  const { list, clusters, bastions, error, answers } = useWorkspaces(member, listTick);
   const hostName = useCallback(
     (host: string) => list?.find((w) => w.host_id === host)?.host_name ?? bastions.find((b) => b.host_id === host)?.host_name ?? "",
     [list, bastions],
@@ -280,7 +285,7 @@ export function Workspaces() {
     if (!starting) return;
     const t = setTimeout(relist, STARTING_EVERY_MS);
     return () => clearTimeout(t);
-  }, [starting, list, relist]);
+  }, [starting, answers, relist]);
 
   // The address names the open shells and the one in front.
   useEffect(() => {

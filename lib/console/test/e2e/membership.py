@@ -4,25 +4,26 @@
 Drives headless Chromium over CDP through what the console says about
 paying (ADR-0007): it names no price, so "Services" (the menu, the "p" key
 and the palette) and /pricing go to the page the console is told of, and
-aren't there on one that isn't told (:8082); the account page says how the
+aren't there on one that isn't told (UNLINKED); the account page says how the
 membership stands, in its trial, paid and ended, without an amount. Then
 IAM's membership page (lib/iam), served by mock_api.py: with paying on it
 shows the amount Stripe has, with paying off none.
 """
 import asyncio
 import json
+import os
 import re
 import sys
 
-from browser import browser, check, failures, until
+from browser import API, CONSOLE, browser, check, failures, until
 
-CONSOLE, UNLINKED, API = "http://localhost:8080", "http://localhost:8082", "http://localhost:8000"
+UNLINKED = os.environ.get("UNLINKED", "http://localhost:8082")
 SERVICES = f"{API}/_services"
 MONEY = re.compile(r"[€£]|\$\d|\bEUR\b")
 
 
 async def main():
-    async with browser(CONSOLE + "/", 9337) as (cdp, http):
+    async with browser(CONSOLE + "/") as (cdp, http):
         text = lambda: cdp.js("document.body.innerText")
         where = lambda: cdp.js("location.href")
         menu = "nav[aria-label=Site] a"

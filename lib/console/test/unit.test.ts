@@ -88,6 +88,7 @@ import {
   ticketPath,
   type Workspace,
 } from "../src/lib/workspaces.js";
+import { answered } from "../src/lib/answer.js";
 import { blocks } from "../src/lib/markdown.js";
 import { readFileSync } from "node:fs";
 
@@ -764,4 +765,26 @@ test("passkeys' bytes go to and from base64url, as the API and the controllers r
   assert.equal(toB64(bytes), "APv_Pj8B");
   assert.deepEqual([...fromB64("APv_Pj8B")], [...bytes]);
   assert.deepEqual([...fromB64(toB64(new Uint8Array(33).fill(7)))], [...new Uint8Array(33).fill(7)]);
+});
+
+test("an answer cut off halfway is an error, never an empty one", async () => {
+  // Looking again cancels the look before it, whose answer may be half here.
+  const half = (ctl?: AbortController) => async () =>
+    new Response(
+      new ReadableStream({
+        pull(c) {
+          c.enqueue(new TextEncoder().encode('{"workspaces": ['));
+          ctl?.abort();
+          c.error(new DOMException("cut off", "AbortError"));
+        },
+      }),
+    );
+  const ctl = new AbortController();
+  await assert.rejects(answered(half(ctl), ctl.signal), { name: "AbortError" });
+  await assert.rejects(answered(half()), /can't reach/);
+  await assert.rejects(answered(async () => new Response("<html>not the API</html>")), /on our side/);
+  assert.deepEqual(await answered(async () => new Response(null, { status: 204 })), {});
+  assert.deepEqual(await answered(async () => new Response("", { status: 201 })), {});
+  const no = new Response('{"detail": "No such host.", "missing": "hosts.list"}', { status: 403 });
+  await assert.rejects(answered(async () => no), { message: "No such host.", status: 403, missing: "hosts.list" });
 });

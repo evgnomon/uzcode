@@ -2,15 +2,19 @@
 # Copyright (C) The uzcode Authors (see AUTHORS)
 """
 What the browser tests share: headless Chromium driven over CDP, logged in
-to the console on :8080 against mock_api.py on :8000. Needs aiohttp and
-Playwright's headless Chromium, or CHROME.
+to the console at CONSOLE against mock_api.py at API (scripts/e2e.sh picks
+the ports, others for each run). Needs aiohttp and Playwright's headless
+Chromium, or CHROME.
 """
 import asyncio
 import base64
 import contextlib
+import ctypes
 import glob
 import json
 import os
+import shutil
+import signal
 import subprocess
 import tempfile
 
@@ -19,6 +23,10 @@ import aiohttp
 CHROME = os.environ.get("CHROME") or sorted(
     glob.glob(os.path.expanduser("~/.cache/ms-playwright/chromium_headless_shell-*/*/chrome-headless-shell"))
 )[-1]
+CONSOLE = os.environ.get("CONSOLE", "http://localhost:8080")
+API = os.environ.get("API", "http://localhost:8000")
+LIBC = ctypes.CDLL(None)
+PR_SET_PDEATHSIG = 1
 failures = []
 
 
@@ -115,7 +123,7 @@ class Cdp:
 
 
 async def log(http):
-    async with http.get("http://localhost:8000/_log") as r:
+    async with http.get(f"{API}/_log") as r:
         return await r.json()
 
 
@@ -137,27 +145,50 @@ async def until(fn, want, timeout=10):
     return got
 
 
+def ends_with_us():
+    """Has the process about to start die when the test does, even when
+    the test is killed and can't say so."""
+    LIBC.prctl(PR_SET_PDEATHSIG, signal.SIGKILL)
+
+
+async def debugging(chrome, profile):
+    """Where Chromium answers CDP: it picks a free port itself, and leaves
+    it in its profile."""
+    for _ in range(150):
+        with contextlib.suppress(FileNotFoundError):
+            with open(os.path.join(profile, "DevToolsActivePort")) as f:
+                # The port, a newline, then the browser's own path.
+                port, end, _ = f.read().partition("\n")
+            if end:
+                return f"http://127.0.0.1:{port}"
+        if chrome.poll() is not None:
+            break
+        await asyncio.sleep(0.2)
+    raise RuntimeError(f"Chromium didn't start (exit status {chrome.poll()})")
+
+
 @contextlib.asynccontextmanager
-async def browser(url, port, cookie=True):
-    """A page on `url` in a fresh profile, Chromium's debugging on `port`:
-    (cdp, http). Logged in to the mock API with a session cookie, unless
-    `cookie` is False."""
+async def browser(url, cookie=True):
+    """A page on `url` in a fresh profile: (cdp, http). Logged in to the
+    mock API with a session cookie, unless `cookie` is False."""
     prof = tempfile.mkdtemp()
     # SwiftShader is for WebGL2, which the shells' restty draws with. Pages
     # are rastered on the CPU all the same: rastered through SwiftShader, a
     # status dot's 2 s breath (animate-ring) kept its 16 threads busy, ten
     # cores' worth, and the page answered nothing (#256).
     chrome = subprocess.Popen(
-        [CHROME, f"--remote-debugging-port={port}", f"--user-data-dir={prof}", "--enable-unsafe-swiftshader", "--use-angle=swiftshader",
+        [CHROME, "--remote-debugging-port=0", f"--user-data-dir={prof}", "--enable-unsafe-swiftshader", "--use-angle=swiftshader",
          "--disable-gpu-rasterization", "--window-size=1400,900", "about:blank"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        preexec_fn=ends_with_us,
     )
     try:
+        at = await debugging(chrome, prof)
         async with aiohttp.ClientSession() as http:
             for _ in range(50):
                 try:
-                    async with http.get(f"http://127.0.0.1:{port}/json/list") as r:
+                    async with http.get(f"{at}/json/list") as r:
                         pages = [p for p in await r.json() if p["type"] == "page"]
                         if pages:
                             break
@@ -181,3 +212,5 @@ async def browser(url, port, cookie=True):
                     pump.cancel()
     finally:
         chrome.kill()
+        chrome.wait()
+        shutil.rmtree(prof, ignore_errors=True)
