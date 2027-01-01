@@ -1005,8 +1005,9 @@ What that sets up:
   hostPort or no NetworkPolicy on its egress. `isolation/internet` probes
   every node's public addresses from the machine it runs on: the cluster's
   own ports and NodePorts on all of them, mail, DNS and the web on the
-  nodes that aren't the edge, and the edge's 443 has to answer. SSH and
-  6443 aren't probed from there: from a mesh member they go through the
+  nodes that aren't the edge, and the edge's 443 has to answer. The
+  internal sites' port (8444, ADR-0006) has to be closed on all of them and
+  on the edge's Floating IPs. SSH and 6443 aren't probed from there: from a mesh member they go through the
   bastion. `uz ws check` runs the workspace half on its own.
 - `uz kube sync` runs the edge first (`envoy_gateway`): Envoy Gateway's
   controller on the controllers, with tolerations for `CriticalAddonsOnly` and

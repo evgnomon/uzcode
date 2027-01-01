@@ -31,6 +31,10 @@
 //!   whether its firewall keeps the port to the bastions
 //!   (`uzcode.ai/staff-from`), and one that says open, or nothing, fails
 //!   it (#187).
+//!   The internal sites' port (8444, ADR-0006) has to be closed on every
+//!   node and on the edge's Floating IPs, where no bastion is in the way of
+//!   the probe: an internal site is for the staff address, so this is
+//!   what notices one that came out on the public ones.
 //!
 //! Variables (`-e` or the user config):
 //!
@@ -46,12 +50,13 @@ use crate::kube::cluster::{
 use crate::kube::probe::{self, UNTRUSTED};
 use crate::kube::remote::kubectl_json;
 use crate::kube::roles::control_plane::{answers, public_nodes};
-use crate::kube::roles::envoy_gateway::{NAMESPACE as EDGE_NAMESPACE, STAFF_PORT};
+use crate::kube::roles::envoy_gateway::{INTERNAL_PORT, NAMESPACE as EDGE_NAMESPACE, STAFF_PORT};
 use crate::kube::var;
 use crate::workspace::edge_ports;
 use anyhow::{Result, bail};
+use serde_json::Value;
 use std::collections::BTreeSet;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 /// The cluster's own ports nobody outside reaches on any node: etcd, k3s's
@@ -184,19 +189,79 @@ async fn zones(ctx: &Ctx, cluster: &Cluster, edge: &[u16]) -> Result<Outcome> {
 }
 
 /// The ports a node should keep from the internet: [`NODE_PORTS`],
-/// `node_ports` and the staff port everywhere; the edge's public ones too,
-/// but on the edge.
+/// `node_ports`, the staff port and the internal sites' everywhere; the
+/// edge's public ones too, but on the edge.
 fn closed_ports(on_edge: bool, node_ports: &BTreeSet<u16>, edge: &[u16]) -> Vec<u16> {
     let mut ports: BTreeSet<u16> = NODE_PORTS
         .into_iter()
         .chain(node_ports.iter().copied())
-        .chain([STAFF_PORT])
+        .chain([STAFF_PORT, INTERNAL_PORT])
         .collect();
     if !on_edge {
         ports.extend(EDGE_PUBLIC);
         ports.extend(edge.iter().filter(|p| **p != 22));
     }
     ports.into_iter().collect()
+}
+
+/// The Floating IPs the edge answers on: those its Services take
+/// themselves (`externalIPs`), which no node reports as its own.
+fn floating_ips(services: &Value) -> BTreeSet<IpAddr> {
+    services["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| s["metadata"]["namespace"] == EDGE_NAMESPACE)
+        .flat_map(|s| s["spec"]["externalIPs"].as_array().into_iter().flatten())
+        .filter_map(|ip| ip.as_str()?.parse().ok())
+        .collect()
+}
+
+/// An address and port to try from here.
+struct Probe {
+    /// Whose it is: a node's name, or the edge's.
+    name: String,
+    at: SocketAddr,
+    /// Whether it has to answer, rather than be closed.
+    open: bool,
+}
+
+impl Probe {
+    /// What's wrong when it `answers`, or doesn't.
+    fn problem(&self, answers: bool) -> Option<String> {
+        let Probe { name, at, open } = self;
+        match (answers, *open) {
+            (true, false) if at.port() == INTERNAL_PORT => Some(format!(
+                "{name}: {at} answers the internet, and {INTERNAL_PORT} is the internal sites' \
+                 port. What should keep it closed: the Envoys' Service doesn't have it on a \
+                 public address (an internal site answers on the staff address only), and the \
+                 ingress nodes' firewall lets only the bastions in there (ADR-0006)"
+            )),
+            (true, false) => Some(format!("{name}: {at} answers the internet")),
+            (false, true) => Some(format!(
+                "{name}: the edge ({at}) doesn't answer from here, so nothing closed proves much"
+            )),
+            _ => None,
+        }
+    }
+}
+
+/// Tries every one of `probes` with `answers`, and says what's wrong.
+async fn problems<F>(probes: Vec<Probe>, answers: impl Fn(SocketAddr) -> F) -> Result<Vec<String>>
+where
+    F: Future<Output = bool> + Send + 'static,
+{
+    let mut tries = tokio::task::JoinSet::new();
+    for probe in probes {
+        let answer = answers(probe.at);
+        tries.spawn(async move { probe.problem(answer.await) });
+    }
+    let mut found = Vec::new();
+    while let Some(problem) = tries.join_next().await {
+        found.extend(problem?);
+    }
+    found.sort();
+    Ok(found)
 }
 
 async fn internet(ctx: &Ctx, cluster: &Arc<Cluster>, edge: &[u16]) -> Result<Outcome> {
@@ -212,7 +277,7 @@ async fn internet(ctx: &Ctx, cluster: &Arc<Cluster>, edge: &[u16]) -> Result<Out
         .map(|n| n.name.clone())
         .collect();
 
-    let mut probes = tokio::task::JoinSet::new();
+    let mut probes = Vec::new();
     let mut unprobed = Vec::new();
     for (name, addrs) in public_nodes(ctx, cluster).await? {
         if addrs.is_empty() {
@@ -227,26 +292,25 @@ async fn internet(ctx: &Ctx, cluster: &Arc<Cluster>, edge: &[u16]) -> Result<Out
                 .map(|p| (*p, false))
                 .chain(expect_open.map(|p| (p, true)))
             {
-                let name = name.clone();
-                let at = SocketAddr::new(addr, port);
-                probes.spawn(async move { (name, at, open, answers(at).await) });
+                probes.push(Probe {
+                    name: name.clone(),
+                    at: SocketAddr::new(addr, port),
+                    open,
+                });
             }
         }
     }
-    let mut answered = Vec::new();
-    let mut probed = 0;
-    while let Some(probe) = probes.join_next().await {
-        let (name, at, expected, open) = probe?;
-        probed += 1;
-        if open && !expected {
-            answered.push(format!("{name}: {at} answers the internet"));
-        } else if expected && !open {
-            answered.push(format!(
-                "{name}: the edge ({at}) doesn't answer from here, so nothing closed proves much"
-            ));
-        }
+    // The other ports of theirs are the edge's public ones, or go through
+    // the bastion from a mesh member (the staff port).
+    for addr in floating_ips(&services) {
+        probes.push(Probe {
+            name: "the edge's Floating IP".into(),
+            at: SocketAddr::new(addr, INTERNAL_PORT),
+            open: false,
+        });
     }
-    answered.sort();
+    let probed = probes.len();
+    let mut answered = problems(probes, answers).await?;
     answered.extend(ssh_problems(&cluster.nodes));
     if has_edge {
         answered.extend(staff_problems(&edge_nodes(&cluster.nodes)));
@@ -271,7 +335,8 @@ async fn internet(ctx: &Ctx, cluster: &Arc<Cluster>, edge: &[u16]) -> Result<Out
     }
     ctx.note(&format!(
         "only the edge answers the internet, on its public ports; its staff port \
-         ({STAFF_PORT}) takes the bastions only"
+         ({STAFF_PORT}) takes the bastions only, and the internal sites' ({INTERNAL_PORT}) \
+         is closed on every node and Floating IP"
     ));
     Ok(Outcome::Ok)
 }
@@ -325,19 +390,92 @@ mod tests {
     fn the_edge_keeps_its_public_ports_and_nothing_else() {
         let node_ports: BTreeSet<u16> = [30137, 32442].into();
         let edge = closed_ports(true, &node_ports, &[80, 443, 2222]);
-        for p in [2379, 10250, 9100, 30137, 32442, 8443] {
+        for p in [2379, 10250, 9100, 30137, 32442, 8443, 8444] {
             assert!(edge.contains(&p), "{p}");
         }
         for p in [25, 53, 80, 443, 465, 587, 993, 995, 2222] {
             assert!(!edge.contains(&p), "{p}");
         }
         let other = closed_ports(false, &node_ports, &[80, 443, 2222]);
-        for p in [25, 53, 80, 443, 465, 587, 993, 995, 2222, 10250, 30137] {
+        for p in [
+            25, 53, 80, 443, 465, 587, 993, 995, 2222, 10250, 30137, 8444,
+        ] {
             assert!(other.contains(&p), "{p}");
         }
         // Never 22 or 6443: those go through the bastion from here.
         let other = closed_ports(false, &node_ports, &[80, 443, 22]);
         assert!(!other.contains(&22) && !other.contains(&6443));
+    }
+
+    #[tokio::test]
+    async fn an_open_internal_port_fails_and_says_what_should_keep_it_closed() {
+        let probes = |on_edge: bool| -> Vec<Probe> {
+            closed_ports(on_edge, &BTreeSet::new(), &[80, 443])
+                .into_iter()
+                .map(|port| Probe {
+                    name: if on_edge { "ingress-a" } else { "worker-1" }.into(),
+                    at: SocketAddr::new("192.0.2.1".parse().unwrap(), port),
+                    open: false,
+                })
+                .collect()
+        };
+        for on_edge in [true, false] {
+            let found = problems(probes(on_edge), |_| async { false }).await;
+            assert!(found.unwrap().is_empty());
+            let found = problems(probes(on_edge), |at| async move { at.port() == 8444 }).await;
+            let found = found.unwrap();
+            assert_eq!(found.len(), 1, "{found:?}");
+            for part in [
+                "192.0.2.1:8444 answers the internet",
+                "the internal sites' port",
+                "the Envoys' Service",
+                "the ingress nodes' firewall",
+                "ADR-0006",
+            ] {
+                assert!(found[0].contains(part), "{part}: {found:?}");
+            }
+        }
+        // Another port that's open is a problem as before, without that.
+        let found = problems(probes(true), |at| async move { at.port() == 10250 }).await;
+        assert_eq!(
+            found.unwrap(),
+            ["ingress-a: 192.0.2.1:10250 answers the internet"]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_edge_that_should_answer_and_does_not_is_a_problem() {
+        let edge = || {
+            vec![Probe {
+                name: "ingress-a".into(),
+                at: "192.0.2.1:443".parse().unwrap(),
+                open: true,
+            }]
+        };
+        assert!(
+            problems(edge(), |_| async { true })
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let found = problems(edge(), |_| async { false }).await.unwrap();
+        assert!(found[0].contains("doesn't answer from here"), "{found:?}");
+    }
+
+    #[test]
+    fn the_edges_floating_ips_are_its_services_own() {
+        let services = serde_json::json!({"items": [
+            {"metadata": {"namespace": EDGE_NAMESPACE, "name": "envoy-uzcode"},
+             "spec": {"externalIPs": ["192.0.2.10", "192.0.2.11"]}},
+            {"metadata": {"namespace": EDGE_NAMESPACE, "name": "envoy-gateway"}, "spec": {}},
+            {"metadata": {"namespace": "app", "name": "app"},
+             "spec": {"externalIPs": ["192.0.2.12"]}},
+        ]});
+        let ips: Vec<String> = floating_ips(&services)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(ips, ["192.0.2.10", "192.0.2.11"]);
     }
 
     #[test]
