@@ -92,8 +92,14 @@
 //! * `forgejo_rate_limit`: how many requests a minute one address may make
 //!   (default: 300; 0 for no limit). Past it, Envoy answers 429.
 //! * `forgejo_rate_limit_expensive`: how many of them may go to the pages
-//!   that cost the most to make: blame, compare, search, explore, source
-//!   archives (default: 30; 0 for no limit).
+//!   that cost the most to make: files, commits, blame, compare, search,
+//!   explore, source archives (default: 30; 0 for no limit).
+//!
+//! Crawlers that collect pages for AI get a 403 from Envoy, by the name in
+//! their user agent ([`AI_CRAWLERS`]), on every path: Meta's alone made
+//! half of Forgejo's work, from too many addresses for a rate limit, on
+//! pages `robots.txt` asks it to leave alone (#305). Search engines, and
+//! the agents that fetch a page because a person asked, still get in.
 //!
 //! No one client can wear the forge down (#70). Besides the rate limits,
 //! a request has a minute, except git over HTTPS, LFS, uploads and
@@ -297,9 +303,39 @@ const SMTP_PASSWORD: &str = "FORGEJO_SMTP_PASSWORD";
 const RATE_LIMIT: u32 = 300;
 const RATE_LIMIT_EXPENSIVE: u32 = 30;
 /// The pages that cost Forgejo the most to make, which crawlers love:
-/// source archives, blame, compare, search, explore. Matched on the path,
-/// with or without its query.
-const EXPENSIVE: &str = r"/([^/]+/[^/]+/((archive|blame|compare)/.*|search([/?].*)?)|explore([/?].*)?|api/v1/repos/search([/?].*)?)";
+/// source archives, blame, compare, files and commits (git reads each from
+/// history), search, explore. Matched on the path, with or without its
+/// query. Someone reading code opens a handful a minute: the most anyone
+/// did in a day was 5 (#305).
+const EXPENSIVE: &str = r"/([^/]+/[^/]+/((archive|blame|compare|src|commits?)/.*|search([/?].*)?)|explore([/?].*)?|api/v1/repos/search([/?].*)?)";
+/// The crawlers that collect pages for AI, as their user agents name them
+/// (#305), in any case. Not the agents that fetch one page for a person who
+/// asked (`ChatGPT-User`, `Claude-User`, `facebookexternalhit`), and not
+/// search engines.
+const AI_CRAWLERS: [&str; 20] = [
+    "meta-externalagent",
+    "meta-webindexer",
+    "GPTBot",
+    "OAI-SearchBot",
+    "ClaudeBot",
+    "Claude-SearchBot",
+    "Claude-Web",
+    "anthropic-ai",
+    "CCBot",
+    "Bytespider",
+    "TikTokSpider",
+    "PerplexityBot",
+    "Amazonbot",
+    "cohere-ai",
+    "Diffbot",
+    "AI2Bot",
+    "ImagesiftBot",
+    "Omgilibot",
+    "Timpibot",
+    "PetalBot",
+];
+/// The `HTTPRouteFilter` that answers them, with a 403.
+const CRAWLER_FILTER: &str = "forgejo-ai-crawlers";
 /// The route for what may take long: git over HTTPS and LFS, uploads,
 /// downloads, the registries and the Actions runners. Everything else is
 /// on Forgejo's own route, which gives a request [`REQUEST_TIMEOUT`].
@@ -368,8 +404,10 @@ const IDLE_TIMEOUT: &str = "60s";
 const STREAMS: u32 = 100;
 /// The policy on the Gateway with them, and the connection limit.
 const CLIENT_POLICY: &str = "forgejo-client";
-/// Forgejo's share of a worker's two cores.
-const CPU_LIMIT: &str = "1";
+/// Forgejo's share of a worker's two cores: the most it gets, and what it
+/// is sure of when the others on the node want them too. At 100m, a busy
+/// node left its pages waiting for seconds (#305).
+const CPU: &str = "1";
 
 /// The files of the `forgejo-brand` ConfigMap, with uzcode's own.
 const BRAND_FILES: [(&str, &[u8]); 5] = [
@@ -406,6 +444,54 @@ fn client_policy() -> Value {
             "connection": {"connectionLimit": {"value": envoy_gateway::CONNECTION_LIMIT}},
         },
     })
+}
+
+/// What Envoy answers an AI crawler with, before Forgejo hears of it.
+fn crawler_filter() -> Value {
+    json!({
+        "apiVersion": "gateway.envoyproxy.io/v1alpha1",
+        "kind": "HTTPRouteFilter",
+        "metadata": {"name": CRAWLER_FILTER, "namespace": NAMESPACE},
+        "spec": {"directResponse": {
+            "contentType": "text/plain",
+            "statusCode": 403,
+            "body": {"type": "Inline", "inline": "No AI crawlers here, please: see /robots.txt.\n"},
+        }},
+    })
+}
+
+/// Adds the rule to `route` that turns [`AI_CRAWLERS`] away. It has each
+/// of the route's own matches again, with the user agent on top: of two
+/// rules with the same path, the one that asks for a header wins, and on
+/// another path it could lose to a longer or more exact one.
+fn refuse_crawlers(route: &mut Value) {
+    let agent = json!([{
+        "type": "RegularExpression",
+        "name": "User-Agent",
+        "value": format!("(?i).*({}).*", AI_CRAWLERS.join("|")),
+    }]);
+    let rules = route["spec"]["rules"]
+        .as_array_mut()
+        .expect("a route has rules");
+    let mut matches = match &rules[0]["matches"] {
+        Value::Array(own) => own.clone(),
+        // A rule without matches takes every path.
+        _ => vec![json!({"path": {"type": "PathPrefix", "value": "/"}})],
+    };
+    for m in &mut matches {
+        m["headers"] = agent.clone();
+    }
+    rules.push(json!({
+        "matches": matches,
+        "filters": [{
+            "type": "ExtensionRef",
+            "extensionRef": {
+                "group": "gateway.envoyproxy.io",
+                "kind": "HTTPRouteFilter",
+                "name": CRAWLER_FILTER,
+            },
+        }],
+    }));
 }
 
 /// The files in `forgejo_brand`'s directory, by name: the ones Forgejo
@@ -741,6 +827,10 @@ impl Settings {
         attachments["metadata"]["name"] = json!(ATTACHMENT_ROUTE);
         attachments["spec"]["rules"][0]["matches"] = json!(matches);
         attachments["spec"]["rules"][0]["timeouts"] = json!({"request": REQUEST_TIMEOUT});
+        for route in [&mut *route, &mut long, &mut attachments] {
+            refuse_crawlers(route);
+        }
+        objects.push(crawler_filter());
         objects.push(long);
         objects.push(attachments);
         // The WAF's buffer: Envoy holds that much of a body for Coraza and
@@ -907,10 +997,11 @@ impl Settings {
                 {"name": "brand", "mountPath": BRAND_DIR, "readOnly": true},
                 {"name": "theme", "mountPath": THEME_DIR, "readOnly": true},
             ],
-            // One busy request can't take the node's every core.
+            // One busy request can't take the node's every core, and a busy
+            // node can't take Forgejo's.
             "resources": {
-                "requests": {"cpu": "100m", "memory": "256Mi"},
-                "limits": {"cpu": CPU_LIMIT, "memory": "1Gi"},
+                "requests": {"cpu": CPU, "memory": "256Mi"},
+                "limits": {"cpu": CPU, "memory": "1Gi"},
             },
             // Restricted Pod Security; the chart's init containers take the
             // container's context too.
@@ -3168,6 +3259,10 @@ mod tests {
             "/uzcode/uzcode/archive/main.tar.gz",
             "/uzcode/uzcode/blame/branch/main/README.md",
             "/uzcode/uzcode/compare/main...dev",
+            "/uzcode/uzcode/src/branch/main/README.md",
+            "/uzcode/uzcode/src/commit/7dfc227547e7/lib?display=source",
+            "/uzcode/uzcode/commit/7dfc227547e7",
+            "/uzcode/uzcode/commits/branch/main",
             "/uzcode/uzcode/search?q=x",
             "/explore/repos",
             "/explore",
@@ -3178,6 +3273,8 @@ mod tests {
         for page in [
             "/uzcode/uzcode",
             "/uzcode/uzcode/issues",
+            "/uzcode/uzcode/pulls/7/files",
+            "/api/v1/repos/uzcode/uzcode/commits/main/status",
             "/explorers/repo",
             "/user/login",
         ] {
@@ -3207,6 +3304,8 @@ mod tests {
                 == 1
         );
         assert_eq!(v["resources"]["limits"]["cpu"], "1");
+        // And it is sure of that much on a busy node (#305).
+        assert_eq!(v["resources"]["requests"]["cpu"], "1");
         assert_eq!(
             v["gitea"]["config"]["repository"]["DISABLE_DOWNLOAD_SOURCE_ARCHIVES"],
             true
@@ -3236,6 +3335,68 @@ mod tests {
             .unwrap()
             .clone();
         assert!(files["spec"].get("rateLimit").is_none());
+    }
+
+    #[test]
+    fn ai_crawlers_are_turned_away_on_every_route() {
+        let v = settings(None).values();
+        let extra = v["extraDeploy"].as_array().unwrap();
+        let filter = extra
+            .iter()
+            .find(|o| o["kind"] == "HTTPRouteFilter")
+            .unwrap();
+        assert_eq!(filter["metadata"]["name"], CRAWLER_FILTER);
+        assert_eq!(filter["spec"]["directResponse"]["statusCode"], 403);
+        for name in [RELEASE, LONG_ROUTE, ATTACHMENT_ROUTE] {
+            let route = extra
+                .iter()
+                .find(|o| o["kind"] == "HTTPRoute" && o["metadata"]["name"] == name)
+                .unwrap();
+            let rules = route["spec"]["rules"].as_array().unwrap();
+            assert_eq!(rules.len(), 2, "{name}");
+            let refused = &rules[1];
+            assert!(refused.get("backendRefs").is_none(), "{name}");
+            assert_eq!(
+                refused["filters"][0]["extensionRef"]["name"],
+                CRAWLER_FILTER
+            );
+            // The same paths as the route's own rule, and the user agent.
+            let refused = refused["matches"].as_array().unwrap();
+            match rules[0]["matches"].as_array() {
+                Some(own) => {
+                    let paths = |m: &[Value]| m.iter().map(|m| m["path"].clone()).collect();
+                    let (own, refused): (Vec<Value>, Vec<Value>) = (paths(own), paths(refused));
+                    assert_eq!(own, refused, "{name}");
+                }
+                None => assert_eq!(refused[0]["path"]["value"], "/"),
+            }
+            for m in refused {
+                let header = &m["headers"][0];
+                assert_eq!(header["name"], "User-Agent");
+                let agent = format!("^{}$", header["value"].as_str().unwrap());
+                let agent = regex::Regex::new(&agent).unwrap();
+                for crawler in [
+                    "Mozilla/5.0 (Macintosh) Chrome/159.0.0.0 Safari/537.36 (compatible; \
+                     meta-externalagent/1.1 (+https://developers.facebook.com/docs/x))",
+                    "Mozilla/5.0 AppleWebKit/537.36 (compatible; GPTBot/1.2; +https://openai.com)",
+                    "claudebot/1.0",
+                ] {
+                    assert!(agent.is_match(crawler), "{crawler}");
+                }
+                for client in [
+                    "Mozilla/5.0 (X11; Linux x86_64; rv:156.0) Gecko/20100101 Firefox/156.0",
+                    "Mozilla/5.0 (Windows NT 10.0) Chrome/159.0.0.0 Safari/537.36",
+                    "git/2.47.3",
+                    "git-lfs/3.6.1 (GitHub; linux amd64; go 1.23)",
+                    "forgejo-runner/v13.2.1",
+                    "forgejo-cli/0.7.0",
+                    "facebookexternalhit/1.1",
+                    "curl/8.14.1",
+                ] {
+                    assert!(!agent.is_match(client), "{client}");
+                }
+            }
+        }
     }
 
     #[test]

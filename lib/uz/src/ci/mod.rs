@@ -108,8 +108,14 @@ pub const RUNNER_BINARY: &str = "/forgejo-runner";
 pub const CA_BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
 /// Where a job pod has the runner, copied there by its init container.
 const RUNNER_DIR: &str = "/uz-ci-runner";
-/// Where a job pod has its runner's token.
+/// Where a job pod has its runner's token, and the runner's config
+/// ([`runner_config`]).
 const TOKEN_DIR: &str = "/etc/uz-ci";
+/// How often a runner tells Forgejo how its job goes and sends the log's new
+/// lines, so a live log is this far behind. The runner's own default is every
+/// second, two requests each time: a few jobs at once made a fifth of
+/// Forgejo's work (#305).
+const REPORT_INTERVAL: &str = "5s";
 /// How long a job may take unless its pool says otherwise.
 pub const DEFAULT_TIMEOUT: &str = "3h";
 /// The prefix of every runner the controller registers.
@@ -699,7 +705,13 @@ pub fn is_pools_runner(pool: &str, name: &str) -> bool {
         .is_some_and(|rest| rest.split('-').all(|n| n.parse::<u64>().is_ok()))
 }
 
-/// The secret with a job's runner token, and the pod that runs the job.
+/// The runner's config file: what `one-job` has no flag for.
+fn runner_config() -> String {
+    format!("runner:\n  report_interval: {REPORT_INTERVAL}\n")
+}
+
+/// The secret with a job's runner token and config, and the pod that runs
+/// the job.
 pub fn job_objects(
     setup: &Setup,
     pool_name: &str,
@@ -719,10 +731,12 @@ pub fn job_objects(
         "apiVersion": "v1",
         "kind": "Secret",
         "metadata": {"name": name, "namespace": NAMESPACE, "labels": labels},
-        "stringData": {"token": runner.token},
+        "stringData": {"token": runner.token, "config.yaml": runner_config()},
     });
     let mut args = vec![
         "one-job".to_string(),
+        "--config".into(),
+        format!("{TOKEN_DIR}/config.yaml"),
         "--url".into(),
         setup.forgejo_url.clone(),
         "--uuid".into(),
@@ -1215,6 +1229,14 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--label", "debian:host"]));
         assert!(args.windows(2).any(|w| w == ["--uuid", "u-1"]));
         assert!(args.contains(&"--wait"));
+        // It reports every few seconds, not every one (#305).
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--config", "/etc/uz-ci/config.yaml"])
+        );
+        let config = secret["stringData"]["config.yaml"].as_str().unwrap();
+        let config: Value = serde_yaml::from_str(config).unwrap();
+        assert_eq!(config["runner"]["report_interval"], "5s");
         // The token is a file, never an argument.
         assert!(!args.iter().any(|a| a.contains("secret-token")));
         assert_eq!(pod["metadata"]["annotations"][RUNNER], "5");
