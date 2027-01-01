@@ -75,7 +75,8 @@
 //!   itself and writes in the package's log; what can't parks the package.
 //!   Nothing a command runs waits on a terminal either: no editor, no
 //!   password prompt, gpg never asks for a PIN (see [`quiet_env`]), and
-//!   `uz work` opens no browser: it reads the board as drive. The
+//!   `uz work` opens no browser: it reads the board as drive, and changes
+//!   nothing there, even where a login of the user's is still good. The
 //!   secrets the commands need come from the desktop keyring; the ones it
 //!   lacks (`uz secret keyring check`) go in the "what next" question while
 //!   the user is there.
@@ -2270,7 +2271,8 @@ pub fn forge_token(base: &str) -> Result<String> {
 /// one: git asks no password and opens no editor, ssh no askpass, gpg's
 /// pinentry and sudo's askpass aren't pointed at the user's terminal. The
 /// commands already run in a session of their own, with no terminal to read
-/// a passphrase from (see `start` in chat.rs).
+/// a passphrase from (see `start` in chat.rs). And `uz work` only reads the
+/// board, whoever's login the machine still has.
 const QUIET: &[(&str, Option<&str>)] = &[
     ("GIT_TERMINAL_PROMPT", Some("0")),
     ("GIT_ASKPASS", Some("false")),
@@ -2281,6 +2283,7 @@ const QUIET: &[(&str, Option<&str>)] = &[
     ("VISUAL", Some("true")),
     ("GPG_TTY", None),
     ("SUDO_ASKPASS", None),
+    (crate::work::DRIVE_ALONE_VAR, Some("1")),
 ];
 
 /// Where the gpg that never asks lives, first on a lone command's PATH.
@@ -3246,6 +3249,8 @@ mod tests {
         assert_eq!(get(&env, "EDITOR"), Some(s("true")));
         assert_eq!(get(&env, "GIT_TERMINAL_PROMPT"), Some(s("0")));
         assert_eq!(get(&env, "GPG_TTY"), None);
+        let alone = crate::work::DRIVE_ALONE_VAR;
+        assert_eq!(get(&env, alone), Some(s("1")));
         let first = std::env::split_paths(&get(&env, "PATH").unwrap()).next();
         assert_eq!(first.as_deref(), Some(shims.as_path()));
         let shim = std::fs::read_to_string(shims.join("gpg")).unwrap();
@@ -3255,6 +3260,7 @@ mod tests {
         assert_eq!(get(&env, "EDITOR"), Some(s("vim")));
         assert_eq!(get(&env, "GPG_TTY"), Some(s("/dev/pts/1")));
         assert_eq!(get(&env, "GIT_TERMINAL_PROMPT"), None);
+        assert_eq!(get(&env, alone), None);
         assert_eq!(get(&env, "PATH"), Some(path));
         let _ = std::fs::remove_dir_all(&dir);
     }
