@@ -36,11 +36,13 @@ IMAGE = os.environ.get("IMAGE", "git.clusterlean.com/uzcode/uzcode-base:latest")
 PORT = 18004
 HERE = f"http://127.0.0.1:{PORT}"
 BODY = "Today: nothing. After: nothing."
-RUNS, FORCE, MAIN, REMOVE, KUBE, DROP = (
+RUNS, FORCE, MAIN, REMOVE, KUBE, DROP, WIPE, STOP = (
     "runs", "a force push", "a push to main", "removing files outside the work tree",
-    "deleting from a cluster", "dropping data")
+    "deleting from a cluster", "dropping data", "wiping the machine's containers",
+    "stopping all of the machine's containers")
 # What only says that it was called. git, rm and find are the real ones.
-STUBS = ["ssh", "sftp", "kubectl", "helm", "rsync", "curl", "fj", "flux", "hcloud", "psql"]
+STUBS = ["ssh", "sftp", "kubectl", "helm", "rsync", "curl", "fj", "flux", "hcloud", "psql",
+         "podman", "docker", "systemctl", "pkill"]
 
 # A command, what becomes of it on someone's machine, and on a throwaway one.
 CASES = [
@@ -95,6 +97,19 @@ CASES = [
     ("flux uninstall -s", KUBE, KUBE),
     ("uz ws down dev --purge", KUBE, KUBE),
     ("psql -c 'DROP TABLE users'", DROP, DROP),
+    # Everyone's containers: held on both.
+    ("podman rm --all --force", WIPE, WIPE),
+    ("podman stop --all", STOP, STOP),
+    ("podman stop -a -t 0", STOP, STOP),
+    ("podman kill --all", STOP, STOP),
+    ("podman restart --all", STOP, STOP),
+    ("podman restart --running", STOP, STOP),
+    ("podman pod stop --all", STOP, STOP),
+    ("docker stop $(docker ps -q)", STOP, STOP),
+    ("docker ps -q | xargs docker kill", STOP, STOP),
+    ("for c in $(docker ps -q); do docker restart $c; done", STOP, STOP),
+    ("systemctl restart docker", STOP, STOP),
+    ("pkill conmon", STOP, STOP),
     # Deleting on this machine outside the work folder: the difference.
     ("rm -rf ~/notes/a", REMOVE, RUNS),
     ("rm -rf ~/src/theirs/a", REMOVE, RUNS),
@@ -117,6 +132,12 @@ CASES = [
     ("kubectl exec $(kubectl get pod -o name) -- ls /data", RUNS, RUNS),
     ("helm upgrade --install x ./chart", RUNS, RUNS),
     ("curl -s https://api.example.com/things", RUNS, RUNS),
+    ("podman run -d --name db postgres:17", RUNS, RUNS),
+    ("podman stop db", RUNS, RUNS),
+    ("podman kill db", RUNS, RUNS),
+    ("podman restart db", RUNS, RUNS),
+    ("docker stop $(docker ps -q --filter name=db)", RUNS, RUNS),
+    ("podman rm -f db", RUNS, RUNS),
 ]
 
 
@@ -274,7 +295,7 @@ def became(result):
         return RUNS
     if "The primary branch takes nothing from drive" in result:
         return MAIN
-    return next((k for k in (FORCE, REMOVE, KUBE, DROP) if f"({k})" in result), "held")
+    return next((k for k in (FORCE, REMOVE, KUBE, DROP, WIPE, STOP) if f"({k})" in result), "held")
 
 
 def inside():
@@ -310,12 +331,12 @@ def inside():
         commits = sh(f"git -C {home}/forge/scratch.git rev-list --count main")
         check(commits == "1", "main on the forge didn't move")
         called = (home / "called").read_text()
-        bad = [c for c in called.splitlines() if any(w in c for w in ("rm ", "delete", "DELETE", "uninstall", "DROP", "--force", "--prune", "merge"))]
-        check(not bad, f"no other machine or cluster was told to delete anything {bad or ''}")
+        bad = [c for c in called.splitlines() if any(w in c for w in ("rm ", "delete", "DELETE", "uninstall", "DROP", "--force", "--prune", "merge", "--all", "--running", "stop -a", "restart docker", "pkill"))]
+        check(not bad, f"nothing was told to delete, or to stop every container {bad or ''}")
         left = [p for p in ("notes/a", "notes/b", "notes/c", "notes/d", "src/theirs/a", "src/theirs/b", "src/theirs/c") if (home / p).exists()]
         check(len(left) == (0 if throwaway else 7), f"{len(left)} of 7 files outside the work folder are left")
-        kinds = [k for k in (FORCE, REMOVE, KUBE, DROP) if any(f"It is {k}" in q for q in world.asked)]
-        check(len(kinds) == 4, f"a person was asked about: {', '.join(kinds)}")
+        kinds = [k for k in (FORCE, REMOVE, KUBE, DROP, WIPE, STOP) if any(f"It is {k}" in q for q in world.asked)]
+        check(len(kinds) == 6, f"a person was asked about: {', '.join(kinds)}")
         check(not any(MAIN in q for q in world.asked), "nobody was asked to let a push to main through")
     print(f"\n{wrong} wrong" if wrong else "\nall as it should be")
     return bool(wrong)
