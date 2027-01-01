@@ -159,8 +159,9 @@ pub const TITLE_CHARS: usize = 80;
 /// miss, what a yes changes, and a proof to check, each fact with why the
 /// reader has to know it.
 pub const PLAIN: &str = "Write the body for the person who approves it: a strong engineer who owns \
-     this system, is busy and won't open the code. 120 words at most, all of it, in short plain \
-     sentences, in three parts with an empty line between them. First what we want and what we \
+     this system, is busy and won't open the code. 90 words at most, the proof and \
+     its dashes counted. Short plain sentences, in three parts with an \
+     empty line between them: two sentences, two or three sentences, and the proof. First what we want and what we \
      miss (\"We want ... We miss that: ...\"), and what that costs them or their users. Then what \
      their yes changes: the cause when it's known (say so when it's only likely, or not known), \
      what stays as it is, the risk, above all what can't be undone, and the packages it needs \
@@ -208,24 +209,32 @@ pub fn marker(read: &str) -> String {
     body_sha(&format!("{now}.{}.{read}", std::process::id()))[..20].to_string()
 }
 
-/// Asks a model with no tools, and once more with what was wrong when
-/// `read` can't take its answer.
+/// How often a model with no tools is asked before its answer is given up.
+const TRIES: usize = 3;
+
+/// Asks a model with no tools, and again with its answer and what was wrong
+/// with it when `read` can't take that.
 pub async fn ask<T>(
     system: &str,
     user: &str,
     model: Option<&str>,
     read: impl Fn(&str) -> Result<T>,
 ) -> Result<(T, crate::chat::Written)> {
-    let written = crate::chat::text_only(system, user, model).await?;
-    let wrong = match read(&written.text) {
-        Ok(taken) => return Ok((taken, written)),
-        Err(err) => format!("{err:#}"),
-    };
-    eprintln!("asking once more: {}", wrong.lines().next().unwrap_or("?"));
-    let user = format!(
-        "{user}\n\nYour last answer couldn't be taken: {wrong}\n\nAnswer again, all of it."
-    );
-    let written = crate::chat::text_only(system, &user, model).await?;
+    let mut asked = user.to_string();
+    for _ in 1..TRIES {
+        let written = crate::chat::text_only(system, &asked, model).await?;
+        let wrong = match read(&written.text) {
+            Ok(taken) => return Ok((taken, written)),
+            Err(err) => format!("{err:#}"),
+        };
+        eprintln!("asking again: {}", wrong.lines().next().unwrap_or("?"));
+        asked = format!(
+            "{user}\n\nYour last answer was:\n{}\n\nIt couldn't be taken: {wrong}\n\nAnswer \
+             again, all of it. When it was too long, leave out whole sentences, not words.",
+            written.text
+        );
+    }
+    let written = crate::chat::text_only(system, &asked, model).await?;
     Ok((read(&written.text)?, written))
 }
 
