@@ -13,7 +13,7 @@
 # push; with neither it does both. iam/iam is made by `uz kube sync -t iam`,
 # which a new cluster needs once, after the first push. The registry host
 # comes from CONTAINER_REGISTRY (or REGISTRY); without one it's the one the
-# registry's Ingress answers on.
+# registry's HTTPRoute answers on.
 set -euo pipefail
 
 cd "$(dirname "$0")/../../.."
@@ -21,7 +21,7 @@ cd "$(dirname "$0")/../../.."
 step=all
 case ${1:-} in push | rollout) step=$1 && shift ;; esac
 image=localhost/uzcode-iam
-registry=${1:-${CONTAINER_REGISTRY:-${REGISTRY:-$(kubectl -n registry get ingress registry -o jsonpath='{.spec.rules[0].host}')}}}
+registry=$(./scripts/registry-host.sh "${1:-}")
 
 git fetch --quiet origin
 tag=$(git rev-parse --short '@{u}')

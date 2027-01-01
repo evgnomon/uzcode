@@ -110,6 +110,8 @@ pub fn routes(api: Api) -> Api {
         .post("/work/{key}/over-budget", iam::WORK_RUN, over_budget)
         .post("/work/{key}/forge", iam::WORK_RUN, let_in)
         .post("/work/{key}/merge", iam::WORK_RUN, merge)
+        .post("/work/{key}/issues", iam::WORK_RUN, file_issue)
+        .post("/work/{key}/issues/comment", iam::WORK_RUN, say_on_issue)
         .post("/work/{key}/review", iam::WORK_RUN, review)
         .post("/work/{key}/events", iam::WORK_RUN, update)
         .post("/work/{key}/title", iam::WORK_RUN, retitle)
@@ -1118,6 +1120,58 @@ async fn merge(
 }
 
 #[derive(Deserialize)]
+struct IssueIn {
+    /// Without one, the package's own.
+    repo: Option<String>,
+    title: String,
+    #[serde(default)]
+    body: String,
+}
+
+/// An issue drive files for the package it's on, as its own account on the
+/// forge and with a link to the package.
+async fn file_issue(
+    State(app): State<Arc<App>>,
+    drive: Drive,
+    Path(key): Path<String>,
+    Json(input): Json<IssueIn>,
+) -> AppResult<Json<work_forge::Written>> {
+    let package = app
+        .store
+        .work_package_on(&key, drive.by(), "written for")
+        .await?;
+    let repo = input.repo.as_deref();
+    Ok(Json(
+        work_forge::file_issue(&app, &package, repo, &input.title, &input.body).await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct IssueSaidIn {
+    /// `owner/name#N`.
+    issue: String,
+    body: String,
+    #[serde(default)]
+    close: bool,
+}
+
+/// Drive's word on an issue, for the package it's on: the same way.
+async fn say_on_issue(
+    State(app): State<Arc<App>>,
+    drive: Drive,
+    Path(key): Path<String>,
+    Json(input): Json<IssueSaidIn>,
+) -> AppResult<Json<work_forge::Written>> {
+    let package = app
+        .store
+        .work_package_on(&key, drive.by(), "written for")
+        .await?;
+    Ok(Json(
+        work_forge::say_on_issue(&app, &package, &input.issue, &input.body, input.close).await?,
+    ))
+}
+
+#[derive(Deserialize)]
 struct ReviewIn {
     summary: String,
     /// What drive made: its commits, its session.
@@ -1793,6 +1847,27 @@ mod tests {
             .await;
         let why = answer.body["detail"].as_str().unwrap();
         assert!(why.contains("no forge account"), "{why}");
+        for (tail, body) in [
+            ("/issues", json!({"title": "It's broken"})),
+            (
+                "/issues/comment",
+                json!({"issue": "a/b#1", "body": "Done."}),
+            ),
+        ] {
+            let refused = StatusCode::CONFLICT;
+            let answer = b
+                .step(
+                    "drive",
+                    post.clone(),
+                    &path(tail),
+                    Some(body),
+                    iam::WORK_RUN,
+                    refused,
+                )
+                .await;
+            let why = answer.body["detail"].as_str().unwrap();
+            assert!(why.contains("can't write on issues"), "{why}");
+        }
         let summary = json!({
             "summary": "added them",
             "links": [{"kind": "commit", "target": "uzcode/uzcode@bb9e5a17"}],
@@ -2228,6 +2303,11 @@ mod tests {
             ("/alive", json!({})),
             ("/forge", json!({})),
             ("/merge", json!({})),
+            ("/issues", json!({"title": "It's broken"})),
+            (
+                "/issues/comment",
+                json!({"issue": "a/b#1", "body": "Done."}),
+            ),
         ] {
             let refused = uz("dev-2", &path(tail), body.clone()).await;
             assert_eq!(
@@ -2752,12 +2832,20 @@ mod tests {
                 ".config/uzcode/agent.yaml",
                 format!("model: fake/m\nproviders:\n  fake:\n    base_url: {model}/v1\n"),
             );
+            // An fj that only says what it was called with.
+            write("bin/fj", "#!/bin/sh\necho \"fj ran: $*\"\n".into());
+            let bin = home.path().join("bin");
+            let runs = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+            std::fs::set_permissions(bin.join("fj"), runs).unwrap();
+            let path = std::env::var_os("PATH").unwrap();
+            let path = std::iter::once(bin).chain(std::env::split_paths(&path));
+            let path = std::env::join_paths(path).unwrap();
             let log = std::fs::File::create(home.path().join("log")).unwrap();
             let uz = std::process::Command::new(uz)
                 .args(["--drive", "--silent"])
                 .current_dir(home.path())
                 .env_clear()
-                .env("PATH", std::env::var_os("PATH").unwrap())
+                .env("PATH", path)
                 .env("HOME", home.path())
                 .env("UZ_API", api)
                 .env("UZ_FORGE", &real.url)
@@ -2834,6 +2922,19 @@ mod tests {
                 bash("git push -q origin wp-1-say-hello; echo own $?"),
                 ("drive", json!({"action": "merge"})),
                 bash("git fetch -q && git show origin/trunk:hello && echo live $?"),
+                // On issues it's itself too, never whoever fj is signed
+                // in as here.
+                (
+                    "drive",
+                    json!({"action": "issue", "title": "It's broken", "body": "Look."}),
+                ),
+                (
+                    "drive",
+                    json!({"action": "comment", "issue": format!("{site}#2"), "body": "Done.",
+                           "close": true}),
+                ),
+                bash("fj issue create --body no hers; echo fj $?"),
+                bash("fj issue view 2; echo read $?"),
             ]
         })
         .await;
@@ -2859,7 +2960,19 @@ mod tests {
         let session = b.call("owner", &Method::GET, &path, None).await.body;
         let session = session.to_string();
         let merged = format!("merged {repo}#1");
-        for said in ["hook 1", "forge 1", "own 0", &merged, "live 0"] {
+        let filed = format!("filed {repo}#2 as uz-drive");
+        for said in [
+            "hook 1",
+            "forge 1",
+            "own 0",
+            &merged,
+            "live 0",
+            &filed,
+            "fj 1",
+            "drive issue files one",
+            "fj ran: issue view 2",
+            "read 0",
+        ] {
             assert!(session.contains(said), "{said}: {session}");
         }
         assert!(
@@ -2867,6 +2980,18 @@ mod tests {
             "the token is on the board"
         );
         assert_ne!(real.tip(&repo, "trunk").await, before, "not merged");
+        let path = format!("/repos/{repo}/issues?state=all&type=issues");
+        let issues = real.ok("boss", Method::GET, &path, Value::Null).await;
+        let [issue] = &issues.as_array().unwrap()[..] else {
+            panic!("{issues:#}")
+        };
+        assert_eq!(issue["user"]["login"], "uz-drive");
+        assert_eq!(
+            (&issue["state"], &issue["comments"]),
+            (&json!("closed"), &json!(1))
+        );
+        let link = format!("{}/work?wp=WP-1", t.app.settings.console_url);
+        assert!(issue["body"].as_str().unwrap().contains(&link), "{issue:#}");
         let events = b.events("WP-1").await;
         assert!(
             !events.iter().any(|e| e.kind == work::EventKind::Decision),

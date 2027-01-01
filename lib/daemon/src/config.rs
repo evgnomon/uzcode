@@ -174,11 +174,17 @@ impl Config {
     /// called - after the first `uz net mesh export`/`import`/`forward`, the
     /// config file is owned by uz net mesh's own commands.
     pub fn save(&self, path: &str) -> Result<()> {
+        self.save_under("", path)
+    }
+
+    /// [`Config::save`], with `header`, comment lines, on top.
+    pub fn save_under(&self, header: &str, path: &str) -> Result<()> {
         self.validate()?;
 
         ensure_private_dir(path)?;
 
         let body = toml::to_string(self).with_ctx(|| format!("encode {path}"))?;
+        let body = format!("{header}{body}");
 
         let tmp = format!("{path}.tmp");
         let write = || -> Result<()> {

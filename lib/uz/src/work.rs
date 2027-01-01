@@ -9,7 +9,13 @@
 //! The login is IAM's public client `uz-work` (PKCE, back to the loopback
 //! address, see [`crate::login`]); the API takes tokens made out to it next
 //! to the console's. Its tokens are kept in
-//! `~/.cache/uzcode/iam/<iam>.uz-work.json` and refreshed from there.
+//! `~/.cache/uzcode/iam/<iam>.uz-work.json` and refreshed from there. Once
+//! IAM won't refresh them the browser opens, but only with someone at the
+//! terminal: anywhere else the command fails at once and says so.
+//!
+//! In a command drive runs, what only reads the board goes with drive's own
+//! API key (`work.read`), so it needs nobody's login. What changes it still
+//! takes the user's: drive does nothing here under its own name.
 //!
 //! Where things are, each a flag three ways (see [`crate::flag`]):
 //!
@@ -29,7 +35,7 @@ use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::login::{self, Login};
+use crate::login::{self, Kept, Login};
 
 pub mod budget;
 pub mod draft;
@@ -39,6 +45,15 @@ pub mod stats;
 /// IAM's client for `uz work`: public, back to the loopback address, for
 /// whoever holds `work.read`.
 pub const CLIENT_ID: &str = "uz-work";
+
+/// Where the board is that drive is on, in the commands it runs (see
+/// [`Board::new`]). Not a flag: drive sets it, and it holds no secret.
+pub const DRIVE_BOARD_VAR: &str = "UZ_DRIVE_BOARD";
+
+/// Set in the commands uz runs while it drives alone: there `uz work` only
+/// reads, whoever's login is still kept on the machine (see [`Board::call`]).
+/// Not a flag either: drive sets it.
+pub const DRIVE_ALONE_VAR: &str = "UZ_DRIVE_ALONE";
 
 /// The kinds of link `uz work link` takes, and what each is to the API.
 pub const LINK_KINDS: [(&str, &str, Option<&str>); 6] = [
@@ -388,27 +403,115 @@ pub fn edge_refused(api: &str, status: StatusCode, answer: &Value) -> Option<Str
 /// The board on one API, with the user's login at IAM.
 pub struct Board {
     api: String,
-    login: Login,
+    /// `None` when drive reads the board and no IAM is known here.
+    login: Option<Login>,
+    /// Drive's API key, in a command drive runs: it reads with it.
+    drive: Option<String>,
+    here: Here,
     http: reqwest::Client,
 }
 
+/// Who runs the command.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Here {
+    /// Someone at a terminal: a login may open the browser.
+    Someone,
+    /// A script, or uz on a turn the user asked for.
+    Nobody,
+    /// uz driving alone: it reads the board, and changes nothing there.
+    DriveAlone,
+}
+
+impl Here {
+    fn find() -> Here {
+        let alone = std::env::var_os(DRIVE_ALONE_VAR).is_some_and(|v| !v.is_empty());
+        Here::of(alone, login::someone_here())
+    }
+
+    /// Alone wins: a terminal a command makes for itself has nobody at it.
+    fn of(alone: bool, someone: bool) -> Here {
+        match (alone, someone) {
+            (true, _) => Here::DriveAlone,
+            (false, true) => Here::Someone,
+            (false, false) => Here::Nobody,
+        }
+    }
+}
+
+/// Who a call is made as.
+enum As<'a> {
+    /// The user, with an access token from IAM.
+    User(&'a str),
+    /// uz-drive, with its API key.
+    Drive(&'a str),
+}
+
+/// The board `drive` is on, when it's drive running this command: what
+/// [`DRIVE_BOARD_VAR`] says, unless someone is at the terminal.
+fn drives_board(here: Here) -> Option<String> {
+    std::env::var(DRIVE_BOARD_VAR)
+        .ok()
+        .filter(|api| here != Here::Someone && !api.is_empty())
+}
+
 impl Board {
+    /// The board as the flags or the user config say. Drive's own needs no
+    /// IAM to be read, so where none is known (a workspace) it's still found.
+    pub fn find(
+        api: Option<String>,
+        iam_host: Option<String>,
+        iam_client: Option<String>,
+        context: Option<String>,
+    ) -> Result<Board> {
+        let elsewhere = api.is_some() || context.is_some();
+        let here = Here::find();
+        match Where::find(api, iam_host, iam_client, context) {
+            Ok(at) => Board::new(at),
+            Err(err) => match drives_board(here) {
+                Some(api) if !elsewhere => {
+                    let drive = crate::providers::drive_api_key().ok_or(err)?;
+                    Ok(Board::with(api, None, Some(drive), here))
+                }
+                _ => Err(err),
+            },
+        }
+    }
+
+    /// The board at `at`. Drive's key goes to drive's own board only.
     pub fn new(at: Where) -> Result<Board> {
         let keep_as = format!("{}.{}", login::keep_name(&at.iam)?, at.client);
+        let login = Login {
+            issuer: at.iam,
+            client_id: at.client,
+            keep_as,
+            passkey: false,
+            keyring: false,
+            tool: "uz work".into(),
+        };
+        let here = Here::find();
+        let drive = drives_board(here)
+            .filter(|api| *api == at.api)
+            .and_then(|_| crate::providers::drive_api_key());
+        Ok(Board::with(at.api, Some(login), drive, here))
+    }
+
+    fn with(api: String, login: Option<Login>, drive: Option<String>, here: Here) -> Board {
         // graviola is pure Rust, see `kube::cloudflare::client`.
         let _ = rustls_graviola::default_provider().install_default();
-        Ok(Board {
-            api: at.api,
-            login: Login {
-                issuer: at.iam,
-                client_id: at.client,
-                keep_as,
-                passkey: false,
-                keyring: false,
-                tool: "uz work".into(),
-            },
+        Board {
+            api,
+            login,
+            drive,
+            here,
             http: reqwest::Client::new(),
-        })
+        }
+    }
+
+    fn user(&self) -> Result<&Login> {
+        self.login.as_ref().context(
+            "this takes a person's login, and no IAM is known here to log in at: pass \
+             --iam-host IAM_HOST",
+        )
     }
 
     pub fn api(&self) -> &str {
@@ -416,21 +519,30 @@ impl Board {
     }
 
     pub fn iam(&self) -> &str {
-        &self.login.issuer
+        self.login.as_ref().map_or("no IAM", |l| l.issuer.as_str())
     }
 
-    pub async fn login(&self) -> Result<()> {
-        self.login.login(&self.http).await.map(|_| ())
+    /// Logs in in the browser; an error at once with nobody there to see it.
+    pub async fn login(&self) -> Result<Kept> {
+        let login = self.user()?;
+        if self.here != Here::Someone {
+            bail!(
+                "this takes your login at {}, which ran out (or there was none yet), and nobody \
+                 is at a terminal to log in: run `uz work login` in one",
+                login.issuer
+            );
+        }
+        login.login(&self.http).await
     }
 
     pub fn logout(&self) -> Result<bool> {
-        self.login.forget()
+        self.user()?.forget()
     }
 
-    /// One call with `token`: the status and the body (`null` for none).
+    /// One call as `who`: the status and the body (`null` for none).
     async fn send(
         &self,
-        token: &str,
+        who: As<'_>,
         method: &Method,
         path: &str,
         body: Option<&Value>,
@@ -438,8 +550,11 @@ impl Board {
         let mut request = self
             .http
             .request(method.clone(), format!("{}{path}", self.api))
-            .bearer_auth(token)
             .timeout(Duration::from_secs(30));
+        request = match who {
+            As::User(token) => request.bearer_auth(token),
+            As::Drive(key) => request.header("x-api-key", key),
+        };
         if let Some(body) = body {
             request = request.json(body);
         }
@@ -457,27 +572,58 @@ impl Board {
         Ok((status, value))
     }
 
-    /// Calls the API, logging in again once when the token won't do.
+    /// Drive's key, when it's drive that runs this and the call only reads
+    /// the board.
+    fn reads_as_drive(&self, method: &Method, path: &str) -> Option<&str> {
+        let board = path == "/work" || path.starts_with("/work/") || path.starts_with("/work?");
+        self.drive
+            .as_deref()
+            .filter(|_| *method == Method::GET && board)
+    }
+
+    /// Calls the API as the user, logging in again once when the token won't
+    /// do; drive reads as itself. While it drives alone that's all it does:
+    /// a login the user left on the machine isn't their yes to anything.
     pub async fn call(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value> {
-        let mut token = self.login.token(&self.http).await?.access_token;
-        let mut fresh = false;
-        loop {
-            let (status, answer) = self.send(&token, &method, path, body.as_ref()).await?;
-            if status == StatusCode::UNAUTHORIZED && !fresh {
-                token = self.login.login(&self.http).await?.access_token;
-                fresh = true;
-                continue;
-            }
-            if status.is_success() {
-                return Ok(answer);
-            }
-            if let Some(why) = edge_refused(&self.api, status, &answer) {
-                bail!("{why}");
-            }
-            match answer["detail"].as_str() {
-                Some(detail) => bail!("{detail}"),
-                None => bail!("{} answered {status}: {answer}", self.api),
-            }
+        if self.here == Here::DriveAlone && method != Method::GET {
+            bail!(
+                "uz works alone here, so it only reads the board: approving, answering, \
+                 accepting and editing are for a person, in their own terminal or on the \
+                 console. What uz may do on the board is in its `drive` tool"
+            );
+        }
+        let body = body.as_ref();
+        if let Some(key) = self.reads_as_drive(&method, path) {
+            let (status, answer) = self.send(As::Drive(key), &method, path, body).await?;
+            return self
+                .taken(status, answer)
+                .context("reading the board as uz-drive");
+        }
+        let kept = match self.user()?.kept_token(&self.http).await? {
+            Some(kept) => kept,
+            None => self.login().await?,
+        };
+        let token = As::User(&kept.access_token);
+        let (mut status, mut answer) = self.send(token, &method, path, body).await?;
+        if status == StatusCode::UNAUTHORIZED {
+            let kept = self.login().await?;
+            let token = As::User(&kept.access_token);
+            (status, answer) = self.send(token, &method, path, body).await?;
+        }
+        self.taken(status, answer)
+    }
+
+    /// The API's `answer`, or its no as an error.
+    fn taken(&self, status: StatusCode, answer: Value) -> Result<Value> {
+        if status.is_success() {
+            return Ok(answer);
+        }
+        if let Some(why) = edge_refused(&self.api, status, &answer) {
+            bail!("{why}");
+        }
+        match answer["detail"].as_str() {
+            Some(detail) => bail!("{detail}"),
+            None => bail!("{} answered {status}: {answer}", self.api),
         }
     }
 
@@ -1311,6 +1457,128 @@ mod tests {
             ],
             "people": {"u-ada": "ada", "u-bob": "bob", "u-drive": "uz-drive"},
         })
+    }
+
+    /// An API that says who called it, and how. It knows drive's key alone.
+    async fn api() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use axum::http::{HeaderMap, Method, StatusCode, Uri};
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        let answer = move |method: Method, uri: Uri, headers: HeaderMap| {
+            let who = match (headers.get("x-api-key"), headers.get("authorization")) {
+                (Some(key), None) if key == "drives" => "drive",
+                (None, Some(_)) => "user",
+                _ => "nobody",
+            };
+            seen.lock().unwrap().push(format!("{who} {method} {uri}"));
+            async move {
+                match who {
+                    "drive" => (StatusCode::OK, package().to_string()),
+                    _ => (
+                        StatusCode::UNAUTHORIZED,
+                        json!({"detail": "no"}).to_string(),
+                    ),
+                }
+            }
+        };
+        let app = axum::Router::new().fallback(answer);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (api, calls)
+    }
+
+    /// A login nothing is kept for, as one that ran out.
+    fn ran_out() -> Login {
+        Login {
+            issuer: "https://iam.example.com".into(),
+            client_id: CLIENT_ID.into(),
+            keep_as: format!("test-none-{}", std::process::id()),
+            passkey: false,
+            keyring: false,
+            tool: "uz work".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn drive_reads_the_board_as_itself_and_changes_nothing() {
+        let (api, calls) = api().await;
+        let taken = || std::mem::take(&mut *calls.lock().unwrap());
+        for login in [Some(ran_out()), None] {
+            let board = Board::with(api.clone(), login, Some("drives".into()), Here::Nobody);
+            assert_eq!(board.show("WP-3").await.unwrap()["key"], "WP-3");
+            board.list(Some("parked")).await.unwrap();
+            board.stats().await.unwrap();
+            let reads = ["/work/WP-3", "/work?state=parked", "/work/stats"];
+            assert_eq!(taken(), reads.map(|path| format!("drive GET {path}")));
+            // What changes it, and what the user may do, take the user.
+            let err = board.post("WP-3", "approve", json!({})).await.unwrap_err();
+            assert!(err.to_string().contains("login"), "{err}");
+            board.permissions().await.unwrap_err();
+            board.login().await.unwrap_err();
+            assert!(taken().is_empty());
+        }
+    }
+
+    /// A login that's still good is there for the taking on a machine the
+    /// user works on too: drive alone leaves it, a turn of the user's has it.
+    #[tokio::test]
+    async fn drive_alone_never_changes_the_board_with_the_users_login() {
+        let (api, calls) = api().await;
+        let taken = || std::mem::take(&mut *calls.lock().unwrap());
+        let good = Login {
+            keep_as: format!("test-good-{}", std::process::id()),
+            ..ran_out()
+        };
+        good.keep(&Kept {
+            access_token: "a-persons".into(),
+            expires_at: Utc::now() + chrono::Duration::hours(1),
+            refresh_token: None,
+        })
+        .unwrap();
+        let board = |here| {
+            let login = Login {
+                keep_as: good.keep_as.clone(),
+                ..ran_out()
+            };
+            Board::with(api.clone(), Some(login), Some("drives".into()), here)
+        };
+        let alone = board(Here::DriveAlone);
+        alone.show("WP-3").await.unwrap();
+        assert_eq!(taken(), ["drive GET /work/WP-3"]);
+        for action in ["approve", "answer", "accept", "reopen", "comment", "plan"] {
+            let err = alone.post("WP-3", action, json!({})).await.unwrap_err();
+            assert!(err.to_string().contains("only reads"), "{action}: {err}");
+        }
+        alone.edit("WP-3", json!({})).await.unwrap_err();
+        alone.propose(json!({})).await.unwrap_err();
+        assert!(taken().is_empty());
+        // The same login, on a turn someone asked for.
+        let asked = board(Here::Nobody);
+        asked.post("WP-3", "approve", json!({})).await.unwrap_err();
+        assert_eq!(taken(), ["user POST /work/WP-3/approve"]);
+        good.forget().unwrap();
+    }
+
+    #[test]
+    fn a_terminal_made_for_a_command_has_nobody_at_it() {
+        assert_eq!(Here::of(true, true), Here::DriveAlone);
+        assert_eq!(Here::of(true, false), Here::DriveAlone);
+        assert_eq!(Here::of(false, true), Here::Someone);
+        assert_eq!(Here::of(false, false), Here::Nobody);
+    }
+
+    #[tokio::test]
+    async fn a_script_whose_login_ran_out_stops_at_once() {
+        let (api, calls) = api().await;
+        let board = Board::with(api, Some(ran_out()), None, Here::Nobody);
+        let show = board.show("WP-3");
+        let soon = tokio::time::timeout(Duration::from_secs(5), show).await;
+        let err = soon.expect("it waits for a browser").unwrap_err();
+        let err = err.to_string();
+        assert!(err.contains("https://iam.example.com"), "{err}");
+        assert!(err.contains("`uz work login`"), "{err}");
+        assert!(calls.lock().unwrap().is_empty());
     }
 
     #[test]

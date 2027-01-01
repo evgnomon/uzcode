@@ -626,6 +626,15 @@ pub fn drive_key() -> Option<String> {
     parse_settings(&text).ok()?.drive_api_key
 }
 
+/// uz-drive's API key: `UZ_DRIVE_API_KEY` (`drive_api_key:` under `uz:`),
+/// else [`drive_key`].
+pub fn drive_api_key() -> Option<String> {
+    crate::flag::value(None, "--drive-api-key")
+        .or_else(drive_key)
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty())
+}
+
 /// Keeps `key` as uz-drive's API key, `drive_api_key:`.
 pub fn save_drive_key(key: &str) -> Result<PathBuf> {
     update(|top| {

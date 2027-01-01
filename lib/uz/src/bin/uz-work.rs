@@ -9,7 +9,7 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
-use uz::work::{self, Board, Where};
+use uz::work::{self, Board};
 
 /// Work packages, drive's control plane, from your terminal.
 ///
@@ -330,7 +330,7 @@ enum Command {
         print: bool,
     },
     /// Log in at IAM in the browser (the other commands do it when they
-    /// need to).
+    /// need to). Only at a terminal: a script gets an error at once.
     Login,
     /// Forget the kept token.
     Logout,
@@ -426,8 +426,7 @@ fn confirm(question: &str) -> Result<bool> {
 async fn run(cli: Cli) -> Result<()> {
     // The API and IAM over rustls, with the pure-Rust provider.
     let _ = rustls_graviola::default_provider().install_default();
-    let at = Where::find(cli.api, cli.iam_host, cli.iam_client, cli.context)?;
-    let board = Board::new(at)?;
+    let board = Board::find(cli.api, cli.iam_host, cli.iam_client, cli.context)?;
     let out = match cli.command.unwrap_or(Command::List { state: None }) {
         Command::List { state } => {
             let state = state.as_deref().map(work::state_name).transpose()?;

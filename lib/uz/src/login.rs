@@ -55,6 +55,13 @@ pub struct Kept {
     pub refresh_token: Option<String>,
 }
 
+/// Whether someone sees a browser that opens for a login: they're at this
+/// command's terminal. A script, a timer or drive has none.
+pub fn someone_here() -> bool {
+    use std::io::IsTerminal;
+    std::io::stdin().is_terminal() || std::io::stderr().is_terminal()
+}
+
 /// What a name or an address of IAM's is kept under: its host, and its
 /// port when it has one (`localhost_8100`).
 pub fn keep_name(issuer: &str) -> Result<String> {
@@ -170,7 +177,7 @@ impl Login {
         serde_json::from_str(&text).ok()
     }
 
-    fn keep(&self, kept: &Kept) -> Result<()> {
+    pub(crate) fn keep(&self, kept: &Kept) -> Result<()> {
         use std::io::Write;
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
         if self.keyring {

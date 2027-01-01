@@ -15,6 +15,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Config } from "./config.js";
 import { safeNext } from "../src/lib/safe-next.js";
+import { hostOf, LINK_METAS, OURS, type Links } from "../src/lib/links.js";
 import { loginUrl } from "../src/lib/login.js";
 import { lockedPage, UPGRADE, type Membership } from "../src/lib/membership.js";
 
@@ -69,15 +70,27 @@ export async function whoIs(config: Config, cookie: string | undefined, fetchApi
   }
 }
 
-/** The page's HTML with the settings its scripts read in it, those that are set. */
-export function withSettings(html: string, { apiUrl, servicesUrl }: Pick<Config, "apiUrl" | "servicesUrl">): string {
-  const metas = Object.entries({ [API_META]: apiUrl, [SERVICES_META]: servicesUrl })
-    .filter(([, value]) => value)
-    .map(([name, value]) => {
-      const escaped = value!.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
-      return `\n    <meta name="${name}" content="${escaped}" />`;
-    });
-  return html.replace("<head>", () => `<head>${metas.join("")}`);
+const escaped = (s: string) => s.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
+
+/**
+ * Our links in a page rendered ahead of time (src/prerender.tsx), which can't
+ * know another owner's: the repository's, as it is or going on into it, the
+ * place its label names, and the notice's.
+ */
+const RENDERED = new RegExp([`${OURS.repo}(?=["/])`, hostOf(OURS.repo), `(?<=href=")${OURS.privacy}(?=")`].join("|").replaceAll(".", "\\."), "g");
+
+/** `html` with `links` where it has ours, in one go, so none is taken for another. */
+function withLinks(html: string, { repo, privacy }: Links): string {
+  const theirs: Record<string, string> = { [OURS.repo]: repo, [hostOf(OURS.repo)]: hostOf(repo), [OURS.privacy]: privacy };
+  return html.replace(RENDERED, (ours) => escaped(theirs[ours]!));
+}
+
+/** The page's HTML with the settings its scripts read in it, those that are set, and the owner's links. */
+export function withSettings(html: string, { apiUrl, servicesUrl, links }: Pick<Config, "apiUrl" | "servicesUrl" | "links">): string {
+  const own = (Object.keys(OURS) as (keyof Links)[]).filter((k) => links[k] !== OURS[k]);
+  const settings = [[API_META, apiUrl], [SERVICES_META, servicesUrl], ...own.map((k) => [LINK_METAS[k], links[k]])];
+  const metas = settings.filter(([, value]) => value).map(([name, value]) => `\n    <meta name="${name}" content="${escaped(value!)}" />`);
+  return withLinks(html, links).replace("<head>", () => `<head>${metas.join("")}`);
 }
 
 /**
@@ -93,6 +106,8 @@ export function createApp(config: Config, clientDir: string, fetchApi: Fetch = f
   };
 
   app.get("/healthz", (c) => c.text("ok"));
+  // Which version this is, for anyone, and nothing else about the server.
+  app.get("/version", (c) => c.json({ version: config.version }, 200, { "cache-control": "no-store" }));
 
   // The shell's terminal (restty) runs WebAssembly and puts <style>s of
   // its own in the page, so that page, and only it, allows both. It is
@@ -121,6 +136,9 @@ export function createApp(config: Config, clientDir: string, fetchApi: Fetch = f
   // address is a setting; without one the page is gone, a 404 as any other.
   const { servicesUrl } = config;
   if (servicesUrl) app.get(OLD_PRICING, (c) => c.redirect(servicesUrl));
+  // Nor is our privacy notice anyone else's: theirs, when they have one.
+  const { privacy } = config.links;
+  if (privacy !== OURS.privacy) app.get(OURS.privacy, (c) => c.redirect(privacy));
   for (const path of MEMBERS) {
     app.get(path, async (c, next) => {
       const who = await whoIs(config, c.req.header("cookie"), fetchApi);

@@ -5,7 +5,7 @@ Copyright (C) The uzcode Authors (see AUTHORS)
 
 # ADR-0008: No environment, no action
 
-- **Status:** Proposed. Accepting WP-97 accepts it.
+- **Status:** Accepted
 - **Date:** 2026-12-31
 - **Deciders:** Hamed Ghasemzadeh
 - **Issue:** #298

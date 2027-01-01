@@ -159,6 +159,11 @@ that runs on the controllers and keeps every node group
   that calls home hands it to uzcode.ai, whose Groups page shows it as it
   changes, with a button to rotate a group or one node.
 
+- **Knows who left.** Next to that status it keeps a book of the cluster's
+  addresses: whose each one is, and since when it's gone (for 400 days). A
+  provider gives an address to someone else soon after, so `uz net forget`
+  reads the book to clear out what your machine still has for the old server.
+
 Two copies run on controllers in two locations; the one holding the
 `uz-autoscaler` Lease acts. Its finalizer keeps a deleted Node until its
 server is powered off and gone, so with no autoscaler running, a

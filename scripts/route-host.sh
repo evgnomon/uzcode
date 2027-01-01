@@ -6,9 +6,9 @@
 #
 #   route-host.sh NAMESPACE ROUTE ROLE
 #
-# Without one it says why: no kubectl here, a cluster that can't be read, or
-# a route that isn't there, which alone means `uz kube sync -t ROLE` hasn't
-# run. A uz that deploys goes by that (WP-48).
+# Without one it says why: no kubectl here, a cluster that can't be read, a
+# route that names no host, or a route that isn't there, which alone means
+# `uz kube sync -t ROLE` hasn't run. A uz that deploys goes by that (WP-48).
 set -euo pipefail
 
 namespace=$1 route=$2 role=$3
@@ -19,7 +19,12 @@ if ! command -v kubectl >/dev/null; then
 fi
 said=$(mktemp)
 trap 'rm -f "$said"' EXIT
-if kubectl -n "$namespace" get httproute "$route" -o jsonpath='{.spec.hostnames[0]}' 2>"$said"; then
+if host=$(kubectl -n "$namespace" get httproute "$route" -o jsonpath='{.spec.hostnames[0]}' 2>"$said"); then
+  if [ -z "$host" ]; then
+    echo "$namespace/$route is on the cluster but names no host: run \`uz kube sync -t $role\`, then deploy again" >&2
+    exit 1
+  fi
+  echo "$host"
   exit 0
 fi
 why=$(<"$said")

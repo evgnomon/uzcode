@@ -6,8 +6,8 @@
 //! the permission along with the handler, checks it before the handler
 //! runs, and won't add a route that names none unless it's listed:
 //!
-//! - [`PUBLIC`]: anyone, logged in or not: the health check, the install
-//!   script, signing up and logging in, OpenID Connect's discovery, keys,
+//! - [`PUBLIC`]: anyone, logged in or not: the health check, the version,
+//!   the install script, signing up and logging in, OpenID Connect's discovery, keys,
 //!   token and userinfo, the routes a host calls with its own secret (register, heartbeat, the relay socket), so a customer's
 //!   hosts keep running whatever their owner holds; and the ones that take
 //!   a signed ticket for one thing, whose permission was checked when the
@@ -69,6 +69,7 @@ impl From<&'static str> for Need {
 pub const PUBLIC: &[(&str, &str)] = &[
     ("GET", "/"),
     ("GET", "/health"),
+    ("GET", "/version"),
     ("GET", "/hosts/install"),
     // Logging in at IAM, and back.
     ("GET", "/auth/login"),

@@ -251,6 +251,16 @@ What runs in your cluster has its own names in `kube.yaml`:
 and the rest (`uz kube sync -h`). `uz kube sync` tells the autoscaler and
 the console's API about your `uzcode_repo` as well.
 
+The links on the console and the sign-in pages follow those names, so your
+people stay with you: work packages open on your `forgejo_host`, "Source on
+..." is your `uzcode_repo`, and the sign-in pages go to your `console_host`.
+One thing only you can write is your privacy notice. Tell the console where it
+is, or your people get the one of uzcode.ai:
+
+```sh
+uz kube sync -t console -e console_privacy_url=https://example.com/privacy
+```
+
 It runs on GLM 5.3 Flash, which is quick, cheap and good at everyday
 work, and stays on one model for the whole session: each line is a single
 request, so replies start fast. Want another? Type `uz agent model` and pick one in
@@ -799,7 +809,7 @@ switching scripts over to the `uz` commands is a good idea.
 | `uz db resources configmap` | `uz-db-resources-configmap` | `confmap` |
 | `uz db resources schema` | `uz-db-resources-schema` | `k8s_ddl` |
 | `uz db resources pods` | `uz-db-resources-pods` | `mkpod` |
-| `uz net mesh` | `uz-net-mesh` | |
+| `uz net mesh`, `firewall`, `forget` | `uz-net-mesh`, `uz-net-firewall`, `uz-net-forget` | |
 | `uz net ipsec`, `dig` | `uz-net-ipsec`, `uz-net-dig` | `ipmesh`, `diga` |
 | `uz daemon install`, `reload` | `uz-daemon-ctl install`, `reload` | |
 | `uz vm` | `uz-vm-local`, arguments and all; with `--provider`, built in (see below) | `vm` |
@@ -850,7 +860,12 @@ Each step is a call to the API with your own login at IAM (the browser
 opens the first time; the token is kept and refreshed), so the package's
 log names you and IAM's `work.*` permissions decide what you may do.
 Nobody at the terminal? `uz work approve WP-3 --sha <sha256>` approves only
-if the body is still the one you read. The API is `--api` (`UZ_API`,
+if the body is still the one you read. And once your login has run out, a
+script stops right there and says so, instead of waiting for a browser nobody
+sees: `uz work login` in a terminal, and it goes on. Drive doesn't need you for
+looking things up: it reads the board with its own access. Reading is all it
+does there: while it works alone, `uz work` won't approve, answer, accept or
+edit, even if your own login is still good on that machine. The API is `--api` (`UZ_API`,
 `api:`), else `api.<console_host>` of your cluster; IAM is `--iam-host`,
 else its `iam_host`.
 
@@ -877,12 +892,22 @@ uz work accept WP-3                     # done; merges what still waited for you
 uz work reopen WP-3 'and a test for it' # another turn on the same branch
 ```
 
+And when a summary says it's live, uz went and looked. It asks the server
+which version it runs (`https://api.example.com/version`, answering
+`{"version": "0.4.15-63-gc03ec057"}`), checks that the package's work is in
+that one, and puts the version in the summary. Give your own servers such a
+page and you get the same.
+
 Your `main` (or `master`, or whatever you call it) takes nothing from drive
 in any other way, and the forge itself sees to that: the account gets into a
 repository only once a package names it, isn't on the list of who may push to
 or merge into its primary branch, and is out again when no open package needs
 it. Your own checkouts, git settings and logins stay yours, as drive keeps
-its checkouts to itself. `uz kube sync -t console` makes the account, on a
+its checkouts to itself. Issues work the same way: when uz files one or says
+something on one while it drives, it's `uz-drive` who wrote it, with a link
+to the package it was for, so what has your name on it is always yours. Your
+`fj` login only reads for it, and where its own account can't write, uz says
+so and leaves it. `uz kube sync -t console` makes the account, on a
 cluster with `forgejo_host`.
 
 You don't have to tell uz what's next. It takes the project with the highest
@@ -1136,6 +1161,24 @@ uz vm firewall uc5 --provider upcloud --json   # the provider's own objects
 Each firewall shows what it applies to (servers, tags, label selectors), its
 rules and what happens to traffic no rule matches. It works on Hetzner Cloud
 firewalls and UpCloud's per-server rules.
+
+Addresses get reused. The autoscaler replaces a server, the provider gives
+its address to someone else, or to the next server you rent, and an old ssh
+entry or mesh route here would still treat it as the one you had.
+`uz net forget` clears that up:
+
+```sh
+uz net forget --dry-run     # what it would forget, and what it leaves to you
+uz net forget               # forget it
+uz sync -t net_forget       # do that every hour (or list net_forget under sync:)
+```
+
+It doesn't guess: your cluster keeps a book of its servers' addresses and
+when each left, and only those count. What uz wrote itself goes (ssh entries,
+mesh routes, a node's part in the inventory). Anything you wrote or changed
+stays, and is listed so you can decide. Your ssh settings are copied to
+`~/.local/state/uzcode/ssh-copies` first. Host keys in `known_hosts` are
+ssh's, so they're listed too, with the command that takes each one out.
 
 Volumes have a way of outliving what they were made for: a test cluster
 deleted before its claims, a server removed with a volume on it. Each one

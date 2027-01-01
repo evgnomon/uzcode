@@ -3,7 +3,8 @@
 
 //! `uz-kube-context`: `uz kube context`, see [`uz::kube::login`].
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+use base64::Engine;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -44,6 +45,21 @@ enum Command {
         /// IAM, as `uz kube login` takes it.
         #[arg(long, value_name = "HOST")]
         iam_host: Option<String>,
+        /// Make it the current context.
+        #[arg(long)]
+        switch: bool,
+        /// The cluster's address, for `uz kube connect`, which has the
+        /// cluster from a controller instead of a context. The context is
+        /// written only once the login gets in there.
+        #[arg(long, hide = true, value_name = "URL", conflicts_with = "from",
+              requires_all = ["ca", "cluster"])]
+        server: Option<String>,
+        /// Its CA, PEM in base64.
+        #[arg(long, hide = true, value_name = "BASE64", requires = "server")]
+        ca: Option<String>,
+        /// Its id.
+        #[arg(long, hide = true, value_name = "ID", requires = "server")]
+        cluster: Option<String>,
     },
 }
 
@@ -77,11 +93,40 @@ async fn run(cli: Cli) -> Result<()> {
         replace,
         api,
         iam_host,
+        switch,
+        server,
+        ca,
+        cluster,
     } = cli.command;
     let file = match kubeconfig {
         Some(file) => file,
         None => login::local_kubeconfig()?,
     };
+    if let (Some(url), Some(ca), Some(cluster)) = (server, ca, cluster) {
+        let ca = base64::engine::general_purpose::STANDARD
+            .decode(ca)
+            .context("the cluster's CA isn't base64")?;
+        let server = Server {
+            url,
+            ca,
+            logs_in: Some(cluster.clone()),
+        };
+        let at = Where::find(
+            api,
+            iam_host,
+            Some(login::CLIENT_ID.into()),
+            Some(name.clone()),
+        )?;
+        let place = Place {
+            api: at.api,
+            iam: at.iam,
+            cluster,
+        };
+        let (who, nodes) = place.get_in(&server).await?;
+        login::add_context(&file, &name, &server, &place, replace, switch).await?;
+        println!("{name} logs in with `uz kube login`, as {who}: {nodes} nodes answer to it");
+        return Ok(());
+    }
     let (from, server) = match from {
         Some(from) => {
             let server = Server::of(&from).await?;
@@ -110,7 +155,7 @@ async fn run(cli: Cli) -> Result<()> {
             None => login::cluster_id(&from).await?,
         },
     };
-    login::add_context(&file, &name, &server, &place, replace).await?;
+    login::add_context(&file, &name, &server, &place, replace, switch).await?;
     println!(
         "{name} in {} talks to {} and logs in with `uz kube login`",
         file.display(),

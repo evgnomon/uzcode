@@ -62,6 +62,15 @@ pub(super) struct Way {
     pub branch: String,
 }
 
+/// What the board wrote on an issue for drive.
+#[derive(Debug, serde::Deserialize)]
+pub(super) struct Written {
+    /// `owner/name#N`.
+    pub issue: String,
+    pub url: String,
+    pub login: String,
+}
+
 /// The branch the work on `package` goes to, in every repository: the one
 /// the board named as it was taken, `wp-42-pages-load-fast`. A board from
 /// before that names none, and has it by its key alone.
@@ -127,14 +136,10 @@ pub(super) fn runner() -> Result<&'static Runner> {
 }
 
 fn find_runner() -> Result<Runner> {
-    let key = crate::flag::value(None, "--drive-api-key")
-        .or_else(crate::providers::drive_key)
-        .map(|k| k.trim().to_string())
-        .filter(|k| !k.is_empty())
-        .context(
-            "drive has no API key: `uz work drive-key` issues uz-drive's (it's kept as \
-             drive_api_key: in agent.yaml; UZ_DRIVE_API_KEY wins over it)",
-        )?;
+    let key = crate::providers::drive_api_key().context(
+        "drive has no API key: `uz work drive-key` issues uz-drive's (it's kept as \
+         drive_api_key: in agent.yaml; UZ_DRIVE_API_KEY wins over it)",
+    )?;
     let api = match crate::flag::value(None, "--api") {
         Some(api) => crate::login::address(&api)?,
         None => crate::work::Where::find(None, None, None, None)?.api,
@@ -152,6 +157,11 @@ fn patience(path: &str) -> Duration {
 }
 
 impl Runner {
+    /// The board's API.
+    pub(super) fn api(&self) -> &str {
+        &self.api
+    }
+
     pub(super) fn new(api: String, key: String, worker: &str, machine: &str) -> Runner {
         // With the model lists cached, this is the first client uz makes, so
         // the provider is installed here too, see `kube::cloudflare::client`.
@@ -322,6 +332,40 @@ impl Runner {
         Ok(merged
             .filter_map(|m| m.as_str().map(str::to_string))
             .collect())
+    }
+
+    /// Has an issue filed for the package this uz is on, as drive's own
+    /// account on the forge, in `repo` or the package's own.
+    pub(super) async fn file_issue(
+        &self,
+        key: &str,
+        repo: Option<&str>,
+        title: &str,
+        body: &str,
+    ) -> Result<Written> {
+        let path = format!("/work/{}/issues", package_key(key)?);
+        let new = json!({"repo": repo, "title": title, "body": body});
+        self.written(&path, new).await
+    }
+
+    /// Has `body` said on `issue` (`owner/name#N`) the same way, and the
+    /// issue closed when `close`.
+    pub(super) async fn say_on_issue(
+        &self,
+        key: &str,
+        issue: &str,
+        body: &str,
+        close: bool,
+    ) -> Result<Written> {
+        let path = format!("/work/{}/issues/comment", package_key(key)?);
+        let said = json!({"issue": issue, "body": body, "close": close});
+        self.written(&path, said).await
+    }
+
+    async fn written(&self, path: &str, body: Value) -> Result<Written> {
+        let answer = self.call(Method::POST, path, Some(body)).await?;
+        serde_json::from_value(answer.unwrap_or_default())
+            .context("the board didn't say what it wrote")
     }
 
     /// Writes drive's word in the package's log.
@@ -833,6 +877,10 @@ pub(super) fn prompt(
          an outside party, money) or needs something only a person has: drive park with the \
          question and its options, finish what you can without it, and end your turn; the \
          package waits for an answer on the board.\n\n\
+         What you make in a cluster only to look or to try (a pod, a namespace) gets {key}'s \
+         number in its name, like {scratch}-test. uz sees by that it's yours, and lets you \
+         delete it with a plain `kubectl delete` and the names written out. Clean those up \
+         yourself; they're never a question.\n\n\
          This uz has: {}. The board gave you this package because it names no need beyond \
          that, but it may take more than it says. When something fails, first find out \
          whether it's missing here: a script that hides that kubectl isn't installed says \
@@ -859,6 +907,12 @@ pub(super) fn prompt(
          gets there goes through drive merge. git has its token already: never look for it, \
          print it or write it anywhere. When the work touches another repository the package \
          names, drive repo lets you in there.\n\n\
+         What you write on an issue comes from that account too, never from the login of this \
+         machine's user: drive issue files one, drive comment says something on one and can \
+         close it, and each links to {key} by itself. Where a repository's rules have you file, \
+         comment on or close an issue with fj or the forge's API, this is what it means here; fj \
+         only reads. When the board says it can't write somewhere, say so in your summary and \
+         leave it at that.\n\n\
          Finish it all the way yourself: build, test, commit, push the branch (git push origin \
          {branch}), then call drive merge. It opens a pull request from {branch} in each \
          repository, and merges it once its checks pass. Where a repository's own rules end a \
@@ -866,7 +920,10 @@ pub(super) fn prompt(
          fetch, then deploy, install and prove what the body or the repository's rules ask \
          for, from the primary branch. The approval is the yes to all of that: merging, \
          pushing, deploying and installing this package's work is never a question, not for \
-         drive park and not for your summary. When drive merge says what's in the way (a \
+         drive park and not for your summary. After a deploy, call drive live with the \
+         addresses of the servers it went to: uz asks each which version it runs and puts \
+         what it saw in your summary. Only what it saw there is live: of a server that doesn't \
+         say its version, say that nobody saw which one it runs. When drive merge says what's in the way (a \
          conflict, a check that fails or still runs), see to it and call it again. When the \
          work needs that of another approved package that isn't merged yet, merge its branch \
          into yours. Only when the body, or a person's word on the package, says that someone \
@@ -885,6 +942,7 @@ pub(super) fn prompt(
         answers(package),
         handed_back(package) + &ended_early(package),
         has.join(", "),
+        scratch = key.to_lowercase().replace('-', ""),
         branch = branch(package),
         login = trace::LOGIN,
     )
@@ -1011,6 +1069,16 @@ pub(super) fn runway_prompt(coming: &[Value], has: &[String]) -> String {
         has.join(", "),
         entries(coming, 3000, 30_000)
     )
+}
+
+/// When uz first took a package, by the board's clock.
+pub(super) fn first_taken(package: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
+    let events = package["events"].as_array()?;
+    events
+        .iter()
+        .filter(|e| e["kind"] == "transition" && e["to_state"] == "in_progress")
+        .filter_map(|e| e["at"].as_str()?.parse().ok())
+        .min()
 }
 
 /// How many turns uz has taken on a package: each time it went to
@@ -1356,7 +1424,9 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("You push as uz-drive"), "{out}");
+        assert!(out.contains("drive issue files one"), "{out}");
         assert!(out.contains("then call drive merge"), "{out}");
+        assert!(out.contains("After a deploy, call drive live"), "{out}");
         assert!(out.contains("is never a question"), "{out}");
         assert!(out.contains("accepting WP-7 merges it"), "{out}");
     }

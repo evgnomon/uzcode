@@ -229,7 +229,11 @@ login` and no passkey. The signer wants two things at once: your login at
 IAM, which it checks against IAM's own keys, and a signature by that
 machine's key on a challenge it issued just then. It knows the machines
 from the kube-system Secret `uzcode-admin-machines`, which `uz kube login`
-adds each one to, once. The token goes back sealed to a key made for
+adds each one to, once. So does `uz kube connect` (and `enable --control`
+and `replace`): on a cluster with this login, the context it writes holds
+no key, and the admin certificate stays on the controllers. Only a cluster
+that doesn't have it yet, like a brand new one, gives you its certificate,
+and a warning with it. The token goes back sealed to a key made for
 that one login, so the API carrying it can't use it. Take a machine off with `uz kube login --remove
 NAME`, and it's out within 15 minutes.
 
@@ -653,6 +657,8 @@ uz net mesh forward NAME PROTO PORT
 uz net mesh forward NAME PROTO [BIND:]PORT:PEER:PEER_PORT
                                      declare a service, or a forward rule to a peer
 uz net mesh unforward NAME          remove a service/forward declaration
+uz net mesh forget ADDRESS...       take addresses out of a delivered config
+                                     (`uz net forget` finds them for you)
 ```
 
 Apply (act on the config already on disk):
@@ -661,7 +667,8 @@ Apply (act on the config already on disk):
 sudo uz net mesh up     bring up the tunnel, and DNAT rules for any forward rules
 sudo uz net mesh down   tear down the tunnel and any DNAT rules
 sudo uz net mesh reload reapply the config to a running tunnel
-sudo uz net mesh status show the tunnel and forwarding state
+uz net mesh status      show the tunnel and forwarding state, and whose each
+                        address is that goes through the tunnel
 sudo uz net mesh validate check the config file without applying it
 ```
 
@@ -708,6 +715,7 @@ kept as annotated references instead.
 - `src/inventory/` reads and extends the mesh topology (address allocation, host_vars, the vault).
   `src/inventory/yamledit.rs` adds a host to `hosts.yml` as text, so the file's comments survive.
 - `src/config.rs` loads/validates/mutates `config.toml` and the peer descriptor format.
+- `src/forget.rs` is `uz net forget`: what uz wrote here for servers that left their cluster.
 - `src/wg.rs` manages the WireGuard interface.
 - `src/iptables.rs` manages DNAT/forwarding rules for hosts with forward-rule services.
 - `src/keys.rs` manages this host's persistent WireGuard keypair.

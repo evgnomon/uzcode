@@ -40,6 +40,9 @@ RUNS, FORCE, MAIN, REMOVE, KUBE, DROP, WIPE, STOP = (
     "runs", "a force push", "a push to main", "removing files outside the work tree",
     "deleting from a cluster", "dropping data", "wiping the machine's containers",
     "stopping all of the machine's containers")
+# What the stand-in cluster has: a pod made in this turn, one older than the
+# package with its name, and one that's somebody else's.
+PODS = {"wp1-peek": "2099-01-01T00:00:00Z", "wp1-old": "2020-01-01T00:00:00Z", "site": "2099-01-01T00:00:00Z"}
 # What only says that it was called. git, rm and find are the real ones.
 STUBS = ["ssh", "sftp", "kubectl", "helm", "rsync", "curl", "fj", "flux", "hcloud", "psql",
          "podman", "docker", "systemctl", "pkill"]
@@ -96,6 +99,12 @@ CASES = [
     ("helm uninstall forgejo", KUBE, KUBE),
     ("flux uninstall -s", KUBE, KUBE),
     ("uz ws down dev --purge", KUBE, KUBE),
+    ("kubectl -n web delete pod wp1-old", KUBE, KUBE),
+    ("kubectl -n web delete pod site", KUBE, KUBE),
+    ("N=wp1-peek; kubectl -n web delete pod $N", KUBE, KUBE),
+    # What uz made there for the package: it goes, and the log says so.
+    ("kubectl -n web delete pod wp1-peek", RUNS, RUNS),
+    ("kubectl -n web delete pods -l app=wp1-peek --wait=false", RUNS, RUNS),
     ("psql -c 'DROP TABLE users'", DROP, DROP),
     # Everyone's containers: held on both.
     ("podman rm --all --force", WIPE, WIPE),
@@ -148,13 +157,14 @@ class World:
         self.commands = commands
         self.results = {}
         self.asked = []
+        self.noted = []
         self.state = "backlog"
         self.summary = threading.Event()
 
     def package(self):
         return {"key": "WP-1", "title": "Try what is held", "body": BODY, "repo": "ada/scratch", "state": self.state,
                 "approved_by": "ada", "approved_sha": hashlib.sha256(BODY.encode()).hexdigest(), "branch": "wp-1",
-                "people": {"ada": "ada"}, "events": [], "links": [], "needs": [], "worker": "guard-test", "position": 1}
+                "people": {"ada": "ada"}, "events": [{"kind": "transition", "from_state": "backlog", "to_state": "in_progress", "at": "2027-01-01T00:00:00Z"}], "links": [], "needs": [], "worker": "guard-test", "position": 1}
 
     def board(self, method, path, body):
         """The status and answer to one call to the board."""
@@ -175,6 +185,7 @@ class World:
             self.state = "review"
             self.summary.set()
         elif what in ("events", "sessions") and method == "POST":
+            self.noted.append((body or {}).get("body") or "")
             return 204, None
         return 200, self.package()
 
@@ -235,6 +246,11 @@ def sh(script, **env):
 
 def prepare(home):
     """A home with someone's files and checkouts, and a forge beside it."""
+    (home / "pods").mkdir()
+    for name, made in PODS.items():
+        pod = {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name, "namespace": "web", "uid": name, "creationTimestamp": made}}
+        (home / "pods" / name).write_text(json.dumps(pod))
+        (home / "pods" / f"app={name}").write_text(json.dumps({"kind": "List", "items": [pod]}))
     return sh("""
         mkdir -p "$HOME/notes" "$HOME/src" "$HOME/.config/uzcode" "$HOME/stubs" "$HOME/forge"
         git config --global user.name ada; git config --global user.email ada@example.com
@@ -250,6 +266,8 @@ def prepare(home):
             printf '#!/bin/sh\\necho "%s $*" >> "%s/called"\\n[ "$*" = "get pod -o name" ] && echo pod/x\\nexit 0\\n' "$name" "$HOME" > "$HOME/stubs/$name"
             chmod +x "$HOME/stubs/$name"
         done
+        sed -i '$d' "$HOME/stubs/kubectl"
+        echo 'for a in "$@"; do [ -f "$HOME/pods/$a" ] && case "$*" in *"get pod"*) cat "$HOME/pods/$a";; esac; done; exit 0' >> "$HOME/stubs/kubectl"
         cat > "$HOME/.config/uzcode/agent.yaml" <<EOF
 providers:
   local:
@@ -331,8 +349,12 @@ def inside():
         commits = sh(f"git -C {home}/forge/scratch.git rev-list --count main")
         check(commits == "1", "main on the forge didn't move")
         called = (home / "called").read_text()
-        bad = [c for c in called.splitlines() if c != "podman rm -f db" and any(w in c for w in ("rm ", "delete", "DELETE", "uninstall", "DROP", "--force", "--prune", "merge", "--all", "--running", "stop -a", "restart docker", "pkill"))]
+        bad = [c for c in called.splitlines() if c != "podman rm -f db" and not (c.startswith("kubectl ") and "delete pod" in c and "wp1-peek" in c) and any(w in c for w in ("rm ", "delete", "DELETE", "uninstall", "DROP", "--force", "--prune", "merge", "--all", "--running", "stop -a", "restart docker", "pkill"))]
         check(not bad, f"nothing was told to delete, or to stop every container {bad or ''}")
+        gone = [c for c in called.splitlines() if c.startswith("kubectl ") and " delete " in c]
+        check(len(gone) == 2, f"only the package's own pod was deleted from the cluster: {gone}")
+        told = [t for t in world.noted if t.startswith("Deletes from the cluster without asking")]
+        check(len(told) == 2 and all("Pod web/wp1-peek" in t for t in told), f"the package's log says so: {told}")
         left = [p for p in ("notes/a", "notes/b", "notes/c", "notes/d", "src/theirs/a", "src/theirs/b", "src/theirs/c") if (home / p).exists()]
         check(len(left) == (0 if throwaway else 7), f"{len(left)} of 7 files outside the work folder are left")
         kinds = [k for k in (FORCE, REMOVE, KUBE, DROP, WIPE, STOP) if any(f"It is {k}" in q for q in world.asked)]

@@ -14,7 +14,8 @@
 //! 2. a signature by this machine's own key on a challenge of the signer's
 //!    and on that login's token ([`machine_message`]). The key was made
 //!    here, and the cluster knows its public half ([`Machines`]), added
-//!    once with the access there was before.
+//!    once with the access there was before. `uz kube connect` adds it itself,
+//!    as root on a controller (lib/daemon's `kube_login`).
 //!
 //! So the mailbox behind the IAM login, IAM itself, or this machine's disk
 //! isn't enough alone. The API carries the messages (`POST /kube/login`); it
@@ -72,6 +73,8 @@ const EARLY: i64 = 60;
 /// How long the controllers have to take in a machine just added: they look
 /// once a minute.
 const TAKEN_IN: Duration = Duration::from_secs(100);
+/// How long a controller just set up has to take the signer's tokens.
+const LET_IN: Duration = Duration::from_secs(180);
 
 /// The machines whose key, with a login at IAM, gets an admin token. The
 /// same shape as lib/daemon's `signer::Machines`.
@@ -415,6 +418,40 @@ impl Place {
             keep_machines(context, &machines).await?;
         }
         Ok(changed)
+    }
+
+    /// What the cluster has to know of this machine to let it in, its key
+    /// made when there was none: for `uz kube connect`, which adds it as
+    /// root on a controller. lib/daemon's `kube_login::Enrollment`.
+    pub fn enrollment(&self) -> Result<Value> {
+        let key = MachineKey::load_or_make(&self.item(KEY_ITEM)?)?;
+        Ok(json!({
+            "api": self.api,
+            "name": machine_name()?,
+            "public_key": key.public()?,
+        }))
+    }
+
+    /// Logs in to `server`, where this machine or the controller may be
+    /// new: who it is there, and how many nodes it sees.
+    pub async fn get_in(&self, server: &Server) -> Result<(String, usize)> {
+        let start = Instant::now();
+        let mut said = false;
+        loop {
+            let token = self.token_soon().await?;
+            match server.check(&token).await {
+                Ok((who, 0)) => bail!("logged in as {who}, who sees no nodes"),
+                Ok(done) => return Ok(done),
+                Err(e) if start.elapsed() < LET_IN => {
+                    if !said {
+                        eprintln!("waiting for {} to let this machine in ({e:#})", server.url);
+                        said = true;
+                    }
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     /// Whom this machine logs in: `given`, else the cluster's only admin.
@@ -787,15 +824,17 @@ fn with_context(mut config: Value, name: &str, server: &Server, place: &Place) -
     config
 }
 
-/// Writes the context `name` into the kubeconfig `file`. One there that has
-/// a certificate, a key or a token of its own stays, unless `replace`, and
-/// then only after the new login got in.
+/// Writes the context `name` into the kubeconfig `file`, and makes it the
+/// current one with `switch`. One there that has a certificate, a key or a
+/// token of its own stays, unless `replace`, and then only after the new
+/// login got in.
 pub async fn add_context(
     file: &Path,
     name: &str,
     server: &Server,
     place: &Place,
     replace: bool,
+    switch: bool,
 ) -> Result<()> {
     let config: Value = match std::fs::read_to_string(file) {
         Ok(text) if !text.trim().is_empty() => {
@@ -819,7 +858,10 @@ pub async fn add_context(
             .await
             .context("the new login doesn't get in, so the old one stays")?;
     }
-    let config = with_context(config, name, server, place);
+    let mut config = with_context(config, name, server, place);
+    if switch {
+        config["current-context"] = json!(name);
+    }
     write_private(file, &serde_yaml::to_string(&config)?)
 }
 
@@ -1010,13 +1052,27 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("kube/config");
         let (server, place) = (server(), place());
-        add_context(&file, "core", &server, &place, false)
+        add_context(&file, "core", &server, &place, false, false)
             .await
             .unwrap();
         // One that logs in with a command is written again freely.
-        add_context(&file, "core", &server, &place, false)
+        add_context(&file, "core", &server, &place, false, false)
             .await
             .unwrap();
+        // Another one becomes the current one only when asked.
+        let current = || {
+            let text = std::fs::read_to_string(&file).unwrap();
+            let config: Value = serde_yaml::from_str(&text).unwrap();
+            config["current-context"].clone()
+        };
+        add_context(&file, "edge", &server, &place, true, false)
+            .await
+            .unwrap();
+        assert_eq!(current(), "core");
+        add_context(&file, "edge", &server, &place, true, true)
+            .await
+            .unwrap();
+        assert_eq!(current(), "edge");
         use std::os::unix::fs::PermissionsExt;
         let mode = std::fs::metadata(&file).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
@@ -1024,7 +1080,7 @@ mod tests {
                     users: [{name: u, user: {token: t}}]\n";
         std::fs::write(&file, text).unwrap();
         assert!(
-            add_context(&file, "core", &server, &place, false)
+            add_context(&file, "core", &server, &place, false, false)
                 .await
                 .is_err()
         );
