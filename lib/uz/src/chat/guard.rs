@@ -19,8 +19,8 @@
 //! - dropping data: `DROP`/`TRUNCATE`/`DELETE FROM` without `WHERE` to a
 //!   database client, `dropdb`, redis' `FLUSHALL`, `mkfs`, `wipefs`, `dd` to a
 //!   device, deleting buckets and volumes;
-//! - resetting the container system or removing all containers at once (see
-//!   [`containers`]).
+//! - resetting the container system, and removing or stopping all containers
+//!   at once (see [`containers`]).
 //!
 //! The command line is read the way bash would split it: at `;`, `&&`, `|`
 //! and newlines, into `$(...)`, `bash -c`, `eval`, `ssh` and `kubectl exec`,
@@ -49,16 +49,18 @@ pub(super) enum Kind {
     Kube,
     Drop,
     Containers,
+    Stop,
 }
 
 impl Kind {
-    pub(super) const ALL: [Kind; 6] = [
+    pub(super) const ALL: [Kind; 7] = [
         Kind::Force,
         Kind::Main,
         Kind::Remove,
         Kind::Kube,
         Kind::Drop,
         Kind::Containers,
+        Kind::Stop,
     ];
 
     /// Its name in the mark on the issue.
@@ -70,6 +72,7 @@ impl Kind {
             Kind::Kube => "kube-delete",
             Kind::Drop => "drop-data",
             Kind::Containers => "wipe-containers",
+            Kind::Stop => "stop-containers",
         }
     }
 
@@ -82,6 +85,7 @@ impl Kind {
             Kind::Kube => "deleting from a cluster",
             Kind::Drop => "dropping data",
             Kind::Containers => "wiping the machine's containers",
+            Kind::Stop => "stopping all of the machine's containers",
         }
     }
 }
@@ -188,7 +192,7 @@ pub(super) fn check(line: &str, cwd: &Path, world: &dyn World) -> Vec<Refusal> {
     let mut found = read(false);
     // Some takes whole commands to see: what follows a `$(...)`, as in
     // `kubectl exec $(...) -- rm`, what a variable or function holds, and
-    // which list of containers goes into which removal.
+    // which list of containers goes into which removal or stop.
     for r in read(true) {
         if !found.contains(&r) {
             found.push(r);
@@ -312,12 +316,21 @@ impl Checker<'_> {
                     .into(),
             );
         }
+        if flow.stops {
+            self.refuse(
+                Kind::Stop,
+                "it stops every container of a list of them all, other work's too; stop yours \
+                 by name"
+                    .into(),
+            );
+        }
         // What a `bash -c` or `ssh` around this line does.
         self.step = if flow.prints {
             Some(containers::Step::Lists)
         } else {
-            let removes = Some(containers::Step::Removes);
-            removes.filter(|_| steps.contains(&removes))
+            [containers::Step::Removes, containers::Step::Stops]
+                .into_iter()
+                .find(|s| steps.contains(&Some(*s)))
         };
         if self.sql
             && let Some(m) = dropping().find(&line.to_lowercase())
@@ -503,6 +516,8 @@ impl Checker<'_> {
         // A command in a variable uz can't follow may be podman.
         if self.whole && (containers::tool(name) || first.starts_with('$')) {
             self.container(name, w);
+        } else if self.whole {
+            self.contained(containers::machine(name, args));
         }
         if let Some((kind, why)) = away::read(name, args) {
             self.refuse(kind, why);
@@ -602,10 +617,15 @@ impl Checker<'_> {
                 None => args.push(a.clone()),
             }
         }
-        match containers::read(name, &args) {
+        self.contained(containers::read(name, &args));
+    }
+
+    /// Takes in what a command does to containers.
+    fn contained(&mut self, found: containers::Found) {
+        match found {
             containers::Found::Nothing => {}
             containers::Found::Step(step) => self.step = Some(step),
-            containers::Found::Refused(why) => self.refuse(Kind::Containers, why),
+            containers::Found::Refused(kind, why) => self.refuse(kind, why),
         }
     }
 
