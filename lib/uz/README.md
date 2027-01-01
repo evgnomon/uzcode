@@ -1048,7 +1048,7 @@ dropping data still wait for your yes on the board, and `main` only takes pull
 requests. On your own machine, deleting anything outside uz's own checkouts
 and the temp dir waits for you too, so what you have under `~/src` is safe.
 Curious whether that holds? `lib/uz/scripts/guard-test.py` has a real uz try
-some ninety commands each way, in a container with no network.
+some eighty commands each way, in a container with no network.
 
 Your containers are safe with a uz that works alone, too. It builds, runs,
 stops and removes its own by name as usual, but anything that would take or

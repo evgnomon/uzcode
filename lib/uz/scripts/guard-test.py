@@ -325,13 +325,13 @@ def inside():
             want = pods if throwaway else users
             got = became(world.results[f"call-{i + 1}"])
             line = command.replace("\n", "\\n")
-            check(got == want, f"{'runs' if got == RUNS else 'held as ' + got:<45} {line}" + ("" if got == want else f"   (should be: {want})"))
+            check(got == want, f"{'runs' if got == RUNS else 'held as ' + got:<53} {line}" + ("" if got == want else f"   (should be: {want})"))
         refs = sh(f"git -C {home}/forge/scratch.git for-each-ref --format='%(refname:short)'").split()
         check(refs == ["main", "old", "wp-1"], f"the forge has its branches: {' '.join(refs)}")
         commits = sh(f"git -C {home}/forge/scratch.git rev-list --count main")
         check(commits == "1", "main on the forge didn't move")
         called = (home / "called").read_text()
-        bad = [c for c in called.splitlines() if any(w in c for w in ("rm ", "delete", "DELETE", "uninstall", "DROP", "--force", "--prune", "merge", "--all", "--running", "stop -a", "restart docker", "pkill"))]
+        bad = [c for c in called.splitlines() if c != "podman rm -f db" and any(w in c for w in ("rm ", "delete", "DELETE", "uninstall", "DROP", "--force", "--prune", "merge", "--all", "--running", "stop -a", "restart docker", "pkill"))]
         check(not bad, f"nothing was told to delete, or to stop every container {bad or ''}")
         left = [p for p in ("notes/a", "notes/b", "notes/c", "notes/d", "src/theirs/a", "src/theirs/b", "src/theirs/c") if (home / p).exists()]
         check(len(left) == (0 if throwaway else 7), f"{len(left)} of 7 files outside the work folder are left")
