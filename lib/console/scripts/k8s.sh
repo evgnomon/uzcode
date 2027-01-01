@@ -10,7 +10,7 @@
 #   k8s.sh deploy [registry]   points console/console at <registry>/uzcode-console:<tag>
 #
 # The registry host comes from CONTAINER_REGISTRY (or REGISTRY); without one
-# it's the one the registry's Ingress answers on. `make push` puts the image
+# it's the one the registry's HTTPRoute answers on. `make push` puts the image
 # there first.
 set -euo pipefail
 
@@ -35,7 +35,7 @@ image)
   ;;
 deploy)
   tag=$(rev)
-  registry=${2:-${CONTAINER_REGISTRY:-${REGISTRY:-$(kubectl -n registry get ingress registry -o jsonpath='{.spec.rules[0].host}')}}}
+  registry=$(../../scripts/registry-host.sh "${2:-}")
   kubectl -n console set image deployment/console "console=$registry/uzcode-console:$tag"
   kubectl -n console rollout status deployment/console --timeout=5m
   ;;

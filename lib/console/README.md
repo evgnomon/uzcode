@@ -75,7 +75,7 @@ leaves out), pushes it as `<sha>` and `latest`, points `console/console` at
 The steps also run on their own: `make image`, `make push`, `make rollout`.
 
 `make push` reads the registry host from `CONTAINER_REGISTRY` (falling back
-to the `registry` Ingress's host if it's unset), logs podman in with the
+to the `registry` HTTPRoute's host if it's unset), logs podman in with the
 login the cluster keeps in the `registry-auth` secret (namespace `registry`)
 and pushes `<sha>` and `latest`.
 

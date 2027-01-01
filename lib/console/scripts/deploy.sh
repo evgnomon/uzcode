@@ -10,19 +10,19 @@
 #
 # Run it from anywhere, with kubectl pointing at the cluster. The registry
 # host comes from CONTAINER_REGISTRY (or REGISTRY); without one it's the one
-# the registry's Ingress answers on.
+# the registry's HTTPRoute answers on.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
 # First, so a machine that can't deploy says so.
 host=$(../../scripts/route-host.sh console console console)
+registry=$(../../scripts/registry-host.sh "${1:-}")
 
 # A console whose features new hosts' uzcoded can't do yet isn't shipped.
 ./scripts/uzcoded.sh
 
 image=localhost/uzcode-console
-registry=${1:-${CONTAINER_REGISTRY:-${REGISTRY:-$(kubectl -n registry get ingress registry -o jsonpath='{.spec.rules[0].host}')}}}
 
 git fetch --quiet origin
 tag=$(git rev-parse --short '@{u}')
