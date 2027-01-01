@@ -1240,7 +1240,10 @@ What that sets up:
 - kubectl goes through the bastion, never straight to a controller:
   `uz kube connect` (and `enable --control`) only writes a kubeconfig
   when a bastion passes 6443 on to the controller and this machine is in
-  the mesh, so its traffic to 6443 rides the tunnel.
+  the mesh, so its traffic to 6443 rides the tunnel. The context logs in
+  with `uz kube login` where the cluster offers it; the admin certificate
+  goes into a kubeconfig only from a cluster that doesn't yet, with a
+  warning.
 - The bastion takes WireGuard only from its allow-list:
   `uz net firewall wg-from bastion home.example.net 198.51.100.0/24`.
   Addresses, CIDRs and DNS names (a home router's DDNS name); the daemon

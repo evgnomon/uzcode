@@ -229,7 +229,11 @@ login` and no passkey. The signer wants two things at once: your login at
 IAM, which it checks against IAM's own keys, and a signature by that
 machine's key on a challenge it issued just then. It knows the machines
 from the kube-system Secret `uzcode-admin-machines`, which `uz kube login`
-adds each one to, once. The token goes back sealed to a key made for
+adds each one to, once. So does `uz kube connect` (and `enable --control`
+and `replace`): on a cluster with this login, the context it writes holds
+no key, and the admin certificate stays on the controllers. Only a cluster
+that doesn't have it yet, like a brand new one, gives you its certificate,
+and a warning with it. The token goes back sealed to a key made for
 that one login, so the API carrying it can't use it. Take a machine off with `uz kube login --remove
 NAME`, and it's out within 15 minutes.
 

@@ -25,6 +25,7 @@ use uz_daemon::flags::{usage_of, wants_help};
 use uz_daemon::inventory::{self, Inventory, KUBE_CONTROLLER, KUBE_WORKER};
 use uz_daemon::kube::{self, Settings};
 use uz_daemon::kube_groups;
+use uz_daemon::kube_login::{self, Enrollment, Offer};
 use uz_daemon::remote::{Target, inventory_host};
 use uz_daemon::setup::BINARY_PATH;
 use uz_daemon::{bail, err};
@@ -90,12 +91,21 @@ starts it, and keeps it running.
                               switch kubectl to it. kubectl goes through
                               the bastion, never straight to HOST: this
                               machine has to be in the mesh, and a
-                              bastion has to pass 6443 on to HOST
+                              bastion has to pass 6443 on to HOST. The
+                              context logs in with `uz kube login`: this
+                              machine is added to the cluster's list, and
+                              no key goes into the kubeconfig. Only a
+                              cluster that doesn't offer that yet (no oidc
+                              in its controllers' group) gives its admin
+                              certificate, with a warning. So do enable
+                              --control and replace
       --name NAME             the context's name (default: HOST)
       --server ADDRESS        the address kubectl uses (default: the
                               API's Floating IP when the controllers'
                               group has one, else the one ssh reaches
                               HOST by)
+      --admin ID              which of the cluster's admins you are, when
+                              it has a few and this machine is new to it
   login                       log kubectl in with no credential on disk:
                               your login at IAM and a key in this
                               machine's keyring, both. `uz kube login -h`
@@ -307,6 +317,13 @@ fn run(args: &[String]) -> Result<()> {
 /// on PATH. It only returns when that cannot be run.
 fn hand_over(program: &str, args: &[String]) -> Result<()> {
     use std::os::unix::process::CommandExt;
+    let err = sibling(program).args(args).exec();
+    bail!("running {program}: {err}")
+}
+
+/// `program`, next to this executable or on PATH.
+fn sibling(program: &str) -> Command {
+    use std::os::unix::process::CommandExt;
     let beside = std::env::current_exe()
         .ok()
         .and_then(|exe| Some(exe.parent()?.join(program)))
@@ -315,8 +332,8 @@ fn hand_over(program: &str, args: &[String]) -> Result<()> {
         Some(path) => Command::new(path),
         None => Command::new(program),
     };
-    let err = cmd.arg0(program).args(args).exec();
-    bail!("running {program}: {err}")
+    cmd.arg0(program);
+    cmd
 }
 
 /// Positional words and `(--flag, value)` pairs, as [`parse`] splits them.
@@ -503,8 +520,13 @@ fn enable_control(names: &[&str], flags: &[(&str, &str)]) -> Result<()> {
     let server = format!("https://{}:{}", bracket(&nodes[0].cluster), kube::API_PORT);
     let cluster_addrs: Vec<String> = nodes.iter().map(|n| n.cluster.clone()).collect();
 
+    // A controller joining a running cluster takes its admins' logins too.
+    let oidc = nodes[0].settings.oidc.clone();
     for (i, node) in nodes.iter_mut().enumerate() {
         let s = &mut node.settings;
+        if !s.enabled && s.oidc.is_none() {
+            s.oidc = oidc.clone();
+        }
         s.enabled = true;
         s.purge = false;
         s.agent = false;
@@ -607,7 +629,7 @@ fn enable_control(names: &[&str], flags: &[(&str, &str)]) -> Result<()> {
         .filter(|_| !api_ips.is_empty())
         .map(|s| s.context)
         .unwrap_or_else(|| first.name.clone());
-    connect(&first.target, &first.name, &context, address)
+    connect(&first.target, &first.name, &context, address, None)
 }
 
 /// Hand the rest of the cluster - the nodes the controllers know as peers
@@ -1003,8 +1025,8 @@ fn inventory_name_at(addr: &str) -> Option<String> {
 }
 
 fn connect_cmd(args: &[String]) -> Result<()> {
-    let usage = "usage: uz kube connect HOST [--name NAME] [--server ADDRESS]";
-    let (words, flags) = parse(args, &["--name", "--server"], &[])?;
+    let usage = "usage: uz kube connect HOST [--name NAME] [--server ADDRESS] [--admin ID]";
+    let (words, flags) = parse(args, &["--name", "--server", "--admin"], &[])?;
     let [name] = words.as_slice() else {
         bail!("{usage}");
     };
@@ -1037,7 +1059,7 @@ fn connect_cmd(args: &[String]) -> Result<()> {
     }
     deliver_api_addresses(&target, name, &api_ips)?;
 
-    connect(&target, name, context, &address)
+    connect(&target, name, context, &address, flag(&flags, "--admin"))
 }
 
 /// The API's Floating IPs (#112) of the kubeconfig context `context`:
@@ -1308,19 +1330,23 @@ fn tunnelled(ip: &str) -> bool {
     })
 }
 
-/// Wait for k3s on `target` to write its admin kubeconfig, then merge it
-/// into the local kubeconfig as context `context`, pointing at
-/// `address`, and switch to it.
-fn connect(target: &Target, host: &str, context: &str, address: &str) -> Result<()> {
-    let remote = wait_for_kubeconfig(target, host)?;
-    let mut incoming: Value = serde_yaml::from_str(&remote).ctx("parse the host's kubeconfig")?;
+/// Wait for k3s on `target` to come up, then put its cluster into the local
+/// kubeconfig as context `context`, pointing at `address`, and switch to it.
+/// The context logs in with `uz kube login` when the cluster offers that
+/// ([`kube_login`]); only one that doesn't yet gets the admin certificate.
+fn connect(
+    target: &Target,
+    host: &str,
+    context: &str,
+    address: &str,
+    admin: Option<&str>,
+) -> Result<()> {
+    wait_for_api(target, host)?;
     let server = format!(
         "https://{}:{}",
         bracket(address.trim_start_matches("https://")),
         kube::API_PORT
     );
-    rename_and_point(&mut incoming, context, &server)?;
-
     let path = local_kubeconfig()?;
     let mut local: Value = match fs::read_to_string(&path) {
         Ok(body) if !body.trim().is_empty() => {
@@ -1330,11 +1356,34 @@ fn connect(target: &Target, host: &str, context: &str, address: &str) -> Result<
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Value::Null,
         Err(e) => bail!("read {}: {e}", path.display()),
     };
-    merge(&mut local, &incoming, context)?;
-    write_private(
-        &path,
-        &serde_yaml::to_string(&local).ctx("encode kubeconfig")?,
-    )?;
+
+    let offer = kube_login::offer(target)
+        .with_ctx(|| format!("ask {host} whether its cluster offers `uz kube login`"))?;
+    if let Some(offer) = &offer {
+        connect_login(target, offer, &local, context, &server, admin).ctx(
+            "connecting kubectl with `uz kube login`; your kubeconfig is as it was, and no admin \
+             certificate went into it",
+        )?;
+    } else {
+        let remote = target
+            .output_as_root(&["cat".into(), kube::KUBECONFIG_PATH.into()])
+            .ctx("read the kubeconfig (root, through sudo -n)")?;
+        let mut incoming: Value =
+            serde_yaml::from_str(&remote).ctx("parse the host's kubeconfig")?;
+        rename_and_point(&mut incoming, context, &server)?;
+        merge(&mut local, &incoming, context)?;
+        write_private(
+            &path,
+            &serde_yaml::to_string(&local).ctx("encode kubeconfig")?,
+        )?;
+        eprintln!(
+            "\nwarning: this cluster doesn't offer `uz kube login` yet, so {} holds its admin \
+             certificate now: whoever gets that file is cluster admin. Once its controllers' \
+             group has `oidc`, `uz kube login --context {context}` and `uz kube context add \
+             {context} --replace` take the certificate out",
+            path.display()
+        );
+    }
 
     println!(
         "\nkubectl now talks to {context} ({server}), saved in {}.\nTry: kubectl get nodes",
@@ -1343,18 +1392,68 @@ fn connect(target: &Target, host: &str, context: &str, address: &str) -> Result<
     Ok(())
 }
 
-fn wait_for_kubeconfig(target: &Target, host: &str) -> Result<String> {
+/// Write the context `context` for `server` with `uz kube login`, once that
+/// login gets in: this machine is added to the cluster's list first, as root
+/// on the controller `target`.
+fn connect_login(
+    target: &Target,
+    offer: &Offer,
+    local: &Value,
+    context: &str,
+    server: &str,
+    admin: Option<&str>,
+) -> Result<()> {
+    let iam = offer.machines.iam.as_str();
+    let mut ask = sibling("uz-kube-login");
+    ask.args(["--enrollment", "--context", context, "--iam-host", iam]);
+    let api = match kube_login::known_api(local, &offer.cluster) {
+        Some(api) => Some(api),
+        None => kube_login::endpoint(target)?,
+    };
+    if let Some(api) = &api {
+        ask.args(["--api", api]);
+    }
+    let out = ask
+        .stderr(std::process::Stdio::inherit())
+        .output()
+        .ctx("run uz-kube-login")?;
+    if !out.status.success() {
+        bail!("this machine has no key to log in with");
+    }
+    let me: Enrollment = serde_json::from_slice(&out.stdout).ctx("read what uz-kube-login said")?;
+    if offer.enroll(target, &me, admin)? {
+        println!(
+            "the cluster knows {} now; its controllers take that in within a minute",
+            me.name
+        );
+    }
+    let status = sibling("uz-kube-context")
+        .args(["add", context, "--replace", "--switch"])
+        .args(["--server", server, "--ca", &kube_login::ca(target)?])
+        .args(["--cluster", &offer.cluster])
+        .args(["--api", &me.api, "--iam-host", iam])
+        .status()
+        .ctx("run uz-kube-context")?;
+    if !status.success() {
+        bail!("the login didn't get in");
+    }
+    Ok(())
+}
+
+/// Wait for k3s on `host` to have written its admin kubeconfig, and for its
+/// API to answer.
+fn wait_for_api(target: &Target, host: &str) -> Result<()> {
     let started = Instant::now();
     let mut said = false;
     loop {
-        let body = target
+        let written = target
             .output_as_root(&sh(&format!(
-                "cat {} 2>/dev/null || true",
+                "test -s {} && echo yes || true",
                 kube::KUBECONFIG_PATH
             )))
-            .ctx("read the kubeconfig (root, through sudo -n)")?;
-        if !body.trim().is_empty() {
-            return Ok(body);
+            .ctx("look for the kubeconfig (root, through sudo -n)")?;
+        if written == "yes" && kube_login::api_ready(target)? {
+            return Ok(());
         }
         if started.elapsed() > READY_TIMEOUT {
             bail!(
@@ -2339,6 +2438,8 @@ fn replace(args: &[String]) -> Result<()> {
         // The cluster is hardened or not as a whole; the new node takes
         // the old one's zone.
         hardened: via.settings.hardened,
+        // So are the admins' logins: kubectl talks to the new one next.
+        oidc: via.settings.oidc.clone().filter(|_| control),
         // So is Traefik off on every controller, or on.
         no_traefik: control && via.settings.no_traefik,
         zone: if control { String::new() } else { zone },
@@ -2434,7 +2535,7 @@ fn replace(args: &[String]) -> Result<()> {
         println!("Point kubectl at it: uz kube connect {}", new.name);
         return Ok(());
     }
-    connect(&new.target, &new.name, &new.name, &new.public)
+    connect(&new.target, &new.name, &new.name, &new.public, None)
 }
 
 /// The host leaving its cluster, as far as it can still be reached.
