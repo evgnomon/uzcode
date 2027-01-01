@@ -104,7 +104,9 @@
 //!   `rm` outside uz's own work trees or on another host, `kubectl
 //!   delete`/`helm uninstall`, dropping data and wiping or stopping all of
 //!   the machine's containers (see [`guard`](super::guard)), and parks the package with the command as the
-//!   question. A yes there lets the next turn on it take that kind of step,
+//!   question. Before it asks about a `kubectl delete` it looks in the
+//!   cluster: what it made for the package itself, or the cluster makes
+//!   again, goes, and the package's log says so. A yes there lets the next turn on it take that kind of step,
 //!   but for a push to `main`: that's no question, and nobody's yes lets it
 //!   through. In a throwaway machine (`--ephemeral`, which the pod of `uz ws
 //!   up NAME --drive` sets) removing files is no question either: the pod is
@@ -140,7 +142,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use super::guard::{self, Kind, Refusal};
+use super::guard::{self, Kind, Refusal, cluster};
 use super::out;
 use crate::work::PLAIN;
 
@@ -228,6 +230,13 @@ static REFUSED: Mutex<BTreeSet<Kind>> = Mutex::new(BTreeSet::new());
 /// Removing files outside the work tree was refused this turn without a
 /// question: the next time puts it to a person.
 static WARNED: AtomicBool = AtomicBool::new(false);
+
+/// The same for deleting from a cluster.
+static LOOKED: AtomicBool = AtomicBool::new(false);
+
+/// When uz first took the package the turn is on: what's older in a cluster
+/// isn't the package's.
+static SINCE: Mutex<Option<chrono::DateTime<chrono::Utc>>> = Mutex::new(None);
 
 /// The turn was told of the changes nobody committed as it handed its
 /// package back: the second time, they're somebody else's.
@@ -1017,6 +1026,7 @@ impl Drive {
                 note(&format!("you said yes to {}", what.join(", ")));
             }
             *GRANTED.lock().unwrap_or_else(|e| e.into_inner()) = yes;
+            *SINCE.lock().unwrap_or_else(|e| e.into_inner()) = packages::first_taken(&package);
             return Some(Step::turn(packages::prompt(
                 &package, &checkouts, again, has,
             )));
@@ -1404,6 +1414,8 @@ fn set_package(key: Option<String>) {
     live::forget();
     UNCOMMITTED_SAID.store(false, Ordering::Relaxed);
     WARNED.store(false, Ordering::Relaxed);
+    LOOKED.store(false, Ordering::Relaxed);
+    *SINCE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *PACKAGE.lock().unwrap_or_else(|e| e.into_inner()) = key;
 }
 
@@ -1434,9 +1446,33 @@ pub(super) async fn refuses(command: &str) -> Option<String> {
     }
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
     let granted = GRANTED.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let refusal = guard::check(command, &cwd, &guard::Disk)
-        .into_iter()
-        .find(|r| r.kind == Kind::Main || !granted.contains(&r.kind))?;
+    let (mut refusal, mut goes) = (None, Vec::new());
+    for mut r in guard::check(command, &cwd, &guard::Disk) {
+        if r.kind != Kind::Main && granted.contains(&r.kind) {
+            continue;
+        }
+        if r.kind == Kind::Kube
+            && let Some(key) = current_package()
+        {
+            let since = *SINCE.lock().unwrap_or_else(|e| e.into_inner());
+            let work = cluster::Work { key: &key, since };
+            match cluster::look(r.target.as_ref(), command, &work).await {
+                Ok(what) => {
+                    goes.push(what);
+                    continue;
+                }
+                Err(why) => r.why = format!("{}; uz looked, and {why}", r.why),
+            }
+        }
+        refusal = Some(r);
+        break;
+    }
+    let Some(refusal) = refusal else {
+        if let Some(key) = current_package().filter(|_| !goes.is_empty()) {
+            say_deleted(&key, &goes.join(", ")).await;
+        }
+        return None;
+    };
     note(&format!("refused {}: {}", refusal.kind.what(), refusal.why));
     // No question: the answer is the same for everyone.
     if refusal.kind == Kind::Main {
@@ -1472,6 +1508,18 @@ pub(super) async fn refuses(command: &str) -> Option<String> {
             std::env::temp_dir().display()
         ));
     }
+    // Mostly its own leftovers, which it can name so that uz sees it.
+    if refusal.kind == Kind::Kube && !LOOKED.swap(true, Ordering::Relaxed) {
+        let name = key.to_lowercase().replace('-', "");
+        return Some(format!(
+            "{head} Nobody was asked. What you made for {key} goes without a question when uz can \
+             see that it's yours: made since {key} was first taken, with {name} in its name, like \
+             {name}-test, and deleted by a plain `kubectl delete` with the names written out, no \
+             variables, xargs or files. A leftover that doesn't fit that can stay: carry on, and \
+             name it in your summary. Only if the work itself can't be done without this, run it \
+             again, and uz asks a person."
+        ));
+    }
     let first = REFUSED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1494,6 +1542,23 @@ pub(super) async fn refuses(command: &str) -> Option<String> {
              your turn."
         ),
     })
+}
+
+/// Says in the package's log what uz deletes from a cluster without asking.
+async fn say_deleted(key: &str, what: &str) {
+    let text = format!(
+        "Deletes from the cluster without asking: {}",
+        cut(what, 1500)
+    );
+    note(&format!("{key}: {}", cut(&text, 200)));
+    log(key, Did::Decided, &text);
+    let said = match packages::runner() {
+        Ok(runner) => runner.note(key, &text).await,
+        Err(err) => Err(err),
+    };
+    if let Err(err) = said {
+        note(&format!("{key}: its log doesn't say so: {err:#}"));
+    }
 }
 
 /// Parks the package with a refused command as the question, its kind's
