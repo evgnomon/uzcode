@@ -133,7 +133,7 @@ pub struct Kube {
 
 /// How often a controller writes again what a new controller joins with,
 /// so a Secret deleted or a key gone comes back.
-const KEEP_EVERY: Duration = Duration::from_secs(600);
+pub(super) const KEEP_EVERY: Duration = Duration::from_secs(600);
 
 impl Module for Kube {
     fn name(&self) -> &'static str {
@@ -579,7 +579,7 @@ pub(super) fn kubectl(kubeconfig: &str, args: &[&str]) -> Result<String> {
 }
 
 /// `k3s kubectl` with `kubeconfig`, `input` on its stdin.
-fn kubectl_input(kubeconfig: &str, args: &[&str], input: &str) -> Result<String> {
+pub(super) fn kubectl_input(kubeconfig: &str, args: &[&str], input: &str) -> Result<String> {
     use std::io::Write;
     let mut child = Command::new(K3S_BIN)
         .args([

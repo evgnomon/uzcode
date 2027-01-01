@@ -44,7 +44,12 @@
 //! * once containerd has a runtime, labels its node with that runtime's
 //!   label ([`RUNTIMES`]) `=true`, with the kubelet's credentials. The
 //!   RuntimeClasses `uz kube sync` makes only schedule onto nodes with
-//!   theirs, so a pod asking for one never lands where it isn't.
+//!   theirs, so a pod asking for one never lands where it isn't;
+//! * on a controller, makes the workspaces' RuntimeClass
+//!   ([`workspace_spec::RUNTIME_CLASS`]) where it's missing, before its node
+//!   gets the labels: those have the relay put the workspaces on it, and a
+//!   cluster set up from uzcode.ai never runs `uz kube sync` (#323). One
+//!   that's there stays as it is.
 //!
 //! The platform is systrap: no `/dev/kvm` on cloud servers. Falco on the
 //! host sees a sandbox's calls to the host's kernel, not those of the
@@ -60,7 +65,7 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha512};
 
-use crate::daemon::kube::{K3S_BIN, kubectl, node_name};
+use crate::daemon::kube::{K3S_BIN, KEEP_EVERY, kubectl, kubectl_input, node_name};
 use crate::daemon::{Module, host, runtime};
 use crate::error::{Context, Result};
 use crate::kube::{self, Settings};
@@ -148,6 +153,9 @@ pub struct Sandbox {
     /// Whether its node carries the labels of [`RUNTIMES`], since the daemon started or
     /// k3s last restarted for the drop-in.
     labelled: bool,
+    /// When a controller last saw the workspaces' RuntimeClass on the
+    /// cluster ([`keep_class`]); `None` until it has.
+    class_kept: Option<Instant>,
     /// Whether it made sure, since the daemon started, that the drop-in
     /// isn't left while k3s doesn't run.
     swept: bool,
@@ -211,8 +219,18 @@ impl Sandbox {
         }
         self.ready = true;
         self.swept = true;
-        if !self.labelled {
-            self.labelled = label(settings)?;
+        let class_due =
+            !settings.agent && self.class_kept.is_none_or(|at| at.elapsed() > KEEP_EVERY);
+        if (class_due || !self.labelled) && active_unit().is_some() && containerd_has_runtimes() {
+            // The class first: the label has the workspaces ask for it.
+            if class_due {
+                keep_class()?;
+                self.class_kept = Some(Instant::now());
+            }
+            if !self.labelled {
+                label(settings)?;
+                self.labelled = true;
+            }
         }
         Ok(())
     }
@@ -307,6 +325,7 @@ impl Sandbox {
         }
         self.ready = false;
         self.labelled = false;
+        self.class_kept = None;
         self.swept = true;
         Ok(())
     }
@@ -517,12 +536,30 @@ fn active_unit() -> Option<&'static str> {
     })
 }
 
-/// Label this host's node with each runtime's label once its containerd
-/// has every one ([`RUNTIMES`]): whether it is.
-fn label(settings: &Settings) -> Result<bool> {
-    if active_unit().is_none() || !containerd_has_runtimes() {
-        return Ok(false);
+/// Make the workspaces' RuntimeClass on the cluster unless it has one,
+/// with the controller's admin credentials: the kubelet's may not.
+fn keep_class() -> Result<()> {
+    let class = workspace_spec::RUNTIME_CLASS;
+    let get = [
+        "get",
+        "runtimeclass",
+        class,
+        "--ignore-not-found",
+        "-o",
+        "name",
+    ];
+    if !kubectl(kube::KUBECONFIG_PATH, &get)?.trim().is_empty() {
+        return Ok(());
     }
+    let manifest = workspace_spec::class_manifest().to_string();
+    kubectl_input(kube::KUBECONFIG_PATH, &["apply", "-f", "-"], &manifest)?;
+    eprintln!("sandbox: made the RuntimeClass {class}, which the workspaces run on");
+    Ok(())
+}
+
+/// Label this host's node with each runtime's label, once its containerd
+/// has every one ([`RUNTIMES`]).
+fn label(settings: &Settings) -> Result<()> {
     let node = node_name(settings);
     let labels: Vec<String> = RUNTIMES
         .iter()
@@ -532,7 +569,7 @@ fn label(settings: &Settings) -> Result<bool> {
     args.extend(labels.iter().map(String::as_str));
     kubectl(crate::daemon::kube::KUBELET_KUBECONFIG, &args)?;
     eprintln!("sandbox: node {node} runs gVisor ({})", labels.join(", "));
-    Ok(true)
+    Ok(())
 }
 
 /// Whether k3s's containerd has every runtime of [`RUNTIMES`], as the CRI
@@ -628,6 +665,17 @@ mod tests {
     #[test]
     fn the_module_is_called_sandbox() {
         assert_eq!(Sandbox::default().name(), "sandbox");
+    }
+
+    #[test]
+    fn the_workspaces_class_is_their_runtime_on_the_nodes_it_labels() {
+        let class = workspace_spec::class_manifest();
+        let (handler, _, label) = RUNTIMES
+            .into_iter()
+            .find(|(h, _, _)| *h == WORKSPACE_HANDLER)
+            .unwrap();
+        assert_eq!(class["handler"], handler);
+        assert_eq!(class["scheduling"]["nodeSelector"][label], "true");
     }
 
     #[test]

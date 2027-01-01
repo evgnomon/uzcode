@@ -23,7 +23,9 @@
 //! * [`WORKSPACE_CLASS`] (`runsc-workspace`, label [`WORKSPACE_LABEL`]):
 //!   gVisor's network stack, as [`CLASS`], and setuid binaries take effect
 //!   in it (`allow-suid`), so `sudo` works. The workspaces run on it once
-//!   their nodes have it (`workspace_spec`, #234); nothing else does.
+//!   their nodes have it (`workspace_spec`, #234); nothing else does. A
+//!   controller's `uzcoded` makes this one itself where it's missing, for
+//!   the clusters that never run `uz kube sync` (#323).
 //!
 //! Each RuntimeClass only schedules onto nodes with its label, so a pod
 //! asking for it never lands where it can't start.
@@ -138,7 +140,6 @@ pub const HOSTNET_LABEL: &str = "uzcode.ai/gvisor-hostnet";
 /// The RuntimeClass the workspaces name: gVisor's network stack, with
 /// setuid binaries.
 pub const WORKSPACE_CLASS: &str = "gvisor-workspace";
-pub const WORKSPACE_HANDLER: &str = "runsc-workspace";
 pub const WORKSPACE_LABEL: &str = "uzcode.ai/gvisor-workspace";
 /// The task the edge roles' pods wait for.
 pub const READY: &str = "sandbox/runtime_class";
@@ -290,7 +291,8 @@ impl Settings {
         json!({"apiVersion": "v1", "kind": "List", "items": [
             class(CLASS, HANDLER, LABEL),
             class(HOSTNET_CLASS, HOSTNET_HANDLER, HOSTNET_LABEL),
-            class(WORKSPACE_CLASS, WORKSPACE_HANDLER, WORKSPACE_LABEL),
+            // As a controller's uzcoded makes it where no sync ever runs.
+            workspace_spec::class_manifest(),
         ]})
     }
 }
