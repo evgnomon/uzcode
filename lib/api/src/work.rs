@@ -1929,7 +1929,7 @@ async fn add_link(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn start() -> Action {

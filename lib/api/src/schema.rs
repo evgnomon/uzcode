@@ -311,7 +311,8 @@ pub const TABLES: &[Table] = &[
         placement: Placement::WholeSpace("a few rows, read together with the board"),
     },
     Table {
-        // How far each linked issue has been told of its package's moves.
+        // How far each linked issue was told of its package's moves, from
+        // when that was a comment per move. Nothing writes it any more.
         name: "work_package_reflections",
         placement: Placement::InheritsFrom {
             column: "package_id",

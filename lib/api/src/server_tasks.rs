@@ -28,7 +28,7 @@ use crate::models::CloudServerCreateIn;
 use crate::providers::Provider;
 use crate::store::NewServer;
 use crate::tasks::{Next, TaskContext};
-use crate::work_reflect;
+use crate::{work_mail, work_reflect};
 
 pub const CREATE_SERVER: &str = "create_server";
 pub const DELETE_SERVER: &str = "delete_server";
@@ -67,8 +67,10 @@ pub enum Step {
     CreateConfirming,
     DeleteRequested,
     DeleteConfirming,
-    /// A work package's moves, told to its Forgejo issues (`work_reflect`).
+    /// A work package's state, as a label on its Forgejo issues (`work_reflect`).
     ReflectWork,
+    /// A parked work package, mailed to who approved it (`work_mail`).
+    MailParked,
 }
 
 fn payload<T: for<'de> Deserialize<'de>>(ctx: &TaskContext) -> Result<T> {
@@ -92,6 +94,7 @@ impl Step {
             (DELETE_SERVER, REQUESTED) => Some(Self::DeleteRequested),
             (DELETE_SERVER, CONFIRMING) => Some(Self::DeleteConfirming),
             (work_reflect::REFLECT_WORK, work_reflect::PENDING) => Some(Self::ReflectWork),
+            (work_mail::MAIL_PARKED, work_mail::PENDING) => Some(Self::MailParked),
             _ => None,
         }
     }
@@ -103,6 +106,7 @@ impl Step {
             Self::DeleteRequested => delete_requested(app, ctx).await,
             Self::DeleteConfirming => delete_confirming(app, ctx).await,
             Self::ReflectWork => work_reflect::step(app, ctx).await,
+            Self::MailParked => work_mail::step(app, ctx).await,
         }
     }
 }
