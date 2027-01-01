@@ -550,6 +550,9 @@ pub struct WorkPackage {
     /// `owner/name` on the forge: where the work is done; `None` leaves it
     /// to drive to work out from the body.
     pub repo: Option<String>,
+    /// The branch its work goes to ([`branch_for`]); `None` until a uz first
+    /// takes it.
+    pub branch: Option<String>,
     /// The capabilities a uz has to have to take it ([`needs`]).
     pub needs: Vec<String>,
     /// It isn't taken before this time ([`hold`]).
@@ -597,8 +600,8 @@ pub struct WorkPackage {
 }
 
 /// A uz says every minute that it's there, so five without a word is silent.
-const PACKAGE: &str = "id, key, title, auto_title, body, repo, needs, held_until, held_for, state, \
-                       priority, created_by, \
+const PACKAGE: &str = "id, key, title, auto_title, body, repo, branch, needs, held_until, \
+                       held_for, state, priority, created_by, \
                        approved_by, approved_at, approved_sha, drafted_with, worker, alive_at, \
                        COALESCE(state = 'in_progress' \
                            AND alive_at < now() - interval '5 minutes', FALSE) AS silent, \
@@ -801,6 +804,32 @@ fn check_drive_title(title: &str) -> WorkResult<&str> {
 
 /// The most characters a title made from a body, or by drive, has.
 const TITLE_CHARS: usize = 80;
+
+/// The most characters of a title that go in a branch's name.
+const BRANCH_CHARS: usize = 50;
+
+/// The branch the work on `key` goes to, so that a list of branches says
+/// what each is: `wp-42-pages-load-fast` for WP-42, "Pages load fast". The
+/// title's plain letters and digits, cut between words; the key alone when
+/// it has none.
+pub fn branch_for(key: &str, title: &str) -> String {
+    let title = title.replace(['\'', '’'], "").to_lowercase();
+    let mut said = String::new();
+    for word in title.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if word.is_empty() {
+            continue;
+        }
+        if said.len() + word.len() >= BRANCH_CHARS {
+            if said.is_empty() {
+                said = format!("-{}", &word[..BRANCH_CHARS - 1]);
+            }
+            break;
+        }
+        said.push('-');
+        said.push_str(word);
+    }
+    format!("{}{said}", key.to_lowercase())
+}
 
 /// A title for a package nobody gave one: its body's first line that says
 /// something, without its markdown marks, cut between words.
@@ -1137,12 +1166,13 @@ async fn apply(
             sqlx::query(
                 // Taking it is its first sign of life.
                 "UPDATE work_packages SET worker = $2, held_until = NULL, held_for = NULL,
-                     alive_at = $3
+                     alive_at = $3, branch = COALESCE(branch, $4)
                  WHERE id = $1",
             )
             .bind(package.id)
             .bind(actor.worker)
             .bind(now)
+            .bind(branch_for(&package.key, &package.title))
             .execute(&mut **tx)
             .await?;
         }
@@ -2074,6 +2104,23 @@ mod tests {
         assert_eq!(word.chars().count(), TITLE_CHARS);
     }
 
+    #[test]
+    fn a_branch_says_what_its_package_is() {
+        let branch = |title: &str| branch_for("WP-42", title);
+        assert_eq!(branch("Pages load fast"), "wp-42-pages-load-fast");
+        assert_eq!(
+            branch("uz can't push: fix (#7)/.. now."),
+            "wp-42-uz-cant-push-fix-7-now"
+        );
+        assert_eq!(branch("…"), "wp-42");
+        let long = branch("Drive hands in each package as a pull request and never touches main");
+        assert_eq!(
+            long,
+            "wp-42-drive-hands-in-each-package-as-a-pull-request-and"
+        );
+        assert_eq!(branch(&"x".repeat(80)).len(), "wp-42".len() + BRANCH_CHARS);
+    }
+
     // -- On a database ---------------------------------------------------
 
     pub(crate) fn new_package(title: &str) -> NewPackage<'_> {
@@ -2384,6 +2431,10 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(taken.key, key);
+        // Its branch is named as it's taken, and keeps that name.
+        assert_eq!(approved.branch, None);
+        let branch = branch_for(key, "Make the board load at once.");
+        assert_eq!(taken.branch.as_ref(), Some(&branch));
         for bad in [" ", "two\nlines", &"x".repeat(TITLE_CHARS + 1)] {
             let refused = store.retitle_work_package(key, &drive, bad).await;
             assert!(matches!(refused, Err(WorkError::Invalid(_))), "{bad:?}");
@@ -2393,6 +2444,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(titled.title, "Board speed");
+        assert_eq!(titled.branch, Some(branch));
         assert!(!titled.auto_title);
         assert_eq!(titled.state, State::InProgress);
         assert_eq!(titled.approved_sha, approved.approved_sha);
