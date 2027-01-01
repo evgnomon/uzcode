@@ -7,9 +7,10 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Kbd, KeyLegend } from "@/components/kbd";
 import { CommandPalette } from "@/components/palette";
-import { REPO_URL, STORY } from "@/content";
+import { STORY } from "@/content";
 import { ApiError, post, useMe } from "@/lib/api";
 import { forWho, hrefFor, isLocked, useHotkeys, useKeys } from "@/lib/keys";
+import { hostOf, links } from "@/lib/links";
 import { locked, trialNote, UPGRADE } from "@/lib/membership";
 import { Link, navigate, useLocation } from "@/lib/router";
 import { nextTheme, useTheme, type Theme } from "@/lib/theme";
@@ -282,6 +283,7 @@ function Footer() {
   const { me } = useMe();
   const { path } = useLocation();
   const keys = useKeys().filter((k) => forWho(k, me ? Boolean(me.user) : null, me?.permissions));
+  const { repo, privacy } = links();
   return (
     <footer className="border-t py-5 text-xs">
       {/* The landing page's one way to the why: HGL/z and AGI live on /why. */}
@@ -295,11 +297,11 @@ function Footer() {
       <div className="wrap flex flex-wrap justify-between gap-4">
         <span className="text-muted-foreground">uzcode, intelligence without overhead</span>
         <span className="flex flex-wrap gap-x-4">
-          <Link href="/privacy" className="-my-1 inline-block py-1 text-primary-text hover:underline">
+          <Link href={privacy} className="-my-1 inline-block py-1 text-primary-text hover:underline">
             Privacy
           </Link>
-          <a href={REPO_URL} className="-my-1 inline-block py-1 text-primary-text hover:underline">
-            Source on git.clusterlean.com
+          <a href={repo} className="-my-1 inline-block py-1 text-primary-text hover:underline">
+            {`Source on ${hostOf(repo)}`}
           </a>
         </span>
       </div>

@@ -322,6 +322,18 @@ mod tests {
             assert!(sent[0].text.contains(part), "{part:?}: {}", sent[0].text);
         }
 
+        // Another owner's goes to their board, and names no place of ours.
+        let asked = parked_by(app, &parked).await.unwrap().unwrap();
+        let theirs = message(
+            &parked,
+            &asked,
+            "https://uz.acme.example",
+            "ada@acme.example",
+        );
+        let board = format!("https://uz.acme.example/work?wp={key}");
+        assert!(theirs.text.contains(&board), "{}", theirs.text);
+        assert!(!theirs.text.contains("uzcode.ai") && !theirs.text.contains("clusterlean"));
+
         // The next park is a mail of its own; with the server down it stays
         // a task, and isn't tried again right away.
         let answered = store

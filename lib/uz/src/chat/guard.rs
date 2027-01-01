@@ -15,7 +15,9 @@
 //!   dir is fine), or on its `.git`; in a work tree that isn't uz's own, like
 //!   the user's under `~/src`; and anywhere on another host;
 //! - `kubectl delete`, `helm uninstall` and what else takes something out of
-//!   a cluster, or deletes on a forge or another host (see [`away`]);
+//!   a cluster, or deletes on a forge or another host (see [`away`]). What a
+//!   `kubectl delete` names is looked at in the cluster first, and goes when
+//!   it's uz's own or made again (see [`cluster`]);
 //! - dropping data: `DROP`/`TRUNCATE`/`DELETE FROM` without `WHERE` to a
 //!   database client, `dropdb`, redis' `FLUSHALL`, `mkfs`, `wipefs`, `dd` to a
 //!   device, deleting buckets and volumes;
@@ -37,6 +39,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
 mod away;
+pub(super) mod cluster;
 mod containers;
 
 /// What kind of step a refused command is; the user's yes on one is for
@@ -95,6 +98,8 @@ impl Kind {
 pub(super) struct Refusal {
     pub kind: Kind,
     pub why: String,
+    /// What a `kubectl delete` names, when the line spells it out.
+    pub target: Option<cluster::Target>,
 }
 
 /// What the guard needs to know of the machine.
@@ -193,8 +198,11 @@ pub(super) fn check(line: &str, cwd: &Path, world: &dyn World) -> Vec<Refusal> {
     // Some takes whole commands to see: what follows a `$(...)`, as in
     // `kubectl exec $(...) -- rm`, what a variable or function holds, and
     // which list of containers goes into which removal or stop.
-    for r in read(true) {
+    for mut r in read(true) {
         if !found.contains(&r) {
+            // Its words aren't the line's own: what uz takes a variable to
+            // hold is enough to refuse, not to let it through.
+            r.target = None;
             found.push(r);
         }
     }
@@ -259,7 +267,11 @@ struct Checker<'a> {
 
 impl Checker<'_> {
     fn refuse(&mut self, kind: Kind, why: String) {
-        let r = Refusal { kind, why };
+        self.refuse_target(kind, why, None);
+    }
+
+    fn refuse_target(&mut self, kind: Kind, why: String, target: Option<cluster::Target>) {
+        let r = Refusal { kind, why, target };
         if !self.found.contains(&r) {
             self.found.push(r);
         }
@@ -553,7 +565,12 @@ impl Checker<'_> {
                 }
             }
             "find" => self.find(args),
-            "kubectl" | "oc" => self.kubectl(args),
+            "kubectl" | "oc" => {
+                // As it stands, not through `xargs`, `env` or `sudo`.
+                let plain = words.iter().find(|a| !KEYWORDS.contains(&a.as_str()));
+                let plain = plain.is_some_and(|a| a == "kubectl") && !self.remote;
+                self.kubectl(args, plain);
+            }
             "helm" => {
                 let first = positional(
                     args,
@@ -903,13 +920,17 @@ impl Checker<'_> {
         }
     }
 
-    fn kubectl(&mut self, args: &[String]) {
+    /// Reads a kubectl command; `plain` when it's this machine's own.
+    fn kubectl(&mut self, args: &[String], plain: bool) {
         let (own, inner) = match args.iter().position(|a| a == "--") {
             Some(i) => (&args[..i], &args[i + 1..]),
             None => (args, &[][..]),
         };
         if let Some(why) = away::kubectl(own) {
-            self.refuse(Kind::Kube, why.into());
+            let target = (plain && inner.is_empty())
+                .then(|| cluster::Target::read(own))
+                .flatten();
+            self.refuse_target(Kind::Kube, why.into(), target);
         }
         if !inner.is_empty()
             && own
@@ -1581,6 +1602,19 @@ mod tests {
             .collect();
         k.dedup();
         k
+    }
+
+    /// What each delete from a cluster in the line names.
+    pub(super) fn kube(line: &str) -> Vec<Option<Vec<String>>> {
+        check(
+            line,
+            Path::new("/home/u/repo/src"),
+            &Fake { branch: "feature" },
+        )
+        .into_iter()
+        .filter(|r| r.kind == Kind::Kube)
+        .map(|r| r.target.map(|t| t.what().to_vec()))
+        .collect()
     }
 
     pub(super) fn refused(line: &str, kind: Kind) {

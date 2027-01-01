@@ -6,7 +6,8 @@
 
 use std::env;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
+use endpoints::Endpoints;
 
 #[derive(Debug, Clone)]
 pub struct Settings {
@@ -31,6 +32,11 @@ pub struct Settings {
     /// The brand's own site, e.g. https://clusterlean.com: where the pages'
     /// logo goes (`/home`), and a place IAM may send a browser back to.
     pub home_url: String,
+    /// The console people use with this IAM, e.g. https://uzcode.ai (that
+    /// one unless set): where the pages send them for the privacy notice
+    /// (`/privacy`, which goes on to the owner's own when the console has
+    /// one) and for their hosts.
+    pub site_url: String,
     pub database_url: String,
     /// What the token signing key is made from, and the keys the
     /// authenticator apps' secrets are encrypted and the recovery codes
@@ -119,6 +125,7 @@ impl Settings {
                 .trim()
                 .trim_end_matches('/')
                 .to_string(),
+            site_url: site_url(var("SITE_URL"))?,
             database_url: var("DATABASE_URL")
                 .unwrap_or_else(|| "postgres://iam:iam@localhost:5432/iam".to_string()),
             secret_key: var("SECRET_KEY").unwrap_or_else(|| DEV_SECRET.to_string()),
@@ -156,6 +163,13 @@ impl Settings {
     }
 }
 
+/// The console at `SITE_URL`, else uzcode's own.
+fn site_url(set: Option<String>) -> Result<String> {
+    let of = |flag: &str| set.clone().filter(|_| flag == "--uzcode-site");
+    let endpoints = Endpoints::from(of).with_context(|| format!("reading {PREFIX}SITE_URL"))?;
+    Ok(endpoints.site)
+}
+
 /// What `APP_REQUIRED` says: only a plain no makes the app optional, so a
 /// typo doesn't.
 fn app_required(set: Option<&str>) -> bool {
@@ -165,6 +179,16 @@ fn app_required(set: Option<&str>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_console_is_uzcodes_own_unless_told_otherwise() {
+        assert_eq!(site_url(None).unwrap(), "https://uzcode.ai");
+        let own = site_url(Some(" https://uz.acme.example/ ".into()));
+        assert_eq!(own.unwrap(), "https://uz.acme.example");
+        for bad in ["javascript:alert(1)", "https://a.example/\"><script>"] {
+            assert!(site_url(Some(bad.into())).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn an_app_is_mandatory_unless_told_otherwise() {
