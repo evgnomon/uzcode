@@ -7,13 +7,13 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use serde_json::Value;
 
 use crate::App;
 use crate::error::{AppError, AppResult};
-use crate::extract::{Client, JsonBody};
+use crate::extract::{Client, JsonBody, Path};
 use crate::models::{
     ProviderCredentialsIn, ProviderCredentialsListOut, ProviderCredentialsStatusOut,
 };

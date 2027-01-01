@@ -77,8 +77,16 @@ environment is addressed the same way, by its id against the `environments`
 map, and `environment_grants` says who may be in it. Every user has a first
 environment, whose id is the user's own; that's why the `environments` map
 starts as a copy of the `users` map. In the code an `EnvironmentId` is a type
-of its own, so a user's id can't be passed for one. So far everyone has just
-that one environment, and every call is about it.
+of its own, so a user's id can't be passed for one.
+
+A call names its environment in its path, `/environments/{environment}/...`,
+by id or by name, and the router checks the caller's grant there before the
+handler runs: without one it's the same 404 as for an environment that
+doesn't exist. `user_environments` lives with the user and lists the
+environments they have a grant in, as `user_api_keys` lists their keys; it
+says where to look, and only the grant opens anything. An API key has its
+environment in its row and works in no other. The paths that name none are
+about the caller's first environment, until no client uses them.
 
 The tables that moved still have the `user_id` they used to hang on, because
 the build before environments runs beside the new one during a rollout.
@@ -141,8 +149,8 @@ Which tables are which:
 
 - **Hash their own key** (no foreign key): `users`, `environments`,
   `email_directory`, `email_codes`, `api_keys`, `tasks` (on its `assignee`).
-- **Inherit a parent** (first foreign key decides): `user_api_keys` and
-  `admin_passkeys`, `user_id` -> `users`; `environment_grants`,
+- **Inherit a parent** (first foreign key decides): `user_api_keys`,
+  `user_environments` and `admin_passkeys`, `user_id` -> `users`; `environment_grants`,
   `host_enrollments`, `hosts`, `provider_credentials`, `servers` and
   `user_tasks`, `environment_id` -> `environments`.
 - **Whole-space map** (one range, main database): `shard_ranges`,

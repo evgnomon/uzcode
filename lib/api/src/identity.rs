@@ -937,8 +937,8 @@ mod tests {
         let swept = app.identity.sweep(store, Utc::now()).await.unwrap();
         assert_eq!(swept, Swept { there: 1, gone: 1 });
         assert_eq!(rows_about(store, &gone).await, 0);
-        // Its row in `users`, its environment and its grant there.
-        assert_eq!(rows_about(store, &fresh).await, 3, "not asked about yet");
+        // Its row in `users`, its environment, and its grant there, listed.
+        assert_eq!(rows_about(store, &fresh).await, 4, "not asked about yet");
         let pool = store.pool_for_user(&there).await.unwrap();
         let seen: chrono::DateTime<Utc> =
             sqlx::query_scalar("SELECT seen_at FROM users WHERE id = $1")

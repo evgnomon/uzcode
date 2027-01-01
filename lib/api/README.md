@@ -22,16 +22,35 @@ and logged in to (see "The console's account API" below).
   user's permissions and runs out after 30 days. Keys made before keys carried permissions
   were given `hosts.enroll` only (`legacy: true` in the list). `GET /account` says what the
   credential it's called with may do (`permissions`).
+- `GET /environments` — the environments you have a grant in, each with its `id`, `name` and your
+  `roles` there. A key sees the one it's for.
+
+## Naming the environment
+
+Provider credentials, servers, tasks, hosts, node groups, workspaces and API keys belong to an
+environment ([ADR-0008](../../docs/adr/ADR-0008-no-environment-no-action.md)). Say which one in
+front of the path, by its id or its name: `GET /environments/ada/hosts`,
+`POST /environments/ada/auth/api-keys`. Everything below has such an address.
+
+- One that doesn't exist, or that you have no grant in, is a `404`, the same for both, so nobody
+  learns which environments there are.
+- An API key works in the environment it was made in (`environment` in its answer) and is a `403` in
+  any other.
+- Hosts name none: a host calls with its own secret, and is in the environment it was enrolled in.
+
+The addresses without one still work, and are about your first environment, the one that came with
+your account. So far that's the only one anybody has. They go once the console and `uz` name theirs,
+so write new things against the long ones.
+
+What has no environment: logging in and out, your account and its admin passkeys, the work board
+(until each environment has one of its own) and `POST /servers/sync`, which staff call at that
+address alone.
 
 Errors are `{"detail": "..."}`; a request that fails validation is a 422 whose
 `detail` is a list of `{type, loc, msg}`, and one the caller hasn't the permission for is a
 403 that names it: `{"detail": "...", "missing": "hosts.enroll"}`.
 
 ## Providers, servers and tasks
-
-Provider credentials, servers, tasks and hosts belong to an environment (ADR-0008), which is what
-people will share. For now everyone has one, made with their account and owned by them, and every
-call is about that one.
 
 - `PUT|GET|DELETE /providers/{provider}/credentials`, `GET /providers/credentials` — the
   environment's provider credentials (`hetzner`, `upcloud`), encrypted at rest.
@@ -196,7 +215,10 @@ Every route names the permission it needs, next to its handler (`Api` in
 `src/routes/access.rs`), and is checked before the handler runs. A route naming none has to
 be on one of two short lists there, or the router won't build: `PUBLIC` (the health check, the version,
 logging in at IAM and back, the keys the clusters check admin shells' tokens with, and what a host calls with its own secret, so hosts keep running whatever their
-owner holds) and `SIGNED_IN` (what any account may do: see it, log out). A test walks the route table to keep it that way. Permissions are always over your own
+owner holds) and `SIGNED_IN` (what any account may do: see it, log out, list its environments). A route
+that names a permission gets its address under `/environments/{environment}` by itself, unless it's on
+a third list, `WITHOUT_ENVIRONMENT`. Tests walk the route table to keep it that way, one of them as
+people with no grant in the environment: a 404 on every one. Permissions are always over your own
 things: `hosts.delete` deletes your hosts. `POST /servers/sync` writes the catalog everyone
 shares, so it needs `catalog.sync`, which `member` hasn't got. It's staff's only, so the edge
 keeps it off the internet (a 404 on `api.<host>`) and serves it on `api.<host>:8443` to the mesh
@@ -274,6 +296,7 @@ where uz itself drives a package there a built uz (`make -C ../uz`). A
 - `src/db.rs` — the shard registry: `virtual_shard`, the `shard_ranges` load/seed, and
   partition resolution.
 - `src/environment.rs` — an environment's id, which the store takes for everything in one.
+- `src/routes/access.rs` — every route's permission and environment, checked before its handler.
 - `src/store.rs` — row storage over the shards.
 - `src/tasks.rs`, `src/server_tasks.rs` — the task engine and the server workflows.
 - `src/work_forge.rs` — drive's own forge account: let into the repositories a package names, a

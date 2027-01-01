@@ -48,8 +48,8 @@
 //! A shell is paid for with a [`Ticket`]: the console asks for one with the
 //! session cookie (`POST /workspaces/{host}/{name}/shell`, or
 //! `POST /hosts/{host}/shell` for an admin shell) and opens the
-//! socket with it. It names the user, the host and the workspace, is good
-//! for a minute and only once, and is signed with the API's secret key, so
+//! socket with it. It names the user, the environment, the host and the
+//! workspace, is good for a minute and only once, and is signed with the API's secret key, so
 //! any instance can check it. The instance the browser lands on hands the
 //! socket to the one the host's relay socket is on, if that's another.
 
@@ -356,6 +356,9 @@ pub const ADMIN_SHELL: &str = "admin shell";
 #[derive(Debug, Clone, PartialEq)]
 pub struct Ticket {
     pub user_id: Uuid,
+    /// The environment its host has to be in: the one the call that made it
+    /// was about (ADR-0008).
+    pub environment: EnvironmentId,
     pub host_id: Uuid,
     pub workspace: String,
     pub expires_at: i64,
@@ -370,11 +373,17 @@ fn mac(purpose: &str, secret_key: &str) -> Hmac<Sha256> {
 }
 
 impl Ticket {
-    pub fn new(user_id: Uuid, host_id: Uuid, workspace: &str) -> Ticket {
+    pub fn new(
+        user_id: Uuid,
+        environment: EnvironmentId,
+        host_id: Uuid,
+        workspace: &str,
+    ) -> Ticket {
         let mut nonce = [0u8; 16];
         rand::rng().fill_bytes(&mut nonce);
         Ticket {
             user_id,
+            environment,
             host_id,
             workspace: workspace.to_string(),
             expires_at: Utc::now().timestamp() + TICKET_SECONDS,
@@ -385,14 +394,8 @@ impl Ticket {
     /// One for an admin shell on `host_id`, for `who`, which the host's
     /// session log names: it goes where a workspace's name does, base64url
     /// so it has no dot. Encode it for [`ADMIN_SHELL`].
-    pub fn admin(user_id: Uuid, host_id: Uuid, who: &str) -> Ticket {
-        Ticket::new(user_id, host_id, &URL_SAFE_NO_PAD.encode(who))
-    }
-
-    /// The environment its host has to be in: its user's first, the only
-    /// one they can have until tickets name theirs (ADR-0008).
-    pub fn environment(&self) -> EnvironmentId {
-        EnvironmentId::first_of(&self.user_id)
+    pub fn admin(user_id: Uuid, environment: EnvironmentId, host_id: Uuid, who: &str) -> Ticket {
+        Ticket::new(user_id, environment, host_id, &URL_SAFE_NO_PAD.encode(who))
     }
 
     /// Who an admin shell's ticket is for.
@@ -404,8 +407,8 @@ impl Ticket {
             .unwrap_or_default()
     }
 
-    /// `user.host.workspace.expires.nonce.signature`: no field has a dot
-    /// in it (a workspace name is lowercase letters, digits and dashes).
+    /// `user.environment.host.workspace.expires.nonce.signature`: no field
+    /// has a dot in it (a workspace name is lowercase letters, digits and dashes).
     pub fn encode(&self, secret_key: &str) -> String {
         self.encode_for("shell", secret_key)
     }
@@ -413,8 +416,13 @@ impl Ticket {
     /// The ticket, good for `purpose` only.
     pub fn encode_for(&self, purpose: &str, secret_key: &str) -> String {
         let body = format!(
-            "{}.{}.{}.{}.{}",
-            self.user_id, self.host_id, self.workspace, self.expires_at, self.nonce
+            "{}.{}.{}.{}.{}.{}",
+            self.user_id,
+            self.environment,
+            self.host_id,
+            self.workspace,
+            self.expires_at,
+            self.nonce
         );
         let mut mac = mac(purpose, secret_key);
         mac.update(body.as_bytes());
@@ -439,11 +447,12 @@ impl Ticket {
             return None;
         }
         let parts: Vec<&str> = body.split('.').collect();
-        let [user, host, workspace, expires, nonce] = parts.as_slice() else {
+        let [user, environment, host, workspace, expires, nonce] = parts.as_slice() else {
             return None;
         };
         let ticket = Ticket {
             user_id: Uuid::parse_str(user).ok()?,
+            environment: environment.parse().ok()?,
             host_id: Uuid::parse_str(host).ok()?,
             workspace: workspace.to_string(),
             expires_at: expires.parse().ok()?,
@@ -488,13 +497,22 @@ pub async fn internal_url(settings: &Settings) -> String {
 mod tests {
     use super::*;
 
+    fn ticket() -> Ticket {
+        let environment = EnvironmentId::first_of(&Uuid::new_v4());
+        Ticket::new(Uuid::new_v4(), environment, Uuid::new_v4(), "dev")
+    }
+
     #[test]
     fn a_ticket_is_good_with_its_signature_only() {
-        let t = Ticket::new(Uuid::new_v4(), Uuid::new_v4(), "dev");
+        let t = ticket();
         let raw = t.encode("key");
         assert_eq!(Ticket::decode(&raw, "key"), Some(t.clone()));
         assert_eq!(Ticket::decode(&raw, "other key"), None);
         let forged = raw.replacen(".dev.", ".prod.", 1);
+        assert_eq!(Ticket::decode(&forged, "key"), None);
+        let elsewhere = t.user_id.to_string();
+        let forged = raw.replacen(&t.environment.to_string(), &elsewhere, 1);
+        assert_ne!(forged, raw);
         assert_eq!(Ticket::decode(&forged, "key"), None);
         assert_eq!(Ticket::decode("nonsense", "key"), None);
         // Good for a shell only.
@@ -514,10 +532,12 @@ mod tests {
 
     #[test]
     fn an_admin_shell_ticket_names_who_and_is_good_for_that_only() {
-        let t = Ticket::admin(Uuid::new_v4(), Uuid::new_v4(), "ada.l@example.com");
+        let environment = EnvironmentId::first_of(&Uuid::new_v4());
+        let (ada, bastion) = (Uuid::new_v4(), Uuid::new_v4());
+        let t = Ticket::admin(ada, environment, bastion, "ada.l@example.com");
         assert_eq!(t.who(), "ada.l@example.com");
         let raw = t.encode_for(ADMIN_SHELL, "key");
-        assert_eq!(raw.split('.').count(), 6, "no dot of its own");
+        assert_eq!(raw.split('.').count(), 7, "no dot of its own");
         assert_eq!(
             Ticket::decode_for(&raw, ADMIN_SHELL, "key"),
             Some(t.clone())
@@ -530,12 +550,12 @@ mod tests {
 
     #[test]
     fn a_ticket_runs_out_and_is_good_once() {
-        let mut t = Ticket::new(Uuid::new_v4(), Uuid::new_v4(), "dev");
+        let mut t = ticket();
         t.expires_at = Utc::now().timestamp() - 1;
         assert_eq!(Ticket::decode(&t.encode("key"), "key"), None);
 
         let hub = Hub::new("http://127.0.0.1:8000".into());
-        let t = Ticket::new(Uuid::new_v4(), Uuid::new_v4(), "dev");
+        let t = ticket();
         assert!(hub.use_ticket(&t));
         assert!(!hub.use_ticket(&t));
     }

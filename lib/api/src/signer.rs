@@ -123,20 +123,22 @@ fn pick_of<'a>(
 /// Ask the signer of `bastion`'s cluster for `message` (its `"do"` and
 /// what that takes), for `user_id`; what it answered.
 pub async fn ask(app: &App, user_id: Uuid, bastion: &HostRow, message: Value) -> AppResult<Value> {
-    let environment = EnvironmentId::first_of(&user_id);
+    let environment = bastion.environment_id;
     let controllers = app.store.signers_of(&environment).await?;
-    ask_signer(app, user_id, pick(&controllers, &bastion.name)?, message).await
+    let signer = pick(&controllers, &bastion.name)?;
+    ask_signer(app, user_id, environment, signer, message).await
 }
 
-/// Ask the signer on the controller `signer` of `user_id`'s.
+/// Ask the signer on `environment`'s controller `signer`, for `user_id`.
 async fn ask_signer(
     app: &App,
     user_id: Uuid,
+    environment: EnvironmentId,
     signer: &GroupsRow,
     message: Value,
 ) -> AppResult<Value> {
     if let Some(link) = app.relay.link(&signer.id) {
-        return ask_here(app, &link, user_id, message).await;
+        return ask_here(app, &link, environment, message).await;
     }
     let Some(url) = signer
         .relay_url
@@ -145,7 +147,8 @@ async fn ask_signer(
     else {
         return Err(gone());
     };
-    let ticket = Ticket::new(user_id, signer.id, "").encode_for(PURPOSE, &app.settings.secret_key);
+    let ticket = Ticket::new(user_id, environment, signer.id, "")
+        .encode_for(PURPOSE, &app.settings.secret_key);
     let answer = app
         .http
         .post(format!("{url}/hosts/signer"))
@@ -219,7 +222,7 @@ pub async fn login(
     };
     let controllers = app.store.signers_of(&client.environment).await?;
     let signer = pick_cluster(&controllers, &given.cluster)?;
-    let answer = ask_signer(&app, client.user_id, signer, message).await?;
+    let answer = ask_signer(&app, client.user_id, client.environment, signer, message).await?;
     Ok(Json(answer))
 }
 
@@ -232,8 +235,13 @@ fn gone() -> AppError {
 }
 
 /// Ask the signer on `link`, here.
-async fn ask_here(app: &App, link: &HostLink, user_id: Uuid, message: Value) -> AppResult<Value> {
-    if link.environment != EnvironmentId::first_of(&user_id) {
+async fn ask_here(
+    app: &App,
+    link: &HostLink,
+    environment: EnvironmentId,
+    message: Value,
+) -> AppResult<Value> {
+    if link.environment != environment {
         return Err(AppError::not_found("No such host."));
     }
     let request = app.relay.next_session();
@@ -274,7 +282,9 @@ pub async fn relayed(
         return Err(AppError::unauthorized("That ticket was used; try again."));
     }
     let link = app.relay.link(&ticket.host_id).ok_or_else(gone)?;
-    Ok(Json(ask_here(&app, &link, ticket.user_id, message).await?))
+    Ok(Json(
+        ask_here(&app, &link, ticket.environment, message).await?,
+    ))
 }
 
 #[cfg(test)]

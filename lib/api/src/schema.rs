@@ -163,6 +163,11 @@ pub const TABLES: &[Table] = &[
         placement: IN_ENVIRONMENT,
     },
     Table {
+        // A user's own index of the environments they have a grant in.
+        name: "user_environments",
+        placement: OWNED_BY_USER,
+    },
+    Table {
         name: "provider_credentials",
         placement: IN_ENVIRONMENT,
     },

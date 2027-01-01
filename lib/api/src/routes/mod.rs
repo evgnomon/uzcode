@@ -7,6 +7,7 @@
 pub(crate) mod access;
 pub(crate) mod account;
 mod auth;
+mod environments;
 pub(crate) mod groups;
 mod hosts;
 mod oidc;
@@ -64,6 +65,7 @@ pub fn api() -> Api {
         .get("/version", Need::Public, version);
     let api = account::routes(api);
     let api = auth::routes(api);
+    let api = environments::routes(api);
     let api = groups::routes(api);
     let api = hosts::routes(api);
     let api = oidc::routes(api);

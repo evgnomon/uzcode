@@ -70,6 +70,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::App;
+use crate::environment::EnvironmentId;
 use crate::error::{AppError, AppResult};
 use crate::extract::Client;
 use crate::routes::access::Api;
@@ -236,7 +237,13 @@ async fn drive_key(
     let label = format!("drive, issued by {by}");
     let api_key = app
         .store
-        .issue_api_key(&drive.id, &label, &carries, None)
+        .issue_api_key(
+            &drive.id,
+            &EnvironmentId::first_of(&drive.id),
+            &label,
+            &carries,
+            None,
+        )
         .await?;
     tracing::info!(%by, revoked, "Issued drive's API key");
     Ok((
