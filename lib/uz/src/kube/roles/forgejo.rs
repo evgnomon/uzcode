@@ -304,7 +304,7 @@ const EXPENSIVE: &str = r"/([^/]+/[^/]+/((archive|blame|compare)/.*|search([/?].
 /// downloads, the registries and the Actions runners. Everything else is
 /// on Forgejo's own route, which gives a request [`REQUEST_TIMEOUT`].
 const LONG_ROUTE: &str = "forgejo-git";
-const LONG_REGEX: [&str; 5] = [
+const LONG_REGEX: [&str; 6] = [
     // git over HTTPS and LFS.
     r"/[^/]+/[^/]+/(info/refs|git-upload-pack|git-receive-pack|info/lfs/.*)",
     // Uploads in the web UI and to the API, but the ones to issues and
@@ -316,6 +316,9 @@ const LONG_REGEX: [&str; 5] = [
     // Merging a pull request, by the button and by the API: a big repository
     // takes over a minute, and a request that's cut off merges nothing.
     r"(/api/v1/repos)?/[^/]+/[^/]+/pulls/[0-9]+/merge",
+    // Opening one by the API, as drive does: a minute isn't always enough on
+    // a busy day, and a request that's cut off opens it halfway or not at all.
+    r"/api/v1/repos/[^/]+/[^/]+/pulls",
 ];
 const LONG_PREFIXES: [&str; 6] = [
     "/attachments",
@@ -3104,6 +3107,8 @@ mod tests {
         assert!(regex("/api/v1/repos/uzcode/uzcode/releases/7/assets"));
         assert!(regex("/uzcode/uzcode/pulls/303/merge"));
         assert!(regex("/api/v1/repos/uzcode/uzcode/pulls/303/merge"));
+        assert!(regex("/api/v1/repos/uzcode/uzcode/pulls"));
+        assert!(!regex("/uzcode/uzcode/pulls"));
         assert!(!regex("/uzcode/uzcode/pulls/303"));
         assert!(!regex("/uzcode/uzcode/issues/70"));
         assert!(!regex("/uzcode/uzcode/issues/attachments"));
