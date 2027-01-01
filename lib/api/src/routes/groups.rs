@@ -111,10 +111,7 @@ async fn list(
     State(app): State<Arc<App>>,
     Client(client, _): Client,
 ) -> AppResult<Json<GroupListOut>> {
-    let rows = app
-        .store
-        .hosts_with_groups(&client.partition, &client.user_id)
-        .await?;
+    let rows = app.store.hosts_with_groups(&client.environment).await?;
     Ok(Json(GroupListOut {
         clusters: clusters(rows, Utc::now()),
     }))
@@ -169,12 +166,12 @@ async fn rotate(
     let host_id = Uuid::parse_str(&host_id).map_err(|_| not_found())?;
     let host = app
         .store
-        .get_host(&client.user_id, &host_id)
+        .get_host(&client.environment, &host_id)
         .await?
         .ok_or_else(not_found)?;
     let status = app
         .store
-        .host_groups(&client.user_id, &host_id)
+        .host_groups(&client.environment, &host_id)
         .await?
         .ok_or_else(|| {
             AppError::new(
@@ -272,6 +269,7 @@ mod tests {
         use tokio_tungstenite::tungstenite::Message as W;
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
+        use crate::environment::EnvironmentId;
         use crate::store::NewHost;
         use crate::testing::{self, Answer};
 
@@ -291,7 +289,11 @@ mod tests {
         let key = testing::session(&b.store, &user).await;
         let token = b
             .store
-            .issue_host_enrollment(&user, Utc::now() + chrono::Duration::hours(1), None)
+            .issue_host_enrollment(
+                &EnvironmentId::first_of(&user),
+                Utc::now() + chrono::Duration::hours(1),
+                None,
+            )
             .await
             .unwrap();
         let new = NewHost {

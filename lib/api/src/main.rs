@@ -6,6 +6,7 @@
 mod config;
 mod crypto;
 mod db;
+mod environment;
 mod error;
 mod extract;
 mod identity;
@@ -37,10 +38,10 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use serde_json::Value;
 use tracing_subscriber::EnvFilter;
-use uuid::Uuid;
 
 use crate::config::Settings;
-use crate::db::{Db, Partition};
+use crate::db::Db;
+use crate::environment::EnvironmentId;
 use crate::store::Store;
 
 // Hetzner and UpCloud, in a crate of their own the autoscaler uses too.
@@ -63,22 +64,19 @@ pub struct App {
 }
 
 impl App {
-    /// A user's decrypted credentials for one provider. They live on the
-    /// user's own database instance, so the caller has to say which one —
-    /// from the authenticated client, or from the task's owner.
+    /// An environment's decrypted credentials for one provider.
     pub async fn decrypted_credentials(
         &self,
-        partition: &Partition,
-        user_id: &Uuid,
+        environment: &EnvironmentId,
         provider: &str,
     ) -> Result<Option<Value>> {
         let encrypted = self
             .store
-            .get_provider_credentials(partition, user_id, provider)
+            .get_provider_credentials(environment, provider)
             .await?;
         if encrypted.is_some() {
             self.store
-                .touch_provider_credentials(partition, user_id, provider)
+                .touch_provider_credentials(environment, provider)
                 .await?;
         }
         encrypted

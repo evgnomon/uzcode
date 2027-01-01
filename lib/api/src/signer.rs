@@ -40,6 +40,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::App;
+use crate::environment::EnvironmentId;
 use crate::error::{AppError, AppResult};
 use crate::extract::{Client, JsonBody};
 use crate::relay::{HostLink, Ticket};
@@ -122,7 +123,8 @@ fn pick_of<'a>(
 /// Ask the signer of `bastion`'s cluster for `message` (its `"do"` and
 /// what that takes), for `user_id`; what it answered.
 pub async fn ask(app: &App, user_id: Uuid, bastion: &HostRow, message: Value) -> AppResult<Value> {
-    let controllers = app.store.signers_of(&user_id).await?;
+    let environment = EnvironmentId::first_of(&user_id);
+    let controllers = app.store.signers_of(&environment).await?;
     ask_signer(app, user_id, pick(&controllers, &bastion.name)?, message).await
 }
 
@@ -215,7 +217,7 @@ pub async fn login(
             "access_token": proof.access_token,
         }),
     };
-    let controllers = app.store.signers_of(&client.user_id).await?;
+    let controllers = app.store.signers_of(&client.environment).await?;
     let signer = pick_cluster(&controllers, &given.cluster)?;
     let answer = ask_signer(&app, client.user_id, signer, message).await?;
     Ok(Json(answer))
@@ -231,7 +233,7 @@ fn gone() -> AppError {
 
 /// Ask the signer on `link`, here.
 async fn ask_here(app: &App, link: &HostLink, user_id: Uuid, message: Value) -> AppResult<Value> {
-    if link.user_id != user_id {
+    if link.environment != EnvironmentId::first_of(&user_id) {
         return Err(AppError::not_found("No such host."));
     }
     let request = app.relay.next_session();

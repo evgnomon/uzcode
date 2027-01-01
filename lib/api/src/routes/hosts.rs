@@ -31,6 +31,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::App;
+use crate::environment::EnvironmentId;
 use crate::error::{AppError, AppResult};
 use crate::extract::{Client, JsonBody, MaybeClient};
 use crate::models::{
@@ -108,8 +109,8 @@ fn render_install_script(endpoint: &str, console: &str, repo: &Repo) -> String {
 /// A one-time token for one more host: asked for with your API key (the
 /// console, `uz daemon register`), or with a registered host's secret, so
 /// a cluster whose controller calls home enrolls its new nodes by itself
-/// (the autoscaler, `uz kube group add`). The token is the owner's either
-/// way, and good for one host, for an hour. It may ask for the host to run
+/// (the autoscaler, `uz kube group add`), which land in the controller's
+/// environment. It's good for one host, for an hour. It may ask for the host to run
 /// a cluster of its own ([`HostEnrollmentIn::cluster`]).
 async fn create_enrollment(
     State(app): State<Arc<App>>,
@@ -118,21 +119,21 @@ async fn create_enrollment(
     JsonBody(payload): JsonBody<HostEnrollmentIn>,
 ) -> AppResult<Json<HostEnrollmentOut>> {
     let cluster = cluster_asked(payload.cluster.as_deref())?;
-    let user_id = match (client, bearer(&headers)) {
-        (Some(client), _) => client.0.user_id,
+    let environment = match (client, bearer(&headers)) {
+        (Some(client), _) => client.0.environment,
         (None, Some(secret)) => {
             app.store
                 .host_by_secret(&secret)
                 .await?
                 .ok_or_else(|| AppError::unauthorized("This host is not registered"))?
-                .user_id
+                .environment_id
         }
         (None, None) => return Err(AppError::unauthorized("Missing X-API-Key header")),
     };
     let expires_at = Utc::now() + ENROLLMENT_TTL;
     let token = app
         .store
-        .issue_host_enrollment(&user_id, expires_at, cluster)
+        .issue_host_enrollment(&environment, expires_at, cluster)
         .await?;
     Ok(Json(HostEnrollmentOut {
         token,
@@ -144,12 +145,12 @@ async fn create_enrollment(
 /// running the `cluster` asked for ([`cluster_asked`]).
 pub(crate) async fn enroll(
     app: &App,
-    user_id: &uuid::Uuid,
+    environment: &EnvironmentId,
     cluster: Option<&str>,
 ) -> AppResult<String> {
     Ok(app
         .store
-        .issue_host_enrollment(user_id, Utc::now() + ENROLLMENT_TTL, cluster)
+        .issue_host_enrollment(environment, Utc::now() + ENROLLMENT_TTL, cluster)
         .await?)
 }
 
@@ -340,19 +341,12 @@ async fn list_hosts(
     let limit = query.limit.unwrap_or(PAGE).clamp(1, MAX_PAGE);
     let offset = query.offset.unwrap_or(0).max(0);
     let search = clip(&query.q, 100);
-    let servers = app
-        .store
-        .list_servers(&client.partition, &client.user_id)
-        .await?;
-    let coming = app
-        .store
-        .host_servers_coming(&client.partition, &client.user_id)
-        .await?;
+    let servers = app.store.list_servers(&client.environment).await?;
+    let coming = app.store.host_servers_coming(&client.environment).await?;
     let (rows, counts) = app
         .store
         .list_hosts(
-            &client.partition,
-            &client.user_id,
+            &client.environment,
             &HostQuery {
                 search: &search,
                 state,
@@ -399,11 +393,7 @@ async fn delete_host(
     Client(client, _): Client,
     Path(host_id): Path<String>,
 ) -> AppResult<StatusCode> {
-    if !app
-        .store
-        .delete_host(&client.partition, &client.user_id, &host_id)
-        .await?
-    {
+    if !app.store.delete_host(&client.environment, &host_id).await? {
         return Err(AppError::not_found("Host not found"));
     }
     Ok(StatusCode::NO_CONTENT)
@@ -796,11 +786,12 @@ mod tests {
         let user = testing::member(&app.store, "u14155552672@example.com").await;
         let key = testing::session(&app.store, &user).await;
         let as_user = ("x-api-key", key.as_str());
+        let environment = EnvironmentId::first_of(&user);
 
         for i in 0..120 {
             let token = app
                 .store
-                .issue_host_enrollment(&user, Utc::now() + ENROLLMENT_TTL, None)
+                .issue_host_enrollment(&environment, Utc::now() + ENROLLMENT_TTL, None)
                 .await
                 .unwrap();
             let name = format!("web-{i:03}");
@@ -911,13 +902,13 @@ mod tests {
         let user = testing::member(&app.store, "u14155552673@example.com").await;
         let key = testing::session(&app.store, &user).await;
         let as_user = ("x-api-key", key.as_str());
-        let partition = app.store.db().partition_for_user(&user).await.unwrap();
+        let environment = EnvironmentId::first_of(&user);
 
         // POST /servers with `host` makes the token; the create step binds
         // it to the server the provider made, confirming marks the server.
-        let token = enroll(app, &user, None).await.unwrap();
+        let token = enroll(app, &environment, None).await.unwrap();
         app.store
-            .bind_host_enrollment(&user, &token, "hetzner", "4711")
+            .bind_host_enrollment(&environment, &token, "hetzner", "4711")
             .await
             .unwrap();
         let server = NewServer {
@@ -931,11 +922,11 @@ mod tests {
         };
         let (row, _) = app
             .store
-            .upsert_server_by_provider_id(&partition, &user, server)
+            .upsert_server_by_provider_id(&environment, server)
             .await
             .unwrap();
         app.store
-            .mark_server_made_as_host(&partition, &user, "hetzner", "4711")
+            .mark_server_made_as_host(&environment, "hetzner", "4711")
             .await
             .unwrap();
 
@@ -961,7 +952,7 @@ mod tests {
         assert_eq!(listed["hosts"][0]["server"]["type"], "x1-fsn");
 
         // A host added by its command has none.
-        let other = enroll(app, &user, None).await.unwrap();
+        let other = enroll(app, &environment, None).await.unwrap();
         let mut body = register_body(&other, "m-own");
         body["name"] = json!("own");
         call(
@@ -979,7 +970,7 @@ mod tests {
         // The server deleted, the host goes with it.
         let gone = app
             .store
-            .delete_hosts_on_server(&partition, &user, "hetzner", "4711")
+            .delete_hosts_on_server(&environment, "hetzner", "4711")
             .await
             .unwrap();
         assert_eq!(gone, 1);

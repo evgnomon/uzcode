@@ -10,18 +10,22 @@
 //! - `Db::partition_for_key(table, key)` — an email against
 //!   `email_directory`'s map, the user id against `users`'.
 //! - `Db::partition_for_user(user_id)` — the `users` shorthand, used for the
-//!   tables whose first foreign key leads back to a user (provider
-//!   credentials, servers, hosts, and the `user_api_keys` / `user_tasks`
-//!   indexes). Those inherit their owner's instance and have no map of their
-//!   own, which is exactly why they can carry real foreign keys to `users`.
+//!   tables whose first foreign key leads back to a user (the
+//!   `user_api_keys` index, `admin_passkeys`). Those inherit their owner's
+//!   instance and have no map of their own, which is exactly why they can
+//!   carry real foreign keys to `users`.
+//! - `Db::partition_for_environment(environment)` — the same for what
+//!   belongs to an environment (ADR-0008): provider credentials, servers,
+//!   hosts, their enrollments, and the `user_tasks` index.
 //! - `Db::partition_for_table(table)` — the catalog tables, whose map is one
 //!   whole-space range because they are read by scans over non-key
 //!   predicates rather than by their key.
 //!
-//! A method touching a table with a foreign key either resolves the
-//! partition from a user id or takes the partition as its first argument:
-//! such a row is unreachable without it, which is the point. Callers get it
-//! from the authenticated user (`ApiKeyRecord::partition`).
+//! A method touching a table with a foreign key takes the user id or the
+//! [`EnvironmentId`] the row hangs off and resolves the partition from it:
+//! such a row is unreachable without it, which is the point. Callers get
+//! both from the authenticated user ([`ApiKeyRecord`]), and since the two
+//! are different types, neither can stand in for the other.
 //!
 //! Two things are looked up by their own hash rather than by a user id, and
 //! they are addressed differently because they arrive at different moments:
@@ -32,17 +36,17 @@
 //!   the user, is what turns a user id back into their key hashes for
 //!   listing and revoking.
 //! - A **host's enrollment token and secret** are only ever handed out
-//!   after the user is known, so `host_enrollments` and `hosts` stay
-//!   children of `users` and the token is minted with the owner's virtual
-//!   shard as a short hex prefix (`"1a2b.<secret>"`), which routes the
-//!   lookup to the owner's instance.
+//!   after the environment is known, so `host_enrollments` and `hosts` are
+//!   children of `environments` and the token is minted with the
+//!   environment's virtual shard as a short hex prefix (`"1a2b.<secret>"`),
+//!   which routes the lookup to the environment's instance.
 //!
 //! A **task** is a third case, hashed on neither a token nor a user id but
 //! on its `assignee` — the API instance carrying it — because that is the
 //! query that has to be cheap: each instance sweeps its own outstanding
 //! work, and hashing the node name puts all of it on one database. Task
 //! methods here take the assignee and resolve the partition themselves;
-//! `user_tasks` is the index that turns a user id back into (task id,
+//! `user_tasks` is the index that turns an environment back into (task id,
 //! assignee).
 
 use std::collections::{BTreeSet, HashMap};
@@ -59,6 +63,7 @@ use sqlx::types::Json;
 use uuid::Uuid;
 
 use crate::db::{self, Db, Partition};
+use crate::environment::EnvironmentId;
 use crate::schema;
 
 /// `value` with LIKE's wildcards taken literally.
@@ -86,16 +91,16 @@ pub fn token_urlsafe() -> String {
 }
 
 // A host's enrollment token or secret is looked up by its own hash, but its
-// row is a child of `users`, so on its own the token says nothing about
-// where that row is. It is therefore minted with the owner's virtual shard
-// in front — "1a2b.<secret>" — which routes the lookup to exactly one
-// instance. The hash stored in the database covers the whole token, prefix
-// included.
+// row is a child of `environments`, so on its own the token says nothing
+// about where that row is. It is therefore minted with the environment's
+// virtual shard in front — "1a2b.<secret>" — which routes the lookup to
+// exactly one instance. The hash stored in the database covers the whole
+// token, prefix included.
 
 const TOKEN_PREFIX_WIDTH: usize = 4; // hex digits, enough for db::VIRTUAL_SHARDS - 1
 
-fn mint_session_token(user_id: &Uuid) -> String {
-    let bucket = db::virtual_shard_uuid(user_id);
+fn mint_session_token(environment: &EnvironmentId) -> String {
+    let bucket = db::virtual_shard_uuid(environment.as_uuid());
     format!(
         "{bucket:0width$x}.{}",
         token_urlsafe(),
@@ -103,7 +108,7 @@ fn mint_session_token(user_id: &Uuid) -> String {
     )
 }
 
-/// The owner's `users` bucket carried in a session token's prefix. Tokens
+/// The environment's bucket carried in a session token's prefix. Tokens
 /// minted before the prefix existed have no separator at all (the random
 /// part never contains a "."); a deployment old enough to hold them never
 /// had more than one instance, so the main database — `None` — is the only
@@ -125,10 +130,9 @@ pub struct ApiKeyRecord {
     pub user_id: Uuid,
     pub email: Option<String>,
     pub username: Option<String>,
-    // The database instance holding this *user's* partitioned rows; passed
-    // to every partitioned store call made on their behalf. Not where the
-    // api_keys row itself is — that one hashes on the key hash.
-    pub partition: Partition,
+    /// The environment its calls are about: the user's first, the only one
+    /// they can have until a call names its own (ADR-0008).
+    pub environment: EnvironmentId,
     pub label: String,
     pub created_at: f64,
     pub last_used_at: Option<f64>,
@@ -202,13 +206,13 @@ struct ApiKeyRow {
 }
 
 impl ApiKeyRow {
-    fn record(self, who: &Who, partition: Partition) -> ApiKeyRecord {
+    fn record(self, who: &Who) -> ApiKeyRecord {
         ApiKeyRecord {
             id: self.key_hash,
             user_id: self.user_id,
             email: who.email.clone(),
             username: who.username.clone(),
-            partition,
+            environment: EnvironmentId::first_of(&self.user_id),
             label: self.label,
             created_at: ts(self.created_at),
             last_used_at: self.last_used_at.map(ts),
@@ -229,7 +233,6 @@ impl ApiKeyRow {
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct ServerRow {
     pub id: Uuid,
-    pub user_id: Uuid,
     pub provider: String,
     pub provider_server_id: String,
     pub r#type: String,
@@ -248,7 +251,7 @@ pub struct ServerRow {
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct HostRow {
     pub id: Uuid,
-    pub user_id: Uuid,
+    pub environment_id: EnvironmentId,
     pub name: String,
     pub version: String,
     pub arch: String,
@@ -372,7 +375,7 @@ pub struct Heartbeat<'a> {
 #[derive(Debug, Clone, sqlx::FromRow)]
 struct TaskRow {
     id: Uuid,
-    user_id: Uuid,
+    environment_id: EnvironmentId,
     kind: String,
     assignee: String,
     state: String,
@@ -386,7 +389,7 @@ struct TaskRow {
 #[derive(Debug, Clone)]
 pub struct TaskRecord {
     pub id: Uuid,
-    pub user_id: Uuid,
+    pub environment_id: EnvironmentId,
     pub kind: String,
     // Node name of the API instance that owns this task, and half of the
     // row's address: `tasks` is partitioned on it.
@@ -403,7 +406,7 @@ impl From<TaskRow> for TaskRecord {
     fn from(row: TaskRow) -> Self {
         Self {
             id: row.id,
-            user_id: row.user_id,
+            environment_id: row.environment_id,
             kind: row.kind,
             assignee: row.assignee,
             state: row.state,
@@ -474,13 +477,13 @@ pub struct NewServer<'a> {
     pub public_ip6: Option<&'a str>,
 }
 
-const SERVER_COLUMNS: &str = "id, user_id, provider, provider_server_id, type, name, status, \
+const SERVER_COLUMNS: &str = "id, provider, provider_server_id, type, name, status, \
                               public_ip4, public_ip6, created_at, updated_at, made_as_host";
-const HOST_COLUMNS: &str = "id, user_id, name, version, arch, os, modules, uptime_seconds, \
-                            last_ip, last_seen_at, created_at, workspaces, cluster_id, relay_url, \
-                            provider, provider_server_id, cluster";
-const TASK_COLUMNS: &str =
-    "id, user_id, kind, assignee, state, resources, payload, error, created_at, updated_at";
+const HOST_COLUMNS: &str = "id, environment_id, name, version, arch, os, modules, \
+                            uptime_seconds, last_ip, last_seen_at, created_at, workspaces, \
+                            cluster_id, relay_url, provider, provider_server_id, cluster";
+const TASK_COLUMNS: &str = "id, environment_id, kind, assignee, state, resources, payload, \
+                            error, created_at, updated_at";
 
 // Prefix used when a provider's server type doesn't have a mapping yet and
 // one needs to be minted on the fly, e.g. "x9" or "u9".
@@ -514,6 +517,11 @@ impl Store {
 
     pub(crate) async fn pool_for_user(&self, user_id: &Uuid) -> Result<sqlx::PgPool> {
         let partition = self.db.partition_for_user(user_id).await?;
+        self.db.pool(&partition).await
+    }
+
+    async fn pool_for_environment(&self, environment: &EnvironmentId) -> Result<sqlx::PgPool> {
+        let partition = self.db.partition_for_environment(environment).await?;
         self.db.pool(&partition).await
     }
 
@@ -653,23 +661,20 @@ impl Store {
             return Ok(None);
         };
 
-        // The owner is on their own instance, which is also the one every
-        // call made on their behalf will use.
-        let partition = self.db.partition_for_user(&row.user_id).await?;
-        let users = self.db.pool(&partition).await?;
+        // The owner is on their own instance.
+        let users = self.pool_for_user(&row.user_id).await?;
         let who: Option<Who> = sqlx::query_as("SELECT email, username FROM users WHERE id = $1")
             .bind(row.user_id)
             .fetch_optional(&users)
             .await?;
-        Ok(who.map(|who| row.record(&who, partition)))
+        Ok(who.map(|who| row.record(&who)))
     }
 
     /// The caller behind an access token IAM made: everything the token
     /// carries, its email and username as its row in `users` has them;
     /// `None` when it has no row yet.
     pub async fn identity_record(&self, user_id: &Uuid) -> Result<Option<ApiKeyRecord>> {
-        let partition = self.db.partition_for_user(user_id).await?;
-        let users = self.db.pool(&partition).await?;
+        let users = self.pool_for_user(user_id).await?;
         let who: Option<Who> = sqlx::query_as("SELECT email, username FROM users WHERE id = $1")
             .bind(user_id)
             .fetch_optional(&users)
@@ -679,7 +684,7 @@ impl Store {
             user_id: *user_id,
             email: who.email,
             username: who.username,
-            partition,
+            environment: EnvironmentId::first_of(user_id),
             label: "IAM access token".into(),
             created_at: ts(Utc::now()),
             last_used_at: None,
@@ -699,8 +704,7 @@ impl Store {
     /// so the hashes are grouped by instance and fetched one query per
     /// instance rather than one per key.
     pub async fn list_api_keys(&self, user_id: &Uuid) -> Result<Vec<ApiKeyRecord>> {
-        let partition = self.db.partition_for_user(user_id).await?;
-        let users = self.db.pool(&partition).await?;
+        let users = self.pool_for_user(user_id).await?;
         let hashes: Vec<String> =
             sqlx::query_scalar("SELECT key_hash FROM user_api_keys WHERE user_id = $1")
                 .bind(user_id)
@@ -741,10 +745,7 @@ impl Store {
             .bind(Utc::now())
             .fetch_all(&keys)
             .await?;
-            records.extend(
-                rows.into_iter()
-                    .map(|row| row.record(&who, partition.clone())),
-            );
+            records.extend(rows.into_iter().map(|row| row.record(&who)));
         }
         records.sort_by(|a, b| b.created_at.total_cmp(&a.created_at));
         Ok(records)
@@ -793,39 +794,43 @@ impl Store {
 
     /// The instance holding the row for a token minted with
     /// [`mint_session_token`]: a host enrollment or a host secret. The
-    /// prefix is a bucket of the *owner's* `users` map, since that is what
-    /// the row's placement follows.
-    async fn owner_partition(&self, token: &str) -> Result<Partition> {
+    /// prefix is a bucket of the `environments` map, since that is what the
+    /// row's placement follows.
+    async fn token_partition(&self, token: &str) -> Result<Partition> {
         match session_token_bucket(token) {
-            Some(bucket) => self.db.partition_for_bucket(schema::USERS, bucket).await,
+            Some(bucket) => {
+                self.db
+                    .partition_for_bucket(schema::ENVIRONMENTS, bucket)
+                    .await
+            }
             None => Ok(None),
         }
     }
 
     // -- Provider credentials (partitioned) -------------------------------
-    // A user's provider secrets live with the rest of their rows, on the
-    // instance their user id hashes to — which is also where the `users`
-    // row the foreign key points at is.
+    // An environment's provider secrets live with the rest of its rows, on
+    // the instance its id hashes to — which is also where the
+    // `environments` row the foreign key points at is.
 
     pub async fn set_provider_credentials(
         &self,
-        partition: &Partition,
-        user_id: &Uuid,
+        environment: &EnvironmentId,
         provider: &str,
         credentials_encrypted: &str,
     ) -> Result<()> {
-        let pool = self.db.pool(partition).await?;
+        let pool = self.pool_for_environment(environment).await?;
         let now = Utc::now();
         sqlx::query(
             "INSERT INTO provider_credentials
-                 (user_id, provider, credentials_encrypted, created_at, updated_at, last_used_at)
+                 (environment_id, provider, credentials_encrypted, created_at, updated_at,
+                  last_used_at)
              VALUES ($1, $2, $3, $4, $4, $4)
-             ON CONFLICT (user_id, provider) DO UPDATE SET
+             ON CONFLICT (environment_id, provider) DO UPDATE SET
                  credentials_encrypted = EXCLUDED.credentials_encrypted,
                  updated_at = EXCLUDED.updated_at,
                  last_used_at = EXCLUDED.last_used_at",
         )
-        .bind(user_id)
+        .bind(environment)
         .bind(provider)
         .bind(credentials_encrypted)
         .bind(now)
@@ -836,16 +841,15 @@ impl Store {
 
     pub async fn get_provider_credentials(
         &self,
-        partition: &Partition,
-        user_id: &Uuid,
+        environment: &EnvironmentId,
         provider: &str,
     ) -> Result<Option<String>> {
-        let pool = self.db.pool(partition).await?;
+        let pool = self.pool_for_environment(environment).await?;
         Ok(sqlx::query_scalar(
             "SELECT credentials_encrypted FROM provider_credentials
-             WHERE user_id = $1 AND provider = $2",
+             WHERE environment_id = $1 AND provider = $2",
         )
-        .bind(user_id)
+        .bind(environment)
         .bind(provider)
         .fetch_optional(&pool)
         .await?)
@@ -856,16 +860,16 @@ impl Store {
     /// most one write an hour, so listing servers doesn't write each time.
     pub async fn touch_provider_credentials(
         &self,
-        partition: &Partition,
-        user_id: &Uuid,
+        environment: &EnvironmentId,
         provider: &str,
     ) -> Result<()> {
-        let pool = self.db.pool(partition).await?;
+        let pool = self.pool_for_environment(environment).await?;
         sqlx::query(
             "UPDATE provider_credentials SET last_used_at = $3
-             WHERE user_id = $1 AND provider = $2 AND last_used_at < $3 - INTERVAL '1 hour'",
+             WHERE environment_id = $1 AND provider = $2
+               AND last_used_at < $3 - INTERVAL '1 hour'",
         )
-        .bind(user_id)
+        .bind(environment)
         .bind(provider)
         .bind(Utc::now())
         .execute(&pool)
@@ -875,32 +879,31 @@ impl Store {
 
     pub async fn delete_provider_credentials(
         &self,
-        partition: &Partition,
-        user_id: &Uuid,
+        environment: &EnvironmentId,
         provider: &str,
     ) -> Result<bool> {
-        let pool = self.db.pool(partition).await?;
-        let deleted =
-            sqlx::query("DELETE FROM provider_credentials WHERE user_id = $1 AND provider = $2")
-                .bind(user_id)
-                .bind(provider)
-                .execute(&pool)
-                .await?;
+        let pool = self.pool_for_environment(environment).await?;
+        let deleted = sqlx::query(
+            "DELETE FROM provider_credentials WHERE environment_id = $1 AND provider = $2",
+        )
+        .bind(environment)
+        .bind(provider)
+        .execute(&pool)
+        .await?;
         Ok(deleted.rows_affected() > 0)
     }
 
     pub async fn list_configured_providers(
         &self,
-        partition: &Partition,
-        user_id: &Uuid,
+        environment: &EnvironmentId,
     ) -> Result<Vec<String>> {
-        let pool = self.db.pool(partition).await?;
-        Ok(
-            sqlx::query_scalar("SELECT provider FROM provider_credentials WHERE user_id = $1")
-                .bind(user_id)
-                .fetch_all(&pool)
-                .await?,
+        let pool = self.pool_for_environment(environment).await?;
+        Ok(sqlx::query_scalar(
+            "SELECT provider FROM provider_credentials WHERE environment_id = $1",
         )
+        .bind(environment)
+        .fetch_all(&pool)
+        .await?)
     }
 
     // -- Server type mappings (one whole-space range; see db) -------------
@@ -1084,25 +1087,24 @@ impl Store {
     }
 
     // -- Servers (partitioned) ---------------------------------------------
-    // A server row lives on its owner's instance, so nothing here can be
-    // reached without the owner's partition.
+    // A server row lives on its environment's instance, so nothing here can
+    // be reached without the environment.
 
     pub async fn create_server(
         &self,
-        partition: &Partition,
-        user_id: &Uuid,
+        environment: &EnvironmentId,
         server: NewServer<'_>,
     ) -> Result<ServerRow> {
-        let pool = self.db.pool(partition).await?;
+        let pool = self.pool_for_environment(environment).await?;
         let now = Utc::now();
         Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "INSERT INTO servers (id, user_id, provider, provider_server_id, type, name, status,
-                                  public_ip4, public_ip6, created_at, updated_at)
+            "INSERT INTO servers (id, environment_id, provider, provider_server_id, type, name,
+                                  status, public_ip4, public_ip6, created_at, updated_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10)
              RETURNING {SERVER_COLUMNS}"
         )))
         .bind(Uuid::new_v4())
-        .bind(user_id)
+        .bind(environment)
         .bind(server.provider)
         .bind(server.provider_server_id)
         .bind(server.r#type)
@@ -1117,73 +1119,69 @@ impl Store {
 
     pub async fn get_server(
         &self,
-        partition: &Partition,
-        user_id: &Uuid,
+        environment: &EnvironmentId,
         server_id: &str,
     ) -> Result<Option<ServerRow>> {
         let Ok(server_id) = Uuid::parse_str(server_id) else {
             return Ok(None);
         };
-        let pool = self.db.pool(partition).await?;
+        let pool = self.pool_for_environment(environment).await?;
         Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT {SERVER_COLUMNS} FROM servers WHERE id = $1 AND user_id = $2"
+            "SELECT {SERVER_COLUMNS} FROM servers WHERE id = $1 AND environment_id = $2"
         )))
         .bind(server_id)
-        .bind(user_id)
+        .bind(environment)
         .fetch_optional(&pool)
         .await?)
     }
 
-    pub async fn list_servers(
-        &self,
-        partition: &Partition,
-        user_id: &Uuid,
-    ) -> Result<Vec<ServerRow>> {
-        let pool = self.db.pool(partition).await?;
+    pub async fn list_servers(&self, environment: &EnvironmentId) -> Result<Vec<ServerRow>> {
+        let pool = self.pool_for_environment(environment).await?;
         Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT {SERVER_COLUMNS} FROM servers WHERE user_id = $1 ORDER BY created_at DESC"
+            "SELECT {SERVER_COLUMNS} FROM servers WHERE environment_id = $1
+             ORDER BY created_at DESC"
         )))
-        .bind(user_id)
+        .bind(environment)
         .fetch_all(&pool)
         .await?)
     }
 
     pub async fn delete_server(
         &self,
-        partition: &Partition,
-        user_id: &Uuid,
+        environment: &EnvironmentId,
         server_id: &str,
     ) -> Result<Option<ServerRow>> {
         let Ok(server_id) = Uuid::parse_str(server_id) else {
             return Ok(None);
         };
-        let pool = self.db.pool(partition).await?;
+        let pool = self.pool_for_environment(environment).await?;
         Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "DELETE FROM servers WHERE id = $1 AND user_id = $2 RETURNING {SERVER_COLUMNS}"
+            "DELETE FROM servers WHERE id = $1 AND environment_id = $2
+             RETURNING {SERVER_COLUMNS}"
         )))
         .bind(server_id)
-        .bind(user_id)
+        .bind(environment)
         .fetch_optional(&pool)
         .await?)
     }
 
     pub async fn set_server_status(
         &self,
-        partition: &Partition,
-        user_id: &Uuid,
+        environment: &EnvironmentId,
         server_id: &str,
         status: &str,
     ) -> Result<Option<ServerRow>> {
         let Ok(server_id) = Uuid::parse_str(server_id) else {
             return Ok(None);
         };
-        let pool = self.db.pool(partition).await?;
+        let pool = self.pool_for_environment(environment).await?;
         Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "UPDATE servers SET status = $3, updated_at = $4 WHERE id = $1 AND user_id = $2
+            "UPDATE servers SET status = $3, updated_at = $4
+             WHERE id = $1 AND environment_id = $2
              RETURNING {SERVER_COLUMNS}"
         )))
         .bind(server_id)
-        .bind(user_id)
+        .bind(environment)
         .bind(status)
         .bind(Utc::now())
         .fetch_optional(&pool)
@@ -1194,18 +1192,17 @@ impl Store {
     /// Returns (row, created).
     pub async fn upsert_server_by_provider_id(
         &self,
-        partition: &Partition,
-        user_id: &Uuid,
+        environment: &EnvironmentId,
         server: NewServer<'_>,
     ) -> Result<(ServerRow, bool)> {
-        let pool = self.db.pool(partition).await?;
+        let pool = self.pool_for_environment(environment).await?;
         let updated: Option<ServerRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "UPDATE servers SET type = $4, name = $5, status = $6, public_ip4 = $7,
                                 public_ip6 = $8, updated_at = $9
-             WHERE user_id = $1 AND provider = $2 AND provider_server_id = $3
+             WHERE environment_id = $1 AND provider = $2 AND provider_server_id = $3
              RETURNING {SERVER_COLUMNS}"
         )))
-        .bind(user_id)
+        .bind(environment)
         .bind(server.provider)
         .bind(server.provider_server_id)
         .bind(server.r#type)
@@ -1218,25 +1215,24 @@ impl Store {
         .await?;
         match updated {
             Some(row) => Ok((row, false)),
-            None => Ok((self.create_server(partition, user_id, server).await?, true)),
+            None => Ok((self.create_server(environment, server).await?, true)),
         }
     }
 
-    /// Mark the user's server `(provider, provider_server_id)` as made to be
-    /// a host.
+    /// Mark the environment's server `(provider, provider_server_id)` as
+    /// made to be a host.
     pub async fn mark_server_made_as_host(
         &self,
-        partition: &Partition,
-        user_id: &Uuid,
+        environment: &EnvironmentId,
         provider: &str,
         provider_server_id: &str,
     ) -> Result<()> {
-        let pool = self.db.pool(partition).await?;
+        let pool = self.pool_for_environment(environment).await?;
         sqlx::query(
             "UPDATE servers SET made_as_host = true
-             WHERE user_id = $1 AND provider = $2 AND provider_server_id = $3",
+             WHERE environment_id = $1 AND provider = $2 AND provider_server_id = $3",
         )
-        .bind(user_id)
+        .bind(environment)
         .bind(provider)
         .bind(provider_server_id)
         .execute(&pool)
@@ -1244,23 +1240,20 @@ impl Store {
         Ok(())
     }
 
-    /// The user's servers made to be hosts that no host has registered
-    /// from yet: still booting and installing uzcoded, or never managed to.
-    pub async fn host_servers_coming(
-        &self,
-        partition: &Partition,
-        user_id: &Uuid,
-    ) -> Result<Vec<ServerRow>> {
-        let pool = self.db.pool(partition).await?;
+    /// The environment's servers made to be hosts that no host has
+    /// registered from yet: still booting and installing uzcoded, or never
+    /// managed to.
+    pub async fn host_servers_coming(&self, environment: &EnvironmentId) -> Result<Vec<ServerRow>> {
+        let pool = self.pool_for_environment(environment).await?;
         Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {SERVER_COLUMNS} FROM servers s
-             WHERE user_id = $1 AND made_as_host AND NOT EXISTS (
-                 SELECT 1 FROM hosts h WHERE h.user_id = s.user_id
+             WHERE environment_id = $1 AND made_as_host AND NOT EXISTS (
+                 SELECT 1 FROM hosts h WHERE h.environment_id = s.environment_id
                      AND h.provider = s.provider
                      AND h.provider_server_id = s.provider_server_id)
              ORDER BY created_at"
         )))
-        .bind(user_id)
+        .bind(environment)
         .fetch_all(&pool)
         .await?)
     }
@@ -1268,32 +1261,34 @@ impl Store {
     // -- Hosts (partitioned, routed by the token's shard prefix) -----------
     // uzcoded on a host calls home: it registers once with an enrollment
     // token, then sends heartbeats with a secret of its own. Both arrive
-    // with nothing else, so both are minted with the owner's shard in
-    // front (see `mint_session_token`) and the rows live with the owner.
+    // with nothing else, so both are minted with the environment's shard in
+    // front (see `mint_session_token`) and the rows live with the
+    // environment. A host is in the environment its token was made in.
 
     /// A one-time token a host registers with, good until `expires_at`,
     /// asking for the host to run the `cluster` it names (`single`), if
-    /// any. The user's tokens that ran out are cleared on the way.
+    /// any. The environment's tokens that ran out are cleared on the way.
     pub async fn issue_host_enrollment(
         &self,
-        user_id: &Uuid,
+        environment: &EnvironmentId,
         expires_at: DateTime<Utc>,
         cluster: Option<&str>,
     ) -> Result<String> {
-        let token = mint_session_token(user_id);
-        let pool = self.pool_for_user(user_id).await?;
+        let token = mint_session_token(environment);
+        let pool = self.pool_for_environment(environment).await?;
         let now = Utc::now();
-        sqlx::query("DELETE FROM host_enrollments WHERE user_id = $1 AND expires_at <= $2")
-            .bind(user_id)
+        sqlx::query("DELETE FROM host_enrollments WHERE environment_id = $1 AND expires_at <= $2")
+            .bind(environment)
             .bind(now)
             .execute(&pool)
             .await?;
         sqlx::query(
-            "INSERT INTO host_enrollments (token_hash, user_id, expires_at, created_at, cluster)
+            "INSERT INTO host_enrollments (token_hash, environment_id, expires_at, created_at,
+                                           cluster)
              VALUES ($1, $2, $3, $4, $5)",
         )
         .bind(hash(&token))
-        .bind(user_id)
+        .bind(environment)
         .bind(expires_at)
         .bind(now)
         .bind(cluster)
@@ -1302,22 +1297,22 @@ impl Store {
         Ok(token)
     }
 
-    /// Say which of the user's cloud servers the enrollment `token` went
-    /// on, so the host registering with it knows its server.
+    /// Say which of the environment's cloud servers the enrollment `token`
+    /// went on, so the host registering with it knows its server.
     pub async fn bind_host_enrollment(
         &self,
-        user_id: &Uuid,
+        environment: &EnvironmentId,
         token: &str,
         provider: &str,
         provider_server_id: &str,
     ) -> Result<()> {
-        let pool = self.pool_for_user(user_id).await?;
+        let pool = self.pool_for_environment(environment).await?;
         sqlx::query(
             "UPDATE host_enrollments SET provider = $3, provider_server_id = $4
-             WHERE token_hash = $1 AND user_id = $2",
+             WHERE token_hash = $1 AND environment_id = $2",
         )
         .bind(hash(token))
-        .bind(user_id)
+        .bind(environment)
         .bind(provider)
         .bind(provider_server_id)
         .execute(&pool)
@@ -1325,21 +1320,20 @@ impl Store {
         Ok(())
     }
 
-    /// Forget the user's hosts that are the server `(provider,
+    /// Forget the environment's hosts that are the server `(provider,
     /// provider_server_id)`, once it is deleted.
     pub async fn delete_hosts_on_server(
         &self,
-        partition: &Partition,
-        user_id: &Uuid,
+        environment: &EnvironmentId,
         provider: &str,
         provider_server_id: &str,
     ) -> Result<u64> {
-        let pool = self.db.pool(partition).await?;
+        let pool = self.pool_for_environment(environment).await?;
         Ok(sqlx::query(
             "DELETE FROM hosts
-             WHERE user_id = $1 AND provider = $2 AND provider_server_id = $3",
+             WHERE environment_id = $1 AND provider = $2 AND provider_server_id = $3",
         )
-        .bind(user_id)
+        .bind(environment)
         .bind(provider)
         .bind(provider_server_id)
         .execute(&pool)
@@ -1349,36 +1343,41 @@ impl Store {
 
     /// Use up the enrollment `token` to register a host, and return it with
     /// its new secret; `None` when the token is unknown, used or ran out.
-    /// The same machine registering again for the same user gets its row
-    /// back, with a new secret that replaces the old one.
+    /// The same machine registering again in the same environment gets its
+    /// row back, with a new secret that replaces the old one.
     pub async fn register_host(
         &self,
         token: &str,
         host: NewHost<'_>,
     ) -> Result<Option<(HostRow, String)>> {
-        let partition = self.owner_partition(token).await?;
+        let partition = self.token_partition(token).await?;
         let pool = self.db.pool(&partition).await?;
         let now = Utc::now();
         let mut tx = pool.begin().await?;
-        type Enrolled = (Uuid, Option<String>, Option<String>, Option<String>);
+        type Enrolled = (
+            EnvironmentId,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
         let enrolled: Option<Enrolled> = sqlx::query_as(
             "DELETE FROM host_enrollments WHERE token_hash = $1 AND expires_at > $2
-             RETURNING user_id, provider, provider_server_id, cluster",
+             RETURNING environment_id, provider, provider_server_id, cluster",
         )
         .bind(hash(token))
         .bind(now)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((user_id, provider, provider_server_id, cluster)) = enrolled else {
+        let Some((environment, provider, provider_server_id, cluster)) = enrolled else {
             return Ok(None);
         };
-        let secret = mint_session_token(&user_id);
+        let secret = mint_session_token(&environment);
         let row: HostRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "INSERT INTO hosts (id, user_id, name, machine_id, secret_hash, version, arch, os,
-                                last_ip, last_seen_at, created_at, provider, provider_server_id,
-                                cluster)
+            "INSERT INTO hosts (id, environment_id, name, machine_id, secret_hash, version, arch,
+                                os, last_ip, last_seen_at, created_at, provider,
+                                provider_server_id, cluster)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10, $11, $12, $13)
-             ON CONFLICT (user_id, machine_id) DO UPDATE SET
+             ON CONFLICT (environment_id, machine_id) DO UPDATE SET
                  name = EXCLUDED.name, secret_hash = EXCLUDED.secret_hash,
                  version = EXCLUDED.version, arch = EXCLUDED.arch, os = EXCLUDED.os,
                  last_ip = EXCLUDED.last_ip, last_seen_at = EXCLUDED.last_seen_at,
@@ -1389,7 +1388,7 @@ impl Store {
              RETURNING {HOST_COLUMNS}"
         )))
         .bind(Uuid::new_v4())
-        .bind(user_id)
+        .bind(environment)
         .bind(host.name)
         .bind(host.machine_id)
         .bind(hash(&secret))
@@ -1414,7 +1413,7 @@ impl Store {
         secret: &str,
         beat: Heartbeat<'_>,
     ) -> Result<Option<HostRow>> {
-        let partition = self.owner_partition(secret).await?;
+        let partition = self.token_partition(secret).await?;
         let pool = self.db.pool(&partition).await?;
         Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "UPDATE hosts SET version = $2, modules = $3, uptime_seconds = $4,
@@ -1438,7 +1437,7 @@ impl Store {
 
     /// The host whose secret this is, for its relay socket.
     pub async fn host_by_secret(&self, secret: &str) -> Result<Option<HostRow>> {
-        let partition = self.owner_partition(secret).await?;
+        let partition = self.token_partition(secret).await?;
         let pool = self.db.pool(&partition).await?;
         Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {HOST_COLUMNS} FROM hosts WHERE secret_hash = $1"
@@ -1448,14 +1447,18 @@ impl Store {
         .await?)
     }
 
-    /// One of the user's hosts.
-    pub async fn get_host(&self, user_id: &Uuid, host_id: &Uuid) -> Result<Option<HostRow>> {
-        let pool = self.pool_for_user(user_id).await?;
+    /// One of the environment's hosts.
+    pub async fn get_host(
+        &self,
+        environment: &EnvironmentId,
+        host_id: &Uuid,
+    ) -> Result<Option<HostRow>> {
+        let pool = self.pool_for_environment(environment).await?;
         Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT {HOST_COLUMNS} FROM hosts WHERE id = $1 AND user_id = $2"
+            "SELECT {HOST_COLUMNS} FROM hosts WHERE id = $1 AND environment_id = $2"
         )))
         .bind(host_id)
-        .bind(user_id)
+        .bind(environment)
         .fetch_optional(&pool)
         .await?)
     }
@@ -1464,18 +1467,18 @@ impl Store {
     /// heartbeats; it is heard from, too.
     pub async fn set_host_workspaces(
         &self,
-        user_id: &Uuid,
+        environment: &EnvironmentId,
         host_id: &Uuid,
         workspaces: &Value,
         cluster_id: &str,
     ) -> Result<()> {
-        let pool = self.pool_for_user(user_id).await?;
+        let pool = self.pool_for_environment(environment).await?;
         sqlx::query(
             "UPDATE hosts SET workspaces = $3, cluster_id = $4, last_seen_at = $5
-             WHERE id = $1 AND user_id = $2",
+             WHERE id = $1 AND environment_id = $2",
         )
         .bind(host_id)
-        .bind(user_id)
+        .bind(environment)
         .bind(Json(workspaces))
         .bind(cluster_id)
         .bind(Utc::now())
@@ -1488,18 +1491,18 @@ impl Store {
     /// (#97), as the host handed it on; `None` when it has none.
     pub async fn set_host_groups(
         &self,
-        user_id: &Uuid,
+        environment: &EnvironmentId,
         host_id: &Uuid,
         groups: Option<&Value>,
         cluster_id: &str,
     ) -> Result<()> {
-        let pool = self.pool_for_user(user_id).await?;
+        let pool = self.pool_for_environment(environment).await?;
         sqlx::query(
             "UPDATE hosts SET groups = $3, cluster_id = $4, last_seen_at = $5
-             WHERE id = $1 AND user_id = $2",
+             WHERE id = $1 AND environment_id = $2",
         )
         .bind(host_id)
-        .bind(user_id)
+        .bind(environment)
         .bind(groups.map(Json))
         .bind(cluster_id)
         .bind(Utc::now())
@@ -1508,34 +1511,31 @@ impl Store {
         Ok(())
     }
 
-    /// The user's hosts that said what their cluster's node groups are.
-    pub async fn hosts_with_groups(
-        &self,
-        partition: &Partition,
-        user_id: &Uuid,
-    ) -> Result<Vec<GroupsRow>> {
-        let pool = self.db.pool(partition).await?;
+    /// The environment's hosts that said what their cluster's node groups
+    /// are.
+    pub async fn hosts_with_groups(&self, environment: &EnvironmentId) -> Result<Vec<GroupsRow>> {
+        let pool = self.pool_for_environment(environment).await?;
         Ok(sqlx::query_as(
             "SELECT id, name, cluster_id, last_seen_at, relay_url, groups FROM hosts
-             WHERE user_id = $1 AND groups IS NOT NULL AND cluster_id <> ''
+             WHERE environment_id = $1 AND groups IS NOT NULL AND cluster_id <> ''
              ORDER BY name, id",
         )
-        .bind(user_id)
+        .bind(environment)
         .fetch_all(&pool)
         .await?)
     }
 
-    /// The user's controllers whose admins' token signer is on (#152; the
-    /// daemon's `signer` module), found by the user alone.
-    pub async fn signers_of(&self, user_id: &Uuid) -> Result<Vec<GroupsRow>> {
-        let pool = self.pool_for_user(user_id).await?;
+    /// The environment's controllers whose admins' token signer is on
+    /// (#152; the daemon's `signer` module).
+    pub async fn signers_of(&self, environment: &EnvironmentId) -> Result<Vec<GroupsRow>> {
+        let pool = self.pool_for_environment(environment).await?;
         Ok(sqlx::query_as(
             "SELECT id, name, cluster_id, last_seen_at, relay_url, groups FROM hosts
-             WHERE user_id = $1 AND groups IS NOT NULL AND cluster_id <> ''
+             WHERE environment_id = $1 AND groups IS NOT NULL AND cluster_id <> ''
                AND modules @> '[{\"name\": \"signer\", \"status\": \"ok\"}]'
              ORDER BY id",
         )
-        .bind(user_id)
+        .bind(environment)
         .fetch_all(&pool)
         .await?)
     }
@@ -1582,12 +1582,16 @@ impl Store {
     }
 
     /// The node groups `host_id` last said its cluster has.
-    pub async fn host_groups(&self, user_id: &Uuid, host_id: &Uuid) -> Result<Option<Value>> {
-        let pool = self.pool_for_user(user_id).await?;
+    pub async fn host_groups(
+        &self,
+        environment: &EnvironmentId,
+        host_id: &Uuid,
+    ) -> Result<Option<Value>> {
+        let pool = self.pool_for_environment(environment).await?;
         let row: Option<(Option<Json<Value>>,)> =
-            sqlx::query_as("SELECT groups FROM hosts WHERE id = $1 AND user_id = $2")
+            sqlx::query_as("SELECT groups FROM hosts WHERE id = $1 AND environment_id = $2")
                 .bind(host_id)
-                .bind(user_id)
+                .bind(environment)
                 .fetch_optional(&pool)
                 .await?;
         Ok(row.and_then(|(g,)| g).map(|g| g.0))
@@ -1599,21 +1603,21 @@ impl Store {
     /// is heard from by it.
     pub async fn drop_workspace(
         &self,
-        user_id: &Uuid,
+        environment: &EnvironmentId,
         host_id: &Uuid,
         cluster_id: &str,
         name: &str,
     ) -> Result<()> {
-        let pool = self.pool_for_user(user_id).await?;
+        let pool = self.pool_for_environment(environment).await?;
         sqlx::query(
             "UPDATE hosts SET workspaces = COALESCE(
                  (SELECT jsonb_agg(w) FROM jsonb_array_elements(workspaces) w
                   WHERE w->>'name' <> $4),
                  '[]'::jsonb)
-             WHERE user_id = $2 AND (id = $1 OR ($3 <> '' AND cluster_id = $3))",
+             WHERE environment_id = $2 AND (id = $1 OR ($3 <> '' AND cluster_id = $3))",
         )
         .bind(host_id)
-        .bind(user_id)
+        .bind(environment)
         .bind(cluster_id)
         .bind(name)
         .execute(&pool)
@@ -1626,18 +1630,18 @@ impl Store {
     /// doesn't wipe out the one it went to.
     pub async fn set_host_relay(
         &self,
-        user_id: &Uuid,
+        environment: &EnvironmentId,
         host_id: &Uuid,
         url: Option<&str>,
         was: Option<&str>,
     ) -> Result<()> {
-        let pool = self.pool_for_user(user_id).await?;
+        let pool = self.pool_for_environment(environment).await?;
         sqlx::query(
             "UPDATE hosts SET relay_url = $3
-             WHERE id = $1 AND user_id = $2 AND ($4::VARCHAR IS NULL OR relay_url = $4)",
+             WHERE id = $1 AND environment_id = $2 AND ($4::VARCHAR IS NULL OR relay_url = $4)",
         )
         .bind(host_id)
-        .bind(user_id)
+        .bind(environment)
         .bind(url)
         .bind(was)
         .execute(&pool)
@@ -1645,37 +1649,34 @@ impl Store {
         Ok(())
     }
 
-    /// The user's hosts that report workspaces, or are a cluster's
+    /// The environment's hosts that report workspaces, or are a cluster's
     /// controller and could, or take admin shells (a bastion), by name.
-    pub async fn hosts_with_workspaces(
-        &self,
-        partition: &Partition,
-        user_id: &Uuid,
-    ) -> Result<Vec<HostRow>> {
-        let pool = self.db.pool(partition).await?;
+    pub async fn hosts_with_workspaces(&self, environment: &EnvironmentId) -> Result<Vec<HostRow>> {
+        let pool = self.pool_for_environment(environment).await?;
         Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {HOST_COLUMNS} FROM hosts
-             WHERE user_id = $1 AND (jsonb_array_length(workspaces) > 0 OR cluster_id <> ''
-                                     OR modules @> '[{{\"name\": \"shell\", \"status\": \"ok\"}}]')
+             WHERE environment_id = $1
+               AND (jsonb_array_length(workspaces) > 0 OR cluster_id <> ''
+                    OR modules @> '[{{\"name\": \"shell\", \"status\": \"ok\"}}]')
              ORDER BY name, id"
         )))
-        .bind(user_id)
+        .bind(environment)
         .fetch_all(&pool)
         .await?)
     }
 
-    /// A page of the user's hosts, and how many match the search in each
-    /// state. Hundreds of hosts are one index range on (user_id, name).
+    /// A page of the environment's hosts, and how many match the search in
+    /// each state. Hundreds of hosts are one index range on
+    /// (environment_id, name).
     pub async fn list_hosts(
         &self,
-        partition: &Partition,
-        user_id: &Uuid,
+        environment: &EnvironmentId,
         query: &HostQuery<'_>,
     ) -> Result<(Vec<HostRow>, HostCounts)> {
-        let pool = self.db.pool(partition).await?;
+        let pool = self.pool_for_environment(environment).await?;
         let pattern = format!("%{}%", like_escape(query.search.trim()));
-        // $1 user, $2 online since, $3 search pattern.
-        let matching = "user_id = $1 AND ($3 = '%%' OR name ILIKE $3 OR os ILIKE $3 \
+        // $1 environment, $2 online since, $3 search pattern.
+        let matching = "environment_id = $1 AND ($3 = '%%' OR name ILIKE $3 OR os ILIKE $3 \
                         OR version ILIKE $3 OR last_ip ILIKE $3)";
         let counts: HostCounts = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT count(*) AS \"all\",
@@ -1684,7 +1685,7 @@ impl Store {
                     count(*) FILTER (WHERE last_seen_at > $2 AND {HOST_FAILING}) AS failing
              FROM hosts WHERE {matching}"
         )))
-        .bind(user_id)
+        .bind(environment)
         .bind(query.online_since)
         .bind(&pattern)
         .fetch_one(&pool)
@@ -1704,7 +1705,7 @@ impl Store {
             "SELECT {HOST_COLUMNS} FROM hosts WHERE {matching} AND {state}
              ORDER BY {order} LIMIT $4 OFFSET $5"
         )))
-        .bind(user_id)
+        .bind(environment)
         .bind(query.online_since)
         .bind(&pattern)
         .bind(query.limit)
@@ -1715,19 +1716,14 @@ impl Store {
     }
 
     /// Forget a host; its secret stops working, so it stops calling home.
-    pub async fn delete_host(
-        &self,
-        partition: &Partition,
-        user_id: &Uuid,
-        host_id: &str,
-    ) -> Result<bool> {
+    pub async fn delete_host(&self, environment: &EnvironmentId, host_id: &str) -> Result<bool> {
         let Ok(host_id) = Uuid::parse_str(host_id) else {
             return Ok(false);
         };
-        let pool = self.db.pool(partition).await?;
-        let deleted = sqlx::query("DELETE FROM hosts WHERE id = $1 AND user_id = $2")
+        let pool = self.pool_for_environment(environment).await?;
+        let deleted = sqlx::query("DELETE FROM hosts WHERE id = $1 AND environment_id = $2")
             .bind(host_id)
-            .bind(user_id)
+            .bind(environment)
             .execute(&pool)
             .await?;
         Ok(deleted.rows_affected() > 0)
@@ -1740,16 +1736,16 @@ impl Store {
     // it does so by sweeping — so "this node's tasks" is the read that
     // decides placement, and it lands on one instance.
     //
-    // A task therefore does *not* sit with the user rows its steps mutate;
-    // those are reached through `Db::partition_for_user(task.user_id)`. The
-    // reverse question — a user's own in-flight tasks — goes through the
-    // `user_tasks` index, which does live with the user.
+    // A task therefore does *not* sit with the rows its steps mutate; those
+    // are its environment's. The reverse question — an environment's own
+    // in-flight tasks — goes through the `user_tasks` index, which does
+    // live with the environment.
 
     /// Create a task owned by `assignee`, on the instance that node's name
-    /// hashes to, and index it under its user.
+    /// hashes to, and index it under its environment.
     pub async fn create_task(
         &self,
-        user_id: &Uuid,
+        environment: &EnvironmentId,
         kind: &str,
         assignee: &str,
         state: &str,
@@ -1759,13 +1755,13 @@ impl Store {
         let pool = self.task_pool(assignee).await?;
         let now = Utc::now();
         let row: TaskRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "INSERT INTO tasks (id, user_id, kind, assignee, state, resources, payload,
+            "INSERT INTO tasks (id, environment_id, kind, assignee, state, resources, payload,
                                 created_at, updated_at)
              VALUES ($1, $2, $3, $4, $5, $6::json, $7::json, $8, $8)
              RETURNING {TASK_COLUMNS}"
         )))
         .bind(Uuid::new_v4())
-        .bind(user_id)
+        .bind(environment)
         .bind(kind)
         .bind(assignee)
         .bind(state)
@@ -1778,11 +1774,12 @@ impl Store {
         // Index second, as for API keys: a crash in between leaves a task
         // that still runs to completion but doesn't show up in GET /tasks,
         // whereas the other order would list a task that does not exist.
-        let index = self.pool_for_user(user_id).await?;
+        let index = self.pool_for_environment(environment).await?;
         sqlx::query(
-            "INSERT INTO user_tasks (user_id, task_id, assignee, created_at) VALUES ($1, $2, $3, $4)",
+            "INSERT INTO user_tasks (environment_id, task_id, assignee, created_at)
+             VALUES ($1, $2, $3, $4)",
         )
-        .bind(user_id)
+        .bind(environment)
         .bind(row.id)
         .bind(assignee)
         .bind(now)
@@ -1818,16 +1815,20 @@ impl Store {
         Ok(rows.into_iter().map(Into::into).collect())
     }
 
-    /// This user's in-flight tasks, read through the `user_tasks` index.
+    /// This environment's in-flight tasks, read through the `user_tasks`
+    /// index.
     ///
     /// The index says which tasks exist and which node holds each one; the
     /// rows themselves are on the instances those node names hash to, so
     /// they are grouped by assignee and fetched one query per assignee.
-    pub async fn list_user_tasks(&self, user_id: &Uuid) -> Result<Vec<TaskRecord>> {
-        let index = self.pool_for_user(user_id).await?;
+    pub async fn list_environment_tasks(
+        &self,
+        environment: &EnvironmentId,
+    ) -> Result<Vec<TaskRecord>> {
+        let index = self.pool_for_environment(environment).await?;
         let indexed: Vec<(Uuid, String)> =
-            sqlx::query_as("SELECT task_id, assignee FROM user_tasks WHERE user_id = $1")
-                .bind(user_id)
+            sqlx::query_as("SELECT task_id, assignee FROM user_tasks WHERE environment_id = $1")
+                .bind(environment)
                 .fetch_all(&index)
                 .await?;
 
@@ -1841,11 +1842,11 @@ impl Store {
             let pool = self.task_pool(&assignee).await?;
             let rows: Vec<TaskRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "SELECT {TASK_COLUMNS} FROM tasks
-                 WHERE assignee = $1 AND id = ANY($2) AND user_id = $3"
+                 WHERE assignee = $1 AND id = ANY($2) AND environment_id = $3"
             )))
             .bind(&assignee)
             .bind(&task_ids)
-            .bind(user_id)
+            .bind(environment)
             .fetch_all(&pool)
             .await?;
             records.extend(rows.into_iter().map(TaskRecord::from));
@@ -1854,18 +1855,22 @@ impl Store {
         Ok(records)
     }
 
-    /// One of this user's tasks by id. The index row is what proves the task
-    /// is theirs *and* what says which node to read it from — a task id
-    /// alone addresses nothing.
-    pub async fn get_user_task(&self, user_id: &Uuid, task_id: &str) -> Result<Option<TaskRecord>> {
+    /// One of this environment's tasks by id. The index row is what proves
+    /// the task is in it *and* what says which node to read it from — a
+    /// task id alone addresses nothing.
+    pub async fn get_environment_task(
+        &self,
+        environment: &EnvironmentId,
+        task_id: &str,
+    ) -> Result<Option<TaskRecord>> {
         let Ok(task_id) = Uuid::parse_str(task_id) else {
             return Ok(None);
         };
-        let index = self.pool_for_user(user_id).await?;
+        let index = self.pool_for_environment(environment).await?;
         let assignee: Option<String> = sqlx::query_scalar(
-            "SELECT assignee FROM user_tasks WHERE user_id = $1 AND task_id = $2",
+            "SELECT assignee FROM user_tasks WHERE environment_id = $1 AND task_id = $2",
         )
-        .bind(user_id)
+        .bind(environment)
         .bind(task_id)
         .fetch_optional(&index)
         .await?;
@@ -1873,7 +1878,7 @@ impl Store {
             return Ok(None);
         };
         let task = self.get_task(&assignee, &task_id).await?;
-        Ok(task.filter(|task| task.user_id == *user_id))
+        Ok(task.filter(|task| task.environment_id == *environment))
     }
 
     /// Move a task to `state`, returning whether the write happened.
@@ -1919,9 +1924,9 @@ impl Store {
         let Some(task) = self.get_task(assignee, task_id).await? else {
             return Ok(());
         };
-        let index = self.pool_for_user(&task.user_id).await?;
-        sqlx::query("DELETE FROM user_tasks WHERE user_id = $1 AND task_id = $2")
-            .bind(task.user_id)
+        let index = self.pool_for_environment(&task.environment_id).await?;
+        sqlx::query("DELETE FROM user_tasks WHERE environment_id = $1 AND task_id = $2")
+            .bind(task.environment_id)
             .bind(task_id)
             .execute(&index)
             .await?;
@@ -1958,10 +1963,11 @@ impl Store {
                 "DELETE FROM provider_credentials c
                  WHERE c.last_used_at <= $1
                    AND NOT EXISTS (SELECT 1 FROM servers s
-                                   WHERE s.user_id = c.user_id AND s.provider = c.provider)
+                                   WHERE s.environment_id = c.environment_id
+                                     AND s.provider = c.provider)
                    AND NOT EXISTS (SELECT 1 FROM host_enrollments e
-                                   WHERE e.user_id = c.user_id AND e.provider = c.provider
-                                     AND e.expires_at > $2)",
+                                   WHERE e.environment_id = c.environment_id
+                                     AND e.provider = c.provider AND e.expires_at > $2)",
             )
             .bind(idle_since)
             .bind(now)
@@ -1990,9 +1996,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn session_tokens_carry_the_owners_bucket() {
+    fn session_tokens_carry_the_environments_bucket() {
         let user = Uuid::parse_str("3f2504e0-4f89-11d3-9a0c-0305e82c3301").unwrap();
-        let token = mint_session_token(&user);
+        let token = mint_session_token(&EnvironmentId::first_of(&user));
         assert!(token.starts_with("542b."), "{token}"); // 21547 == 0x542b
         assert_eq!(session_token_bucket(&token), Some(21547));
         assert_eq!(session_token_bucket("legacy-token-without-prefix"), None);
@@ -2010,22 +2016,20 @@ mod tests {
         };
         let store = &t.app.store;
         let (busy, idle, fresh) = (
-            crate::testing::user(store, "busy@example.com").await,
-            crate::testing::user(store, "idle@example.com").await,
-            crate::testing::user(store, "fresh@example.com").await,
+            EnvironmentId::first_of(&crate::testing::user(store, "busy@example.com").await),
+            EnvironmentId::first_of(&crate::testing::user(store, "idle@example.com").await),
+            EnvironmentId::first_of(&crate::testing::user(store, "fresh@example.com").await),
         );
-        for user in [&busy, &idle, &fresh] {
-            let partition = store.db.partition_for_user(user).await.unwrap();
+        for environment in [&busy, &idle, &fresh] {
             store
-                .set_provider_credentials(&partition, user, "hetzner", "sealed")
+                .set_provider_credentials(environment, "hetzner", "sealed")
                 .await
                 .unwrap();
             store
-                .issue_host_enrollment(user, Utc::now() - chrono::Duration::minutes(1), None)
+                .issue_host_enrollment(environment, Utc::now() - chrono::Duration::minutes(1), None)
                 .await
                 .unwrap();
         }
-        let partition = store.db.partition_for_user(&busy).await.unwrap();
         let server = NewServer {
             provider: "hetzner",
             provider_server_id: "42",
@@ -2035,15 +2039,11 @@ mod tests {
             public_ip4: None,
             public_ip6: None,
         };
-        store
-            .create_server(&partition, &busy, server)
-            .await
-            .unwrap();
+        store.create_server(&busy, server).await.unwrap();
 
         let later = Utc::now() + chrono::Duration::days(PROVIDER_KEY_IDLE_DAYS + 1);
-        let fresh_partition = store.db.partition_for_user(&fresh).await.unwrap();
-        let pool = store.db.pool(&fresh_partition).await.unwrap();
-        sqlx::query("UPDATE provider_credentials SET last_used_at = $2 WHERE user_id = $1")
+        let pool = store.pool_for_environment(&fresh).await.unwrap();
+        sqlx::query("UPDATE provider_credentials SET last_used_at = $2 WHERE environment_id = $1")
             .bind(fresh)
             .bind(later - chrono::Duration::days(1))
             .execute(&pool)
@@ -2058,13 +2058,12 @@ mod tests {
                 provider_keys: 1
             }
         );
-        for (user, kept) in [(&busy, true), (&idle, false), (&fresh, true)] {
-            let partition = store.db.partition_for_user(user).await.unwrap();
+        for (environment, kept) in [(&busy, true), (&idle, false), (&fresh, true)] {
             let key = store
-                .get_provider_credentials(&partition, user, "hetzner")
+                .get_provider_credentials(environment, "hetzner")
                 .await
                 .unwrap();
-            assert_eq!(key.is_some(), kept, "{user}");
+            assert_eq!(key.is_some(), kept, "{environment}");
         }
     }
 

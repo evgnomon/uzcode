@@ -69,6 +69,7 @@ use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 use crate::config::Settings;
+use crate::environment::EnvironmentId;
 
 /// How long a ticket is good for.
 pub const TICKET_SECONDS: i64 = 60;
@@ -167,7 +168,7 @@ pub enum Down {
 pub struct HostLink {
     /// Which socket this is, so a newer one isn't torn down by an old one.
     pub generation: u64,
-    pub user_id: Uuid,
+    pub environment: EnvironmentId,
     /// Text frames for the daemon.
     pub tx: mpsc::UnboundedSender<String>,
     /// The shells riding it, by session number.
@@ -286,12 +287,12 @@ impl Hub {
     pub fn attach(
         &self,
         host_id: Uuid,
-        user_id: Uuid,
+        environment: EnvironmentId,
         tx: mpsc::UnboundedSender<String>,
     ) -> Arc<HostLink> {
         let link = Arc::new(HostLink {
             generation: self.generation.fetch_add(1, Ordering::Relaxed),
-            user_id,
+            environment,
             tx,
             sessions: Mutex::default(),
             asks: Mutex::default(),
@@ -386,6 +387,12 @@ impl Ticket {
     /// so it has no dot. Encode it for [`ADMIN_SHELL`].
     pub fn admin(user_id: Uuid, host_id: Uuid, who: &str) -> Ticket {
         Ticket::new(user_id, host_id, &URL_SAFE_NO_PAD.encode(who))
+    }
+
+    /// The environment its host has to be in: its user's first, the only
+    /// one they can have until tickets name theirs (ADR-0008).
+    pub fn environment(&self) -> EnvironmentId {
+        EnvironmentId::first_of(&self.user_id)
     }
 
     /// Who an admin shell's ticket is for.
@@ -536,10 +543,11 @@ mod tests {
     #[test]
     fn a_new_socket_takes_over_and_the_old_one_lets_go_quietly() {
         let hub = Hub::new("http://127.0.0.1:8000".into());
-        let (host, user) = (Uuid::new_v4(), Uuid::new_v4());
+        let host = Uuid::new_v4();
+        let environment = EnvironmentId::first_of(&Uuid::new_v4());
         let (tx, _rx) = mpsc::unbounded_channel();
-        let old = hub.attach(host, user, tx.clone());
-        let new = hub.attach(host, user, tx);
+        let old = hub.attach(host, environment, tx.clone());
+        let new = hub.attach(host, environment, tx);
         assert!(!hub.detach(&host, &old));
         assert_eq!(hub.link(&host).unwrap().generation, new.generation);
         assert!(hub.detach(&host, &new));

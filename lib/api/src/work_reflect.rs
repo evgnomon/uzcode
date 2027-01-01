@@ -30,6 +30,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::App;
+use crate::environment::EnvironmentId;
 use crate::tasks::{self, Next, TaskContext};
 use crate::work::{Link, LinkKind, State, package_id};
 
@@ -357,7 +358,7 @@ pub async fn queue(app: &Arc<App>, actor: &Uuid, key: &str) {
         }
         tasks::create_task(
             app,
-            actor,
+            &EnvironmentId::first_of(actor),
             REFLECT_WORK,
             PENDING,
             json!({"work_package": key}),
@@ -690,7 +691,7 @@ mod tests {
         let waiting = store.list_tasks("test").await.unwrap();
         assert_eq!(waiting.len(), 1);
         assert_eq!(waiting[0].kind, REFLECT_WORK);
-        assert_eq!(waiting[0].user_id, person);
+        assert_eq!(waiting[0].environment_id, EnvironmentId::first_of(&person));
         assert_eq!(labels_of(&mock, 7), set(&["bug"]));
 
         sqlx::query("SELECT pg_advisory_unlock($1, $2)")

@@ -47,6 +47,7 @@ use tokio_tungstenite::tungstenite;
 use uuid::Uuid;
 
 use crate::App;
+use crate::environment::EnvironmentId;
 use crate::error::{AppError, AppResult};
 use crate::extract::{Client, JsonBody};
 use crate::models::{
@@ -56,7 +57,7 @@ use crate::oidc::KUBE_PERMISSION;
 use crate::relay::{ACT_SECONDS, ADMIN_SHELL, Act, Down, HostLink, Ticket};
 use crate::routes::access::{Api, Need};
 use crate::routes::hosts::{bearer, clip, online_window, takes_admin_shells};
-use crate::store::{HostRow, ts};
+use crate::store::{ApiKeyRecord, HostRow, ts};
 
 /// The most workspaces one host may report.
 const MAX_WORKSPACES: usize = 256;
@@ -141,10 +142,7 @@ async fn list(
     State(app): State<Arc<App>>,
     Client(client, _): Client,
 ) -> AppResult<Json<WorkspaceListOut>> {
-    let rows = app
-        .store
-        .hosts_with_workspaces(&client.partition, &client.user_id)
-        .await?;
+    let rows = app.store.hosts_with_workspaces(&client.environment).await?;
     let now = Utc::now();
     Ok(Json(WorkspaceListOut {
         clusters: clusters(&rows, now),
@@ -236,7 +234,7 @@ fn listed(rows: Vec<HostRow>, now: DateTime<Utc>) -> Vec<WorkspaceOut> {
 /// Your host `host_id` and its workspace `name`, as it last reported it.
 async fn host_and_workspace(
     app: &App,
-    user_id: &Uuid,
+    environment: &EnvironmentId,
     host_id: &str,
     name: &str,
 ) -> AppResult<(HostRow, WorkspaceIn)> {
@@ -244,7 +242,7 @@ async fn host_and_workspace(
     let host_id = Uuid::parse_str(host_id).map_err(|_| not_found())?;
     let host = app
         .store
-        .get_host(user_id, &host_id)
+        .get_host(environment, &host_id)
         .await?
         .ok_or_else(not_found)?;
     let workspace = workspaces_of(&host)
@@ -275,7 +273,7 @@ async fn ticket(
     Client(client, _): Client,
     Path((host_id, name)): Path<(String, String)>,
 ) -> AppResult<Json<ShellTicketOut>> {
-    let (host, workspace) = host_and_workspace(&app, &client.user_id, &host_id, &name).await?;
+    let (host, workspace) = host_and_workspace(&app, &client.environment, &host_id, &name).await?;
     if workspace.state == "stopped" {
         return Err(AppError::new(
             StatusCode::CONFLICT,
@@ -302,7 +300,7 @@ async fn admin_ticket(
     let host_id = Uuid::parse_str(&host_id).map_err(|_| not_found())?;
     let host = app
         .store
-        .get_host(&client.user_id, &host_id)
+        .get_host(&client.environment, &host_id)
         .await?
         .ok_or_else(not_found)?;
     if !takes_admin_shells(&host.modules.0) {
@@ -356,7 +354,7 @@ async fn close(
     Path((host_id, name)): Path<(String, String)>,
     Query(query): Query<CloseQuery>,
 ) -> AppResult<StatusCode> {
-    let (host, _) = host_and_workspace(&app, &client.user_id, &host_id, &name).await?;
+    let (host, _) = host_and_workspace(&app, &client.environment, &host_id, &name).await?;
     connected(&host)?;
     let act = if query.purge { Act::Purge } else { Act::Close };
     act_on(
@@ -367,7 +365,7 @@ async fn close(
     )
     .await?;
     app.store
-        .drop_workspace(&client.user_id, &host.id, &host.cluster_id, &name)
+        .drop_workspace(&client.environment, &host.id, &host.cluster_id, &name)
         .await?;
     tracing::info!(host = %host.id, workspace = %name, act = act.name(), "workspace closed");
     Ok(StatusCode::NO_CONTENT)
@@ -379,7 +377,7 @@ async fn stop(
     Client(client, _): Client,
     Path((host_id, name)): Path<(String, String)>,
 ) -> AppResult<StatusCode> {
-    power(&app, &client.user_id, &host_id, &name, Act::Stop).await
+    power(&app, &client, &host_id, &name, Act::Stop).await
 }
 
 /// Start a stopped workspace, as `uz ws start` would. It answers once the
@@ -389,19 +387,20 @@ async fn start(
     Client(client, _): Client,
     Path((host_id, name)): Path<(String, String)>,
 ) -> AppResult<StatusCode> {
-    power(&app, &client.user_id, &host_id, &name, Act::Start).await
+    power(&app, &client, &host_id, &name, Act::Start).await
 }
 
 async fn power(
     app: &App,
-    user_id: &Uuid,
+    client: &ApiKeyRecord,
     host_id: &str,
     name: &str,
     act: Act,
 ) -> AppResult<StatusCode> {
-    let (host, _) = host_and_workspace(app, user_id, host_id, name).await?;
+    let (host, _) = host_and_workspace(app, &client.environment, host_id, name).await?;
     connected(&host)?;
-    act_on(app, &host, Ticket::new(*user_id, host.id, name), &act).await?;
+    let ticket = Ticket::new(client.user_id, host.id, name);
+    act_on(app, &host, ticket, &act).await?;
     tracing::info!(host = %host.id, workspace = %name, act = act.name(), "workspace");
     Ok(StatusCode::NO_CONTENT)
 }
@@ -438,7 +437,7 @@ async fn make(
     let host_id = Uuid::parse_str(&host_id).map_err(|_| not_found())?;
     let host = app
         .store
-        .get_host(&client.user_id, &host_id)
+        .get_host(&client.environment, &host_id)
         .await?
         .ok_or_else(not_found)?;
     if host.cluster_id.is_empty() {
@@ -531,7 +530,7 @@ async fn act_here(
     ticket: &Ticket,
     act: &Act,
 ) -> AppResult<()> {
-    if link.user_id != ticket.user_id {
+    if link.environment != ticket.environment() {
         return Err(AppError::not_found("No such workspace on that host."));
     }
     if !app.relay.use_ticket(ticket) {
@@ -578,7 +577,11 @@ async fn act_relayed(
     let ticket = Ticket::decode_for(&query.ticket, &act.purpose(), &app.settings.secret_key)
         .ok_or_else(|| AppError::unauthorized("That ticket is unknown or ran out; try again."))?;
     let link = app.relay.link(&ticket.host_id).ok_or_else(host_gone)?;
-    let name = match app.store.get_host(&ticket.user_id, &ticket.host_id).await? {
+    let host = app
+        .store
+        .get_host(&ticket.environment(), &ticket.host_id)
+        .await?;
+    let name = match host {
         Some(host) => host.name,
         None => return Err(AppError::not_found("No such workspace on that host.")),
     };
@@ -618,7 +621,7 @@ async fn shell(
         },
     };
     if let Some(link) = app.relay.link(&ticket.host_id) {
-        if link.user_id != ticket.user_id {
+        if link.environment != ticket.environment() {
             return AppError::not_found("No such workspace on that host.").into_response();
         }
         if !app.relay.use_ticket(&ticket) {
@@ -653,7 +656,11 @@ async fn shell(
                     )
                     .into_response();
                 };
-                let bastion = match app.store.get_host(&ticket.user_id, &ticket.host_id).await {
+                let bastion = match app
+                    .store
+                    .get_host(&ticket.environment(), &ticket.host_id)
+                    .await
+                {
                     Ok(Some(host)) => host,
                     Ok(None) => return AppError::not_found("No such host.").into_response(),
                     Err(err) => return AppError::from(err).into_response(),
@@ -674,7 +681,11 @@ async fn shell(
     if headers.contains_key(RELAYED) {
         return gone();
     }
-    let host = match app.store.get_host(&ticket.user_id, &ticket.host_id).await {
+    let host = match app
+        .store
+        .get_host(&ticket.environment(), &ticket.host_id)
+        .await
+    {
         Ok(Some(host)) => host,
         Ok(None) => return AppError::not_found("No such workspace on that host.").into_response(),
         Err(err) => return AppError::from(err).into_response(),
@@ -1009,11 +1020,11 @@ async fn connect(
 
 async fn relay_host(app: Arc<App>, host: HostRow, ws: WebSocket) {
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-    let link = app.relay.attach(host.id, host.user_id, tx);
+    let link = app.relay.attach(host.id, host.environment_id, tx);
     let here = app.relay.internal_url.clone();
     if let Err(err) = app
         .store
-        .set_host_relay(&host.user_id, &host.id, Some(&here), None)
+        .set_host_relay(&host.environment_id, &host.id, Some(&here), None)
         .await
     {
         tracing::error!(host = %host.id, "saying where the relay is: {err:#}");
@@ -1056,7 +1067,7 @@ async fn relay_host(app: Arc<App>, host: HostRow, ws: WebSocket) {
     if app.relay.detach(&host.id, &link)
         && let Err(err) = app
             .store
-            .set_host_relay(&host.user_id, &host.id, None, Some(&here))
+            .set_host_relay(&host.environment_id, &host.id, None, Some(&here))
             .await
     {
         tracing::error!(host = %host.id, "forgetting the relay: {err:#}");
@@ -1116,7 +1127,7 @@ async fn from_host(app: &App, host: &HostRow, link: &HostLink, text: &str) {
             let status = crate::routes::groups::reported(&value["status"]);
             if let Err(err) = app
                 .store
-                .set_host_groups(&host.user_id, &host.id, status.as_ref(), &cluster_id)
+                .set_host_groups(&host.environment_id, &host.id, status.as_ref(), &cluster_id)
                 .await
             {
                 tracing::error!(host = %host.id, "keeping the node groups: {err:#}");
@@ -1129,7 +1140,7 @@ async fn from_host(app: &App, host: &HostRow, link: &HostLink, text: &str) {
             let Ok(list) = reported(list) else { return };
             if let Err(err) = app
                 .store
-                .set_host_workspaces(&host.user_id, &host.id, &list, &cluster_id)
+                .set_host_workspaces(&host.environment_id, &host.id, &list, &cluster_id)
                 .await
             {
                 tracing::error!(host = %host.id, "keeping the workspaces: {err:#}");
@@ -1182,7 +1193,7 @@ mod tests {
     fn row(name: &str, cluster: &str, relay: bool, seen: DateTime<Utc>) -> HostRow {
         HostRow {
             id: Uuid::new_v4(),
-            user_id: Uuid::nil(),
+            environment_id: EnvironmentId::first_of(&Uuid::nil()),
             name: name.into(),
             version: String::new(),
             arch: String::new(),
@@ -1229,10 +1240,11 @@ mod tests {
         }
 
         let user = testing::member(&b.store, "u14155552673@example.com").await;
+        let environment = EnvironmentId::first_of(&user);
         let key = testing::session(&b.store, &user).await;
         let token = b
             .store
-            .issue_host_enrollment(&user, Utc::now() + chrono::Duration::hours(1), None)
+            .issue_host_enrollment(&environment, Utc::now() + chrono::Duration::hours(1), None)
             .await
             .unwrap();
         let new = NewHost {
@@ -1281,14 +1293,14 @@ mod tests {
             format!("Bearer {secret}").parse().unwrap(),
         );
         let (mut daemon, _) = connect_async(request).await.unwrap();
+        let row = async || b.store.get_host(&environment, &host.id).await;
         for _ in 0..50 {
-            let row = b.store.get_host(&user, &host.id).await.unwrap().unwrap();
-            if row.relay_url.is_some() {
+            if row().await.unwrap().unwrap().relay_url.is_some() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        let row = b.store.get_host(&user, &host.id).await.unwrap().unwrap();
+        let row = row().await.unwrap().unwrap();
         assert!(row.relay_url.is_some(), "the relay socket didn't take");
         testing::grant(&b.store, &user, "member").await;
 
@@ -1452,13 +1464,13 @@ mod tests {
 
         // The daemon goes; the host isn't connected any more.
         b.store
-            .set_host_workspaces(&user, &host.id, &reported, "k1")
+            .set_host_workspaces(&environment, &host.id, &reported, "k1")
             .await
             .unwrap();
         daemon.close(None).await.unwrap();
         for _ in 0..50 {
-            let row = b.store.get_host(&user, &host.id).await.unwrap().unwrap();
-            if row.relay_url.is_none() {
+            let row = b.store.get_host(&environment, &host.id).await;
+            if row.unwrap().unwrap().relay_url.is_none() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1495,13 +1507,18 @@ mod tests {
 
         let user = testing::bare_user(&b.store).await;
         testing::grant(&b.store, &user, "member").await;
+        let environment = EnvironmentId::first_of(&user);
         let key = testing::session(&b.store, &user).await;
         let register = |name: &'static str, machine: &'static str, modules: Value| {
             let b = b.clone();
             async move {
                 let token = b
                     .store
-                    .issue_host_enrollment(&user, Utc::now() + chrono::Duration::hours(1), None)
+                    .issue_host_enrollment(
+                        &environment,
+                        Utc::now() + chrono::Duration::hours(1),
+                        None,
+                    )
                     .await
                     .unwrap();
                 let new = NewHost {
@@ -1541,7 +1558,12 @@ mod tests {
         let (controller, controller_secret) =
             register("cp-1", "m-cp", json!([{"name": "signer", "status": "ok"}])).await;
         b.store
-            .set_host_groups(&user, &controller.id, Some(&json!({"groups": []})), "k1")
+            .set_host_groups(
+                &environment,
+                &controller.id,
+                Some(&json!({"groups": []})),
+                "k1",
+            )
             .await
             .unwrap();
 
@@ -1625,7 +1647,10 @@ mod tests {
         for _ in 0..50 {
             let row = |id| {
                 let b = b.clone();
-                async move { b.store.get_host(&user, &id).await.unwrap().unwrap() }
+                async move {
+                    let row = b.store.get_host(&environment, &id).await;
+                    row.unwrap().unwrap()
+                }
             };
             if row(bastion.id).await.relay_url.is_some()
                 && row(controller.id).await.relay_url.is_some()
