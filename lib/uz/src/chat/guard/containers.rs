@@ -1,8 +1,8 @@
 // License-Identifier: HGL
 // Copyright (C) The uzcode Authors (see AUTHORS)
 
-//! What of the container tools takes everybody's containers at once. The
-//! machine's containers are shared with the other work on it: a test another
+//! What takes or stops everybody's containers at once. The machine's
+//! containers are shared with the other work on it: a test another
 //! uz runs, the user's own.
 //!
 //! Refused are a reset (`podman system reset`, `podman machine reset`), a
@@ -11,8 +11,14 @@
 //! podman rm`, a loop over it). A scratch `--root` changes nothing:
 //! `podman system reset` can take the user's real storage along with it.
 //! Containers named one by one, or picked by name or label, may go.
+//!
+//! Stopping them all breaks that other work just as badly, so the same goes
+//! for `stop`, `kill`, `restart`, `pause` and `checkpoint`, and for what
+//! stops them from outside ([`machine`]): `systemctl restart docker`, `pkill
+//! conmon`. It is a kind of its own: a yes to stopping them is none to
+//! removing them.
 
-use super::{KEYWORDS, SHELLS, Simple, assignment, base, skip_flags};
+use super::{KEYWORDS, Kind, Simple, assignment, base, skip_flags};
 
 /// What a container command does with the list of all containers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,6 +27,8 @@ pub(super) enum Step {
     Lists,
     /// It removes the ones it is given.
     Removes,
+    /// It stops, kills or restarts the ones it is given.
+    Stops,
 }
 
 /// What uz reads in one container command.
@@ -29,7 +37,18 @@ pub(super) enum Found {
     Nothing,
     Step(Step),
     /// It is refused as it stands, and why.
-    Refused(String),
+    Refused(Kind, String),
+}
+
+fn wipes(why: String) -> Found {
+    Found::Refused(Kind::Containers, why)
+}
+
+fn stops(said: &str) -> Found {
+    Found::Refused(
+        Kind::Stop,
+        format!("{said} stops every container, other work's too; name yours"),
+    )
 }
 
 /// The global flags that take a value.
@@ -97,13 +116,6 @@ pub(super) fn tool(name: &str) -> bool {
     )
 }
 
-/// Whether a command runs what it is given on its input: `bash`, `ssh core`.
-pub(super) fn shell(words: &[String]) -> bool {
-    let names = || words.iter().map(|w| base(w));
-    // `podman exec -i x bash` runs it in the container.
-    names().any(|n| n == "ssh" || SHELLS.contains(&n)) && !names().any(tool)
-}
-
 /// The variable `word` is all of (`$x`, `${x[@]}`) and its default (`podman`
 /// in `${x:-podman}`), or `x()` for a plain word: the function of that name.
 pub(super) fn variable(word: &str) -> Option<(String, Option<&str>)> {
@@ -134,7 +146,7 @@ pub(super) fn read(name: &str, args: &[String]) -> Found {
     let word = |i: usize| words.get(i).map_or("", String::as_str);
     // `podman container rm` is `podman rm`; a pod is its containers.
     let (group, sub, rest) = match word(0) {
-        g @ ("container" | "pod" | "image" | "system" | "machine") => {
+        g @ ("container" | "pod" | "image" | "system" | "machine" | "desktop") => {
             (g, word(1), words.get(2..).unwrap_or_default())
         }
         sub => ("", sub, words.get(1..).unwrap_or_default()),
@@ -149,18 +161,16 @@ pub(super) fn read(name: &str, args: &[String]) -> Found {
         .join(" ");
     let all = has(rest, 'a', "--all", &['t']);
     match (group, sub) {
-        ("system" | "machine", "reset") => Found::Refused(format!(
+        ("system" | "machine", "reset") => wipes(format!(
             "{said} wipes every container on the machine, other work's too, even with a --root \
              of its own"
         )),
-        ("system" | "container" | "pod", "prune") if !picks(rest, false) => {
-            Found::Refused(format!(
-                "{said} removes every stopped container, other work's too; remove yours by name"
-            ))
-        }
+        ("system" | "container" | "pod", "prune") if !picks(rest, false) => wipes(format!(
+            "{said} removes every stopped container, other work's too; remove yours by name"
+        )),
         ("" | "container" | "pod", "rm" | "remove" | "rmp") => {
             if all || (filters(rest, false).next().is_some() && !picks(rest, false)) {
-                Found::Refused(format!(
+                wipes(format!(
                     "{said} without names removes every container, other work's too; remove yours \
                      by name"
                 ))
@@ -168,10 +178,32 @@ pub(super) fn read(name: &str, args: &[String]) -> Found {
                 Found::Step(Step::Removes)
             }
         }
-        ("", "rmi") | ("image", "rm" | "remove") if all && has(rest, 'f', "--force", &[]) => {
-            Found::Refused(format!(
-                "{said} of every image, forced, removes every container that uses one"
-            ))
+        ("", "rmi") | ("image", "rm" | "remove") if all && has(rest, 'f', "--force", &[]) => wipes(
+            format!("{said} of every image, forced, removes every container that uses one"),
+        ),
+        (
+            "" | "container" | "pod",
+            "stop" | "stopp" | "kill" | "restart" | "pause" | "checkpoint",
+        ) => {
+            let all = has(rest, 'a', "--all", &['c', 'e', 'f', 'P', 's', 't'])
+                || (sub == "restart" && has(rest, '\0', "--running", &[]));
+            if sub == "checkpoint" && has(rest, 'R', "--leave-running", &['c', 'e', 'P']) {
+                Found::Nothing
+            } else if all || (filters(rest, true).next().is_some() && !picks(rest, true)) {
+                stops(&format!("{said} without names"))
+            } else {
+                Found::Step(Step::Stops)
+            }
+        }
+        // It stops them to move them to another version or runtime.
+        ("system", "migrate") | ("desktop", "stop" | "restart") => stops(&said),
+        // The virtual machine they all run in, unless it's one it names.
+        ("machine", "stop")
+            if rest
+                .iter()
+                .all(|a| a.starts_with('-') || a == "podman-machine-default") =>
+        {
+            stops(&said)
         }
         ("", "ps" | "pods" | "containers") | ("container" | "pod", "ls" | "list" | "ps")
             if !narrow(name, rest) =>
@@ -179,6 +211,69 @@ pub(super) fn read(name: &str, args: &[String]) -> Found {
             Found::Step(Step::Lists)
         }
         _ => Found::Nothing,
+    }
+}
+
+/// What keeps containers running: killed by name, it takes them all along.
+const KEEPERS: &[&str] = &[
+    "conmon",
+    "containerd-shim",
+    "containerd-shim-runc-v2",
+    "docker",
+    "dockerd",
+    "podman",
+];
+
+/// What a command that is no container tool does to all containers: it stops
+/// the service or the processes they run under.
+pub(super) fn machine(name: &str, args: &[String]) -> Found {
+    let plain = || args.iter().filter(|a| !a.starts_with('-'));
+    let keeper = || {
+        plain().find(|a| {
+            let a = a.trim_start_matches('^');
+            KEEPERS.contains(&base(a.trim_end_matches(['$', '*', '.'])))
+        })
+    };
+    let all = match name {
+        "systemctl" => {
+            let values = ["-H", "-M", "-n", "-o", "-p", "-s", "-t", "--signal"];
+            let words = skip_flags(args, &values);
+            let verb = words.first().map_or("", String::as_str);
+            let now = matches!(verb, "disable" | "mask") && has(args, '\0', "--now", &[]);
+            let mut units = words.iter().skip(1);
+            (now || matches!(verb, "stop" | "restart" | "try-restart" | "kill"))
+                .then(|| units.find(|u| holds_all(u, verb == "kill")))
+                .flatten()
+                .map(|u| format!("systemctl {verb} {u}"))
+        }
+        "service" | "rc-service" | "snap" => {
+            let verb = plain().find(|a| matches!(a.as_str(), "stop" | "restart"));
+            let unit = plain().find(|a| *a == "docker");
+            verb.zip(unit)
+                .map(|(verb, unit)| format!("{name} {unit} {verb}"))
+        }
+        "pkill" | "killall" => keeper().map(|k| format!("{name} {k}")),
+        "k3s-killall.sh" => Some(name.to_string()),
+        "pgrep" | "pidof" if keeper().is_some() => return Found::Step(Step::Lists),
+        "kill" => return Found::Step(Step::Stops),
+        _ => None,
+    };
+    all.map_or(Found::Nothing, |said| stops(&said))
+}
+
+/// Whether all containers stop with a systemd unit; `kill` also reaches
+/// those that outlive a stop of theirs.
+fn holds_all(unit: &str, kill: bool) -> bool {
+    let name = unit
+        .trim_end_matches(".service")
+        .trim_end_matches(".socket");
+    match name {
+        "docker" | "podman-restart" | "machine.slice" => true,
+        "containerd" | "k3s" | "k3s-agent" => kill,
+        // Each container is a scope: `libpod-<id>.scope`.
+        _ => name
+            .split_once('*')
+            .is_some_and(|(start, _)| matches!(start, "docker" | "docker-" | "libpod" | "libpod-")),
     }
 }
 
@@ -246,6 +341,8 @@ pub(super) struct Flow<'a> {
     held: Vec<String>,
     /// It goes to a command that removes them.
     pub removes: bool,
+    /// It goes to a command that stops them.
+    pub stops: bool,
     /// The line prints it.
     pub prints: bool,
 }
@@ -263,6 +360,7 @@ impl<'a> Flow<'a> {
             steps,
             held: Vec::new(),
             removes: false,
+            stops: false,
             prints: false,
         };
         // Twice: `while read c; do ...; done < <(podman ps -aq)` names the
@@ -285,8 +383,7 @@ impl<'a> Flow<'a> {
         while self.cmds[i].pipe {
             i += 1;
             let Some(next) = self.cmds.get(i) else { return };
-            if self.steps[i] == Some(Step::Removes) {
-                self.removes = true;
+            if self.taken(i) {
                 return;
             }
             let words = bare(&next.words);
@@ -301,10 +398,16 @@ impl<'a> Flow<'a> {
         self.prints = true;
     }
 
+    /// Whether command `i` removes or stops the containers it is given.
+    fn taken(&mut self, i: usize) -> bool {
+        self.removes |= self.steps[i] == Some(Step::Removes);
+        self.stops |= self.steps[i] == Some(Step::Stops);
+        matches!(self.steps[i], Some(Step::Removes | Step::Stops))
+    }
+
     /// Command `i` is given the list in its words.
     fn given(&mut self, i: usize) {
-        if self.steps[i] == Some(Step::Removes) {
-            self.removes = true;
+        if self.taken(i) {
             return;
         }
         let cmds = self.cmds;
@@ -346,7 +449,7 @@ impl<'a> Flow<'a> {
 }
 
 /// The command without the shell's keywords and assignments before it.
-fn bare(words: &[String]) -> &[String] {
+pub(super) fn bare(words: &[String]) -> &[String] {
     let start = words
         .iter()
         .position(|w| !assignment(w) && !KEYWORDS.contains(&w.as_str()))
@@ -520,6 +623,168 @@ mod tests {
             "ssh core 'podman rm -f $(podman ps -aq)'",
         ] {
             refused(line, Kind::Containers);
+        }
+    }
+
+    #[test]
+    fn stopping_every_container_is_refused() {
+        // Each of them, each way to reach them all.
+        for verb in ["stop", "kill", "restart", "pause"] {
+            for line in [
+                "podman VERB -a",
+                "podman VERB --all",
+                "podman VERB --all=true",
+                "sudo podman --root /tmp/x VERB --all",
+                "podman container VERB -a",
+                "podman pod VERB -a",
+                "podman pod VERB --all",
+                "P='podman --root /tmp/x'; $P VERB -a",
+                "p() { podman \"$@\"; }; p VERB -a",
+                "bash -c 'podman VERB -a'",
+                "bash <<'EOF'\npodman VERB -a\nEOF",
+                "ssh core sudo podman VERB -a",
+                "timeout 60 podman VERB -a || true",
+                "docker VERB $(docker ps -q)",
+                "docker container VERB $(docker container ls -q)",
+                "docker VERB `docker ps -q`",
+                "docker VERB $(docker ps -q --filter status=running)",
+                "nerdctl VERB $(nerdctl ps -q)",
+                "podman ps -q | xargs podman VERB",
+                "docker ps -q | xargs -r -n1 sudo docker VERB",
+                "docker ps --format '{{.Names}}' | grep -v mine | xargs docker VERB",
+                "podman pod ps -q | xargs podman pod VERB",
+                "for c in $(docker ps -q); do docker VERB $c; done",
+                "docker ps -q | while read -r c; do docker VERB \"$c\"; done",
+                "ids=$(docker ps -q); docker VERB $ids",
+                "mapfile -t ids < <(docker ps -q); docker VERB \"${ids[@]}\"",
+                "ssh core 'docker VERB $(docker ps -q)'",
+            ] {
+                refused(&line.replace("VERB", verb), Kind::Stop);
+            }
+        }
+        for line in [
+            "podman stop -at 0",
+            "podman stop -t 0 -a",
+            "podman stop -ia",
+            "podman stop --filter status=running",
+            "podman stop -f until=1h",
+            "podman kill -a -s TERM",
+            "podman kill -as TERM",
+            "podman restart --running",
+            "podman restart -t 5 --running",
+            "podman container checkpoint -a",
+            "podman system migrate",
+            "podman machine stop",
+            "podman machine stop podman-machine-default",
+            "docker desktop restart",
+            "crictl stop $(crictl ps -q)",
+            "crictl stopp $(crictl pods -q)",
+            "sudo k3s crictl ps -q | xargs sudo k3s crictl stop",
+            // What they run under.
+            "sudo systemctl stop docker",
+            "systemctl restart docker.service",
+            "systemctl stop docker.socket docker.service",
+            "systemctl --user stop docker",
+            "systemctl stop --now foo docker",
+            "systemctl try-restart docker",
+            "systemctl disable --now docker",
+            "systemctl kill -s KILL docker",
+            "systemctl -s KILL kill containerd",
+            "systemctl kill k3s",
+            "systemctl stop 'libpod-*.scope'",
+            "systemctl stop machine.slice",
+            "systemctl stop podman-restart",
+            "ssh core sudo systemctl restart docker",
+            "service docker restart",
+            "snap restart docker",
+            "pkill conmon",
+            "pkill -9 -f ^conmon",
+            "sudo killall -9 dockerd",
+            "pkill -f /usr/bin/conmon",
+            "killall containerd-shim-runc-v2",
+            "kill $(pidof dockerd)",
+            "kill -9 $(pgrep conmon)",
+            "pgrep -x conmon | xargs -r kill -9",
+            "pids=$(pgrep conmon); kill $pids",
+            "/usr/local/bin/k3s-killall.sh",
+        ] {
+            refused(line, Kind::Stop);
+        }
+        // Stopping and removing are two questions.
+        let both = "podman stop $(podman ps -q); podman rm $(podman ps -aq)";
+        refused(both, Kind::Stop);
+        refused(both, Kind::Containers);
+    }
+
+    #[test]
+    fn stopping_a_container_by_name_runs() {
+        for verb in ["stop", "kill", "restart", "pause"] {
+            for line in [
+                "podman VERB db",
+                "docker VERB uz-a uz-b",
+                "podman VERB a-all",
+                "podman container VERB db",
+                "podman pod VERB web",
+                "sudo docker VERB \"$name\" >/dev/null 2>&1 || true",
+                "P='podman --root /tmp/x'; $P VERB db",
+                "p() { podman \"$@\"; }; p VERB db",
+                "ssh core docker VERB forgejo",
+                "trap 'docker VERB \"$vault\"' EXIT",
+                "for c in a b; do podman VERB $c; done",
+                "ids='uz-a uz-b'; podman VERB $ids",
+                "podman VERB $(cat .cid)",
+                "docker VERB $(docker compose ps -q)",
+                "docker compose VERB",
+                // Picked by whose they are.
+                "docker VERB $(docker ps -q --filter name=uz-e2e)",
+                "docker ps -qf label=uz=e2e | xargs -r docker VERB",
+                "docker ps | grep uz-e2e | awk '{print $1}' | xargs docker VERB",
+                "podman VERB $(podman ps -lq)",
+                // A list beside it, not into it.
+                "podman VERB db; podman ps -q",
+                "podman ps -q && podman VERB db",
+                "podman VERB --help",
+            ] {
+                allowed(&line.replace("VERB", verb));
+            }
+        }
+        for line in [
+            "podman run -d --rm --name db postgres:17 && make test; podman stop -t 0 db",
+            "podman stop -t0 -i db",
+            "podman stop --time 5 db && podman rm db",
+            "podman stop --filter label=uz=e2e",
+            "podman stop -f name=uz-e2e",
+            "podman kill -s HUP db",
+            "podman kill --signal=TERM db",
+            "podman container checkpoint -a -R",
+            "podman start -a db",
+            "podman start --all",
+            "podman unpause -a",
+            "podman wait db",
+            "podman machine stop uz-test",
+            "crictl stop 3f2a",
+            // Other services and processes.
+            "systemctl status docker",
+            "systemctl start docker",
+            "systemctl is-active docker || systemctl start docker",
+            "systemctl reload docker",
+            "systemctl enable --now docker",
+            "systemctl restart uzcode",
+            "systemctl restart containerd",
+            "systemctl --user stop podman.socket",
+            "systemctl stop docker-registry",
+            "service nginx restart",
+            "pkill -f 'podman logs -f db'",
+            "pkill -f target/debug/uzcoded",
+            "pgrep -a conmon",
+            "pgrep -x dockerd && docker stop db",
+            "make serve & pid=$!; kill $pid",
+            "kill $(cat server.pid)",
+            "kill %1; podman ps -q",
+            "git commit -m 'uz: podman stop --all is refused'",
+            "rg -n 'podman stop -a|pkill conmon' lib",
+        ] {
+            allowed(line);
         }
     }
 

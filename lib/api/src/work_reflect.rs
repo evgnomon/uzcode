@@ -3,11 +3,11 @@
 
 //! Work packages, back to Forgejo, one way (#224, ADR-0005).
 //!
-//! When a package linked to Forgejo issues moves, each issue is told: it
-//! carries a `work:<state>` label for every package linking it, and gets
-//! one comment per transition naming the package (`WP-42`), its state and,
-//! at `review` and `done`, the commits. That's all that goes out: pending
-//! decisions, their options, updates and summaries stay on the package.
+//! An issue carries a `work:<state>` label for every package linking it.
+//! That's all that goes out, and never as a comment: Forgejo mails each one
+//! to everyone watching the repository, and a label to nobody. Who has to
+//! hear of a package is told by `work_mail`; its moves, pending decisions,
+//! commits and summaries stay on the package.
 //!
 //! Nothing comes back. The board never reads an issue's text or its
 //! comments; the only thing read from Forgejo is which labels exist, so
@@ -15,19 +15,15 @@
 //!
 //! It runs as a resumable task (`reflect_work`, see `tasks.rs`), queued by
 //! the routes after each write that may have moved a package or linked an
-//! issue. The package's log is the outbox: `work_package_reflections`
-//! keeps, per issue, the last transition a comment went out for, so a task
-//! that stops half way (Forgejo down, the instance restarted) says only
-//! what's left when it runs again, and two tasks for the same package
-//! never both say it: one holds the package's advisory lock while it
-//! writes, the other waits its turn. An issue linked to a package that has
-//! moved before gets one comment, for where the package is now.
+//! issue. It puts the labels to what the packages are now, so a task that
+//! stops half way (Forgejo down, the instance restarted) does what's left
+//! when it runs again. Two tasks for the same package take turns: one holds
+//! the package's advisory lock while it writes.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
-use chrono::Utc;
 use reqwest::{Method, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -35,7 +31,7 @@ use uuid::Uuid;
 
 use crate::App;
 use crate::tasks::{self, Next, TaskContext};
-use crate::work::{Event, Link, LinkKind, State, WorkPackage, package_id};
+use crate::work::{Link, LinkKind, State, package_id};
 
 /// The task kind, and the one state it waits in.
 pub const REFLECT_WORK: &str = "reflect_work";
@@ -76,46 +72,6 @@ fn issue_of(target: &str) -> Option<(&str, u64)> {
     Some((repo, n.parse().ok()?))
 }
 
-/// The comment an issue gets for `event`, a move of `package`, whose
-/// commits are `commits` (`owner/name@sha`). `board` is where the console
-/// shows the package, and `forge` Forgejo's address.
-pub fn comment(
-    package: &WorkPackage,
-    event: &Event,
-    commits: &[&str],
-    board: &str,
-    forge: &str,
-) -> String {
-    let to = event.to_state.unwrap_or(package.state);
-    let title = package.title.replace(['\r', '\n'], " ");
-    let mut text = format!(
-        "[**{key}**]({board}/work?wp={key}) is `{to}` now",
-        key = package.key,
-        to = to.as_str(),
-    );
-    if let Some(from) = event.from_state {
-        text.push_str(&format!(" (was `{}`)", from.as_str()));
-    }
-    text.push_str(&format!(": {title}\n"));
-    if matches!(to, State::Review | State::Done) && !commits.is_empty() {
-        text.push_str("\nCommits:\n");
-        for commit in commits {
-            let Some((repo, sha)) = commit.split_once('@') else {
-                continue;
-            };
-            let short = &sha[..sha.len().min(10)];
-            text.push_str(&format!(
-                "- [{repo}@{short}]({forge}/{repo}/commit/{sha})\n"
-            ));
-        }
-    }
-    text.push_str(
-        "\n<sub>Status from the work package, one way: what's decided about it is on the \
-         package, and replies here don't reach it.</sub>\n",
-    );
-    text
-}
-
 /// A label as Forgejo lists it.
 #[derive(Debug, Clone, Deserialize)]
 struct Label {
@@ -124,7 +80,7 @@ struct Label {
 }
 
 /// Forgejo, as the API talks to it: with the token of the account that
-/// labels and comments.
+/// labels.
 pub struct Forge<'a> {
     http: &'a reqwest::Client,
     url: &'a str,
@@ -236,14 +192,13 @@ impl<'a> Forge<'a> {
 /// What a reflection came to.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Reflected {
-    /// Every issue is told all there is, or refused for good.
+    /// Every issue has its labels, or refused them for good.
     Done,
     /// Another reflection of the package holds its lock: try again later.
     Busy,
 }
 
-/// Tell every issue `key` links to what it hasn't been told yet, and put
-/// their `work:*` labels right.
+/// Put the `work:*` labels of every issue `key` links to right.
 pub async fn reflect(app: &App, forge: &Forge<'_>, key: &str) -> Result<Reflected> {
     let package = app.store.work_package(key).await?;
     let links = app.store.work_package_links(key).await?;
@@ -267,7 +222,7 @@ pub async fn reflect(app: &App, forge: &Forge<'_>, key: &str) -> Result<Reflecte
     if !locked {
         return Ok(Reflected::Busy);
     }
-    let result = reflect_locked(app, forge, &package, &links, &issues).await;
+    let result = reflect_locked(app, forge, key, &issues).await;
     let unlocked = sqlx::query("SELECT pg_advisory_unlock($1, $2)")
         .bind(LOCK_CLASS)
         .bind(id)
@@ -279,77 +234,18 @@ pub async fn reflect(app: &App, forge: &Forge<'_>, key: &str) -> Result<Reflecte
     result.map(|()| Reflected::Done)
 }
 
-async fn reflect_locked(
-    app: &App,
-    forge: &Forge<'_>,
-    package: &WorkPackage,
-    links: &[Link],
-    issues: &[&Link],
-) -> Result<()> {
-    let pool = app.store.work_pool().await?;
-    let moves: Vec<Event> = app
-        .store
-        .work_package_events(&package.key)
-        .await?
-        .into_iter()
-        .filter(|e| e.to_state.is_some())
-        .collect();
-    let commits: Vec<&str> = links
-        .iter()
-        .filter(|l| l.kind == LinkKind::Commit)
-        .map(|l| l.target.as_str())
-        .collect();
+async fn reflect_locked(app: &App, forge: &Forge<'_>, key: &str, issues: &[&Link]) -> Result<()> {
     let mut repo_labels: HashMap<String, Vec<Label>> = HashMap::new();
     for issue in issues {
         let Some((repo, n)) = issue_of(&issue.target) else {
             continue;
         };
-        let told: Option<i64> = sqlx::query_scalar(
-            "SELECT event_id FROM work_package_reflections WHERE package_id = $1 AND issue = $2",
-        )
-        .bind(package.id)
-        .bind(&issue.target)
-        .fetch_optional(&pool)
-        .await?;
-        // A newly linked issue hears where the package is, not its past.
-        let untold: Vec<&Event> = match told {
-            Some(told) => moves.iter().filter(|e| e.id > told).collect(),
-            None => moves.last().into_iter().collect(),
-        };
-        let reflected = async {
-            for event in untold {
-                let body = comment(
-                    package,
-                    event,
-                    &commits,
-                    &app.settings.console_url,
-                    forge.url,
-                );
-                let path = format!("/repos/{repo}/issues/{n}/comments");
-                forge
-                    .call(Method::POST, &path, Some(&json!({"body": body})))
-                    .await?;
-                sqlx::query(
-                    "INSERT INTO work_package_reflections (package_id, issue, event_id, reflected_at)
-                     VALUES ($1, $2, $3, $4)
-                     ON CONFLICT (package_id, issue)
-                     DO UPDATE SET event_id = EXCLUDED.event_id, reflected_at = EXCLUDED.reflected_at",
-                )
-                .bind(package.id)
-                .bind(&issue.target)
-                .bind(event.id)
-                .bind(Utc::now())
-                .execute(&pool)
-                .await?;
-            }
-            put_labels(app, forge, repo, n, &issue.target, &mut repo_labels).await
-        };
-        match reflected.await {
+        match put_labels(app, forge, repo, n, &issue.target, &mut repo_labels).await {
             Ok(()) => {}
             Err(err) if err.is::<Refused>() => {
-                // Its place is kept: once the account may write there, the
-                // next move of the package says all that's left.
-                tracing::warn!("{}: {} refused: {err:#}", package.key, issue.target);
+                // Once the account may write there, the package's next move
+                // puts it right.
+                tracing::warn!("{key}: {} refused: {err:#}", issue.target);
             }
             Err(err) => return Err(err),
         }
@@ -441,11 +337,11 @@ pub async fn step(app: &App, ctx: &TaskContext) -> Result<Next> {
     })
 }
 
-/// After `actor` moved `key` or linked it to an issue: a task telling its
-/// issues, started right away and carried on by the sweep. The write it
+/// After `actor` moved `key` or linked it to an issue: a task labelling
+/// its issues, started right away and carried on by the sweep. The write it
 /// follows is made already, so a task that can't be made is a warning,
-/// not the request's failure; the package's next move says what this one
-/// didn't.
+/// not the request's failure; the package's next move puts the labels
+/// right.
 pub async fn queue(app: &Arc<App>, actor: &Uuid, key: &str) {
     if Forge::of(app).is_none() {
         return;
@@ -504,7 +400,8 @@ mod tests {
     struct Mock {
         labels: Vec<(i64, String)>,
         issue_labels: HashMap<u64, Vec<i64>>,
-        comments: Vec<(u64, String)>,
+        /// How many comments it got, on any issue.
+        comments: usize,
     }
 
     type Shared = Arc<Mutex<Mock>>;
@@ -550,6 +447,9 @@ mod tests {
                 get(
                     |Axum(s): Axum<Shared>, h: HeaderMap, Path((_, _, n)): Issue| async move {
                         authorized(&h)?;
+                        if n == 404 {
+                            return Err(Http::NOT_FOUND);
+                        }
                         let m = s.lock().unwrap();
                         let ids = m.issue_labels.get(&n).cloned().unwrap_or_default();
                         let all: Vec<Value> = ids.iter().map(|id| label_json(&m, *id)).collect();
@@ -584,20 +484,10 @@ mod tests {
             )
             .route(
                 "/api/v1/repos/{o}/{r}/issues/{n}/comments",
-                post(
-                    |Axum(s): Axum<Shared>,
-                     h: HeaderMap,
-                     Path((_, _, n)): Issue,
-                     Json(b): Json<Value>| async move {
-                        authorized(&h)?;
-                        if n == 404 {
-                            return Err(Http::NOT_FOUND);
-                        }
-                        let mut m = s.lock().unwrap();
-                        m.comments.push((n, b["body"].as_str().unwrap().into()));
-                        Ok::<_, Http>((Http::CREATED, Json(json!({"id": m.comments.len()}))))
-                    },
-                ),
+                post(|Axum(s): Axum<Shared>| async move {
+                    s.lock().unwrap().comments += 1;
+                    (Http::CREATED, Json(json!({"id": 1})))
+                }),
             )
             .with_state(shared.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -614,121 +504,20 @@ mod tests {
             .collect()
     }
 
-    fn comments_on(mock: &Shared, n: u64) -> Vec<String> {
-        let m = mock.lock().unwrap();
-        m.comments
-            .iter()
-            .filter(|c| c.0 == n)
-            .map(|c| c.1.clone())
-            .collect()
+    fn comments(mock: &Shared) -> usize {
+        mock.lock().unwrap().comments
     }
 
     fn set(names: &[&str]) -> BTreeSet<String> {
         names.iter().map(|n| n.to_string()).collect()
     }
 
-    #[test]
-    fn a_comment_names_the_package_its_state_and_at_the_end_its_commits() {
-        let now = Utc::now();
-        let package = WorkPackage {
-            id: 42,
-            key: "WP-42".into(),
-            title: "Reflect\nstatus".into(),
-            auto_title: false,
-            body: "the body stays on the package".into(),
-            repo: Some("uzcode/uzcode".into()),
-            branch: None,
-            needs: Vec::new(),
-            held_until: None,
-            held_for: None,
-            state: State::Done,
-            priority: 0,
-            created_by: Uuid::nil(),
-            approved_by: None,
-            approved_at: None,
-            approved_sha: None,
-            drafted_with: None,
-            project: None,
-            part_of: None,
-            worker: None,
-            asked_ahead: false,
-            alive_at: None,
-            silent: false,
-            budget_ms: Some(1),
-            budget_tokens: None,
-            used_ms: 0,
-            used_tokens: 0,
-            left_ms: Some(1),
-            left_tokens: None,
-            over_budget: None,
-            created_at: now,
-            updated_at: now,
-        };
-        let event = |kind, from, to: State| Event {
-            id: 1,
-            package_id: 42,
-            kind,
-            actor: Uuid::nil(),
-            body: "a question or a summary, which stays on the package".into(),
-            options: Some(vec!["an option".into()]),
-            from_state: from,
-            to_state: Some(to),
-            worker: None,
-            via: None,
-            at: now,
-        };
-        let commits = ["uzcode/uzcode@0123456789abcdef"];
-        let (board, forge) = ("https://uzcode.ai", "https://git.clusterlean.com");
-        let review = comment(
-            &package,
-            &event(
-                crate::work::EventKind::Summary,
-                Some(State::InProgress),
-                State::Review,
-            ),
-            &commits,
-            board,
-            forge,
-        );
-        assert!(review.starts_with(
-            "[**WP-42**](https://uzcode.ai/work?wp=WP-42) is `review` now (was `in_progress`): \
-             Reflect status\n"
-        ));
-        assert!(review.contains(
-            "- [uzcode/uzcode@0123456789](https://git.clusterlean.com/uzcode/uzcode/commit/\
-             0123456789abcdef)"
-        ));
-        assert!(!review.contains("summary") && !review.contains("option"));
-        assert!(!review.contains("the body"));
-        let parked = comment(
-            &package,
-            &event(
-                crate::work::EventKind::Decision,
-                Some(State::InProgress),
-                State::Parked,
-            ),
-            &commits,
-            board,
-            forge,
-        );
-        assert!(parked.contains("is `parked` now"));
-        assert!(!parked.contains("Commits") && !parked.contains("question"));
-        let made = comment(
-            &package,
-            &event(crate::work::EventKind::Transition, None, State::Proposal),
-            &[],
-            board,
-            forge,
-        );
-        assert!(made.contains("is `proposal` now: "));
-    }
-
-    /// A package walked from proposal to done tells its issue each move
-    /// once, with the commits at the end, and keeps one `work:*` label on
-    /// it per package linking it; a second issue linked late hears only
-    /// where the package is; an issue Forgejo refuses doesn't stop the rest.
+    /// A package walked from proposal to done keeps one `work:*` label on
+    /// its issue per package linking it, and never comments there: each
+    /// comment is a mail to everyone watching. An issue Forgejo refuses
+    /// doesn't stop the rest.
     #[tokio::test]
-    async fn a_package_tells_its_issues_each_move_once() {
+    async fn a_package_labels_its_issues_and_never_comments() {
         let (url, mock) = forge().await;
         let Some(t) = crate::testing::app(|s| {
             s.forgejo_url = Some(url.clone());
@@ -751,16 +540,15 @@ mod tests {
         let key = package.key.as_str();
         let issue = |n: u64| Link::new(LinkKind::ForgejoIssue, &format!("uzcode/uzcode#{n}"), None);
         store
-            .link_work_package(key, &person, &issue(7).unwrap())
+            .link_work_package(key, &person, &issue(404).unwrap())
             .await
             .unwrap();
         store
-            .link_work_package(key, &person, &issue(404).unwrap())
+            .link_work_package(key, &person, &issue(7).unwrap())
             .await
             .unwrap();
         assert_eq!(reflect(app, &forge, key).await.unwrap(), Reflected::Done);
         assert_eq!(labels_of(&mock, 7), set(&["bug", "work:proposal"]));
-        assert_eq!(comments_on(&mock, 7).len(), 1);
 
         let sha = body_sha("do it");
         store
@@ -780,10 +568,6 @@ mod tests {
             .unwrap()
             .unwrap();
         reflect(app, &forge, key).await.unwrap();
-        let comments = comments_on(&mock, 7);
-        assert_eq!(comments.len(), 3, "{comments:#?}");
-        assert!(comments[1].contains("is `backlog` now (was `proposal`)"));
-        assert!(comments[2].contains("is `in_progress` now (was `backlog`)"));
         assert_eq!(labels_of(&mock, 7), set(&["bug", "work:in_progress"]));
 
         let park = Action::Park {
@@ -812,15 +596,7 @@ mod tests {
             .await
             .unwrap();
         reflect(app, &forge, key).await.unwrap();
-        let comments = comments_on(&mock, 7);
-        assert_eq!(comments.len(), 7, "{comments:#?}");
-        assert!(comments[3].contains("is `parked` now"));
-        assert!(comments[6].contains("is `review` now"));
-        assert!(comments[6].contains("/uzcode/uzcode/commit/abcdef0123456789"));
-        let all = comments.join("\n");
-        for kept in ["which way", "left", "right", "made it", "do it"] {
-            assert!(!all.contains(kept), "{kept:?} went out to the issue");
-        }
+        assert_eq!(labels_of(&mock, 7), set(&["bug", "work:review"]));
 
         store
             .advance_work_package(key, &person, &Action::Accept)
@@ -831,19 +607,12 @@ mod tests {
             .await
             .unwrap();
         reflect(app, &forge, key).await.unwrap();
-        let comments = comments_on(&mock, 7);
-        assert_eq!(comments.len(), 8);
-        assert!(comments[7].contains("is `done` now (was `review`)"));
-        assert!(comments[7].contains("commit/abcdef0123456789"));
         assert_eq!(labels_of(&mock, 7), set(&["bug", "work:done"]));
-        let late = comments_on(&mock, 8);
-        assert_eq!(late.len(), 1, "{late:#?}");
-        assert!(late[0].contains("is `done` now"));
+        assert_eq!(labels_of(&mock, 8), set(&["work:done"]));
 
-        // Nothing new, nothing said.
+        // Nothing new, nothing changes.
         reflect(app, &forge, key).await.unwrap();
-        assert_eq!(comments_on(&mock, 7).len(), 8);
-        assert_eq!(comments_on(&mock, 8).len(), 1);
+        assert_eq!(labels_of(&mock, 7), set(&["bug", "work:done"]));
         // Labels are made once per repo.
         let made = mock.lock().unwrap().labels.len();
         assert_eq!(
@@ -872,6 +641,7 @@ mod tests {
             labels_of(&mock, 7),
             set(&["bug", "work:done", "work:proposal"])
         );
+        assert_eq!(comments(&mock), 0);
     }
 
     /// A move through the routes' `queue` reaches the issue by the task
@@ -921,7 +691,7 @@ mod tests {
         assert_eq!(waiting.len(), 1);
         assert_eq!(waiting[0].kind, REFLECT_WORK);
         assert_eq!(waiting[0].user_id, person);
-        assert!(comments_on(&mock, 7).is_empty());
+        assert_eq!(labels_of(&mock, 7), set(&["bug"]));
 
         sqlx::query("SELECT pg_advisory_unlock($1, $2)")
             .bind(LOCK_CLASS)
@@ -938,7 +708,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(store.list_tasks("test").await.unwrap().is_empty());
-        assert_eq!(comments_on(&mock, 7).len(), 1);
         assert_eq!(labels_of(&mock, 7), set(&["bug", "work:proposal"]));
+        assert_eq!(comments(&mock), 0);
     }
 }

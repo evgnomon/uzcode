@@ -116,10 +116,14 @@ The console (uzcode.ai) and its accounts:
   an identity holds) and the callback in `redirect_uris`. The console's kube role keeps both.
 - `UZCODE_AGENT_IAM_CACHE_SECONDS` — how long what IAM says an identity holds is kept, default
   60: how long a grant taken away may still count here.
-- `UZCODE_AGENT_FORGEJO_URL`, `_FORGEJO_TOKEN` — the forge whose issues work packages tell how
-  they move (#224): a `work:<state>` label and a comment per move, nothing read back. The
+- `UZCODE_AGENT_FORGEJO_URL`, `_FORGEJO_TOKEN` — the forge whose issues work packages label with
+  their state (#224): `work:<state>`, never a comment, nothing read back. The
   console's kube role sets both on a cluster with `forgejo_host`, the token being the
-  Forgejo account `uz-work`'s (`write:issue` only). Unset, nothing is told.
+  Forgejo account `uz-work`'s (`write:issue` only). Unset, nothing is labelled.
+- `UZCODE_AGENT_SMTP_HOST`, `_SMTP_PORT` (default 465), `_SMTP_USER`, `_SMTP_PASSWORD` — the mail
+  account the board's one mail goes out from: a parked package, with its question, to the person
+  who approved it. The console's kube role sets them from its `console_smtp_*`. Unset, nothing is
+  mailed, and the question waits on the board.
 - `UZCODE_AGENT_FORGEJO_DRIVE_TOKEN`, `_FORGEJO_MERGE_TOKEN` — drive's own account on that forge
   (`uz-drive`), and `uz-work`'s token for repositories, both `write:repository`: a package's work
   arrives as a pull request, merged on the package's approval once its checks pass. The console's kube role sets
@@ -264,8 +268,9 @@ where uz itself drives a package there a built uz (`make -C ../uz`). A
 - `src/work_forge.rs` — drive's own forge account: let into the repositories a package names, a
   pull request for its work, merged on its approval, or when it's accepted if it still waits.
 - `src/work.rs`, `src/routes/work.rs`, `src/work_reflect.rs` — work packages (ADR-0005): the
-  store and its state machine, the `/work` routes, and telling linked Forgejo issues. Several
+  store and its state machine, the `/work` routes, and the labels on linked Forgejo issues. Several
   uz may run as drive at a time, each naming itself in the `X-Uz-Worker` header.
+  `src/work_mail.rs`: the one mail, a parked package to who approved it.
   `src/work/projects.rs`: the packages for one result, a package's parts, and the score that says
   which project goes first. `src/work/needs.rs`: what a package needs, what each uz has, and who waits for what.
   `src/work/hold.rs`: a package that waits until a set time.

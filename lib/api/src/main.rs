@@ -26,6 +26,8 @@ mod testing;
 mod work;
 // Drive's own account on the forge: its pull requests, and their merge.
 mod work_forge;
+// The board's one mail: a parked package, to who approved it.
+mod work_mail;
 // Work packages, back to Forgejo, one way (#224).
 mod work_reflect;
 

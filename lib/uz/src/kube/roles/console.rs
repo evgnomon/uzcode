@@ -89,12 +89,15 @@
 //! Paying for membership is IAM's (the [`iam`](super::iam) role keeps the
 //! Stripe keys); uzcode.ai sends people to its membership page.
 //!
-//! Sign ups and logins are finished with a code mailed from
+//! The API mails a parked work package to the person who approved it, and
+//! nothing else to anyone. It comes from
 //! `console_smtp_user` (default `no-reply@<console_dns_zone>`) through
 //! `console_smtp_host` (default `mail_host`, else `mail.clusterlean.net`) on
 //! `console_smtp_port` (default 465). The account's password comes from
 //! `SMTP_PASSWORD` in the environment of a run, kept in
-//! console/console-smtp. Until it is there nobody can sign up or log in.
+//! console/console-smtp. Until it is there nothing is mailed. The codes of
+//! sign ups and logins are IAM's to mail, from the same account unless its
+//! role says otherwise.
 //!
 //! The database password is made once, at random, and kept in
 //! console/console-db: the secret is the source of truth, and
@@ -113,9 +116,9 @@
 //! iam/oidc-clients and its secret in console/iam-client, which the API
 //! reads; the API asks IAM what each identity holds with it too.
 //!
-//! On a cluster that runs Forgejo too (`forgejo_host`), work packages tell
-//! their linked issues how they move (#224): the role makes the Forgejo
-//! account `uz-work` they label and comment as, a site admin so it reaches
+//! On a cluster that runs Forgejo too (`forgejo_host`), work packages label
+//! their linked issues with their state (#224): the role makes the Forgejo
+//! account `uz-work` they do it as, a site admin so it reaches
 //! every repo's issues, with one token that may touch issues only
 //! (`write:issue`), kept in console/forgejo-work for the API. And it makes
 //! the one drive works under, `uz-drive`, which sees and writes nothing by
@@ -664,6 +667,13 @@ impl Settings {
                    "valueFrom": secret(IAM_CLIENT_SECRET, "secret", false)}),
             // Only the console's pages call it from a browser.
             json!({"name": "UZCODE_AGENT_CORS_ORIGINS", "value": "[]"}),
+            // A parked work package, to who approved it; not before the
+            // password is there.
+            json!({"name": "UZCODE_AGENT_SMTP_HOST", "value": self.smtp_host}),
+            json!({"name": "UZCODE_AGENT_SMTP_PORT", "value": self.smtp_port.to_string()}),
+            json!({"name": "UZCODE_AGENT_SMTP_USER", "value": self.smtp_user}),
+            json!({"name": "UZCODE_AGENT_SMTP_PASSWORD",
+                   "valueFrom": secret(SMTP_SECRET, SMTP_PASSWORD, true)}),
         ];
         let mut env = env;
         if let Some(forge) = &self.forgejo_host {
@@ -1374,7 +1384,7 @@ async fn api_secret(ctx: &Ctx, cluster: &Cluster) -> Result<Outcome> {
     Ok(Outcome::Changed)
 }
 
-/// The Forgejo account work packages tell their issues as (#224), made
+/// The Forgejo account work packages label their issues as (#224), made
 /// once: `uz-work`, a site admin so it reaches every repo's issues, with a
 /// token that may touch issues only (`write:issue`), which is kept in
 /// console/forgejo-work for the API. A token lost from the secret is
@@ -2722,11 +2732,18 @@ mod tests {
             get("UZCODE_AGENT_IAM_CLIENT_SECRET")["valueFrom"]["secretKeyRef"]["name"],
             IAM_CLIENT_SECRET
         );
-        // Codes are IAM's to mail now.
-        assert!(
-            !env.iter()
-                .any(|e| e["name"] == "UZCODE_AGENT_SMTP_PASSWORD")
+        // A parked package is mailed from the console's account.
+        assert_eq!(
+            get("UZCODE_AGENT_SMTP_HOST")["value"],
+            "mail.clusterlean.net"
         );
+        assert_eq!(get("UZCODE_AGENT_SMTP_PORT")["value"], "465");
+        assert_eq!(get("UZCODE_AGENT_SMTP_USER")["value"], "no-reply@uzcode.ai");
+        let password = &get("UZCODE_AGENT_SMTP_PASSWORD")["valueFrom"]["secretKeyRef"];
+        assert_eq!(password["name"], SMTP_SECRET);
+        assert_eq!(password["key"], SMTP_PASSWORD);
+        // Until it's there, the API runs without mail.
+        assert_eq!(password["optional"], true);
         // Paying is IAM's.
         assert!(
             !env.iter()
@@ -2755,8 +2772,8 @@ mod tests {
         assert_eq!(route["spec"]["rules"][0]["backendRefs"][0]["name"], API);
     }
 
-    /// With Forgejo on the cluster, the API tells work packages' issues
-    /// how they move, with uz-work's token (#224); without, it's not told
+    /// With Forgejo on the cluster, the API labels work packages' issues
+    /// with their state, with uz-work's token (#224); without, it's not told
     /// where any forge is.
     #[test]
     fn the_api_reaches_forgejo_on_the_same_cluster() {
