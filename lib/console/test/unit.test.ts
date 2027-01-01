@@ -49,7 +49,12 @@ import {
   sha256,
   textPieces,
   WORK_STATES,
+  boardFilter,
   byProject,
+  filterHref,
+  ofProject,
+  OPEN_STATES,
+  projectOptions,
   proposedParts,
   words,
   lifeText,
@@ -493,6 +498,40 @@ test("the board by result has each package's parts under it, and the projects as
   assert.deepEqual(proposedParts({}), []);
   assert.equal(words("  One two\n\nthree "), 3);
   assert.equal(words(""), 0);
+});
+
+test("the board goes by state until asked, by result hides what's done or dropped, and its address keeps what's picked", () => {
+  const read = (q: string) => boardFilter(new URLSearchParams(q));
+  const open = ["proposal", "backlog", "in_progress", "parked", "review"];
+  assert.deepEqual(read(""), { view: "state", states: open, project: null });
+  assert.deepEqual(read("view=state&project=P-3"), { view: "state", states: open, project: "P-3" });
+  assert.deepEqual(read("view=result"), { view: "result", states: open, project: null });
+  assert.deepEqual(read("show=dropped,done,nonsense&project=P-3"), { view: "result", states: ["done", "dropped"], project: "P-3" });
+  assert.deepEqual(read("view=result&show=").states, [], "none picked is none shown");
+  for (const bad of ["P-0", "WP-1", "P-1x", ""]) assert.equal(read(`project=${bad}`).project, null, bad);
+  assert.equal(filterHref({ view: "state", states: OPEN_STATES, project: null }), "/work");
+  assert.equal(filterHref({ view: "state", states: ["done"], project: "P-1" }), "/work?project=P-1", "only by result picks states");
+  assert.equal(filterHref({ view: "result", states: ["done", "review"], project: "none" }), "/work?view=result&show=review,done&project=none");
+  for (const states of [OPEN_STATES, WORK_STATES, [], ["dropped"] as const])
+    for (const project of [null, "P-12", "none"])
+      assert.deepEqual(read(filterHref({ view: "result", states, project }).split("?")[1] ?? ""), { view: "result", states, project });
+  const projects = ["P-1", null, "P-2", null].map((key) => ({ key, title: "", why: "", packages: [], closed: false }));
+  assert.deepEqual(ofProject(projects, "P-2").map((p) => p.key), ["P-2"]);
+  assert.equal(ofProject(projects, "none").length, 2);
+  assert.equal(ofProject(projects, null).length, 4);
+});
+
+test("the project picker leaves the projects that have every word typed", () => {
+  const project = (key: string | null, title: string, closed = false) => ({ key, title, why: "", packages: [], closed });
+  const projects = [project("P-2", "Pages load fast"), project("P-12", "Mail arrives"), project(null, "alone"), project("P-3", "Fast mail", true)];
+  const left = (typed: string) => projectOptions(projects, typed).map((o) => o.value);
+  assert.deepEqual(left(" "), [null, "P-2", "P-12", "P-3", "none"], "all, as the API orders them");
+  assert.deepEqual(left("FAST"), ["P-2", "P-3"]);
+  assert.deepEqual(left("mail fa"), ["P-3"], "in any order");
+  assert.deepEqual(left("p-12"), ["P-12"]);
+  assert.deepEqual(left("no proj"), ["none"]);
+  assert.deepEqual(left("nothing such"), []);
+  assert.deepEqual(projectOptions([project("P-1", "x")], "").map((o) => o.value), [null, "P-1"], "every package is in one");
 });
 
 test("the board's columns go by priority, then age, and a package's moves by permission and state", () => {

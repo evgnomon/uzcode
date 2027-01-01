@@ -234,6 +234,27 @@ enum Command {
         #[arg(long, value_name = "ZONE")]
         zone: Option<String>,
     },
+    /// Have a broken primary branch mended first: the board builds it after
+    /// each merge, one build after the other, and when one fails it makes a
+    /// package that goes before all others. You say yes once, to what those
+    /// packages say (takes work.approve). Without a build, the watched ones.
+    Watch {
+        /// The repository, owner/name.
+        #[arg(requires = "workflow")]
+        repo: Option<String>,
+        /// The workflow's file, like build.yaml; it has workflow_dispatch.
+        workflow: Option<String>,
+        /// What a uz has to have to mend it, like tool:cargo.
+        #[arg(long, value_name = "NEEDS", value_delimiter = ',')]
+        needs: Vec<String>,
+        /// Approve without asking, but only the text with this sha256 (or
+        /// its first 12 characters or more).
+        #[arg(long)]
+        sha: Option<String>,
+        /// Take the yes back, and leave the build alone.
+        #[arg(long, requires = "workflow", conflicts_with_all = ["needs", "sha"])]
+        stop: bool,
+    },
     /// The uz that ask for work: which run, what each has, and what only
     /// one machine has, with the open packages that need it.
     Uz,
@@ -332,6 +353,7 @@ const EXAMPLES: &str = "Examples:
   uz work wait WP-3 --over                  or sooner
   uz work budget WP-3 --time 4h             parked once it worked that long; 2h when nobody says
   uz work limit --time 8h --tokens 50M      no new package today past that
+  uz work watch uzcode/uzcode build.yaml --needs tool:cargo   a broken master is mended first
   uz work uz                                which uz ask for work, and what each has
   uz work answer WP-3 --option 2
   uz work accept WP-3
@@ -608,6 +630,47 @@ async fn run(cli: Cli) -> Result<()> {
                 none if none.is_empty() => bail!("this board has no daily limit yet"),
                 said => said,
             }
+        }
+        Command::Watch {
+            repo: Some(repo),
+            workflow: Some(workflow),
+            needs,
+            sha,
+            stop,
+        } => {
+            let mut build = json!({"repo": repo, "workflow": workflow});
+            let mut path = "/work/watches/stop";
+            if !stop {
+                path = "/work/watches";
+                let seen = board.call(reqwest::Method::GET, path, None).await?;
+                let body = seen["body"].as_str().unwrap_or_default();
+                let shown = work::body_sha(body);
+                println!("{body}\nsha256: {shown}\n");
+                match sha.map(|s| s.trim().to_ascii_lowercase()) {
+                    Some(given) if given.len() >= 12 && shown.starts_with(&given) => {}
+                    Some(_) => bail!("that isn't the sha256 of the text above"),
+                    None if !std::io::stdin().is_terminal() => bail!(
+                        "nobody here to ask: approve the text above, for each time {workflow} \
+                         fails, with --sha {shown}"
+                    ),
+                    None => {
+                        let ask = format!("Approve this for each time {workflow} of {repo} fails?");
+                        if !confirm(&ask)? {
+                            bail!("not approved");
+                        }
+                    }
+                }
+                build["needs"] = json!(work::needs_of(&needs)?);
+                build["sha"] = json!(shown);
+            }
+            let seen = board.call(reqwest::Method::POST, path, Some(build)).await?;
+            work::watches_text(&seen)
+        }
+        Command::Watch { .. } => {
+            let seen = board
+                .call(reqwest::Method::GET, "/work/watches", None)
+                .await?;
+            work::watches_text(&seen)
         }
         Command::Uz => work::workers_text(&board.list(None).await?),
         Command::Answer { key, text, option } => {
