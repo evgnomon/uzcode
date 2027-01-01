@@ -55,6 +55,7 @@ uz ci disable --purge             # and the token, the uz-ci account and ci-syst
   doubling up to 15 minutes; the controller's log (`kubectl -n ci-system
   logs deploy/uz-ci`) shows the runner's last lines. Jobs whose pods are
   gone keep their logs in Forgejo.
+- A runner reports to Forgejo every 5 seconds, so a live log is that far behind.
 - GitHub's workflows (`.github/workflows`) stay on GitHub; `uz ci` serves
   Forgejo only. Image builds without privileged mode (rootless BuildKit)
   aren't there yet.
