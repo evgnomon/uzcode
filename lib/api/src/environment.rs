@@ -8,7 +8,7 @@
 //! id, so a query that mixes the two up doesn't compile.
 //!
 //! Everyone has one environment so far: their first, whose id is their own
-//! (migration 0047). So the routes, which don't name one yet, have only one
+//! (migration 0048). So the routes, which don't name one yet, have only one
 //! answer to which it is: [`EnvironmentId::first_of`] the caller.
 
 use std::fmt;

@@ -345,7 +345,7 @@ impl Db {
     ///
     /// `environments` gets a copy of `users`' map, whatever that is: each
     /// user's first environment has the user's id and was made where the
-    /// user is (migration 0047).
+    /// user is (migration 0048).
     pub async fn seed_shard_ranges(&self) -> Result<()> {
         let targets = self.instance_targets();
         let mut tx = self.main.begin().await?;

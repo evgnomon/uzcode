@@ -436,7 +436,7 @@ pub async fn check_placements(pool: &PgPool) -> Result<()> {
         .fetch_all(pool)
         .await?;
         // What moved to environments still has the `user_id` it hung on, for
-        // the build before that (migration 0047). It comes first, and says
+        // the build before that (migration 0048). It comes first, and says
         // the same: a first environment is where its user is.
         if table.placement == IN_ENVIRONMENT {
             foreign_keys.retain(|(column, parent)| column != "user_id" || parent != USERS);

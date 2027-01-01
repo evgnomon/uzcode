@@ -82,7 +82,7 @@ that one environment, and every call is about it.
 
 The tables that moved still have the `user_id` they used to hang on, because
 the build before environments runs beside the new one during a rollout.
-Triggers (migration 0047) keep the two columns the same. Both go once no
+Triggers (migration 0048) keep the two columns the same. Both go once no
 build needs `user_id`, and that has to come before anyone can have a second
 environment.
 
