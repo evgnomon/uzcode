@@ -4,9 +4,11 @@
 Drives headless Chromium over CDP through the work packages by the result
 they're for, against mock_api.py and the console scripts/e2e.sh serves
 (scripts/e2e.sh runs all three): a project with why it's next, a part under
-its whole, the states and the project picked, a blocked package's page that
-starts with its blockers, a blocker approved from there, a package approved
-with its part in one go, and a proposal of more than 120 words refused. The columns are work_board.py's.
+its whole, the states and the project picked, the project in the columns
+too, a blocked package's page that starts with its blockers, a blocker
+approved from there, a package approved with its part in one go, and a
+proposal of more than 120 words refused. The rest of the columns is
+work_board.py's.
 """
 import asyncio
 import hashlib
@@ -49,7 +51,7 @@ async def main():
         # its whole.
         await at_mock("_board")
         await at_mock("_group", {"project": ["WP-1", "WP-2", "WP-3"], "part_of": {"WP-3": "WP-2"}, "blocks": {"WP-1": "WP-2"}})
-        await goto("/work")
+        await goto("/work?view=result")
         project = lambda: cdp.js("(() => { const p = document.querySelector('[data-project]'); return p && [p.dataset.project, p.querySelector('h2')?.innerText, p.querySelector('[data-testid=why]').innerText]; })()")
         want = ["P-1", "P-1Pages load fast", "score 7: priority 5, 2 days waited"]
         check("the board goes by result, and says why", await until(project, want) == want, str(await project()))
@@ -61,13 +63,18 @@ async def main():
         show = lambda state: cdp.js(f"(() => {{ const b = document.querySelector('button[data-show={state}]'); b?.click(); return b?.getAttribute('aria-pressed'); }})()")
         listed = lambda: cdp.js("[...document.querySelectorAll('[data-project] [data-package]')].map(p => p.dataset.package).sort()")
         where = lambda: cdp.js("location.pathname + location.search")
-        pick = lambda project: cdp.js(
-            "(() => { const s = document.querySelector('select[aria-label=Project]');"
-            f" Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(s, {json.dumps(project)});"
-            " s.dispatchEvent(new Event('change', { bubbles: true })); return s.value; })()"
-        )
+        box = "input[role=combobox][aria-label=Project]"
+        picks = lambda: cdp.js("[...document.querySelectorAll('[role=option]')].map(o => o.dataset.pick)")
+
+        async def find(text):
+            """Types into the project picker, from empty."""
+            await until(exists(box), True)
+            await cdp.js(f"(() => {{ const b = document.querySelector('{box}'); b.blur(); b.focus(); }})()")
+            await until(exists("[role=option]"), True)
+            await cdp("Input.insertText", text=text)
+
         await at_mock("_group", {"dropped": ["WP-3"]})
-        await goto("/work")
+        await goto("/work?view=result")
         still = ["WP-1", "WP-2", "WP-4", "WP-5", "WP-7"]
         check("what's done or dropped waits until asked for", await until(listed, still) == still, str(await listed()))
         check("done is picked", await show("done") == "false")
@@ -75,11 +82,16 @@ async def main():
         check("dropped is picked too", await show("dropped") == "false")
         every = [f"WP-{n}" for n in range(1, 8)]
         check("then all show", await until(listed, every) == every, str(await listed()))
-        check("one project is picked", await pick("P-1") == "P-1")
+        await cdp.js(f"document.querySelector('{box}').focus()")
+        check("the picker has every project", await until(picks, ["every", "P-1", "none"]) == ["every", "P-1", "none"], str(await picks()))
+        await cdp("Input.insertText", text="LOAD pa")
+        check("typing leaves those that match", await until(picks, ["P-1"]) == ["P-1"], str(await picks()))
+        await cdp.key("Enter", "Enter")
+        check("Enter picks it", await until(lambda: cdp.js(f"document.querySelector('{box}').value"), "P-1 Pages load fast") == "P-1 Pages load fast")
         check("and only its packages show", await until(listed, every[:3]) == every[:3], str(await listed()))
         check("a state is left out", await show("proposal") == "true")
         check("and its packages with it", await until(listed, ["WP-2", "WP-3"]) == ["WP-2", "WP-3"], str(await listed()))
-        kept = "/work?show=backlog,in_progress,parked,review,done,dropped&project=P-1"
+        kept = "/work?view=result&show=backlog,in_progress,parked,review,done,dropped&project=P-1"
         check("the address has what's picked", await where() == kept, await where())
         await goto(kept)
         check("so a reload keeps it", await until(listed, ["WP-2", "WP-3"]) == ["WP-2", "WP-3"], str(await listed()))
@@ -87,10 +99,44 @@ async def main():
         await until(exists("article[data-package=WP-2]"), True)
         await cdp.js("[...document.querySelectorAll('a')].find(a => a.innerText.trim() === 'The board').click()")
         check("and so does coming back from a package", await until(where, kept) == kept, await where())
-        await pick("none")
-        check("those in no project can be picked", await until(listed, every[3:]) == every[3:], str(await listed()))
+        await find("no proj")
+        await until(picks, ["none"])
+        check("those in no project can be picked, with a click", await cdp.js("(() => { const o = document.querySelector('[data-pick=none]'); o?.click(); return !!o; })()"))
+        check("and show alone", await until(listed, every[3:]) == every[3:], str(await listed()))
+        await find("nothing such")
+        check("what matches nothing says so", await until(has("No project matches “nothing such”."), True))
+        await cdp.key("Escape", "Escape")
+        check("Escape leaves what was picked", await until(lambda: cdp.js(f"document.querySelector('{box}').value"), "In no project") == "In no project")
+
+        # The columns, which /work has, show one project too, and a reorder
+        # there goes past the card shown, not only among those shown.
+        await at_mock("_board")
+        await at_mock("_group", {"project": ["WP-1", "WP-3"]})
+        async with http.post(f"{API}/work", json={"title": "Last in line", "body": "Later.", "repo": None}):
+            pass
+        await at_mock("_group", {"project": ["WP-8"], "backlog": ["WP-8"]})
         await goto("/work")
-        await until(listed, still)
+        cards = lambda: cdp.js("[...document.querySelectorAll('[data-column] [data-package]')].map(p => p.dataset.package)")
+        want = ["WP-1", "WP-2", "WP-3", "WP-8", "WP-4", "WP-5", "WP-7", "WP-6"]
+        check("/work has the columns", await until(cards, want) == want, str(await cards()))
+        await find("fast")
+        await until(picks, ["P-1"])
+        await cdp.key("Enter", "Enter")
+        check("one project's alone when it's picked", await until(cards, ["WP-1", "WP-3", "WP-8"]) == ["WP-1", "WP-3", "WP-8"], str(await cards()))
+        check("the address has it", await where() == "/work?project=P-1", await where())
+        await cdp.js("document.querySelector('[aria-label=\"Move WP-8 up\"]').click()")
+        check("a card goes up past the one shown above it", await until(cards, ["WP-1", "WP-8", "WP-3"]) == ["WP-1", "WP-8", "WP-3"], str(await cards()))
+        check("and stays behind the other project's", await logged(http, "plan WP-8 5"), str(await log(http)))
+        await cdp.js("[...document.querySelectorAll('nav[aria-label=View] a')].find(a => a.innerText === 'By result').click()")
+        check("by result keeps the project", await until(where, "/work?view=result&project=P-1") == "/work?view=result&project=P-1", await where())
+        check("and shows it", await until(listed, ["WP-1", "WP-3", "WP-8"]) == ["WP-1", "WP-3", "WP-8"], str(await listed()))
+        await cdp.js("document.querySelector('[aria-label=\"Show every project\"]').click()")
+        check("one click shows every project again", await until(where, "/work?view=result") == "/work?view=result", await where())
+
+        await at_mock("_board")
+        await at_mock("_group", {"project": ["WP-1", "WP-2", "WP-3"], "part_of": {"WP-3": "WP-2"}, "blocks": {"WP-1": "WP-2"}})
+        await goto("/work?view=result")
+        await until(exists("[data-package=WP-1] [data-move-to]"), True)
         check("a package moves from here too", await exists("[data-package=WP-1] [data-move-to]")())
 
         # A blocked package's page starts with its blockers, and a blocker is

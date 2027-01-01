@@ -191,37 +191,56 @@ export const FORGE = "https://git.clusterlean.com";
 /** The board's page, and one package's. */
 export const workHref = (key?: string) => (key ? `/work?wp=${encodeURIComponent(key)}` : "/work");
 
-/** The board with a column per state, instead of by result. */
-export const COLUMNS_HREF = "/work?view=state";
-
 /** The states by result shows until others are picked: all but what's over. */
 export const OPEN_STATES: readonly WorkState[] = WORK_STATES.filter((s) => s !== "done" && s !== "dropped");
 
 /** What {@link BoardFilter} has for the packages in no project. */
 export const NO_PROJECT = "none";
 
-/** What the board by result shows: packages in these states, of one project (`P-<id>` or {@link NO_PROJECT}) or, null, of every one. */
-export type BoardFilter = { states: readonly WorkState[]; project: string | null };
+/**
+ * What the board shows: a column per state, or the packages by the result
+ * they're for, in these states; of one project (`P-<id>` or
+ * {@link NO_PROJECT}) or, null, of every one.
+ */
+export type BoardFilter = { view: "state" | "result"; states: readonly WorkState[]; project: string | null };
 
-/** The filter the board's query has: `show=review,done&project=P-1`. */
+/** The filter the board's query has: `view=result&show=review,done&project=P-1`; by state when it names no view. */
 export function boardFilter(query: URLSearchParams): BoardFilter {
+  const view = query.get("view");
   const show = query.get("show")?.split(",");
   const project = query.get("project") ?? "";
   return {
+    // Only by result picks states.
+    view: view === "result" || (!view && show) ? "result" : "state",
     states: show ? WORK_STATES.filter((s) => show.includes(s)) : OPEN_STATES,
     project: project === NO_PROJECT || /^P-[1-9][0-9]{0,17}$/.test(project) ? project : null,
   };
 }
 
-/** The board by result with `filter`, which {@link boardFilter} reads back. */
-export function filterHref({ states, project }: BoardFilter): string {
+/** The board with `filter`, which {@link boardFilter} reads back; the states are by result's alone. */
+export function filterHref({ view, states, project }: BoardFilter): string {
   const show = WORK_STATES.filter((s) => states.includes(s)).join(",");
-  const query = [...(show === OPEN_STATES.join(",") ? [] : [`show=${show}`]), ...(project ? [`project=${project}`] : [])];
+  const byResult = view === "result" ? ["view=result", ...(show === OPEN_STATES.join(",") ? [] : [`show=${show}`])] : [];
+  const query = [...byResult, ...(project ? [`project=${project}`] : [])];
   return query.length > 0 ? `/work?${query.join("&")}` : "/work";
 }
 
 /** The projects a filter's `project` leaves. */
 export const ofProject = (projects: WorkProject[], project: string | null) => (project ? projects.filter((p) => (p.key ?? NO_PROJECT) === project) : projects);
+
+/** One line of the project picker; `value` is a {@link BoardFilter}'s project. */
+export type ProjectOption = { value: string | null; key: string; title: string; closed: boolean };
+
+/** What the project picker offers for what's typed: every word of it is in the project's key or title, in any case; with nothing typed, all. */
+export function projectOptions(projects: WorkProject[], typed: string): ProjectOption[] {
+  const all: ProjectOption[] = [
+    { value: null, key: "", title: "Every project", closed: false },
+    ...projects.flatMap((p) => (p.key ? [{ value: p.key, key: p.key, title: p.title, closed: p.closed }] : [])),
+    ...(projects.some((p) => !p.key) ? [{ value: NO_PROJECT, key: "", title: "In no project", closed: false }] : []),
+  ];
+  const wanted = typed.toLowerCase().split(/\s+/).filter(Boolean);
+  return all.filter((o) => wanted.every((w) => `${o.key} ${o.title}`.toLowerCase().includes(w)));
+}
 
 /** Whether the board's query names a package, checked: `WP-N`, else null. */
 export function packageKey(query: URLSearchParams): string | null {
