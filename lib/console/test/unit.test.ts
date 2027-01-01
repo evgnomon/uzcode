@@ -49,7 +49,11 @@ import {
   sha256,
   textPieces,
   WORK_STATES,
+  boardFilter,
   byProject,
+  filterHref,
+  ofProject,
+  OPEN_STATES,
   proposedParts,
   words,
   lifeText,
@@ -493,6 +497,22 @@ test("the board by result has each package's parts under it, and the projects as
   assert.deepEqual(proposedParts({}), []);
   assert.equal(words("  One two\n\nthree "), 3);
   assert.equal(words(""), 0);
+});
+
+test("the board by result hides what's done or dropped until asked, and its address keeps what's picked", () => {
+  const read = (q: string) => boardFilter(new URLSearchParams(q));
+  assert.deepEqual(read(""), { states: ["proposal", "backlog", "in_progress", "parked", "review"], project: null });
+  assert.deepEqual(read("show=dropped,done,nonsense&project=P-3"), { states: ["done", "dropped"], project: "P-3" });
+  assert.deepEqual(read("show=").states, [], "none picked is none shown");
+  for (const bad of ["P-0", "WP-1", "P-1x", ""]) assert.equal(read(`project=${bad}`).project, null, bad);
+  assert.equal(filterHref({ states: OPEN_STATES, project: null }), "/work");
+  assert.equal(filterHref({ states: ["done", "review"], project: "none" }), "/work?show=review,done&project=none");
+  for (const states of [OPEN_STATES, WORK_STATES, [], ["dropped"] as const])
+    for (const project of [null, "P-12", "none"]) assert.deepEqual(read(filterHref({ states, project }).split("?")[1] ?? ""), { states, project });
+  const projects = ["P-1", null, "P-2", null].map((key) => ({ key, title: "", why: "", packages: [], closed: false }));
+  assert.deepEqual(ofProject(projects, "P-2").map((p) => p.key), ["P-2"]);
+  assert.equal(ofProject(projects, "none").length, 2);
+  assert.equal(ofProject(projects, null).length, 4);
 });
 
 test("the board's columns go by priority, then age, and a package's moves by permission and state", () => {

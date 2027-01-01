@@ -227,7 +227,7 @@ async def hold(request):
 
 
 async def group(request):
-    """Packages in the project P-1, one a part of another, one blocking another: {"project": [], "part_of": {}, "blocks": {}}."""
+    """Packages in the project P-1, one a part of another, one blocking another, some dropped: {"project": [], "part_of": {}, "blocks": {}, "dropped": []}."""
     said = await request.json()
     for key in said.get("project", []):
         packages[key]["project"] = "P-1"
@@ -235,6 +235,8 @@ async def group(request):
         packages[key]["part_of"] = whole
     for key, held in said.get("blocks", {}).items():
         links[key].append({"kind": "package", "target": held, "relation": "blocks"})
+    for key in said.get("dropped", []):
+        moved(key, "transition", ME, "", "dropped")
     return web.Response(status=204)
 
 

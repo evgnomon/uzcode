@@ -194,6 +194,35 @@ export const workHref = (key?: string) => (key ? `/work?wp=${encodeURIComponent(
 /** The board with a column per state, instead of by result. */
 export const COLUMNS_HREF = "/work?view=state";
 
+/** The states by result shows until others are picked: all but what's over. */
+export const OPEN_STATES: readonly WorkState[] = WORK_STATES.filter((s) => s !== "done" && s !== "dropped");
+
+/** What {@link BoardFilter} has for the packages in no project. */
+export const NO_PROJECT = "none";
+
+/** What the board by result shows: packages in these states, of one project (`P-<id>` or {@link NO_PROJECT}) or, null, of every one. */
+export type BoardFilter = { states: readonly WorkState[]; project: string | null };
+
+/** The filter the board's query has: `show=review,done&project=P-1`. */
+export function boardFilter(query: URLSearchParams): BoardFilter {
+  const show = query.get("show")?.split(",");
+  const project = query.get("project") ?? "";
+  return {
+    states: show ? WORK_STATES.filter((s) => show.includes(s)) : OPEN_STATES,
+    project: project === NO_PROJECT || /^P-[1-9][0-9]{0,17}$/.test(project) ? project : null,
+  };
+}
+
+/** The board by result with `filter`, which {@link boardFilter} reads back. */
+export function filterHref({ states, project }: BoardFilter): string {
+  const show = WORK_STATES.filter((s) => states.includes(s)).join(",");
+  const query = [...(show === OPEN_STATES.join(",") ? [] : [`show=${show}`]), ...(project ? [`project=${project}`] : [])];
+  return query.length > 0 ? `/work?${query.join("&")}` : "/work";
+}
+
+/** The projects a filter's `project` leaves. */
+export const ofProject = (projects: WorkProject[], project: string | null) => (project ? projects.filter((p) => (p.key ?? NO_PROJECT) === project) : projects);
+
 /** Whether the board's query names a package, checked: `WP-N`, else null. */
 export function packageKey(query: URLSearchParams): string | null {
   const key = query.get("wp") ?? "";
