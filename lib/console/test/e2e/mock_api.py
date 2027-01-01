@@ -7,14 +7,16 @@ ones, tickets, a fake shell on each socket that echoes and ends on
 `exit`, and a work package board with one package in each state that
 moves as it's told. GET /_log tells what it saw; POST /_permissions sets
 what the account holds, POST /_refuse has the next move refused with a
-reason, POST /_take has drive take packages, POST /_need has packages need
-what no running uz has, POST /_group puts packages in a project, under one
+reason, POST /_take has drive take packages, POST /_hear says when
+their uz were last heard of, POST /_need has packages need
+what no running uz has, POST /_hold has them wait until a time, POST /_group puts packages in a project, under one
 another and before one another, and POST /_board puts the
 board back as it was. POST /_membership sets the account's membership, and
 the price Stripe would name (null: paying is off); IAM's membership page
 (lib/iam) is served here too, on that same account, and /_services stands
 for the page services are offered on.
 """
+import datetime
 import hashlib
 import itertools
 import json
@@ -97,7 +99,9 @@ def package(n, title, state, priority, body="", drafted_with=None, repo="uzcode/
     key = f"WP-{n}"
     packages[key] = {"id": n, "key": key, "title": title, "body": body or f"Do {title}.", "repo": repo,
                      "state": state, "priority": priority, "created_by": ME, "approved_by": None, "approved_at": None,
-                     "approved_sha": None, "drafted_with": drafted_with, "project": None, "part_of": None, "created_at": AT, "updated_at": AT}
+                     "approved_sha": None, "drafted_with": drafted_with, "project": None, "part_of": None, "created_at": AT, "updated_at": AT,
+                     "budget_ms": 7_200_000, "budget_tokens": None, "used_ms": 4_320_000, "used_tokens": 23_400_000,
+                     "left_ms": 2_880_000, "left_tokens": None, "over_budget": None}
     events[key] = [event(key, "transition", ME, packages[key]["body"], None, state)]
     links[key] = []
     return packages[key]
@@ -197,11 +201,26 @@ async def take(request):
     return web.Response(status=204)
 
 
+async def hear(request):
+    """When the uz on each package was last heard of, in minutes: {"WP-2": 1}; after five it's silent."""
+    for key, minutes in (await request.json()).items():
+        at = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=minutes)
+        packages[key].update(alive_at=at.isoformat(), silent=minutes > 5)
+    return web.Response(status=204)
+
+
 async def need(request):
     """A package needs what no running uz has: {"WP-2": ["kube:core"]}."""
     for key, needs in (await request.json()).items():
         packages[key].update(needs=needs)
         waits[key] = needs
+    return web.Response(status=204)
+
+
+async def hold(request):
+    """A package waits until a time: {"WP-2": ["2127-01-31T14:30:00Z", "a day off"]}."""
+    for key, (until, what) in (await request.json()).items():
+        packages[key].update(held_until=until, held_for=what)
     return web.Response(status=204)
 
 
@@ -223,8 +242,20 @@ async def refuse(request):
     return web.Response(status=204)
 
 
+# What today used, and the limit for a day.
+today = {"day": "2026-12-31", "used_ms": 11_100_000, "used_tokens": 60_200_000, "limit_ms": None, "limit_tokens": None,
+         "paused": False, "ends_at": "2027-01-01T00:00:00Z", "zone": "UTC"}
+
+
+async def limit_day(request):
+    body = await request.json()
+    log.append(f"limit {body['ms']} {body['tokens']} {bool(body['zone'])}")
+    today.update(limit_ms=body["ms"], limit_tokens=body["tokens"], paused=today["used_ms"] >= (body["ms"] or 1e15))
+    return web.json_response(today)
+
+
 async def work_list(_):
-    return web.json_response({"packages": sorted(packages.values(), key=lambda p: (-p["priority"], p["id"])),
+    return web.json_response({"day": today, "packages": sorted(packages.values(), key=lambda p: (-p["priority"], p["id"])),
                               "workers": [], "waits_for": waits, "projects": in_projects(),
                               "blocked_by": {key: [p["key"] for p in by] for key in packages if (by := blockers_of(key))}})
 
@@ -270,6 +301,13 @@ async def work_move(request):
         log.append(f"needs {key} {' '.join(body['needs'])}")
         p["needs"] = body["needs"]
         waits.pop(key, None)
+    elif act == "plan" and "held_until" in body:
+        log.append(f"hold {key} {body['held_until']} {body.get('held_for', '')}")
+        p.update(held_until=body["held_until"] or None, held_for=body.get("held_for"))
+    elif act == "plan" and "budget" in body:
+        budget = body["budget"]
+        log.append(f"budget {key} {budget['ms']} {budget['tokens']}")
+        p.update(budget_ms=budget["ms"], budget_tokens=budget["tokens"])
     elif act == "plan":
         log.append(f"plan {key} {body['priority']}")
         p["priority"] = body["priority"]
@@ -407,6 +445,7 @@ app.router.add_post("/workspaces/{host}/{ws}", make)
 app.router.add_get("/workspaces/shell", shell)
 app.router.add_get("/work", work_list)
 app.router.add_post("/work", work_propose)
+app.router.add_post("/work/limits", limit_day)
 app.router.add_get("/work/{key}", work_show)
 app.router.add_post("/work/{key}/{act:approve|plan|answer|comments|accept|reopen|drop}", work_move)
 app.router.add_get("/_log", get_log)
@@ -414,6 +453,8 @@ app.router.add_post("/_board", board_again)
 app.router.add_post("/_refuse", refuse)
 app.router.add_post("/_take", take)
 app.router.add_post("/_need", need)
+app.router.add_post("/_hold", hold)
+app.router.add_post("/_hear", hear)
 app.router.add_post("/_group", group)
 app.router.add_post("/_permissions", set_permissions)
 app.router.add_post("/_membership", set_membership)

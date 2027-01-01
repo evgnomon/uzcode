@@ -14,9 +14,12 @@
 //! runs: the first goes by the plain name, the next by `name-2` and so on,
 //! and those work in checkouts of their own. The seat also keeps which
 //! package its uz is on, so one that was cut off (a restart, a pod that
-//! moved) takes that package up again instead of leaving it in progress.
+//! moved) gives that package back and takes it up again before any other;
+//! and what its uz has yet to do ([`Todo`]), like a summary to hand in.
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -26,6 +29,23 @@ pub(super) const SEATS: usize = 64;
 /// The most characters of a name, short of the board's 64 for the seat's
 /// number.
 const NAME_CHARS: usize = 60;
+
+/// What a uz has yet to do, kept so it outlives it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct Todo {
+    /// The packages whose turn is over, each with its summary, that the
+    /// board doesn't have yet.
+    pub unhanded: Vec<(String, String)>,
+    /// The packages that keep coming back: a triage turn is due.
+    pub again: Vec<String>,
+    /// Those a triage turn has looked at.
+    pub triaged: BTreeSet<String>,
+    /// How many turns in a row failed or were cut off.
+    pub failed: usize,
+    /// Until when uz takes nothing because of it, in Unix time.
+    pub rests_until: i64,
+}
 
 pub(super) struct Seat {
     /// How the board knows this uz.
@@ -70,7 +90,7 @@ fn clean(name: &str) -> String {
 
 impl Seat {
     /// The first free seat in `dir`; without one to lock in, the first.
-    fn take(name: &str, dir: Option<PathBuf>) -> Seat {
+    pub(super) fn take(name: &str, dir: Option<PathBuf>) -> Seat {
         let (nth, lock) = dir
             .as_deref()
             .and_then(free)
@@ -105,6 +125,23 @@ impl Seat {
     pub(super) fn kept(&self) -> Option<String> {
         let key = std::fs::read_to_string(self.file()?).ok()?;
         Some(key.trim().to_string()).filter(|k| !k.is_empty())
+    }
+
+    /// What the uz on this seat had yet to do.
+    pub(super) fn todo(&self) -> Todo {
+        let read = || {
+            let file = self.dir.as_ref()?.join(format!("{}.todo", self.nth));
+            serde_json::from_str(&std::fs::read_to_string(file).ok()?).ok()
+        };
+        read().unwrap_or_default()
+    }
+
+    /// Keeps what there is yet to do, whole or not at all.
+    pub(super) fn keep_todo(&self, todo: &Todo) -> std::io::Result<()> {
+        let Some(dir) = &self.dir else { return Ok(()) };
+        let new = dir.join(format!("{}.todo.new", self.nth));
+        std::fs::write(&new, serde_json::to_string(todo)?)?;
+        std::fs::rename(&new, dir.join(format!("{}.todo", self.nth)))
     }
 
     /// Whether `package` is with this uz.
@@ -204,6 +241,16 @@ mod tests {
         assert_eq!(again.kept().as_deref(), Some("WP-7"));
         again.keep(None);
         assert_eq!(again.kept(), None);
+        let todo = Todo {
+            unhanded: vec![("WP-7".into(), "Did it.".into())],
+            failed: 2,
+            ..Todo::default()
+        };
+        again.keep_todo(&todo).unwrap();
+        assert_eq!(two.todo(), Todo::default());
+        drop(again);
+        let again = take();
+        assert_eq!(again.todo(), todo);
         assert_eq!(two.kept().as_deref(), Some("WP-8"));
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -102,14 +102,19 @@ fn trailers(package: &Value, agent: &str) -> String {
 /// A turn on `package` starts: its commits carry its trailers, the ones it
 /// makes are noted afresh, and what it pushes to `forge` goes to its branch.
 pub(super) fn begin(package: &Value, forge: &str) {
-    let key = package["key"].as_str().unwrap_or_default();
     forget();
-    *GOES.lock().unwrap_or_else(|e| e.into_inner()) = Some((forge.to_string(), branch(key)));
+    *GOES.lock().unwrap_or_else(|e| e.into_inner()) = Some((forge.to_string(), branch(package)));
     if let Some(file) = commits_file() {
         let _ = std::fs::create_dir_all(file.parent().unwrap_or(Path::new("/")));
         let _ = std::fs::write(&file, "");
     }
     *TRAILERS.lock().unwrap_or_else(|e| e.into_inner()) = Some(trailers(package, &agent()));
+}
+
+/// The branch the work on `key`, the package the turn is on, goes to.
+pub(super) fn goes_to(key: &str) -> String {
+    let goes = GOES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    goes.map_or_else(|| key.to_lowercase(), |(_, branch)| branch)
 }
 
 /// The turn on a package is over: no trailers from here on, and nothing to
@@ -447,7 +452,7 @@ fn git(dir: &str, args: &[&str]) -> Option<String> {
 }
 
 /// `owner/name` of the repo at `dir`, from its `origin`.
-fn repo_of(dir: &str) -> Option<String> {
+pub(super) fn repo_of(dir: &str) -> Option<String> {
     let url = git(dir, &["config", "--get", "remote.origin.url"])?;
     let (_, owner, name) = super::parse_scope(&url)?;
     Some(format!("{}/{}", owner?, name?))
@@ -501,9 +506,8 @@ pub(super) struct Left {
     pub uncommitted: Vec<String>,
 }
 
-/// What the turns on `key` left in the checkouts `dirs` are in, and in
-/// those this turn committed in.
-pub(super) fn left(key: &str, dirs: &[PathBuf]) -> Left {
+/// The checkouts `dirs` are in, and those this turn committed in, each once.
+pub(super) fn tops(dirs: &[PathBuf]) -> Vec<String> {
     let noted = commits_file()
         .and_then(|f| std::fs::read_to_string(f).ok())
         .unwrap_or_default();
@@ -518,8 +522,14 @@ pub(super) fn left(key: &str, dirs: &[PathBuf]) -> Left {
         .collect();
     tops.sort_unstable();
     tops.dedup();
+    tops
+}
+
+/// What the turns on `key` left in the checkouts `dirs` are in, and in
+/// those this turn committed in.
+pub(super) fn left(key: &str, dirs: &[PathBuf]) -> Left {
     let mut left = Left::default();
-    for top in &tops {
+    for top in &tops(dirs) {
         left_in(top, key, &mut left);
     }
     left

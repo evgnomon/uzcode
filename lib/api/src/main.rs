@@ -26,6 +26,8 @@ mod testing;
 mod work;
 // Drive's own account on the forge: its pull requests, and their merge.
 mod work_forge;
+// The board's one mail: a parked package, to who approved it.
+mod work_mail;
 // Work packages, back to Forgejo, one way (#224).
 mod work_reflect;
 
@@ -207,6 +209,7 @@ async fn serve(settings: Settings) -> Result<()> {
 
     let sweeper = tokio::spawn(sweep_tasks_forever(app.clone()));
     let retention = tokio::spawn(apply_retention_forever(app.clone()));
+    let silent = tokio::spawn(work::alive::watch_forever(app.clone()));
     let listener = tokio::net::TcpListener::bind(&app.settings.bind)
         .await
         .with_context(|| format!("binding {}", app.settings.bind))?;
@@ -217,6 +220,7 @@ async fn serve(settings: Settings) -> Result<()> {
 
     sweeper.abort();
     retention.abort();
+    silent.abort();
     db.close().await;
     Ok(())
 }

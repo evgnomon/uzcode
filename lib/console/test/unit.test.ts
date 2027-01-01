@@ -28,6 +28,7 @@ import {
 } from "../src/lib/hosts.js";
 import { filter, opensPalette, score } from "../src/lib/palette.js";
 import { presetPermissions } from "../src/lib/api-keys.js";
+import { amounts, dayText, parseTime, parseTokens, typedTime, typedTokens, usedText } from "../src/lib/work-budget.js";
 import { counted, percent, shortModel, spell, tokens, took } from "../src/lib/work-stats.js";
 import { staffUrl } from "../src/lib/staff.js";
 import {
@@ -42,6 +43,7 @@ import {
   moves,
   movesTo,
   packageKey,
+  heldOf,
   parseNeeds,
   reorder,
   sha256,
@@ -50,6 +52,7 @@ import {
   byProject,
   proposedParts,
   words,
+  lifeText,
   workerOf,
   workHref,
   type WorkEvent,
@@ -650,10 +653,30 @@ test("a package names the uz on it, or that handed it in", () => {
   assert.equal(workerOf({ state: "in_progress" }), null);
 });
 
+test("a package in progress says when its uz was last heard of, and when it went silent", () => {
+  const now = Date.parse("2026-12-31T12:00:00Z");
+  const life = (alive_at: string | null, silent = false) => lifeText({ state: "in_progress", alive_at, silent }, now);
+  assert.equal(life("2026-12-31T11:58:00Z"), "heard of 2 min ago");
+  assert.equal(life("2026-12-31T11:51:00Z", true), "gone silent, last heard of 9 min ago");
+  // One from before it could say so, and an API from before it.
+  assert.equal(life(null), null);
+  assert.equal(lifeText({ state: "in_progress" }, now), null);
+  assert.equal(lifeText({ state: "review", alive_at: "2026-12-31T11:58:00Z" }, now), null);
+});
+
 test("needs are kind:name, as the API keeps them", () => {
   assert.deepEqual(parseNeeds("Tool:podman, kube:core kube:core"), ["kube:core", "tool:podman"]);
   assert.deepEqual(parseNeeds("  "), []);
   for (const bad of ["silvermoon", "host:silvermoon", "kube:", "tool:a:b"]) assert.equal(parseNeeds(bad), null, bad);
+});
+
+test("a package waits until its time, and no longer", () => {
+  const wp = { state: "backlog", held_until: "2027-01-31T14:30:00Z", held_for: "the old bastion off for a day" } as const;
+  const at = (time: string) => Date.parse(time);
+  assert.deepEqual(heldOf(wp, at("2027-01-31T14:29:00Z")), { until: new Date(wp.held_until), what: wp.held_for });
+  assert.equal(heldOf(wp, at("2027-01-31T14:30:00Z")), null);
+  assert.equal(heldOf({ ...wp, state: "dropped" }, at("2027-01-30T00:00:00Z")), null);
+  assert.equal(heldOf({ state: "backlog" }), null);
 });
 
 test("a package's links go to the forge, its log says who did what", async () => {
@@ -673,6 +696,8 @@ test("a package's links go to the forge, its log says who did what", async () =>
   assert.equal(eventText(ev("answer", "review", "in_progress")), "reopened it");
   assert.equal(eventText(ev("answer", "parked", "backlog")), "answered");
   assert.equal(eventText(ev("comment", null, null)), "commented");
+  assert.equal(eventText(ev("update", null, null)), "said");
+  assert.equal(eventText(ev("update", "in_progress", "backlog")), "put it back in the backlog");
   assert.equal(eventText(ev("edit", "backlog", "proposal")), "edited it, back to proposal");
   const log = [ev("decision", "in_progress", "parked"), ev("answer", "parked", "backlog"), { ...ev("decision", "in_progress", "parked"), id: 9 }];
   assert.equal(lastOf(log, "decision")?.id, 9);
@@ -713,6 +738,25 @@ test("what a package's sessions took is added up, their subagents' too", () => {
   assert.deepEqual([42_000, 312_000, 3_840_000].map(spell), ["42s", "5m 12s", "1h 04m"]);
   assert.equal(percent(1, 0), 0);
   assert.equal(shortModel("uz anthropic/claude-opus-5.6"), "claude-opus-5.6");
+});
+
+test("budgets are typed and read as a person says them", () => {
+  assert.deepEqual(["2h", "90m", "1h 30m", "45S", " "].map(parseTime), [7_200_000, 5_400_000, 5_400_000, 45_000, null]);
+  for (const bad of ["2", "h", "0m", "1.5h", "-1h", "2d"]) assert.equal(parseTime(bad), undefined, bad);
+  assert.deepEqual(["5M", "1.2m", "500k", "7", ""].map(parseTokens), [5_000_000, 1_200_000, 500_000, 7, null]);
+  for (const bad of ["M", "0", "-5", "1e9", "5G"]) assert.equal(parseTokens(bad), undefined, bad);
+  // What a box shows is what it takes.
+  for (const ms of [7_200_000, 5_400_000, 61_000]) assert.equal(parseTime(typedTime(ms)), ms);
+  for (const n of [5_000_000, 1_200_000, 12_000, 34_567]) assert.equal(parseTokens(typedTokens(n)), n);
+  assert.deepEqual([typedTime(null), typedTokens(null)], ["", ""]);
+
+  const wp = { budget_ms: 7_200_000, budget_tokens: null, used_ms: 7_260_000, used_tokens: 34_100_000, left_ms: -60_000, left_tokens: null };
+  assert.equal(usedText(wp), "2h 01m and 34.1M tokens used, 0s left of 2h 00m");
+  assert.equal(usedText({}), "", "an API from before budgets");
+  assert.equal(amounts(60_000, 5_000_000, " or "), "1m 00s or 5.0M tokens");
+  const day = { day: "2026-12-31", used_ms: 60_000, used_tokens: 5, limit_ms: 120_000, limit_tokens: null, paused: false, ends_at: "", zone: "UTC" };
+  assert.equal(dayText(day), "1m 00s and 5 tokens of 2m 00s");
+  assert.equal(dayText({ ...day, limit_ms: null }), "1m 00s and 5 tokens, with no limit");
 });
 
 test("passkeys' bytes go to and from base64url, as the API and the controllers read them", () => {

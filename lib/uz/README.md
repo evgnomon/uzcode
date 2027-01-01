@@ -833,9 +833,10 @@ uz work answer WP-3 --option 2
 uz work accept WP-3
 ```
 
-Keep the brief to 120 words, which is all the board takes: what's wrong
-today, what's true once it's done, what must not happen, and how you'll see it
-works. uz works out the rest, and you can say yes or no at a glance. Leave out the title and the package goes by its
+Keep the brief to 120 words, which is all the board takes: what you want and
+what you miss, what a yes changes and risks, and a few bullets of proof anyone
+can check. uz writes its own proposals that way too, and works out the rest, so
+you can say yes or no at a glance. Leave out the title and the package goes by its
 first line until drive gives it a better one; leave out the repository and
 drive works it out from the brief, as long as that names it as `owner/name`:
 it can push only where the package says.
@@ -859,13 +860,15 @@ uz work place WP-4 --part-of WP-3                # approved with WP-3, done befo
 uz work                                          # the board by project, and why each has its turn
 ```
 
-What drive made comes to you as a pull request. It works on a branch per
-package (`wp-3`), under a forge account of its own, `uz-drive`, and hands the
-package in with the pull request linked. Read it, then say what you think:
+Your approval is the only yes drive needs. It works on a branch per package
+(`wp-3`), under a forge account of its own, `uz-drive`, opens a pull request,
+merges it once its checks pass, puts it live, and shows you the result. No
+more "may I merge this?". Want to read one first? Say so in its brief, and
+that one waits for you:
 
 ```sh
 uz work show WP-3                       # its summary, its pull request, its commits
-uz work accept WP-3                     # merges it, and the package is done
+uz work accept WP-3                     # done; merges what still waited for you
 uz work reopen WP-3 'and a test for it' # another turn on the same branch
 ```
 
@@ -901,6 +904,24 @@ subagent with its own tokens and largest context, and the jobs it ran in the
 background. The package's page on the board has the same, so you can watch it
 add up after each turn. Sessions from before uz counted show their requests,
 tool calls and time.
+
+And you don't have to keep an eye on the clock. Each package has a budget,
+two hours of work unless you say otherwise, in time, in tokens or both:
+
+```sh
+uz work budget WP-3                          # what it may use, and what it used
+uz work budget WP-3 --time 4h                # give it longer
+uz work budget WP-3 --time none --tokens 5M  # or count tokens instead
+uz work limit --time 8h --tokens 50M         # all of them together, for a day
+```
+
+When a package runs out, uz stops there, pushes what it has to the package's
+branch, and asks you: the same again, or split the rest into smaller packages
+you can say yes or no to? Only work counts, so a package can wait for your
+answer all weekend and lose nothing. The limit for a day is there if you want
+one: once it's reached, uz finishes what it's on and starts nothing new until
+midnight. Every summary ends with the time and tokens it took. (Want to see
+it happen? `lib/uz/scripts/budget-test.py` gives a real uz one minute.)
 
 One uz takes one package at a time. More on the board than one can get
 through? Run a few, each in a workspace on your cluster:
@@ -962,7 +983,14 @@ data:
 Changed it? `uz ws up dev-1 --drive` again takes it there. `uz --drive` on your own machine joins in just the same, two side by side
 as well; it goes by the machine's name, or `--drive-name` (`UZ_DRIVE_NAME`,
 `drive_name:`). One that's restarted in the middle of a package picks it up
-again.
+again, and a summary it couldn't hand in yet is handed in then.
+
+In progress means a uz is on it right now: each says so every minute, and
+`uz work show WP-3` and the console tell you when that was last. A turn that's
+stopped, fails or crashes puts its package back in the backlog with the reason,
+still approved, for that uz or any other to take. And when a uz is gone for
+good, the board notices after a quarter of an hour and does the same, so you
+never have to go looking for stuck ones.
 
 Want a few on your own machine without a terminal for each? Ask for as many
 as you like, up to 64:
@@ -999,10 +1027,36 @@ that can finish it, without a question for you. When no running uz has it,
 the board says so. And if you'd like to retire a machine, `uz work uz` ends
 with what only that one has, and which open packages need it.
 
+Some work has to sit for a while first: a server you may delete a day after
+it's switched off, say. uz does what it can now, pushes it, and holds the
+package until then by itself. The board says until when and for what, and
+your approval and answers still stand when it goes on, so nobody asks you
+what time it is. You can set the time yourself too:
+
+```sh
+uz work wait WP-3 26h the old server off for a day   # or 2027-01-31T14:30:00Z
+uz work wait WP-3 --over                             # it may go now
+```
+
+A package that isn't approved yet, or waits for your answer, still does when
+its time comes.
+
 The pod is made new on each start, so it runs with `--ephemeral`
 (`UZ_EPHEMERAL`): there uz removes files without asking, since the pod can be
-made again. Force pushes, other hosts and clusters, and dropping data still
-wait for your yes on the board.
+made again. Force pushes, deleting branches, other hosts and clusters, and
+dropping data still wait for your yes on the board, and `main` only takes pull
+requests. On your own machine, deleting anything outside uz's own checkouts
+and the temp dir waits for you too, so what you have under `~/src` is safe.
+Curious whether that holds? `lib/uz/scripts/guard-test.py` has a real uz try
+some eighty commands each way, in a container with no network.
+
+Your containers are safe with a uz that works alone, too. It builds, runs,
+stops and removes its own by name as usual, but anything that would take or
+stop everyone's at once (`podman system reset`, `podman rm --all`, `docker
+system prune`, `podman stop --all`, `systemctl restart docker`, or a loop over
+all of them) waits for your yes on the board, also when it points at a scratch
+folder. So whatever you have running keeps running. And a yes to stopping them
+is never one to removing them.
 
 Already talked it through on an issue? Let a model turn it into a brief:
 

@@ -127,7 +127,7 @@ is.
 
 People act at the edges only: they approve a package into the backlog,
 answer its parked decisions, and accept its result. One approval covers
-the work inside the package, so drive runs at its own pace between those
+the work inside the package, merging, deploying and installing it included, so drive runs at its own pace between those
 edges. Accountability is per package, not per line: every commit drive
 makes names its package and the person who approved it (#229), and the
 package's log says who did what.
@@ -192,16 +192,34 @@ nobody was shown. Now a package arrives as a pull request:
   guard refuses such a push with no question on the board, as no yes lets
   it through, in a workspace too; and its `pre-push` hook lets only the
   package's branch go to the forge, only as `uz-drive`.
-- **Each package has its branch**, `wp-42`, in each repository it touches,
-  in checkouts that are drive's own (`~/.local/state/uzcode/drive-N/src`),
+- **Each package has a new branch, named after what it is**:
+  `wp-42-pages-load-fast`, its key and its title, in each repository it
+  touches. The API names it as a uz first takes the package
+  (`work_packages.branch`), and it keeps that name whatever it's titled
+  later. *Until 2027-01-01 it was the key alone, so a list of branches said
+  nothing; what was begun by then keeps its `wp-42`.* The work is done in
+  checkouts that are drive's own (`~/.local/state/uzcode/drive-N/src`),
   the first uz on a machine included: the user's checkouts, git config and
   logins stay as they are. The commits are still by whoever git says there,
   with the trailers: a sign-off is a person's.
-- **Handing in opens the pull request** (`POST /work/{key}/review`), by
-  `uz-drive`, in each repository where the branch has something new, or finds
-  the one that's open; the package links it, and the commit it was at.
-  **Accepting merges it** (`POST /work/{key}/accept`), in the repository's own
-  merge style, before the package is `done`. One that conflicts, was closed,
+- **The approval is the yes to merging** (`POST /work/{key}/merge`,
+  `work.run`, only by the uz on the package). The API opens the pull request
+  by `uz-drive` in each repository where the branch has something new, or
+  finds the one that's open, links it to the package with the commit it was
+  at, and merges it as `uz-work` in the repository's own merge style. It
+  holds back while a check runs or, in a repository with workflows, none is
+  listed yet (for ten minutes after a push: then none is for that branch),
+  when one fails that doesn't fail on the primary branch too, on a conflict,
+  and when someone closed the pull request: that's a no. The merge commit
+  names the package and the `Approved-sha`, and the package's log lists what
+  was merged. So a package whose proof is something live gets there in one
+  turn. *Before this, a
+  person had to merge or say yes each time, on top of the approval, which
+  asked them the same thing twice.* A package that says a person looks first
+  isn't merged by drive.
+- **Handing in** (`POST /work/{key}/review`) opens the pull request for what
+  isn't merged yet, and **accepting merges it** (`POST /work/{key}/accept`)
+  before the package is `done`. One that conflicts, was closed,
   or has moved since it was handed in is a 409 that says so, and the package
   stays in `review`. Dropping a package closes its pull request.
 - **Two tokens**, in the Secret `console/forgejo-drive`. `uz-drive`'s goes to
@@ -212,6 +230,11 @@ nobody was shown. Now a package arrives as a pull request:
   and merges, and stays in the API.
 - A board without the account gets no packages worked on: uz says so and
   waits, rather than push as someone else.
+- **Seen live** on 2026-12-31, with WP-4 in uzcode/uzcode itself: `uz-drive`
+  pushed to `wp-4` and opened #309, and `uz-work` merged it into `master` on
+  the approval, with nobody asked. It also went in seconds before the forge
+  had listed its checks, over a minute after the push, so none had run: since
+  then a merge waits for them to turn up.
 
 What a part of a package made is on its own branch until it's accepted, so
 the whole's turn merges those branches into its own. In `lib/api` it's
@@ -241,9 +264,11 @@ machine's (a workspace's is the workspace's), or `--drive-name`.
   send any name.
 - Uz side by side on one machine each hold a lock (a seat); all but the
   first go by `NAME-2` and so on. Each works in checkouts of its own.
-- A uz that was cut off (stopped, restarted, its pod moved) takes the
-  package it was on up again when it's back, told that the turn before was
-  cut off. One that never comes back leaves its package in progress.
+- A uz that was cut off (killed, restarted, its pod moved) gives back the
+  package it was on when it's there again, and takes it up before any other,
+  told that the turn before was cut off. One that never comes back goes
+  silent, and the board gives its package to any other (see "In progress
+  means a uz is on it now").
 - `uz --drive -j N` starts N on one machine and keeps them running
   (`lib/uz/src/chat/drive/many.rs`): processes of their own, so one that
   fails takes no other with it. When a new uz is installed, each takes
@@ -251,6 +276,44 @@ machine's (a workspace's is the workspace's), or `--drive-name`.
   new one. Only the first of them takes runway turns.
 - The uz that drive on one machine run cargo one at a time, through a
   `cargo` before the real one on their PATH that holds a lock.
+
+### In progress means a uz is on it now
+
+*Added 2026-12-31, for WP-13.*
+
+A turn that was stopped, failed or crashed left its package in progress.
+Nothing said why, only the uz that had it could take it up again, and a
+summary that couldn't be handed in was lost with the uz that held it.
+
+- **A turn that ends early gives its package back**
+  (`POST /work/{key}/return`, `work.run`, only the uz on it): `in_progress`
+  to `backlog`, still approved, with the reason and where the work so far is.
+  The next turn on it reads both. The uz that had it takes it up first
+  (`first` in `POST /work/next`), since what isn't pushed is in its
+  checkout, but any other may.
+- **It counts as a turn**, unlike handing back for a need: the event is an
+  `update` where that one is a `transition`. So a package whose turns keep
+  failing gets a triage turn at its third, also when the turn takes uz down
+  with it.
+- **A uz says every minute that it's on its package**
+  (`POST /work/{key}/alive`), from when it takes it until it's handed in,
+  parked or given back. `alive_at` keeps the last time. After five minutes
+  without, the board calls it silent; after fifteen, the API puts the package
+  back in the backlog, and the log says when its uz was last heard of
+  (`lib/api/src/work/alive.rs`).
+- **Never one a uz still reports on.** After it starts, or after its database
+  was away, the API waits those fifteen minutes before it takes anything
+  back, since nobody could report meanwhile. A uz that was only out of reach
+  says it's there again, and has its package back, if nobody did anything
+  with it since. Taking a package is the first sign of life, so one whose uz
+  never says a word after that goes back just the same.
+- **A finished summary is kept on disk** until the board has it, so it's
+  handed in after a restart too. When the package moved on meanwhile, it goes
+  in the log. When the board refuses its words, the package is handed in
+  saying so.
+- **After a turn that failed, a uz rests** before the next: a minute, then 5,
+  15 and 60 for each more in a row. Else a model that doesn't answer would
+  fail every package in the backlog, one after the other.
 
 ### What a package needs, and what a uz has
 
@@ -322,6 +385,32 @@ a kubeconfig, on nodes meant for that, not by saying it has it.
 Work that needs little and a step that needs much (write the text, deploy
 it) are better as two packages, the first blocking the second.
 
+### Until a set time
+
+*Added 2026-12-31, for WP-96.*
+
+Some work can only go on later. The old bastion could be deleted a day after
+it was switched off, and drive took that package up too early twice, asking a
+person about the clock each time.
+
+- **A package can wait until a time** (`held_until`), and says for what
+  (`held_for`). `next` leaves it alone until then, and after that it's like
+  any other in the backlog: a uz takes it with nobody doing anything.
+- **Drive holds the package it's on** with the time, once what can be done now
+  is pushed (`POST /work/{key}/hold`, `work.run`): `in_progress` goes back to
+  `backlog`, and that isn't a turn that failed. A coming one it may hold where
+  it is. It can only make a package wait longer.
+- **A person sets the time, or ends the wait**, with the other planning
+  (`POST /work/{key}/plan`, `work.plan`; `uz work wait`; the package's page).
+- **The approval and the answers stand**: a time changes when a package goes,
+  not what is done. It replaces neither. A proposal or a parked package whose
+  time comes still waits for its yes or its answer, and an answer doesn't end
+  the wait.
+- **The board says until when, and for what**, on the card and the package's
+  page. Taking the package clears both; the log keeps them.
+
+As built: `lib/api/src/work/hold.rs`. The clock is the API's.
+
 ### Projects, and which one goes first
 
 *Added 2026-12-31, for WP-95.*
@@ -356,9 +445,11 @@ any result.
   (`lib/api/src/work/projects.rs`), for `next` and for the board, which says
   it in words; the package's log keeps why it was taken.
 - **A proposal is 120 words at most**, which the API holds everyone to:
-  what's wrong today, what's true after, what must not happen, and how it
-  shows. Whoever approves it should be able to judge it at a glance; how
-  it's made is for the turn that does it.
+  what we want and what we miss, what a yes changes and risks, and a proof in
+  a few bullets. Each fact comes with why the approver has to know it, and
+  something is left to them only when nobody else can decide or do it.
+  Whoever approves it should be able to judge it at a glance; how it's made
+  is for the turn that does it (`PLAIN` in `lib/uz/src/work.rs`).
 - **Drive may rewrite what nobody approved** (`POST /work/{key}/rewrite`,
   `work.run`): the title and body of a proposal, and where it belongs. Of an
   approved package it sets only the project. The words before stay in the
@@ -367,6 +458,55 @@ any result.
   approved those words, so no turn with a shell reads them.
 - **A blocked package's page starts with what it waits for**, each with its
   text and the buttons that settle it.
+
+### What a package may use
+
+*Added 2026-12-31, for WP-11 (#118).*
+
+Drive runs with nobody watching, and nothing said how long one package may
+go on. So each has a budget, and past it a person decides.
+
+- **A budget is working time, tokens or both**, whichever is gone first; two
+  hours when nobody says. It's a person's to set (`work.plan`), at any time:
+  the approval stands, since it changes for how long and not what. Drive
+  can't, and what it proposes has the usual one.
+- **Working time is what its turns take**, all of them together, from when
+  one starts to when it ends, whatever it waits for meanwhile. Parked, in
+  the backlog or in review a package uses none. **Tokens** are all the model
+  reads and writes, the cache's and the subagents' too, as `uz work stats`
+  counts them. Money is another matter (#199, #200).
+- **The amounts are on the board**: uz says every minute what its turn has
+  used, under the turn's own name, so a report that comes twice or late
+  counts once. A uz that's killed loses a minute at most, and the next turn
+  counts on from there. What's left comes back with each report, so a budget
+  changed in the middle of a turn counts at once.
+- **Past it, uz stops the turn in code**, wherever it is. What it did is
+  kept: uz commits what's changed in its own checkouts and pushes it to the
+  package's branch, merged with what that got elsewhere, never forced, and
+  without new files that look like keys. In a person's checkout
+  it touches nothing and says where the changes are. Then the package is
+  parked with its numbers and two ways on.
+- **The same budget again, or split the rest.** Any answer but the second
+  begins the budget afresh. To split, drive gets one more turn that does no
+  more of the work: it makes what's there stand on its own, proposes what's
+  left as smaller packages, and hands the package in. Approving a package
+  and sending back a review begin its budget afresh too: a person asked for
+  more. An answer to any other question doesn't.
+- **A day can have a limit**, for all packages together, from midnight in
+  the time zone of whoever set it. Once it's reached, `next` gives out
+  nothing until the next day; what runs goes on to its own end, and drive
+  leaves its look ahead for later as well. There's none until someone sets
+  one (`work.plan`). Drive's turns around the packages (runway, triage,
+  review) are on no package, so they aren't counted.
+- **A summary ends with what the package took**, and so does each line of a
+  run's digest.
+
+As built: the amounts are on `work_packages`, each turn's by day in
+`work_usage`, the limit in `work_limits` (`lib/api/src/work/budgets.rs`);
+`POST /work/{key}/usage` and `/over-budget` are drive's (`work.run`),
+`/work/{key}/plan` and `/work/limits` a person's; uz's side is
+`lib/uz/src/chat/drive/budget.rs`. `lib/uz/scripts/budget-test.py` shows it
+with a real uz on a board made for it.
 
 ### Many to many
 
@@ -386,7 +526,8 @@ proposal ──approve──▶ backlog ──next──▶ in_progress ──�
    └─── editing an approved body (from backlog, parked)
 
 backlog ──park (the runway asks ahead)──▶ parked
-in_progress ──hand back (this uz lacks a need)──▶ backlog
+in_progress ──hand back (this uz lacks a need, or it waits for a time)──▶ backlog
+in_progress ──return (the turn ended early, or its uz went silent)──▶ backlog
 dropped: from any state before done
 ```
 
@@ -394,14 +535,16 @@ dropped: from any state before done
 - **`backlog`**: approved. The approval pins the body by its sha256,
   with who approved it and when, and its parts with it.
 - **`in_progress`**: drive took it (`next`: from the project with the
-  highest score, its first backlog package with nothing blocking it).
+  highest score, its first backlog package with nothing blocking it and no
+  time still to wait for), and is on it now. When its turn ends early it's
+  in `backlog` again, with the reason.
 - **`parked`**: drive needs an answer, on its turn or asked ahead from
   `backlog` by the runway (#228). The question and its options are
   on the package. An answer sends it back to `backlog`, the answer becoming
   part of its input.
 - **`review`**: drive finished, with a summary, its pull requests, its
   commits and its session linked.
-- **`done`**: someone accepted it, which merged its pull requests. `review` can go back to `backlog`
+- **`done`**: someone accepted it, which merged the pull requests still open. `review` can go back to `backlog`
   with notes (a comment on it is enough), which become part of its input
   like an answer; drive takes
   it up again by priority, the way it does after an answer (#227: a
@@ -424,8 +567,8 @@ Permissions in IAM (ADR-0003's `area.action`), first cut:
 | `work.read` | see packages, their log and links |
 | `work.propose` | create and edit proposals, link packages, and put them in a project or under another; drafts from issues land here under the proposer's name |
 | `work.approve` | `proposal` → `backlog`, pinning the body, and the same for its parts; `dropped` |
-| `work.plan` | priority and order in the backlog, and the needs of an approved package |
-| `work.run` | drive's own identity: `backlog` → `in_progress` by priority, `parked` (from `in_progress`, or from `backlog` ahead of its turn), `review`, appending updates, giving the package in progress a better title, proposing under its own name (#228), putting waiting proposals in plain words and packages in projects, adding a need and handing back the package it's on for it |
+| `work.plan` | priority and order in the backlog, the needs of an approved package, a package's budget, the time one waits for, and the limit for a day |
+| `work.run` | drive's own identity: `backlog` → `in_progress` by priority, `parked` (from `in_progress`, or from `backlog` ahead of its turn), `review`, appending updates, giving the package in progress a better title, proposing under its own name (#228), putting waiting proposals in plain words and packages in projects, adding a need and handing back the package it's on for it, holding one until a set time, saying it's still on a package, having its work merged on its approval, giving it back when its turn ends early, saying what its turn used and parking what's past its budget |
 | `work.answer` | answer a parked decision (`parked` → `backlog`), and comment on any package that isn't closed |
 | `work.accept` | `review` → `done`, or back to `backlog` with notes, which a comment by someone who also holds `work.answer` does too |
 
@@ -469,28 +612,42 @@ model's, written from text anyone could have put there.
 
 ### Back to Forgejo, one way
 
-When a package linked to issues changes state, the API updates each issue
-(#224): a `work:<state>` label and one comment per transition naming the
-package, its state and, at `review` and `done`, its commits. Nothing
-flows back: the board never reads issue text or comments.
+When a package linked to issues changes state, the API updates each
+issue's `work:<state>` label (#224). Nothing flows back: the board never
+reads issue text or comments.
 
 As built: a `reflect_work` task per write that may have moved a package
-or linked an issue. The package's log is the outbox and
-`work_package_reflections` keeps how far each issue has been told, so a
-task stopped half way says only what's left, and an advisory lock per
-package keeps two tasks from both saying it. An issue carries one
-`work:*` label per package linking it; one linked late hears only where
-the package is now. It's said as the Forgejo account `uz-work`, a site
+or linked an issue puts each issue's labels to what the packages are now,
+one `work:*` label per package linking it, so a task stopped half way
+does what's left when it runs again. An advisory lock per package makes
+two tasks take turns. It's done as the Forgejo account `uz-work`, a site
 admin (so private repos' issues are in reach) whose only token may touch
 issues alone (`write:issue`); the console's kube role makes both on a
 cluster with `forgejo_host` and keeps the token in console/forgejo-work.
+
+It used to comment on each issue at every transition too. Forgejo mails a
+comment to everyone watching the repository, so a package's way to `done`
+was half a dozen mails nobody had to act on. It doesn't comment any more.
+
+### The one mail
+
+A parked package waits for a person, so that is what the board mails, and
+all it mails: the question and its options, with where to answer, to the
+person who approved the package. Its other moves are on the board for
+whoever looks.
+
+As built: the routes that park a package queue a `mail_parked` task, one
+per park, which sends it through the console's mail account
+(`console_smtp_*`) to the address IAM gave for the approver. While the
+mail server can't be reached it's tried again, less and less often, until
+it went out or the package was answered.
 
 ### Where the code lives
 
 - **`lib/api`**: the tables (`work_packages`, `work_projects`,
   `work_package_events`, `work_package_links`, `work_package_sessions`) and the store with the state machine (#219), the
-  routes under `/work` (#221), and the Forgejo reflection as a resumable
-  task (`lib/api/src/tasks.rs`).
+  routes under `/work` (#221), and the Forgejo labels and the mail for a
+  parked package as resumable tasks (`lib/api/src/tasks.rs`).
 - **`lib/iam`**: the `work.*` permissions and their roles (#220).
 - **`lib/console`**: the board, columns per state, actions shown only to
   whoever holds the permission (#223).
@@ -526,7 +683,7 @@ cluster with `forgejo_host` and keeps the token in console/forgejo-work.
   approved, who accepted" from one place.
 - Drive keeps running unattended: people show up to approve, answer and
   accept, not to watch.
-- Forgejo gets quieter: status and links, not drive's working notes.
+- Forgejo gets quieter: a label with the state, not drive's working notes.
 - Packages and issues don't have to line up one to one, so work can be
   cut the way it's best done.
 
@@ -546,7 +703,7 @@ cluster with `forgejo_host` and keeps the token in console/forgejo-work.
 | Injected text in an issue reaches the prompt through a draft | Drafts are written by a tool-less model call and land in `proposal`; a person approves the result |
 | Drive's identity gets more than `work.run` | Its role holds `work.read` and `work.run` only; ADR-0004's no climbing; a test that the agent role can't approve, answer or accept (#220) |
 | A parked package is unparked by a Forgejo reply out of habit | `answered` stops reading comments (#227); only `/answer` with `work.answer` unparks |
-| Drive's work reaches the primary branch unseen | Its account can't push or merge there, which the forge holds to; only accepting the package merges |
+| Drive's work reaches the primary branch unapproved | Its account can't push or merge there, which the forge holds to; the API merges only the branch of a package a person approved, by pull request, once its checks pass, and the log and digest name each merge. One that should be read first says so in its body |
 | The log is rewritten after the fact | Events are append-only; no route updates or deletes them |
 | One approval covers too much | Keep packages small enough for one session, like issues today; drive parks what the package doesn't cover |
 | A package needs what no uz has, and waits in silence | The board names the package and the needs that are missing |

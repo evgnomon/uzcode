@@ -7,6 +7,8 @@
 // what its text names, and how a reorder becomes priorities. No React here,
 // so the tests can read it too.
 
+import { ago } from "./hosts.js";
+import type { Budgeted, WorkDay } from "./work-budget.js";
 import type { SessionStats } from "./work-stats.js";
 
 /** Where a package is; the board's columns, in this order. */
@@ -18,7 +20,7 @@ export const WORK_STATES: readonly WorkState[] = ["proposal", "backlog", "in_pro
 export const STATE_TEXT: Record<WorkState, { label: string; hint: string }> = {
   proposal: { label: "Proposal", hint: "Drafts, waiting for an approval." },
   backlog: { label: "Backlog", hint: "Approved, waiting their turn; drive takes the project with the highest score." },
-  in_progress: { label: "In progress", hint: "Drive is on it." },
+  in_progress: { label: "In progress", hint: "A uz is on it now." },
   parked: { label: "Parked", hint: "Drive needs an answer." },
   review: { label: "Review", hint: "Drive finished; accept it or reopen it." },
   done: { label: "Done", hint: "Accepted." },
@@ -29,7 +31,7 @@ export const STATE_TEXT: Record<WorkState, { label: string; hint: string }> = {
 export const stateColour = (state: WorkState) => `var(--wp-${state})`;
 
 /** A package as GET /work lists it. */
-export type WorkPackage = {
+export type WorkPackage = Budgeted & {
   id: number;
   /** `WP-<id>`. */
   key: string;
@@ -42,6 +44,10 @@ export type WorkPackage = {
   repo: string | null;
   /** What a uz has to have to take it, `kind:name` each: `kube:core`. */
   needs?: string[];
+  /** Drive leaves it alone until then, and takes it up by itself after. */
+  held_until?: string | null;
+  /** What it waits for until then, in a line. */
+  held_for?: string | null;
   state: WorkState;
   /** Higher goes first; the older package wins a tie. */
   priority: number;
@@ -56,6 +62,12 @@ export type WorkPackage = {
   /** The uz that took it last, by the name it gave itself (`uz --drive`
    * on a machine or in a workspace); null for one that gave none. */
   worker?: string | null;
+  /** In progress: when that uz last said it's on it, which it does every
+   * minute; null until it does. */
+  alive_at?: string | null;
+  /** In progress, and its uz has said nothing for minutes: soon the API puts
+   * the package back in the backlog. */
+  silent?: boolean;
   /** The project it's in, `P-<id>`. */
   project?: string | null;
   /** The package it's a part of, `WP-<id>`. */
@@ -119,12 +131,13 @@ export type WorkDetail = WorkPackage & {
   parts?: WorkPackage[];
 };
 
-/** GET /work: the packages and their projects, first to go first; and by key what each waits for: other packages, and needs no running uz has. */
+/** GET /work: the packages and their projects, first to go first; by key what each waits for: other packages, and needs no running uz has; and what today used. */
 export type WorkBoard = {
   packages: WorkPackage[];
   projects?: WorkProject[];
   blocked_by?: Record<string, string[]>;
   waits_for?: Record<string, string[]>;
+  day?: WorkDay;
 };
 
 /** The most words a proposal has, as the API has it. */
@@ -154,6 +167,13 @@ export function byProject(packages: WorkPackage[], projects: WorkProject[]): { p
     for (const p of own) if (!p.part_of || !keys.has(p.part_of)) add(p, 0);
     return rows.length > 0 ? [{ project, rows }] : [];
   });
+}
+
+/** Until when a package waits, and for what; null once that time has come, or when it's over. */
+export function heldOf(wp: Pick<WorkPackage, "held_until" | "held_for" | "state">, now = Date.now()): { until: Date; what: string } | null {
+  if (!wp.held_until || wp.state === "done" || wp.state === "dropped") return null;
+  const until = new Date(wp.held_until);
+  return until.getTime() > now ? { until, what: wp.held_for ?? "" } : null;
 }
 
 /** What a need is, for whoever types one. */
@@ -198,6 +218,13 @@ export const firstFirst = (a: Pick<WorkPackage, "priority" | "id">, b: Pick<Work
  */
 export const workerOf = (p: Pick<WorkPackage, "state" | "worker">): string | null =>
   p.state === "in_progress" || p.state === "review" ? (p.worker ?? null) : null;
+
+/** The last sign of life of the uz on a package, in words; null when it's on none, or gave none yet. */
+export function lifeText(p: Pick<WorkPackage, "state" | "alive_at" | "silent">, now = Date.now()): string | null {
+  if (p.state !== "in_progress" || !p.alive_at) return null;
+  const at = ago(Date.parse(p.alive_at) / 1000, now / 1000);
+  return p.silent ? `gone silent, last heard of ${at}` : `heard of ${at}`;
+}
 
 /** The columns a person reorders: what's still waiting for its turn. */
 export const REORDERED: readonly WorkState[] = ["proposal", "backlog", "parked"];
@@ -405,7 +432,8 @@ export function eventText(e: WorkEvent): string {
     case "summary":
       return "handed it in for review";
     case "update":
-      return "said";
+      // Its turn ended early, or its uz went silent; its body says how.
+      return e.to_state === "backlog" ? "put it back in the backlog" : "said";
     case "edit":
       return e.to_state && e.from_state !== e.to_state ? `edited it, back to ${moved}` : "edited it";
   }

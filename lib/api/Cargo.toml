@@ -32,6 +32,7 @@ ed25519-dalek = "2"
 fernet = { version = "0.2", default-features = false, features = ["rustcrypto"] }
 futures = "0.3"
 hmac = "0.12"
+mail-send = { version = "0.6", default-features = false, features = ["builder", "tls12"] }
 # ES256 for the OpenID Connect tokens: pure Rust, deterministic signatures.
 p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
 rand = "0.9"

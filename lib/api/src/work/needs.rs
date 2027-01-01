@@ -83,8 +83,8 @@ pub struct Worker {
     pub machine: String,
     pub has: Vec<String>,
     pub seen_at: DateTime<Utc>,
-    /// It asked in the last ten minutes, or it's on a package it can be
-    /// that long on.
+    /// It asked for work, or said it's on its package, in the last ten
+    /// minutes.
     pub running: bool,
 }
 
@@ -177,16 +177,14 @@ impl Store {
     }
 
     /// The uz seen in the last week, by name. One in the middle of a
-    /// package doesn't ask for work, so it counts as running for a day.
+    /// package doesn't ask for work, but says every minute that it's there
+    /// ([`super::alive`]).
     pub async fn work_workers(&self) -> WorkResult<Vec<Worker>> {
         let pool = self.work_pool().await?;
         Ok(sqlx::query_as(
             "SELECT name, machine, has, seen_at,
-                    seen_at > $1 - interval '10 minutes'
-                    OR (seen_at > $1 - interval '1 day' AND EXISTS (
-                        SELECT 1 FROM work_packages p
-                        WHERE p.state = 'in_progress' AND p.worker = w.name)) AS running
-             FROM work_workers w WHERE seen_at > $1 - interval '7 days' ORDER BY name",
+                    seen_at > $1 - interval '10 minutes' AS running
+             FROM work_workers WHERE seen_at > $1 - interval '7 days' ORDER BY name",
         )
         .bind(Utc::now())
         .fetch_all(&pool)
@@ -375,21 +373,27 @@ mod tests {
         let desk = list(&["kube:core", "tool:podman", "tool:cargo", "arch:amd64"]);
         // With as high a priority, what fewer can do goes first.
         let next = store
-            .next_work_package(by(&drive, "desk"), "desk", &desk)
+            .next_work_package(by(&drive, "desk"), "desk", &desk, None)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(next.key, keys[1]);
         // One that says nothing gets what needs nothing, and no more.
-        let next = store.next_work_package(&drive, "", &[]).await.unwrap();
+        let next = store
+            .next_work_package(&drive, "", &[], None)
+            .await
+            .unwrap();
         assert_eq!(next.unwrap().key, keys[0]);
         assert_eq!(
-            store.next_work_package(&drive, "", &[]).await.unwrap(),
+            store
+                .next_work_package(&drive, "", &[], None)
+                .await
+                .unwrap(),
             None
         );
         assert_eq!(
             store
-                .next_work_package(by(&drive, "desk"), "desk", &desk)
+                .next_work_package(by(&drive, "desk"), "desk", &desk, None)
                 .await
                 .unwrap(),
             None
@@ -397,6 +401,18 @@ mod tests {
         let workers = store.work_workers().await.unwrap();
         assert_eq!(workers.len(), 1, "{workers:?}");
         assert!(workers[0].running && workers[0].has.contains(&"kube:core".to_string()));
+        // On a package and not a word for an hour: it isn't there any more.
+        let pool = store.work_pool().await.unwrap();
+        let seen = async |ago: &str| {
+            sqlx::query("UPDATE work_workers SET seen_at = now() - $1::text::interval")
+                .bind(ago)
+                .execute(&pool)
+                .await
+                .unwrap();
+            store.work_workers().await.unwrap()
+        };
+        assert!(!seen("1 hour").await[0].running);
+        let workers = seen("0").await;
         let board = store.work_packages(None).await.unwrap();
         let waits = waiting(&board, &workers);
         assert_eq!(
@@ -405,7 +421,7 @@ mod tests {
         );
         let arm = list(&["arch:arm64"]);
         let next = store
-            .next_work_package(by(&drive, "arm"), "arm", &arm)
+            .next_work_package(by(&drive, "arm"), "arm", &arm, None)
             .await
             .unwrap();
         assert_eq!(next.unwrap().key, keys[2]);
@@ -430,7 +446,7 @@ mod tests {
         let pod_has = list(&["tool:git"]);
         let desk_has = list(&["tool:git", "kube:core"]);
         store
-            .next_work_package(pod, "pod", &pod_has)
+            .next_work_package(pod, "pod", &pod_has, None)
             .await
             .unwrap()
             .unwrap();
@@ -464,7 +480,10 @@ mod tests {
         assert!(event.body.contains("kube:core") && event.body.contains("origin/wp-1"));
 
         assert_eq!(
-            store.next_work_package(pod, "pod", &pod_has).await.unwrap(),
+            store
+                .next_work_package(pod, "pod", &pod_has, None)
+                .await
+                .unwrap(),
             None
         );
         // In the backlog a need is only added.
@@ -481,7 +500,7 @@ mod tests {
             .await
             .unwrap();
         let taken = store
-            .next_work_package(desk, "desk", &desk_has)
+            .next_work_package(desk, "desk", &desk_has, None)
             .await
             .unwrap()
             .unwrap();

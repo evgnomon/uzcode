@@ -4004,6 +4004,9 @@ spec: {group: gateway.networking.k8s.io}
             .unwrap();
         assert!(setup < work && work < crs);
         assert!(console[work].contains("ctl:requestBodyAccess=Off"));
+        // Only on the API's names: the rule before it, which it's chained to.
+        assert!(console[work - 1].contains(r#"REQUEST_HEADERS:Host "@rx (?i)^api\.""#));
+        assert!(console[work - 1].ends_with(r#",chain""#));
         let mail = directives("mail");
         let jmap = mail.iter().position(|d| d.contains("/jmap")).unwrap();
         assert!(
