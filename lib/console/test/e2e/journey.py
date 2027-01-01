@@ -601,9 +601,9 @@ async def main():
             # under their name, then dropped.
             check("without work.read, the menu has no board", not await cdp.js("!!document.querySelector('nav[aria-label=Site] a[href=\"/work\"]')"))
             iam("grant", EMAIL, "role", "work-owner")
-            await goto("/work")
+            await goto("/work?view=result")
             check("a work owner sees the board", await soon(has("No packages yet.")), await cdp.js("document.body.innerText.slice(0, 400)"))
-            await goto("/work?view=state")
+            await goto("/work")
             check("and its columns", await soon(lambda: cdp.js("document.querySelectorAll('[data-column]').length === 7")),
                   await cdp.js("document.body.innerText.slice(0, 400)"))
             check("and may propose", await soon(lambda: button("Propose a package")))
