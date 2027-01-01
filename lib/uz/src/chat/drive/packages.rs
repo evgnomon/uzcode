@@ -127,14 +127,10 @@ pub(super) fn runner() -> Result<&'static Runner> {
 }
 
 fn find_runner() -> Result<Runner> {
-    let key = crate::flag::value(None, "--drive-api-key")
-        .or_else(crate::providers::drive_key)
-        .map(|k| k.trim().to_string())
-        .filter(|k| !k.is_empty())
-        .context(
-            "drive has no API key: `uz work drive-key` issues uz-drive's (it's kept as \
-             drive_api_key: in agent.yaml; UZ_DRIVE_API_KEY wins over it)",
-        )?;
+    let key = crate::providers::drive_api_key().context(
+        "drive has no API key: `uz work drive-key` issues uz-drive's (it's kept as \
+         drive_api_key: in agent.yaml; UZ_DRIVE_API_KEY wins over it)",
+    )?;
     let api = match crate::flag::value(None, "--api") {
         Some(api) => crate::login::address(&api)?,
         None => crate::work::Where::find(None, None, None, None)?.api,
@@ -152,6 +148,11 @@ fn patience(path: &str) -> Duration {
 }
 
 impl Runner {
+    /// The board's API.
+    pub(super) fn api(&self) -> &str {
+        &self.api
+    }
+
     pub(super) fn new(api: String, key: String, worker: &str, machine: &str) -> Runner {
         // With the model lists cached, this is the first client uz makes, so
         // the provider is installed here too, see `kube::cloudflare::client`.
