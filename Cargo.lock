@@ -2492,6 +2492,7 @@ dependencies = [
  "chrono",
  "data-encoding",
  "dotenvy",
+ "endpoints",
  "hmac 0.12.1",
  "mail-send",
  "p256 0.13.2",

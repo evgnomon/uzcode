@@ -251,6 +251,16 @@ What runs in your cluster has its own names in `kube.yaml`:
 and the rest (`uz kube sync -h`). `uz kube sync` tells the autoscaler and
 the console's API about your `uzcode_repo` as well.
 
+The links on the console and the sign-in pages follow those names, so your
+people stay with you: work packages open on your `forgejo_host`, "Source on
+..." is your `uzcode_repo`, and the sign-in pages go to your `console_host`.
+One thing only you can write is your privacy notice. Tell the console where it
+is, or your people get the one of uzcode.ai:
+
+```sh
+uz kube sync -t console -e console_privacy_url=https://example.com/privacy
+```
+
 It runs on GLM 5.3 Flash, which is quick, cheap and good at everyday
 work, and stays on one model for the whole session: each line is a single
 request, so replies start fast. Want another? Type `uz agent model` and pick one in

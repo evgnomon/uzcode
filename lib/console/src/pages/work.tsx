@@ -24,6 +24,7 @@ import { Input } from "@/components/ui/input";
 import { ErrorNote, Notice, problem, Section } from "@/components/layout";
 import { get, post, useMe } from "@/lib/api";
 import { postsOnCtrlEnter } from "@/lib/keys";
+import { links } from "@/lib/links";
 import { Link, navigate, useLocation } from "@/lib/router";
 import { cn } from "@/lib/utils";
 import { amounts, dayText, parseTime, parseTokens, typedTime, typedTokens, usedText, type Budget, type WorkDay } from "@/lib/work-budget";
@@ -35,7 +36,6 @@ import {
   droppedAt,
   eventText,
   filterHref,
-  FORGE,
   isRepo,
   lastOf,
   linkHref,
@@ -1168,7 +1168,7 @@ function PackageView({ wp, permissions, onChanged }: { wp: WorkDetail; permissio
           <StatePill state={wp.state} silent={wp.silent} />
           <Worker wp={wp} />
           {wp.repo ? (
-            <a href={`${FORGE}/${wp.repo}`} className="font-mono hover:underline">
+            <a href={`${links().forge}/${wp.repo}`} className="font-mono hover:underline">
               {wp.repo}
             </a>
           ) : null}

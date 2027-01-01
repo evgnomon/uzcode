@@ -3,7 +3,8 @@
 
 // /privacy: what uzcode.ai keeps about you, why and for how long. The notice
 // itself is src/privacy-notice.md, built into the bundle; IAM's sign-up page
-// and the footer link here.
+// and the footer link here. It is ours: a console whose owner has a notice of
+// their own (PRIVACY_URL, lib/links.ts) sends /privacy there instead.
 
 import { Section } from "@/components/layout";
 import { blocks, type Block, type Span } from "@/lib/markdown";

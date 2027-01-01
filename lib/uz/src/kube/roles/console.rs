@@ -82,9 +82,19 @@
 //! * `console_services_url`: where services on uzcode are offered, for a
 //!   company that has such a page (ours: `https://clusterlean.com/uzcode/`):
 //!   the menu's "Services", and where `/pricing` goes. The pages name no
-//!   price themselves (ADR-0007). Kept in the ConfigMap console/console-links,
-//!   a key per link, which is what the console reads: without the variable
-//!   what's there stays as it is, and an empty one takes the link away.
+//!   price themselves (ADR-0007).
+//! * `console_privacy_url`: your own privacy notice, for a console that isn't
+//!   ours: the footer, the sign-up page and `/privacy` go there. Without it
+//!   they show the one of uzcode.ai.
+//!
+//! Both are kept in the ConfigMap console/console-links, a key per link, which
+//! is what the console reads: without its variable a link stays as it is
+//! there, and an empty one takes it away.
+//!
+//! The other links out go by what the cluster has already: work packages'
+//! issues and commits are on `https://<forgejo_host>`, and "Source on ..." is
+//! your `uzcode_repo` ([`crate::endpoints`]), whose forge is also the one of
+//! the work packages without a `forgejo_host`. Ours, unless set.
 //!
 //! Paying for membership is IAM's (the [`iam`](super::iam) role keeps the
 //! Stripe keys); uzcode.ai sends people to its membership page.
@@ -187,6 +197,7 @@ const DB_AUTH_SECRET: &str = "console-db-auth";
 /// environment variable the console reads it from.
 const LINKS: &str = "console-links";
 const SERVICES_URL: &str = "SERVICES_URL";
+const PRIVACY_URL: &str = "PRIVACY_URL";
 /// The name the Cluster gives the Postgres from before, which it imports.
 const DB_SOURCE: &str = "deployment";
 /// The console image's `node` user.
@@ -281,8 +292,10 @@ pub struct Settings {
     /// `console_services_url`: where services on uzcode are offered; empty
     /// takes the link away, `None` leaves it as the cluster has it.
     pub services_url: Option<String>,
+    /// `console_privacy_url`: the owner's privacy notice, as `services_url`.
+    pub privacy_url: Option<String>,
     /// `uzcode_repo` ([`crate::endpoints`]): whose releases the API's
-    /// install script takes uzcoded from.
+    /// install script takes uzcoded from, and the source the pages link to.
     pub repo: Repo,
 }
 
@@ -306,15 +319,15 @@ fn iam_url(console_host: Option<&str>, iam_host: Option<&str>) -> Result<String>
     }
 }
 
-/// `console_services_url` as given, when it's an address a browser can go to
-/// or empty.
-fn services_url(given: Option<String>) -> Result<Option<String>> {
+/// The link `name` (`console_services_url`) as given, when it's an address a
+/// browser can go to or empty.
+fn link_url(name: &str, given: Option<String>) -> Result<Option<String>> {
     let given = given.map(|url| url.trim().to_string());
     if let Some(url) = &given
         && !url.is_empty()
         && !["https://", "http://"].iter().any(|s| url.starts_with(s))
     {
-        bail!("console_services_url is {url}, which isn't an http(s) address");
+        bail!("{name} is {url}, which isn't an http(s) address");
     }
     Ok(given)
 }
@@ -363,6 +376,7 @@ impl Settings {
         let smtp_user =
             name(var(vars, "console_smtp_user")?).unwrap_or_else(|| format!("no-reply@{dns_zone}"));
         let iam_url = iam_url(host.as_deref(), name(var(vars, "iam_host")?).as_deref())?;
+        let link = |name: &str| link_url(name, var(vars, name)?);
         Ok(Settings {
             host,
             old_hosts,
@@ -390,9 +404,22 @@ impl Settings {
             staff_from: Vec::new(),
             runtime_class: None,
             forgejo_host: name(var(vars, "forgejo_host")?),
-            services_url: services_url(var(vars, "console_services_url")?)?,
+            services_url: link("console_services_url")?,
+            privacy_url: link("console_privacy_url")?,
             repo: vars.endpoints.repo.clone(),
         })
+    }
+
+    /// The links this run was told, by their key in console/console-links;
+    /// an empty one is to go.
+    fn links(&self) -> Vec<(&'static str, &str)> {
+        [
+            (SERVICES_URL, &self.services_url),
+            (PRIVACY_URL, &self.privacy_url),
+        ]
+        .into_iter()
+        .filter_map(|(key, url)| Some((key, url.as_deref()?)))
+        .collect()
     }
 
     /// The cluster's registry, when an image comes from it.
@@ -479,13 +506,17 @@ impl Settings {
         });
 
         let api_host = self.api_host();
+        let link = |key: &str| {
+            json!({"name": key, "valueFrom": {"configMapKeyRef": {
+                "name": LINKS, "key": key, "optional": true,
+            }}})
+        };
         let mut env = vec![
             json!({"name": "PUBLIC_URL", "value": format!("https://{host}")}),
             json!({"name": "API_URL", "value": format!("https://{api_host}")}),
             json!({"name": "API_INTERNAL_URL", "value": format!("http://{API}:{API_PORT}")}),
-            json!({"name": SERVICES_URL, "valueFrom": {"configMapKeyRef": {
-                "name": LINKS, "key": SERVICES_URL, "optional": true,
-            }}}),
+            link(SERVICES_URL),
+            link(PRIVACY_URL),
             // The rest is for consoles from before the API, until the new
             // one has rolled out; it no longer reads them.
             json!({"name": "PGHOST", "value": DB_HOST}),
@@ -494,6 +525,12 @@ impl Settings {
             json!({"name": "PGDATABASE", "value": DB_USER}),
             json!({"name": "PGPASSWORD", "valueFrom": db_password}),
         ];
+        if let Some(forge) = &self.forgejo_host {
+            env.push(json!({"name": "FORGE_URL", "value": format!("https://{forge}")}));
+        }
+        if self.repo != Repo::default() {
+            env.push(json!({"name": "REPO_URL", "value": self.repo.url()}));
+        }
         env.extend([
             json!({"name": "SMTP_HOST", "value": self.smtp_host}),
             json!({"name": "SMTP_PORT", "value": self.smtp_port.to_string()}),
@@ -1062,13 +1099,13 @@ pub fn tasks(
     plan.add(
         Task::new(
             "console/links",
-            "Keep the console's links (where services on uzcode are offered) in console/console-links",
+            "Keep the console's links (services on uzcode, the privacy notice) in console/console-links",
         )
         .tags(&["console", "links"])
         .after(["console/namespace"])
         .when(
-            settings.services_url.is_some(),
-            "console_services_url is not set; the console's links stay as they are",
+            !settings.links().is_empty(),
+            "neither console_services_url nor console_privacy_url is set; the console's links stay as they are",
         )
         .run(move |ctx| async move { links(&ctx, &c, &s).await }),
     );
@@ -1701,12 +1738,16 @@ async fn keep_secret(
     Ok(Outcome::Changed)
 }
 
-/// console/console-links, with this run's `services`.
-fn links_config(services: &str) -> Value {
-    let data = match services {
-        "" => json!({}),
-        url => json!({SERVICES_URL: url}),
-    };
+/// console/console-links: what it has (`data`, null without it), with this
+/// run's links over it.
+fn links_config(data: &Value, links: &[(&'static str, &str)]) -> Value {
+    let mut data = data.as_object().cloned().unwrap_or_default();
+    for (key, url) in links {
+        match *url {
+            "" => data.remove(*key),
+            url => data.insert(key.to_string(), json!(url)),
+        };
+    }
     json!({
         "apiVersion": "v1",
         "kind": "ConfigMap",
@@ -1718,7 +1759,18 @@ fn links_config(services: &str) -> Value {
 /// Keeps the console's links; a console that runs already reads them only
 /// when it starts, so a change starts it again, one pod at a time.
 async fn links(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
-    let config = links_config(s.services_url.as_deref().unwrap_or_default());
+    let have = kubectl(ctx, cluster)
+        .args(["-n", NAMESPACE, "get", "configmap", LINKS])
+        .args(["--ignore-not-found", "-o", "json"])
+        .read_only()
+        .output()
+        .await?
+        .stdout;
+    let have: Value = match have.trim() {
+        "" => Value::Null,
+        json => serde_json::from_str(json).with_context(|| format!("reading {LINKS}"))?,
+    };
+    let config = links_config(&have["data"], &s.links());
     let outcome = apply(ctx, cluster, &config.to_string()).await?;
     if outcome == Outcome::Ok || ctx.check() {
         return Ok(outcome);
@@ -2435,6 +2487,7 @@ mod tests {
             runtime_class: None,
             forgejo_host: None,
             services_url: None,
+            privacy_url: None,
             repo: Repo::default(),
         }
     }
@@ -2627,9 +2680,12 @@ mod tests {
         );
         assert!(!env.iter().any(|e| e["name"] == "STRIPE_SECRET_KEY"));
         // Its links are the cluster's to say; without any it starts too.
-        let services = &get(SERVICES_URL)["valueFrom"]["configMapKeyRef"];
-        assert_eq!(services["name"], LINKS);
-        assert_eq!(services["optional"], true);
+        for key in [SERVICES_URL, PRIVACY_URL] {
+            let link = &get(key)["valueFrom"]["configMapKeyRef"];
+            assert_eq!(link["name"], LINKS);
+            assert_eq!(link["key"], key);
+            assert_eq!(link["optional"], true);
+        }
         assert_eq!(get("SMTP_HOST")["value"], "mail.clusterlean.net");
         assert_eq!(get("SMTP_PORT")["value"], "465");
         assert_eq!(get("SMTP_USER")["value"], "no-reply@uzcode.ai");
@@ -2640,17 +2696,58 @@ mod tests {
     }
 
     #[test]
-    fn the_services_link_is_kept_in_a_config_map() {
+    fn the_links_are_kept_in_a_config_map() {
         let ours = "https://clusterlean.com/uzcode/";
-        assert_eq!(services_url(None).unwrap(), None);
+        let url = |given: &str| link_url("console_services_url", Some(given.into()));
+        assert_eq!(link_url("console_services_url", None).unwrap(), None);
+        assert_eq!(url(&format!(" {ours} ")).unwrap().as_deref(), Some(ours));
+        assert_eq!(url("").unwrap().as_deref(), Some(""));
+        assert!(url("javascript:alert(1)").is_err());
+
+        // A run told one link leaves the other as the cluster has it.
+        let notice = "https://acme.example/privacy";
+        let s = Settings {
+            privacy_url: Some(notice.into()),
+            ..settings()
+        };
+        assert!(settings().links().is_empty());
+        let data = |have: Value, s: &Settings| links_config(&have, &s.links())["data"].clone();
+        assert_eq!(data(Value::Null, &s), json!({PRIVACY_URL: notice}));
+        let both = json!({SERVICES_URL: ours, PRIVACY_URL: notice});
+        assert_eq!(data(json!({SERVICES_URL: ours}), &s), both);
+        let without = Settings {
+            services_url: Some("".into()),
+            ..settings()
+        };
+        assert_eq!(data(both, &without), json!({PRIVACY_URL: notice}));
+    }
+
+    #[test]
+    fn the_pages_link_to_the_owners_forge_and_source() {
+        let links = |s: &Settings| {
+            let m = s.manifest("10Gi", None, &Bootstrap::Fresh);
+            let pod = &item(&m, "Deployment", NAME)["spec"]["template"]["spec"];
+            let env = pod["containers"][0]["env"].as_array().unwrap().clone();
+            ["FORGE_URL", "REPO_URL"].map(|name| {
+                env.iter()
+                    .find(|e| e["name"] == name)
+                    .map(|e| e["value"].as_str().unwrap().to_string())
+            })
+        };
+        // Not told any, the console has ours.
+        assert_eq!(links(&settings()), [None, None]);
+        let own = Settings {
+            forgejo_host: Some("git.acme.example".into()),
+            repo: Repo::parse("https://code.acme.example/it/uz.git").unwrap(),
+            ..settings()
+        };
         assert_eq!(
-            services_url(Some(format!(" {ours} "))).unwrap().as_deref(),
-            Some(ours)
+            links(&own),
+            [
+                Some("https://git.acme.example".into()),
+                Some("https://code.acme.example/it/uz".into())
+            ]
         );
-        assert_eq!(services_url(Some("".into())).unwrap().as_deref(), Some(""));
-        assert!(services_url(Some("javascript:alert(1)".into())).is_err());
-        assert_eq!(links_config(ours)["data"][SERVICES_URL], ours);
-        assert_eq!(links_config("")["data"], json!({}));
     }
 
     #[test]

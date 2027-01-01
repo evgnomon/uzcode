@@ -54,7 +54,16 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/logo.jpeg", get(logo))
 }
 
-async fn page() -> impl IntoResponse {
+/// The page, its links to the console going to the one at `site`. `site` is a
+/// plain address ([`endpoints`] takes no other), so nothing in it needs
+/// escaping.
+fn page_for(site: &str) -> String {
+    let name = site.split_once("://").map_or(site, |(_, name)| name);
+    PAGE.replace("{{site}}", site)
+        .replace("{{site_name}}", name)
+}
+
+async fn page(State(app): State<Arc<App>>) -> impl IntoResponse {
     (
         [
             (header::CONTENT_TYPE, "text/html; charset=utf-8"),
@@ -63,7 +72,7 @@ async fn page() -> impl IntoResponse {
             (header::REFERRER_POLICY, "no-referrer"),
             (header::CACHE_CONTROL, "no-store"),
         ],
-        PAGE,
+        page_for(&app.settings.site_url),
     )
 }
 
@@ -125,4 +134,42 @@ async fn logo() -> impl IntoResponse {
         ],
         LOGO,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What `page` links to outside IAM.
+    fn outside(page: &str) -> Vec<&str> {
+        page.split("href=\"")
+            .skip(1)
+            .filter_map(|rest| rest.split('"').next())
+            .filter(|to| to.contains("://"))
+            .collect()
+    }
+
+    #[test]
+    fn the_pages_link_to_the_owners_console() {
+        let ours = page_for(endpoints::SITE);
+        assert_eq!(
+            outside(&ours),
+            ["https://uzcode.ai/privacy", "https://uzcode.ai/hosts"]
+        );
+        assert!(ours.contains(">uzcode.ai</a>") && ours.contains("On uzcode.ai, your"));
+
+        let theirs = page_for("https://uz.acme.example");
+        assert_eq!(
+            outside(&theirs),
+            [
+                "https://uz.acme.example/privacy",
+                "https://uz.acme.example/hosts"
+            ]
+        );
+        assert!(theirs.contains(">uz.acme.example</a>"));
+        for page in [&ours, &theirs] {
+            assert!(!page.contains("{{"), "nothing is left to fill in");
+        }
+        assert!(!theirs.contains("uzcode.ai"));
+    }
 }

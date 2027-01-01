@@ -100,6 +100,15 @@ test("/pricing goes to where services are offered, when this console has such a 
   assert.doesNotMatch(await (await get("/")).text(), /uz-services/);
 });
 
+test("/privacy is our notice, or goes to the owner's", async () => {
+  assert.equal((await get("/privacy")).status, 200);
+  const theirs = "https://acme.example/privacy";
+  const own = createApp({ ...cfg, links: { ...cfg.links, privacy: theirs } }, client, fakeApi);
+  const gone = await own.request("/privacy");
+  assert.equal(gone.status, 302);
+  assert.equal(gone.headers.get("location"), theirs);
+});
+
 test("the account is for the logged in, the login for the others", async () => {
   calls.length = 0;
   const visitor = await get("/account");
