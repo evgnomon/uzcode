@@ -12,7 +12,7 @@
 //! `podman system reset` can take the user's real storage along with it.
 //! Containers named one by one, or picked by name or label, may go.
 
-use super::{KEYWORDS, SHELLS, Simple, assignment, base, skip_flags};
+use super::{KEYWORDS, Simple, assignment, base, skip_flags};
 
 /// What a container command does with the list of all containers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,13 +95,6 @@ pub(super) fn tool(name: &str) -> bool {
         name,
         "docker" | "podman" | "podman-remote" | "nerdctl" | "buildah" | "crictl"
     )
-}
-
-/// Whether a command runs what it is given on its input: `bash`, `ssh core`.
-pub(super) fn shell(words: &[String]) -> bool {
-    let names = || words.iter().map(|w| base(w));
-    // `podman exec -i x bash` runs it in the container.
-    names().any(|n| n == "ssh" || SHELLS.contains(&n)) && !names().any(tool)
 }
 
 /// The variable `word` is all of (`$x`, `${x[@]}`) and its default (`podman`
@@ -346,7 +339,7 @@ impl<'a> Flow<'a> {
 }
 
 /// The command without the shell's keywords and assignments before it.
-fn bare(words: &[String]) -> &[String] {
+pub(super) fn bare(words: &[String]) -> &[String] {
     let start = words
         .iter()
         .position(|w| !assignment(w) && !KEYWORDS.contains(&w.as_str()))

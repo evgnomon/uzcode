@@ -213,7 +213,7 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     println!(
-        "Usage: uz --remote [--listen ADDR] [--new-url] [agent flags] | uz --tui [URL]\n       uz [--ask] [--output] [--commands] [--no-shell] [--long-cache] [--no-subagents] [--drive [--silent] [-j N] [--drive-name NAME] [--drive-has DEVICES] [--drive-repo REPO] [--forge URL]] [--subagent-model MODEL] [--subagent-effort LEVEL] [--provider-order P1,P2] [--parallel|--exa|--duckduckgo] | <command> [<args>]\n"
+        "Usage: uz --remote [--listen ADDR] [--new-url] [agent flags] | uz --tui [URL]\n       uz [--ask] [--output] [--commands] [--no-shell] [--long-cache] [--no-subagents] [--drive [--silent] [-j N] [--ephemeral] [--drive-name NAME] [--drive-has DEVICES] [--drive-repo REPO] [--forge URL]] [--subagent-model MODEL] [--subagent-effort LEVEL] [--provider-order P1,P2] [--parallel|--exa|--duckduckgo] | <command> [<args>]\n"
     );
     println!("With no command, uz is a coding agent: talk to it and it runs commands and");
     println!("edits files for you, through the providers in ~/.config/uzcode/agent.yaml:");
@@ -258,7 +258,8 @@ fn print_usage() {
     println!("Each tests what it has (tools, clusters, secrets, OS and architecture) and gets");
     println!("only packages that need no more; `--drive-has hw:yubikey` names a device on it.");
     println!("`--ephemeral` (set in those workspaces) says it runs on a machine that's made");
-    println!("new each time: removing files there needs no yes.");
+    println!("new each time: removing files there needs no yes. Force pushes, and deleting");
+    println!("branches, on other machines or from a cluster still wait for one.");
     println!("What it makes comes as a pull request by its own forge account, linked to the");
     println!("package; `uz work accept` merges it. Nothing else of drive's gets to main.");
     println!("Every flag can also be set as UZ_<FLAG> (UZ_NO_SHELL=1) or under `uz:` in");

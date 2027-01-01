@@ -651,7 +651,7 @@ fn dir_setting(flag_name: &str) -> Option<PathBuf> {
 
 /// `UZ_TRY_PATH`, or `tries` in the user's source home (`UZ_SRC_HOME`,
 /// ~/src/github.com/<user> by default).
-fn tries_path() -> PathBuf {
+pub(crate) fn tries_path() -> PathBuf {
     dir_setting("--try-path").unwrap_or_else(|| crate::secret::src_home(&username()).join("tries"))
 }
 

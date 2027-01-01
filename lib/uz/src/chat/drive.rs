@@ -92,8 +92,8 @@
 //!   a day that reached its limit, uz takes nothing new until the next one.
 //! - It doesn't leave what can't be undone to the model. While it runs
 //!   alone, the bash tool refuses, in code, force pushes, pushes to `main`,
-//!   `rm` outside the work tree, `kubectl delete`/`helm uninstall`,
-//!   dropping data and wiping the machine's containers (see
+//!   `rm` outside uz's own work trees or on another host, `kubectl
+//!   delete`/`helm uninstall`, dropping data and wiping the machine's containers (see
 //!   [`guard`](super::guard)), and parks the package with the command as the
 //!   question. A yes there lets the next turn on it take that kind of step,
 //!   but for a push to `main`: that's no question, and nobody's yes lets it
@@ -166,6 +166,18 @@ pub static EPHEMERAL: AtomicBool = AtomicBool::new(false);
 /// Whether uz runs in a throwaway machine ([`EPHEMERAL`]).
 pub(super) fn ephemeral() -> bool {
     EPHEMERAL.load(Ordering::Relaxed)
+}
+
+/// Where this uz's own work trees are: its checkouts, and the scratches of
+/// its subagents. Any other is the user's or another uz's. By their real
+/// paths too, which is how the shell says where it is.
+pub(super) fn own_dirs() -> Vec<PathBuf> {
+    let checkouts = super::state_dir().map(|d| d.join(format!("drive-{}/src", seat().nth)));
+    let mut dirs: Vec<PathBuf> = checkouts.into_iter().collect();
+    dirs.push(crate::tries::tries_path());
+    let real: Vec<PathBuf> = dirs.iter().filter_map(|d| d.canonicalize().ok()).collect();
+    dirs.extend(real);
+    dirs
 }
 
 /// Whether drive only loops over the board, printing only its own lines.
@@ -1439,7 +1451,7 @@ pub(super) async fn refuses(command: &str) -> Option<String> {
     if refusal.kind == Kind::Remove && !WARNED.swap(true, Ordering::Relaxed) {
         return Some(format!(
             "{head} Leave it where it is and carry on: a scratch file needs no cleaning up, and \
-             one made under {} by its whole path can go. Nobody was asked. Only if the work \
+             one made under {} on this machine, by its whole path, can go. Nobody was asked. Only if the work \
              itself can't be done without removing this, run it again, and uz asks a person.",
             std::env::temp_dir().display()
         ));
