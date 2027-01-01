@@ -44,6 +44,9 @@
 //! Each package has a budget, past which it's parked, and a day may have a limit
 //! ([`budgets`]).
 //!
+//! One kind of package the board makes and approves itself, on a yes a person
+//! gave before: the build of a primary branch fails ([`watch`]).
+//!
 //! The board is one table on the main database (`schema::WORK_PACKAGES`
 //! is whole-space): its columns and `next` are scans by state and
 //! priority, which no key could address.
@@ -67,6 +70,7 @@ pub mod budgets;
 pub mod hold;
 pub mod needs;
 pub mod projects;
+pub mod watch;
 
 /// Where a package is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -1215,6 +1219,14 @@ impl Store {
         actor: &Uuid,
         new: NewPackage<'_>,
     ) -> WorkResult<WorkPackage> {
+        let mut tx = self.work_tx().await?;
+        let package = Self::create_in(&mut tx, actor, new).await?;
+        self.commit_and_read(tx, &package.key).await
+    }
+
+    /// [`Store::create_work_package`], in `tx`; where it's placed isn't in
+    /// what comes back.
+    async fn create_in(tx: &mut Tx, actor: &Uuid, new: NewPackage<'_>) -> WorkResult<WorkPackage> {
         let auto = new.title.trim().is_empty();
         let title = if auto {
             title_from(new.body).ok_or_else(|| {
@@ -1258,7 +1270,6 @@ impl Store {
         let budget = new.budget.unwrap_or_default().of_package()?;
         check_words(new.body)?;
         let now = Utc::now();
-        let mut tx = self.work_tx().await?;
         let package: WorkPackage = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "INSERT INTO work_packages
                  (title, auto_title, body, repo, state, priority, created_by, drafted_with,
@@ -1277,22 +1288,22 @@ impl Store {
         .bind(needs)
         .bind(budget.ms)
         .bind(budget.tokens)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
         let event = NewEvent {
             moved: Some((None, State::Proposal)),
             ..NewEvent::note(EventKind::Transition, new.body)
         };
-        log(&mut tx, package.id, actor, event, now).await?;
+        log(tx, package.id, actor, event, now).await?;
         for link in new.links {
-            add_link(&mut tx, &package, actor, link).await?;
+            add_link(tx, &package, actor, link).await?;
         }
         let mut place = new.place;
         let from: Option<String> = match new.links.iter().find(|l| l.kind == LinkKind::Package) {
             Some(link) if place.is_empty() => {
                 sqlx::query_scalar("SELECT 'P-' || project_id FROM work_packages WHERE id = $1")
                     .bind(package_id(&link.target))
-                    .fetch_one(&mut *tx)
+                    .fetch_one(&mut **tx)
                     .await?
             }
             _ => None,
@@ -1300,8 +1311,8 @@ impl Store {
         if from.is_some() {
             place.project = from.as_deref();
         }
-        projects::place(&mut tx, &package, actor, place).await?;
-        self.commit_and_read(tx, &package.key).await
+        projects::place(tx, &package, actor, place).await?;
+        Ok(package)
     }
 
     pub async fn work_package(&self, key: &str) -> WorkResult<WorkPackage> {
@@ -1383,7 +1394,8 @@ impl Store {
     /// come, and all it needs in what that uz `has`: there the first by priority, and at one priority the one that
     /// needs more, so a uz that can do much isn't on what any other could do.
     /// `first` goes before all of those when it's ready: the package that uz
-    /// was on before, whose work so far is in its checkout.
+    /// was on before, whose work so far is in its checkout. Only a broken
+    /// primary branch ([`watch::URGENT`]) goes before that.
     /// The log says what put it first. Any number of uz may ask at once: each
     /// gets a package of its own.
     /// One whose body doesn't match its approval (changed behind the
@@ -1420,6 +1432,7 @@ impl Store {
         ready.sort_by_key(|(score, _, p)| {
             use std::cmp::Reverse;
             (
+                p.priority < watch::URGENT,
                 first != Some(p.key.as_str()),
                 Reverse(*score),
                 Reverse(p.priority),

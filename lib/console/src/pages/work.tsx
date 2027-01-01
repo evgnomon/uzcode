@@ -2,10 +2,12 @@
 // Copyright (C) The uzcode Authors (see AUTHORS)
 
 // Work packages (ADR-0005): what uz drive works on, and who said so. The
-// board has them by the result they're for, the project uz takes next first,
-// with the score that says why; or, asked for, a column per state, each ordered by priority, the first to go
+// board has a column per state, each ordered by priority, the first to go
 // first; a card dragged to another column, or sent there from its "Move to"
 // menu, makes the move between them, asking first for what it needs said.
+// Or, asked for, it has them by the result they're for, the project uz takes
+// next first, with the score that says why, in the states picked (what's done
+// or dropped only when asked for). Both show one project when it's picked.
 // A package's page (/work?wp=WP-N) starts with what it waits for and the
 // buttons that settle that; then it has its body, its parts, its approval, its log with
 // who made each move, and its links into the forge. What you can do shows
@@ -27,11 +29,12 @@ import { cn } from "@/lib/utils";
 import { amounts, dayText, parseTime, parseTokens, typedTime, typedTokens, usedText, type Budget, type WorkDay } from "@/lib/work-budget";
 import { Sessions } from "@/pages/work-stats";
 import {
+  boardFilter,
   byProject,
   columns,
-  COLUMNS_HREF,
   droppedAt,
   eventText,
+  filterHref,
   FORGE,
   isRepo,
   lastOf,
@@ -41,10 +44,14 @@ import {
   moves,
   movesTo,
   NEEDS_HINT,
+  NO_PROJECT,
+  ofProject,
+  OPEN_STATES,
   packageKey,
   heldOf,
   parseNeeds,
   personName,
+  projectOptions,
   PROPOSAL_WORDS,
   proposedParts,
   REORDERED,
@@ -58,7 +65,9 @@ import {
   workHref,
   words,
   WORK_STATES,
+  type BoardFilter,
   type MoveAct,
+  type ProjectOption,
   type WorkBoard,
   type WorkDetail,
   type WorkEvent,
@@ -126,7 +135,7 @@ export function Work() {
   const key = packageKey(query);
   return (
     <Section>
-      <div className={cn("wrap", key ? "max-w-[1400px]" : "max-w-[1800px]")}>{key ? <PackagePage key={key} pkey={key} permissions={me.permissions} /> : <Board permissions={me.permissions} byState={query.get("view") === "state"} />}</div>
+      <div className={cn("wrap", key ? "max-w-[1400px]" : "max-w-[1800px]")}>{key ? <PackagePage key={key} pkey={key} permissions={me.permissions} /> : <Board permissions={me.permissions} filter={boardFilter(query)} />}</div>
     </Section>
   );
 }
@@ -158,7 +167,15 @@ type Moving = {
   refused?: boolean;
 };
 
-function Board({ permissions, byState }: { permissions?: string[]; byState: boolean }) {
+/** The board as it was last looked at, which a package's page goes back to. */
+let lastBoard = workHref();
+
+function Board({ permissions, filter }: { permissions?: string[]; filter: BoardFilter }) {
+  const byState = filter.view === "state";
+  const here = filterHref(filter);
+  useEffect(() => {
+    lastBoard = here;
+  }, [here]);
   const [packages, setPackages] = useState<WorkPackage[] | null>(null);
   const [projects, setProjects] = useState<WorkProject[]>([]);
   const [blocked, setBlocked] = useState<Record<string, string[]>>({});
@@ -201,7 +218,14 @@ function Board({ permissions, byState }: { permissions?: string[]; byState: bool
     () => (packages ?? []).map((p) => (moving && !moving.refused && p.key === moving.wp.key ? { ...p, state: moving.to } : p)),
     [packages, moving],
   );
-  const cols = useMemo(() => columns(shown), [shown]);
+  // A project that's gone, or a link's that never was, hides nothing.
+  const project = filter.project && ofProject(projects, filter.project).length > 0 ? filter.project : null;
+  const own = useMemo(() => {
+    if (!project) return shown;
+    const keys = new Set(ofProject(projects, project).flatMap((p) => p.packages));
+    return shown.filter((p) => keys.has(p.key));
+  }, [shown, projects, project]);
+  const cols = useMemo(() => columns(own), [own]);
   const repos = useMemo(() => [...new Set((packages ?? []).flatMap((p) => p.repo ?? []))], [packages]);
 
   const pickUp = (p: WorkPackage) => {
@@ -230,9 +254,12 @@ function Board({ permissions, byState }: { permissions?: string[]; byState: bool
       </>,
     );
 
+  /** Moves the card at `from` in a column to `to`, both as shown: past the same card in the whole column, other projects' too. */
   const order = async (state: WorkState, from: number, to: number) => {
+    const column = columns(shown)[state];
+    const place = (i: number) => column.findIndex((q) => q.key === cols[state][i]?.key);
     const p = cols[state][from];
-    const changes = reorder(cols[state], from, to);
+    const changes = reorder(column, place(from), place(to));
     if (!p || changes.length === 0) return;
     setRefusal("");
     const priorities = new Map(changes.map((c) => [c.key, c.priority]));
@@ -242,7 +269,7 @@ function Board({ permissions, byState }: { permissions?: string[]; byState: bool
         await post(path(change, "plan"), { priority: change.priority });
       }
     } catch (err) {
-      const was = new Map(cols[state].map((q) => [q.key, q.priority]));
+      const was = new Map(column.map((q) => [q.key, q.priority]));
       settle((q) => ({ ...q, priority: was.get(q.key) ?? q.priority }));
       setRefusal(
         <>
@@ -309,10 +336,10 @@ function Board({ permissions, byState }: { permissions?: string[]; byState: bool
         </p>
         <nav aria-label="View" className="flex gap-3 text-xs">
           {[
-            { text: "By result", href: workHref(), on: !byState },
-            { text: "By state", href: COLUMNS_HREF, on: byState },
+            { text: "By state", href: filterHref({ ...filter, view: "state" }), on: byState },
+            { text: "By result", href: filterHref({ ...filter, view: "result" }), on: !byState },
           ].map((v) => (
-            <Link key={v.href} href={v.href} aria-current={v.on ? "page" : undefined} className={v.on ? "text-foreground" : "text-muted-foreground hover:underline"}>
+            <Link key={v.text} href={v.href} aria-current={v.on ? "page" : undefined} className={v.on ? "text-foreground" : "text-muted-foreground hover:underline"}>
               {v.text}
             </Link>
           ))}
@@ -332,8 +359,9 @@ function Board({ permissions, byState }: { permissions?: string[]; byState: bool
         )
       ) : null}
       {packages === null && !error ? <p className="text-muted-foreground">Loading the board…</p> : null}
+      {packages !== null && packages.length > 0 ? <Filters filter={{ ...filter, project }} projects={projects} packages={own} /> : null}
       {packages !== null && !byState ? (
-        <Projects packages={shown} projects={projects} blocked={blocked} waits={waits} permissions={permissions} onMove={(p, to) => void move(p, to)} />
+        <Projects packages={own} projects={projects} states={filter.states} blocked={blocked} waits={waits} permissions={permissions} onMove={(p, to) => void move(p, to)} />
       ) : null}
       {packages !== null && byState ? (
         <div className="-mx-4 overflow-x-auto px-4 pb-2">
@@ -376,10 +404,11 @@ function Board({ permissions, byState }: { permissions?: string[]; byState: bool
   );
 }
 
-/** The board by result: each project with why it goes when it does, and its packages; the finished ones when asked for. */
+/** The board by result: each project with why it goes when it does, and its packages in the states picked. */
 function Projects({
   packages,
   projects,
+  states: picked,
   blocked,
   waits,
   permissions,
@@ -387,71 +416,227 @@ function Projects({
 }: {
   packages: WorkPackage[];
   projects: WorkProject[];
+  states: readonly WorkState[];
   /** The packages each waits for, by key. */
   blocked: Record<string, string[]>;
   waits: Record<string, string[]>;
   permissions?: string[];
   onMove: (p: WorkPackage, to: WorkState) => void;
 }) {
-  const [finished, setFinished] = useState(false);
-  const all = useMemo(() => byProject(packages, projects), [packages, projects]);
-  const closed = all.filter((g) => g.project.closed).length;
+  const states = useMemo(() => new Map(packages.map((p) => [p.key, p.state])), [packages]);
+  const groups = byProject(
+    packages.filter((p) => picked.includes(p.state)),
+    projects,
+  );
   return (
     <div className="max-w-[1100px]">
-      {all.length === 0 ? <p className="text-sm text-muted-foreground">No packages yet.</p> : null}
+      {packages.length === 0 ? <p className="text-sm text-muted-foreground">No packages yet.</p> : null}
+      {packages.length > 0 && groups.length === 0 ? <p className="text-sm text-muted-foreground">No packages in the states picked.</p> : null}
       <ol className="space-y-4" aria-label="Projects">
-        {all
-          .filter((g) => finished || !g.project.closed)
-          .map(({ project, rows }) => {
-            const done = rows.filter((r) => r.wp.state === "done").length;
-            return (
-              <li key={project.key ?? project.packages[0]} data-project={project.key ?? project.packages[0]} className="rounded-lg border bg-card">
-                <header className="flex flex-wrap items-baseline gap-x-3 gap-y-1 border-b px-4 py-2">
-                  {project.key ? (
-                    <h2 className="text-base">
-                      <span className="mr-2 font-mono text-xs text-muted-foreground">{project.key}</span>
-                      {project.title}
-                    </h2>
-                  ) : null}
-                  <p className="text-xs text-muted-foreground" data-testid="why">
-                    {project.why}
+        {groups.map(({ project, rows }) => {
+          // Of all of them, shown or not.
+          const all = project.packages.filter((k) => states.has(k));
+          const done = all.filter((k) => states.get(k) === "done").length;
+          return (
+            <li key={project.key ?? project.packages[0]} data-project={project.key ?? project.packages[0]} className="rounded-lg border bg-card">
+              <header className="flex flex-wrap items-baseline gap-x-3 gap-y-1 border-b px-4 py-2">
+                {project.key ? (
+                  <h2 className="text-base">
+                    <span className="mr-2 font-mono text-xs text-muted-foreground">{project.key}</span>
+                    {project.title}
+                  </h2>
+                ) : null}
+                <p className="text-xs text-muted-foreground" data-testid="why">
+                  {project.why}
+                </p>
+                {all.length > 1 ? (
+                  <p className="ml-auto text-xs text-muted-foreground">
+                    {done} of {all.length} done
                   </p>
-                  {rows.length > 1 ? (
-                    <p className="ml-auto text-xs text-muted-foreground">
-                      {done} of {rows.length} done
-                    </p>
-                  ) : null}
-                </header>
-                <ul className="divide-y">
-                  {rows.map(({ wp, depth }) => (
-                    <li key={wp.key} data-package={wp.key} data-state={wp.state} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2 text-sm" style={{ paddingLeft: `${1 + depth * 1.5}rem` }}>
-                      <StatePill state={wp.state} silent={wp.silent} />
-                      <Link href={workHref(wp.key)} className="min-w-0 hover:underline">
-                        <span className="mr-2 font-mono text-xs text-muted-foreground">{wp.key}</span>
-                        {wp.title}
-                      </Link>
-                      <Worker wp={wp} className="text-xs text-muted-foreground" />
-                      {blocked[wp.key] ? (
-                        <span className="text-xs text-muted-foreground" data-testid="blocked">
-                          after {blocked[wp.key]!.join(", ")}
-                        </span>
-                      ) : null}
-                      <Needs needs={waits[wp.key] ? wp.needs : []} waits={waits[wp.key]} className="text-xs text-muted-foreground" />
-                      <Held wp={wp} className="text-xs text-muted-foreground" />
-                      <span className="ml-auto">
-                        <MoveMenu wp={wp} permissions={permissions} onMove={(to) => onMove(wp, to)} />
+                ) : null}
+              </header>
+              <ul className="divide-y">
+                {rows.map(({ wp, depth }) => (
+                  <li key={wp.key} data-package={wp.key} data-state={wp.state} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2 text-sm" style={{ paddingLeft: `${1 + depth * 1.5}rem` }}>
+                    <StatePill state={wp.state} silent={wp.silent} />
+                    <Link href={workHref(wp.key)} className="min-w-0 hover:underline">
+                      <span className="mr-2 font-mono text-xs text-muted-foreground">{wp.key}</span>
+                      {wp.title}
+                    </Link>
+                    <Worker wp={wp} className="text-xs text-muted-foreground" />
+                    {blocked[wp.key] ? (
+                      <span className="text-xs text-muted-foreground" data-testid="blocked">
+                        after {blocked[wp.key]!.join(", ")}
                       </span>
-                    </li>
-                  ))}
-                </ul>
-              </li>
+                    ) : null}
+                    <Needs needs={waits[wp.key] ? wp.needs : []} waits={waits[wp.key]} className="text-xs text-muted-foreground" />
+                    <Held wp={wp} className="text-xs text-muted-foreground" />
+                    <span className="ml-auto">
+                      <MoveMenu wp={wp} permissions={permissions} onMove={(to) => onMove(wp, to)} />
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </li>
+          );
+        })}
+      </ol>
+    </div>
+  );
+}
+
+/** What the board shows: by result a button for each state, and in both views the project. It's in the address, so a reload or a link keeps it. */
+function Filters({
+  filter,
+  projects,
+  packages,
+}: {
+  filter: BoardFilter;
+  projects: WorkProject[];
+  /** Those of the project picked, in any state. */
+  packages: WorkPackage[];
+}) {
+  const pick = (change: Partial<BoardFilter>) => navigate(filterHref({ ...filter, ...change }), { replace: true, stay: true });
+  const every = filter.states.length === WORK_STATES.length;
+  return (
+    <div className={cn("mb-4 flex flex-wrap items-center gap-2", filter.view === "result" && "max-w-[1100px]")}>
+      {filter.view === "result" ? (
+        <div role="group" aria-label="States" className="flex flex-wrap gap-1">
+          <Button variant={every ? "secondary" : "ghost"} size="sm" aria-pressed={every} data-show="all" onClick={() => pick({ states: every ? OPEN_STATES : WORK_STATES })}>
+            All
+          </Button>
+          {WORK_STATES.map((s) => {
+            const on = filter.states.includes(s);
+            return (
+              <Button
+                key={s}
+                variant={on ? "secondary" : "ghost"}
+                size="sm"
+                aria-pressed={on}
+                data-show={s}
+                onClick={() => pick({ states: on ? filter.states.filter((o) => o !== s) : [...filter.states, s] })}
+                className={cn("gap-2", !on && "text-muted-foreground")}
+              >
+                <StateDot state={s} silent className="size-1.5" />
+                {STATE_TEXT[s].label}
+                <span className="font-mono text-xs text-muted-foreground">{packages.filter((p) => p.state === s).length}</span>
+              </Button>
             );
           })}
-      </ol>
-      {closed > 0 ? (
-        <button type="button" onClick={() => setFinished(!finished)} className="mt-4 text-xs text-muted-foreground hover:underline">
-          {finished ? "Hide the finished ones" : `The ${closed} finished ones`}
+        </div>
+      ) : null}
+      <ProjectPicker projects={projects} picked={filter.project} onPick={(project) => pick({ project })} className={filter.view === "result" ? "sm:ml-auto" : undefined} />
+    </div>
+  );
+}
+
+/** The project to show: type some of its name or key, and pick from what's left, with the arrows and Enter or a click. */
+function ProjectPicker({ projects, picked, onPick, className }: { projects: WorkProject[]; picked: string | null; onPick: (project: string | null) => void; className?: string }) {
+  const id = useId();
+  const box = useRef<HTMLInputElement>(null);
+  const list = useRef<HTMLUListElement>(null);
+  // Open while it has the focus.
+  const [open, setOpen] = useState(false);
+  const [typed, setTyped] = useState("");
+  // The option the arrows are on, by what it picks: a look at the board may
+  // move it. Undefined is the first.
+  const [on, setOn] = useState<string | null | undefined>();
+  const options = projectOptions(projects, typed);
+  const at = Math.max(0, options.findIndex((o) => o.value === on));
+  const now = projectOptions(projects, "").find((o) => o.value === picked);
+  const name = now ? `${now.key} ${now.title}`.trim() : "Every project";
+
+  useEffect(() => {
+    if (open) list.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest" });
+  }, [open, at]);
+
+  const choose = (o: ProjectOption | undefined) => {
+    if (!o) return;
+    onPick(o.value);
+    box.current?.blur();
+  };
+  const step = (by: number) => options.length > 0 && setOn(options[(at + by + options.length) % options.length]!.value);
+
+  return (
+    <div className={cn("relative w-full sm:w-80", className)}>
+      <Input
+        ref={box}
+        role="combobox"
+        aria-label="Project"
+        aria-expanded={open}
+        aria-controls={`${id}-list`}
+        aria-autocomplete="list"
+        aria-activedescendant={open && options.length > 0 ? `${id}-${at}` : undefined}
+        autoComplete="off"
+        spellCheck={false}
+        value={open ? typed : name}
+        placeholder={picked ? name : "Type to find a project"}
+        onFocus={() => {
+          setTyped("");
+          setOn(picked);
+          setOpen(true);
+        }}
+        onBlur={() => setOpen(false)}
+        onChange={(e) => {
+          setTyped(e.target.value);
+          setOn(undefined);
+        }}
+        onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing) return;
+          if (e.key === "ArrowDown") step(1);
+          else if (e.key === "ArrowUp") step(-1);
+          else if (e.key === "Enter") choose(options[at]);
+          else if (e.key === "Escape") box.current?.blur();
+          else return;
+          e.preventDefault();
+        }}
+        className="h-8 truncate pr-8"
+      />
+      {picked && !open ? (
+        <button
+          type="button"
+          aria-label="Show every project"
+          title="Every project"
+          onClick={() => onPick(null)}
+          className="absolute top-1/2 right-2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+        >
+          <X className="size-4" />
         </button>
+      ) : (
+        <ChevronDown className="pointer-events-none absolute top-1/2 right-2 size-4 -translate-y-1/2 text-muted-foreground" />
+      )}
+      {open ? (
+        <ul
+          ref={list}
+          id={`${id}-list`}
+          role="listbox"
+          aria-label="Projects to pick from"
+          // A press here, its scrollbar too, leaves the focus in the box.
+          onMouseDown={(e) => e.preventDefault()}
+          className="absolute top-full left-0 z-40 mt-1 max-h-80 w-full overflow-y-auto rounded-md border bg-popover p-1 text-sm text-popover-foreground shadow-md"
+        >
+          {options.length === 0 ? (
+            <li role="presentation" className="px-2 py-1.5 text-muted-foreground">
+              No project matches “{typed.trim()}”.
+            </li>
+          ) : null}
+          {options.map((o, i) => (
+            <li
+              key={o.value ?? ""}
+              id={`${id}-${i}`}
+              role="option"
+              aria-selected={i === at}
+              data-pick={o.value ?? "every"}
+              onMouseMove={() => i !== at && setOn(o.value)}
+              onClick={() => choose(o)}
+              className={cn("flex cursor-pointer items-baseline gap-2 rounded-sm px-2 py-1.5", i === at && "bg-accent text-accent-foreground")}
+            >
+              {o.key ? <span className="shrink-0 font-mono text-xs text-muted-foreground">{o.key}</span> : null}
+              <span className="min-w-0 [overflow-wrap:anywhere]">{o.title}</span>
+              {o.closed ? <span className="ml-auto shrink-0 text-xs text-muted-foreground">finished</span> : null}
+            </li>
+          ))}
+        </ul>
       ) : null}
     </div>
   );
@@ -939,7 +1124,7 @@ function PackagePage({ pkey, permissions }: { pkey: string; permissions?: string
 
   return (
     <div className="max-w-[900px]">
-      <Link href={workHref()} className="mb-4 inline-flex items-center gap-1 text-xs text-muted-foreground hover:underline">
+      <Link href={lastBoard} className="mb-4 inline-flex items-center gap-1 text-xs text-muted-foreground hover:underline">
         <ArrowLeft className="size-3" /> The board
       </Link>
       {error ? <ErrorNote>{error}</ErrorNote> : null}

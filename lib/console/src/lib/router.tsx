@@ -30,7 +30,8 @@ function subscribe(listener: () => void) {
  */
 const FRESH = ["/workspaces"];
 
-export function navigate(to: string, { replace = false } = {}) {
+/** Goes to `to`, at its top; `stay` leaves the page scrolled where it is, for a change of only the query. */
+export function navigate(to: string, { replace = false, stay = false } = {}) {
   // Another site's address (the API's login for one) is a page load.
   if (/^https?:\/\//.test(to) || FRESH.includes(to.split("?", 1)[0] ?? "") || FRESH.includes(location.pathname)) {
     if (replace) location.replace(to);
@@ -39,7 +40,7 @@ export function navigate(to: string, { replace = false } = {}) {
   }
   if (replace) history.replaceState(null, "", to);
   else history.pushState(null, "", to);
-  window.scrollTo(0, 0);
+  if (!stay) window.scrollTo(0, 0);
   listeners.forEach((l) => l());
 }
 

@@ -343,6 +343,97 @@ impl<'a> Accounts<'a> {
     }
 }
 
+/// How many runs of a workflow are looked at: the newest ones. The forge goes
+/// by it only when the page is named too, and lists every run without.
+const RUNS: usize = 20;
+
+/// Where a run of a workflow is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// It waits or runs.
+    Open,
+    Green,
+    Red,
+    /// It ended and says nothing: cancelled or skipped.
+    Nothing,
+}
+
+/// A run of a workflow on a primary branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Build {
+    pub id: i64,
+    pub sha: String,
+    pub outcome: Outcome,
+    /// Its page on the forge.
+    pub url: String,
+}
+
+/// A primary branch, and a workflow's runs on it, newest first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Builds {
+    pub base: String,
+    /// The commit the branch is at.
+    pub tip: String,
+    pub runs: Vec<Build>,
+}
+
+/// The runs of `workflow` on the primary branch of `repo`; `None` when the
+/// API has no accounts on the forge.
+pub async fn builds(app: &App, repo: &str, workflow: &str) -> WorkResult<Option<Builds>> {
+    let Some(accounts) = Accounts::of(app) else {
+        return Ok(None);
+    };
+    let base = text(&accounts.repo(repo).await?["default_branch"]).to_string();
+    let path = format!("/repos/{repo}/branches/{}", path_of(&base));
+    let tip = accounts.get(&path).await?.unwrap_or_default();
+    let path = format!(
+        "/repos/{repo}/actions/runs?page=1&limit={RUNS}&workflow_id={}&ref={}",
+        segment(workflow),
+        segment(&format!("refs/heads/{base}")),
+    );
+    let seen = accounts.keeper.call(Method::GET, &path, None).await?;
+    let list = seen["workflow_runs"].as_array().into_iter().flatten();
+    let mut runs: Vec<Build> = list
+        .filter_map(|run| {
+            Some(Build {
+                id: run["id"].as_i64()?,
+                sha: text(&run["commit_sha"]).to_string(),
+                outcome: match text(&run["status"]) {
+                    "success" => Outcome::Green,
+                    "failure" => Outcome::Red,
+                    "cancelled" | "skipped" => Outcome::Nothing,
+                    _ => Outcome::Open,
+                },
+                url: format!(
+                    "{}/{repo}/actions/runs/{}",
+                    accounts.url, run["index_in_repo"]
+                ),
+            })
+        })
+        .collect();
+    runs.sort_by_key(|run| std::cmp::Reverse(run.id));
+    Ok(Some(Builds {
+        tip: text(&tip["commit"]["id"]).to_string(),
+        base,
+        runs,
+    }))
+}
+
+/// Starts `workflow` on `base` of `repo`, as it is now.
+pub async fn build(app: &App, repo: &str, workflow: &str, base: &str) -> WorkResult<()> {
+    let accounts = Accounts::of(app).ok_or_else(no_account)?;
+    let path = format!(
+        "/repos/{repo}/actions/workflows/{}/dispatches",
+        segment(workflow)
+    );
+    let how = json!({"ref": base});
+    accounts
+        .keeper
+        .call(Method::POST, &path, Some(&how))
+        .await?;
+    Ok(())
+}
+
 /// Whether checks may still turn up `now` for a pull request last `touched`
 /// then, as the forge writes a time.
 fn awaited(touched: &Value, now: DateTime<Utc>) -> bool {

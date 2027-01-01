@@ -20,8 +20,9 @@ import sys
 
 from browser import API, CONSOLE, browser, check, failures, log, logged, until
 
-# The columns, which most of this drives; /work alone has them by result.
-COLUMNS = "/work?view=state"
+# The columns, which most of this drives, and the same by result.
+COLUMNS = "/work"
+RESULTS = "/work?view=result"
 URL = CONSOLE + COLUMNS
 BODY = "Line one.\nLine two, with ünïcode."
 
@@ -67,7 +68,7 @@ async def main():
 
         # The same colours by result, and on a package's page.
         pills = lambda: cdp.js("[...document.querySelectorAll('[data-pill]')].map(p => [p.dataset.pill, getComputedStyle(p).color])")
-        for path in ("/work", "/work?wp=WP-4"):
+        for path in (RESULTS, "/work?wp=WP-4"):
             await goto(path)
             await until(exists("[data-pill=parked]"), True)
             got = await pills()
@@ -420,7 +421,7 @@ async def main():
         await at_mock("_hold", {"WP-3": ["2127-01-31T14:30:00Z", "the old bastion off for a day"]})
         held = lambda of: cdp.js(f"(document.querySelector('{of} [data-testid=held]')?.innerText ?? '').replace(/until .*2127.*, for/, 'until then, for')")
         want = "waits until then, for: the old bastion off for a day"
-        for page, of in ((COLUMNS, "[data-package=WP-3]"), ("/work", "[data-package=WP-3]"), ("/work?wp=WP-3", "header")):
+        for page, of in ((COLUMNS, "[data-package=WP-3]"), (RESULTS, "[data-package=WP-3]"), ("/work?wp=WP-3", "header")):
             await goto(page)
             check(f"{page} says until when it waits, and for what", await until(lambda: held(of), want) == want, str(await held(of)))
         check("a person lets it go", await until(lambda: button("Stop waiting"), True))
