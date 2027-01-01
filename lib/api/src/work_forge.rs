@@ -343,7 +343,8 @@ impl<'a> Accounts<'a> {
     }
 }
 
-/// How many runs of a workflow are looked at: the newest ones.
+/// How many runs of a workflow are looked at: the newest ones. The forge goes
+/// by it only when the page is named too, and lists every run without.
 const RUNS: usize = 20;
 
 /// Where a run of a workflow is.
@@ -386,7 +387,7 @@ pub async fn builds(app: &App, repo: &str, workflow: &str) -> WorkResult<Option<
     let path = format!("/repos/{repo}/branches/{}", path_of(&base));
     let tip = accounts.get(&path).await?.unwrap_or_default();
     let path = format!(
-        "/repos/{repo}/actions/runs?limit={RUNS}&workflow_id={}&ref={}",
+        "/repos/{repo}/actions/runs?page=1&limit={RUNS}&workflow_id={}&ref={}",
         segment(workflow),
         segment(&format!("refs/heads/{base}")),
     );
