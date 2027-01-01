@@ -87,7 +87,9 @@ async def main():
         await until(exists("article[data-package=WP-2]"), True)
         await cdp.js("[...document.querySelectorAll('a')].find(a => a.innerText.trim() === 'The board').click()")
         check("and so does coming back from a package", await until(where, kept) == kept, await where())
-        await pick("none")
+        # The address is there before the board, and its picker with it.
+        await until(listed, ["WP-2", "WP-3"])
+        check("no project is picked", await pick("none") == "none")
         check("those in no project can be picked", await until(listed, every[3:]) == every[3:], str(await listed()))
         await goto("/work")
         await until(listed, still)
