@@ -94,6 +94,21 @@
 //! * `forgejo_rate_limit_expensive`: how many of them may go to the pages
 //!   that cost the most to make: files, commits, blame, compare, search,
 //!   explore, source archives (default: 30; 0 for no limit).
+//! * `forgejo_rate_limit_anonymous`: how many history pages (files,
+//!   commits, blame, compare, the commit graph) a minute everyone who isn't
+//!   signed in gets, all of them together, at each Envoy (default: 10; 0
+//!   for no limit).
+//!
+//! That last one is for crawlers that come from more addresses than a limit
+//! per address can hold: on 1 January 2027 over a thousand at once, a few
+//! pages each, and a pull request couldn't be opened (WP-148). A history
+//! page takes seconds of Forgejo's one core, so what strangers get of them
+//! is bounded, and the rest of the core is for who works there. In a flood
+//! a real visitor who isn't signed in gets a 429 there too. Signed in is
+//! who sends Forgejo's session or sign-in cookie, which Forgejo gives
+//! nobody for just looking around. Envoy can't tell whether the cookie is
+//! good, so one made up gets past this limit, but not past the address's
+//! own.
 //!
 //! Crawlers that collect pages for AI get a 403 from Envoy, by the name in
 //! their user agent ([`AI_CRAWLERS`]), on every path: Meta's alone made
@@ -302,6 +317,17 @@ const SMTP_PASSWORD: &str = "FORGEJO_SMTP_PASSWORD";
 /// those to the [`EXPENSIVE`] pages (`forgejo_rate_limit_expensive`).
 const RATE_LIMIT: u32 = 300;
 const RATE_LIMIT_EXPENSIVE: u32 = 30;
+/// [`HISTORY`] pages a minute for everyone who isn't signed in, together, at
+/// each Envoy (`forgejo_rate_limit_anonymous`).
+const RATE_LIMIT_ANONYMOUS: u32 = 10;
+/// The pages git makes from a repository's history, seconds of work each.
+/// Not `lastcommit`, which a browser asks for after a directory's page: that
+/// one was counted.
+const HISTORY: &str = r"/[^/]+/[^/]+/((archive|blame|compare|src|commits?)/.*|graph([/?].*)?)";
+/// A `Cookie` header of someone signed in: Forgejo's session, or what signs
+/// them in again after it ends (`persistent`, which Forgejo empties for
+/// everyone else).
+const SIGNED_IN: &str = r"(.*;\s*)?(session|persistent)=[^;\s]+.*";
 /// The pages that cost Forgejo the most to make, which crawlers love:
 /// source archives, blame, compare, files and commits (git reads each from
 /// history), search, explore. Matched on the path, with or without its
@@ -356,6 +382,10 @@ const LONG_REGEX: [&str; 6] = [
     // a busy day, and a request that's cut off opens it halfway or not at all.
     r"/api/v1/repos/[^/]+/[^/]+/pulls",
 ];
+/// Opening a pull request by the button, which posts to the page that
+/// compares the branches: on [`LONG_ROUTE`] too, for the same reason. Looking
+/// at that page isn't.
+const OPEN_PULL: &str = r"/[^/]+/[^/]+/compare/.*";
 const LONG_PREFIXES: [&str; 6] = [
     "/attachments",
     "/api/packages",
@@ -443,6 +473,77 @@ fn client_policy() -> Value {
             "http2": {"maxConcurrentStreams": STREAMS},
             "connection": {"connectionLimit": {"value": envoy_gateway::CONNECTION_LIMIT}},
         },
+    })
+}
+
+/// The rate limits that give each address `limit` requests a minute on the
+/// paths that match the regex `path`, or on all of them; 0 is no limit.
+fn each_address(limit: u32, path: Option<&str>) -> Vec<Value> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    ["0.0.0.0/0", "::/0"]
+        .iter()
+        .map(|cidr| {
+            let mut select = json!({"sourceCIDR": {"type": "Distinct", "value": cidr}});
+            if let Some(path) = path {
+                select["path"] = json!({"type": "RegularExpression", "value": path});
+            }
+            json!({
+                "clientSelectors": [select],
+                "limit": {"requests": limit, "unit": "Minute"},
+            })
+        })
+        .collect()
+}
+
+/// The rate limit everyone who isn't signed in ([`SIGNED_IN`]) shares on the
+/// [`HISTORY`] pages, whatever their address: `limit` requests a minute; 0
+/// is no limit.
+fn anonymous_together(limit: u32) -> Option<Value> {
+    (limit > 0).then(|| {
+        json!({
+            "clientSelectors": [{
+                "path": {"type": "RegularExpression", "value": HISTORY},
+                "headers": [{
+                    "name": "Cookie",
+                    "type": "RegularExpression",
+                    "value": SIGNED_IN,
+                    "invert": true,
+                }],
+            }],
+            "limit": {"requests": limit, "unit": "Minute"},
+        })
+    })
+}
+
+/// The `BackendTrafficPolicy` of the route `route`, with the rate limits
+/// `limits`. Envoy sees the client's own address: its Service keeps it
+/// (`externalTrafficPolicy: Local`). Each Envoy counts on its own, and each
+/// route has its own counters.
+///
+/// It takes the place of the Gateway's policy for the route, so its `buffer`
+/// is at least the WAF's request buffer. On most routes Envoy holds that much
+/// of a body for Coraza and streams the rest (`LimitOnly`): no cap on a
+/// body's size, which would have Envoy hold every body whole, in the memory
+/// every site shares. Only [`ATTACHMENT_ROUTE`] has one, a small one.
+fn route_policy(route: &str, limits: Vec<Value>, buffer: Value) -> Value {
+    let mut spec = json!({
+        "targetRefs": [{
+            "group": "gateway.networking.k8s.io",
+            "kind": "HTTPRoute",
+            "name": route,
+        }],
+        "requestBuffer": buffer,
+    });
+    if !limits.is_empty() {
+        spec["rateLimit"] = json!({"local": {"rules": limits}});
+    }
+    json!({
+        "apiVersion": "gateway.envoyproxy.io/v1alpha1",
+        "kind": "BackendTrafficPolicy",
+        "metadata": {"name": route, "namespace": NAMESPACE},
+        "spec": spec,
     })
 }
 
@@ -616,6 +717,9 @@ pub struct Settings {
     /// pages; 0 is no limit.
     pub rate_limit: u32,
     pub rate_limit_expensive: u32,
+    /// [`HISTORY`] pages a minute for everyone who isn't signed in,
+    /// together; 0 is no limit.
+    pub rate_limit_anonymous: u32,
     /// The RuntimeClass Forgejo runs with ([`sandbox::Settings::forgejo_class`],
     /// #236): gVisor with the host's sockets, or runc without one.
     pub runtime_class: Option<String>,
@@ -691,6 +795,8 @@ impl Settings {
             rate_limit: var(vars, "forgejo_rate_limit")?.unwrap_or(RATE_LIMIT),
             rate_limit_expensive: var(vars, "forgejo_rate_limit_expensive")?
                 .unwrap_or(RATE_LIMIT_EXPENSIVE),
+            rate_limit_anonymous: var(vars, "forgejo_rate_limit_anonymous")?
+                .unwrap_or(RATE_LIMIT_ANONYMOUS),
             old_hosts,
             repo_limit,
             quota,
@@ -819,6 +925,10 @@ impl Settings {
                     .iter()
                     .map(|p| json!({"path": {"type": "PathPrefix", "value": p}})),
             )
+            .chain([json!({
+                "method": "POST",
+                "path": {"type": "RegularExpression", "value": OPEN_PULL},
+            })])
             .collect();
         long["metadata"]["name"] = json!(LONG_ROUTE);
         long["spec"]["rules"][0]["matches"] = json!(matches);
@@ -836,72 +946,20 @@ impl Settings {
         // The WAF's buffer: Envoy holds that much of a body for Coraza and
         // streams the rest.
         let streamed = json!({"limit": envoy_gateway::WAF_BUFFER, "mode": "LimitOnly"});
-        objects.push(self.route_policy(
-            RELEASE,
-            &[
-                (self.rate_limit, None),
-                (self.rate_limit_expensive, Some(EXPENSIVE)),
-            ],
-            streamed.clone(),
-        ));
-        objects.push(self.route_policy(LONG_ROUTE, &[(self.rate_limit, None)], streamed));
+        let mut limits = each_address(self.rate_limit, None);
+        limits.extend(each_address(self.rate_limit_expensive, Some(EXPENSIVE)));
+        limits.extend(anonymous_together(self.rate_limit_anonymous));
+        objects.push(route_policy(RELEASE, limits, streamed.clone()));
+        let limits = each_address(self.rate_limit, None);
+        objects.push(route_policy(LONG_ROUTE, limits, streamed));
         // 0 is no limit here too.
-        objects.push(self.route_policy(
+        objects.push(route_policy(
             ATTACHMENT_ROUTE,
-            &[(self.rate_limit.min(UPLOAD_RATE_LIMIT), None)],
+            each_address(self.rate_limit.min(UPLOAD_RATE_LIMIT), None),
             json!({"limit": ATTACHMENT_BODY, "mode": "BufferAndLimit"}),
         ));
         objects.push(client_policy());
         objects
-    }
-
-    /// The `BackendTrafficPolicy` of the route `route`: each address gets
-    /// as many requests a minute on it as each of `tiers` says, on the
-    /// paths that match its regex, or all of them; 0 is no limit. Envoy
-    /// sees the client's own address: its Service keeps it
-    /// (`externalTrafficPolicy: Local`). Each Envoy counts on its own, and
-    /// each route has its own counters.
-    ///
-    /// It takes the place of the Gateway's policy for the route, so its
-    /// `buffer` is at least the WAF's request buffer. On most routes Envoy
-    /// holds that much of a body for Coraza and streams the rest
-    /// (`LimitOnly`): no cap on a body's size, which would have Envoy hold
-    /// every body whole, in the memory every site shares. Only
-    /// [`ATTACHMENT_ROUTE`] has one, a small one.
-    fn route_policy(&self, route: &str, tiers: &[(u32, Option<&str>)], buffer: Value) -> Value {
-        let rule = |limit: u32, cidr: &str, path: Option<&str>| {
-            let mut select = json!({"sourceCIDR": {"type": "Distinct", "value": cidr}});
-            if let Some(path) = path {
-                select["path"] = json!({"type": "RegularExpression", "value": path});
-            }
-            json!({
-                "clientSelectors": [select],
-                "limit": {"requests": limit, "unit": "Minute"},
-            })
-        };
-        let rules: Vec<Value> = tiers
-            .iter()
-            .copied()
-            .filter(|(limit, _)| *limit > 0)
-            .flat_map(|(limit, path)| ["0.0.0.0/0", "::/0"].map(|cidr| rule(limit, cidr, path)))
-            .collect();
-        let mut spec = json!({
-            "targetRefs": [{
-                "group": "gateway.networking.k8s.io",
-                "kind": "HTTPRoute",
-                "name": route,
-            }],
-            "requestBuffer": buffer,
-        });
-        if !rules.is_empty() {
-            spec["rateLimit"] = json!({"local": {"rules": rules}});
-        }
-        json!({
-            "apiVersion": "gateway.envoyproxy.io/v1alpha1",
-            "kind": "BackendTrafficPolicy",
-            "metadata": {"name": route, "namespace": NAMESPACE},
-            "spec": spec,
-        })
     }
 
     /// The chart values.
@@ -2759,6 +2817,7 @@ mod tests {
             brand: BTreeMap::new(),
             rate_limit: RATE_LIMIT,
             rate_limit_expensive: RATE_LIMIT_EXPENSIVE,
+            rate_limit_anonymous: RATE_LIMIT_ANONYMOUS,
             runtime_class: None,
         }
     }
@@ -3200,6 +3259,20 @@ mod tests {
         assert!(regex("/api/v1/repos/uzcode/uzcode/pulls/303/merge"));
         assert!(regex("/api/v1/repos/uzcode/uzcode/pulls"));
         assert!(!regex("/uzcode/uzcode/pulls"));
+        // By the button, it's a post to the page that compares the branches;
+        // looking at that page stays on the web's own route.
+        let button = rule["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["path"]["value"] == OPEN_PULL)
+            .unwrap();
+        assert_eq!(button["method"], "POST");
+        assert!(
+            regex::Regex::new(&format!("^{OPEN_PULL}$"))
+                .unwrap()
+                .is_match("/uzcode/uzcode/compare/main...wp-148")
+        );
         assert!(!regex("/uzcode/uzcode/pulls/303"));
         assert!(!regex("/uzcode/uzcode/issues/70"));
         assert!(!regex("/uzcode/uzcode/issues/attachments"));
@@ -3240,9 +3313,9 @@ mod tests {
         let rules = web["spec"]["rateLimit"]["local"]["rules"]
             .as_array()
             .unwrap();
-        assert_eq!(rules.len(), 4);
+        assert_eq!(rules.len(), 5);
         assert!(
-            rules
+            rules[..4]
                 .iter()
                 .all(|r| r["clientSelectors"][0]["sourceCIDR"]["type"] == "Distinct")
         );
@@ -3314,6 +3387,7 @@ mod tests {
         let off = Settings {
             rate_limit: 0,
             rate_limit_expensive: 0,
+            rate_limit_anonymous: 0,
             ..settings(None)
         }
         .values();
@@ -3335,6 +3409,87 @@ mod tests {
             .unwrap()
             .clone();
         assert!(files["spec"].get("rateLimit").is_none());
+    }
+
+    #[test]
+    fn who_is_not_signed_in_shares_one_limit_on_history() {
+        let policy = |s: Settings| {
+            s.edge()
+                .into_iter()
+                .find(|o| o["kind"] == "BackendTrafficPolicy" && o["metadata"]["name"] == RELEASE)
+                .unwrap()
+        };
+        let web = policy(settings(None));
+        let rules = web["spec"]["rateLimit"]["local"]["rules"]
+            .as_array()
+            .unwrap();
+        let shared: Vec<&Value> = rules
+            .iter()
+            .filter(|r| r["clientSelectors"][0].get("sourceCIDR").is_none())
+            .collect();
+        // One bucket, whatever the address.
+        assert_eq!(shared.len(), 1);
+        assert_eq!(
+            shared[0]["limit"],
+            json!({"requests": RATE_LIMIT_ANONYMOUS, "unit": "Minute"})
+        );
+        let select = &shared[0]["clientSelectors"][0];
+        let full = |v: &Value| regex::Regex::new(&format!("^{}$", v.as_str().unwrap())).unwrap();
+        let history = full(&select["path"]["value"]);
+        for page in [
+            "/uzcode/uzcode/src/commit/7dfc227547e7/lib?display=source",
+            "/uzcode/uzcode/commits/branch/main",
+            "/uzcode/uzcode/commit/7dfc227547e7",
+            "/uzcode/uzcode/blame/branch/main/README.md",
+            "/uzcode/uzcode/compare/main...dev",
+            "/uzcode/uzcode/graph?page=9",
+        ] {
+            assert!(history.is_match(page), "{page}");
+        }
+        for page in [
+            "/uzcode/uzcode",
+            "/uzcode/uzcode/issues/305",
+            "/uzcode/uzcode/pulls",
+            "/uzcode/uzcode/releases/download/v1/uz.deb",
+            "/uzcode/uzcode.git/info/refs",
+            "/api/v1/repos/uzcode/uzcode/pulls",
+            "/api/v1/repos/uzcode/uzcode/commits/main/status",
+            "/user/login",
+        ] {
+            assert!(!history.is_match(page), "{page}");
+        }
+        // Anyone without a cookie that signs them in, or any cookie at all.
+        let cookie = &select["headers"][0];
+        assert_eq!(cookie["name"], "Cookie");
+        assert_eq!(cookie["invert"], true);
+        let signed_in = full(&cookie["value"]);
+        for c in [
+            "session=4621038b4ba51a68",
+            "lang=en-US; session=4621038b4ba51a68; theme=dark",
+            "persistent=12%3Aabcdef",
+        ] {
+            assert!(signed_in.is_match(c), "{c}");
+        }
+        for c in [
+            "lang=en-US",
+            "persistent=; lang=en-US",
+            "session=",
+            "mysession=1",
+        ] {
+            assert!(!signed_in.is_match(c), "{c}");
+        }
+        // 0 turns this one off, and leaves the others.
+        let off = policy(Settings {
+            rate_limit_anonymous: 0,
+            ..settings(None)
+        });
+        assert_eq!(
+            off["spec"]["rateLimit"]["local"]["rules"]
+                .as_array()
+                .unwrap()
+                .len(),
+            4
+        );
     }
 
     #[test]
