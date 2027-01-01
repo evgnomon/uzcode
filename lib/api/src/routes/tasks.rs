@@ -6,13 +6,13 @@
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 
 use super::task_out;
 use crate::App;
 use crate::error::{AppError, AppResult};
-use crate::extract::Client;
+use crate::extract::{Client, Path};
 use crate::models::{TaskListOut, TaskOut};
 use crate::routes::access::Api;
 

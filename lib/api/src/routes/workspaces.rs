@@ -32,7 +32,7 @@ use std::time::Duration;
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Query, State};
+use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
@@ -49,7 +49,7 @@ use uuid::Uuid;
 use crate::App;
 use crate::environment::EnvironmentId;
 use crate::error::{AppError, AppResult};
-use crate::extract::{Client, JsonBody};
+use crate::extract::{Client, JsonBody, Path};
 use crate::models::{
     BastionOut, ShellTicketOut, WorkspaceClusterOut, WorkspaceIn, WorkspaceListOut, WorkspaceOut,
 };
@@ -281,7 +281,7 @@ async fn ticket(
         ));
     }
     connected(&host)?;
-    let ticket = Ticket::new(client.user_id, host.id, &name);
+    let ticket = Ticket::new(client.user_id, client.environment, host.id, &name);
     Ok(Json(ShellTicketOut {
         ticket: ticket.encode(&app.settings.secret_key),
         expires_at: ticket.expires_at as f64,
@@ -330,7 +330,7 @@ async fn admin_ticket(
                 Some(err.detail.as_str().unwrap_or_default().to_string()),
             ),
         };
-    let ticket = Ticket::admin(client.user_id, host.id, &who);
+    let ticket = Ticket::admin(client.user_id, client.environment, host.id, &who);
     Ok(Json(ShellTicketOut {
         ticket: ticket.encode_for(ADMIN_SHELL, &app.settings.secret_key),
         expires_at: ticket.expires_at as f64,
@@ -360,7 +360,7 @@ async fn close(
     act_on(
         &app,
         &host,
-        Ticket::new(client.user_id, host.id, &name),
+        Ticket::new(client.user_id, client.environment, host.id, &name),
         &act,
     )
     .await?;
@@ -399,7 +399,7 @@ async fn power(
 ) -> AppResult<StatusCode> {
     let (host, _) = host_and_workspace(app, &client.environment, host_id, name).await?;
     connected(&host)?;
-    let ticket = Ticket::new(client.user_id, host.id, name);
+    let ticket = Ticket::new(client.user_id, client.environment, host.id, name);
     act_on(app, &host, ticket, &act).await?;
     tracing::info!(host = %host.id, workspace = %name, act = act.name(), "workspace");
     Ok(StatusCode::NO_CONTENT)
@@ -460,7 +460,7 @@ async fn make(
     act_on(
         &app,
         &host,
-        Ticket::new(client.user_id, host.id, &name),
+        Ticket::new(client.user_id, client.environment, host.id, &name),
         &act,
     )
     .await?;
@@ -530,7 +530,7 @@ async fn act_here(
     ticket: &Ticket,
     act: &Act,
 ) -> AppResult<()> {
-    if link.environment != ticket.environment() {
+    if link.environment != ticket.environment {
         return Err(AppError::not_found("No such workspace on that host."));
     }
     if !app.relay.use_ticket(ticket) {
@@ -579,7 +579,7 @@ async fn act_relayed(
     let link = app.relay.link(&ticket.host_id).ok_or_else(host_gone)?;
     let host = app
         .store
-        .get_host(&ticket.environment(), &ticket.host_id)
+        .get_host(&ticket.environment, &ticket.host_id)
         .await?;
     let name = match host {
         Some(host) => host.name,
@@ -621,7 +621,7 @@ async fn shell(
         },
     };
     if let Some(link) = app.relay.link(&ticket.host_id) {
-        if link.environment != ticket.environment() {
+        if link.environment != ticket.environment {
             return AppError::not_found("No such workspace on that host.").into_response();
         }
         if !app.relay.use_ticket(&ticket) {
@@ -658,7 +658,7 @@ async fn shell(
                 };
                 let bastion = match app
                     .store
-                    .get_host(&ticket.environment(), &ticket.host_id)
+                    .get_host(&ticket.environment, &ticket.host_id)
                     .await
                 {
                     Ok(Some(host)) => host,
@@ -683,7 +683,7 @@ async fn shell(
     }
     let host = match app
         .store
-        .get_host(&ticket.environment(), &ticket.host_id)
+        .get_host(&ticket.environment, &ticket.host_id)
         .await
     {
         Ok(Some(host)) => host,
@@ -1312,6 +1312,37 @@ mod tests {
         let issued = call("POST", ticket_path.clone()).await;
         assert_eq!(issued.status, StatusCode::OK, "{}", issued.body);
         let ticket = issued.body["ticket"].as_str().unwrap().to_string();
+
+        // Someone with a grant in this environment gets one too, by naming
+        // it: the ticket is for a host there, not in their own.
+        let guest = testing::member(&b.store, "guest@example.com").await;
+        testing::let_in(&b.store, &guest, &environment, "admin", None).await;
+        let guests = testing::session(&b.store, &guest).await;
+        let ask = |path: String| {
+            let request = Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("x-api-key", &guests)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let b = b.clone();
+            async move { testing::request_app(&b, request).await }
+        };
+        for own in [
+            ticket_path.clone(),
+            format!("/environments/{guest}{ticket_path}"),
+        ] {
+            let refused: Answer = ask(own).await;
+            assert_eq!(refused.status, StatusCode::NOT_FOUND, "{}", refused.body);
+        }
+        let named: Answer = ask(format!("/environments/{environment}{ticket_path}")).await;
+        assert_eq!(named.status, StatusCode::OK, "{}", named.body);
+        let guests = named.body["ticket"].as_str().unwrap();
+        let of = Ticket::decode(guests, &b.settings.secret_key).unwrap();
+        assert_eq!((of.user_id, of.environment), (guest, environment));
+        // It opens, and the page leaves before it says its size.
+        let shell_url = format!("ws://{b_addr}/workspaces/shell?ticket={guests}");
+        drop(connect_async(&shell_url).await.unwrap());
 
         // The page opens the shell on b, which hands it to a.
         let shell_url = format!("ws://{b_addr}/workspaces/shell?ticket={ticket}");

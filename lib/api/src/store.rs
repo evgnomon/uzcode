@@ -63,7 +63,7 @@ use sqlx::types::Json;
 use uuid::Uuid;
 
 use crate::db::{self, Db, Partition};
-use crate::environment::EnvironmentId;
+use crate::environment::{EnvironmentId, Granted};
 use crate::schema;
 
 /// `value` with LIKE's wildcards taken literally.
@@ -130,9 +130,12 @@ pub struct ApiKeyRecord {
     pub user_id: Uuid,
     pub email: Option<String>,
     pub username: Option<String>,
-    /// The environment its calls are about: the user's first, the only one
-    /// they can have until a call names its own (ADR-0008).
+    /// The environment the call is about (ADR-0008): the one its path names,
+    /// once the route's check has found a grant there, else the user's first.
     pub environment: EnvironmentId,
+    /// An API key's: the one environment it was made for, and works in.
+    /// `None` for a session or a token of IAM's.
+    pub only_in: Option<EnvironmentId>,
     pub label: String,
     pub created_at: f64,
     pub last_used_at: Option<f64>,
@@ -203,6 +206,18 @@ struct ApiKeyRow {
     permissions: Vec<String>,
     legacy: bool,
     touched_at: Option<DateTime<Utc>>,
+    environment_id: Option<EnvironmentId>,
+}
+
+/// A key to write ([`Store::insert_api_key`]).
+struct NewKey<'a> {
+    user_id: &'a Uuid,
+    /// None for a session, which isn't for one environment.
+    environment: Option<&'a EnvironmentId>,
+    label: &'a str,
+    carries: Carries,
+    expires_at: Option<DateTime<Utc>>,
+    touched_at: Option<DateTime<Utc>>,
 }
 
 impl ApiKeyRow {
@@ -213,6 +228,7 @@ impl ApiKeyRow {
             email: who.email.clone(),
             username: who.username.clone(),
             environment: EnvironmentId::first_of(&self.user_id),
+            only_in: self.environment_id.filter(|_| !self.session),
             label: self.label,
             created_at: ts(self.created_at),
             last_used_at: self.last_used_at.map(ts),
@@ -556,20 +572,27 @@ impl Store {
     // map. The reverse direction — a user's own keys — goes through the
     // `user_api_keys` index, which lives with the user.
 
-    /// An API key carrying `permissions` and no more, running out at
-    /// `expires_at` if given. Checking that its user holds them is the
-    /// caller's.
+    /// An API key for `environment` alone, carrying `permissions` and no
+    /// more, running out at `expires_at` if given. Checking that its user
+    /// holds them, and has a grant there, is the caller's.
     pub async fn issue_api_key(
         &self,
         user_id: &Uuid,
+        environment: &EnvironmentId,
         label: &str,
         permissions: &iam::Permissions,
         expires_at: Option<DateTime<Utc>>,
     ) -> Result<String> {
         let api_key = token_urlsafe();
-        let carries = Carries::Only(permissions.clone());
-        self.insert_api_key(user_id, &hash(&api_key), label, &carries, expires_at, None)
-            .await?;
+        let key = NewKey {
+            user_id,
+            environment: Some(environment),
+            label,
+            carries: Carries::Only(permissions.clone()),
+            expires_at,
+            touched_at: None,
+        };
+        self.insert_api_key(&hash(&api_key), key).await?;
         Ok(api_key)
     }
 
@@ -584,59 +607,53 @@ impl Store {
         touched_at: Option<DateTime<Utc>>,
     ) -> Result<String> {
         let token = token_urlsafe();
-        self.insert_api_key(
+        let session = NewKey {
             user_id,
-            &hash(&token),
-            "session",
-            &Carries::All,
-            Some(expires_at),
+            environment: None,
+            label: "session",
+            carries: Carries::All,
+            expires_at: Some(expires_at),
             touched_at,
-        )
-        .await?;
+        };
+        self.insert_api_key(&hash(&token), session).await?;
         Ok(token)
     }
 
     /// Write a key by its hash; one already there is left as it is.
-    pub(crate) async fn insert_api_key(
-        &self,
-        user_id: &Uuid,
-        key_hash: &str,
-        label: &str,
-        carries: &Carries,
-        expires_at: Option<DateTime<Utc>>,
-        touched_at: Option<DateTime<Utc>>,
-    ) -> Result<()> {
+    async fn insert_api_key(&self, key_hash: &str, key: NewKey<'_>) -> Result<()> {
         let now = Utc::now();
-        let (session, permissions): (bool, Vec<&String>) = match carries {
+        let (session, permissions): (bool, Vec<&String>) = match &key.carries {
             Carries::All => (true, Vec::new()),
             Carries::Only(chosen) => (false, chosen.iter().collect()),
         };
         let keys = self.pool_for_key(schema::API_KEYS, key_hash).await?;
         sqlx::query(
             "INSERT INTO api_keys
-                 (key_hash, user_id, label, created_at, expires_at, session, permissions, touched_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (key_hash) DO NOTHING",
+                 (key_hash, user_id, label, created_at, expires_at, session, permissions,
+                  touched_at, environment_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (key_hash) DO NOTHING",
         )
         .bind(key_hash)
-        .bind(user_id)
-        .bind(label)
+        .bind(key.user_id)
+        .bind(key.label)
         .bind(now)
-        .bind(expires_at)
+        .bind(key.expires_at)
         .bind(session)
         .bind(permissions)
-        .bind(touched_at.filter(|_| session))
+        .bind(key.touched_at.filter(|_| session))
+        .bind(key.environment)
         .execute(&keys)
         .await?;
 
         // Index second: a crash in between leaves a working key that does not
         // show up in listings, whereas the other order would list a key that
         // cannot be authenticated with and cannot be revoked either.
-        let index = self.pool_for_user(user_id).await?;
+        let index = self.pool_for_user(key.user_id).await?;
         sqlx::query(
             "INSERT INTO user_api_keys (user_id, key_hash, created_at) VALUES ($1, $2, $3)
              ON CONFLICT DO NOTHING",
         )
-        .bind(user_id)
+        .bind(key.user_id)
         .bind(key_hash)
         .bind(now)
         .execute(&index)
@@ -651,7 +668,7 @@ impl Store {
             "UPDATE api_keys SET last_used_at = $2
              WHERE key_hash = $1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > $2)
              RETURNING key_hash, user_id, label, created_at, last_used_at, expires_at, session,
-                       permissions, legacy, touched_at",
+                       permissions, legacy, touched_at, environment_id",
         )
         .bind(&key_hash)
         .bind(Utc::now())
@@ -685,6 +702,7 @@ impl Store {
             email: who.email,
             username: who.username,
             environment: EnvironmentId::first_of(user_id),
+            only_in: None,
             label: "IAM access token".into(),
             created_at: ts(Utc::now()),
             last_used_at: None,
@@ -697,7 +715,8 @@ impl Store {
         }))
     }
 
-    /// This user's live keys, not their sessions, read through the `user_api_keys` index.
+    /// This user's live keys in every environment, not their sessions, read
+    /// through the `user_api_keys` index.
     ///
     /// The index says *which* keys exist; each key's own row — label, last
     /// use, whether it is revoked — is on the instance its hash resolves to,
@@ -735,7 +754,7 @@ impl Store {
             let keys = self.db.pool(&key_partition).await?;
             let rows: Vec<ApiKeyRow> = sqlx::query_as(
                 "SELECT key_hash, user_id, label, created_at, last_used_at, expires_at, session,
-                        permissions, legacy, touched_at
+                        permissions, legacy, touched_at, environment_id
                    FROM api_keys
                   WHERE key_hash = ANY($1) AND user_id = $2 AND revoked_at IS NULL
                     AND NOT session AND (expires_at IS NULL OR expires_at > $3)",
@@ -788,6 +807,80 @@ impl Store {
         .execute(&keys)
         .await?;
         Ok(revoked.rows_affected() > 0)
+    }
+
+    // -- Environments (partitioned on their id) ---------------------------
+    // A grant lives with its environment. `user_environments`, which lives
+    // with the user, says where to look for theirs; only the grant opens one.
+
+    /// Whether `user_id` has a grant in `environment` now, whatever the role.
+    async fn has_grant(&self, user_id: &Uuid, environment: &EnvironmentId) -> Result<bool> {
+        let pool = self.pool_for_environment(environment).await?;
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM environment_grants
+              WHERE environment_id = $1 AND user_id = $2 AND (until IS NULL OR until > $3))",
+        )
+        .bind(environment)
+        .bind(user_id)
+        .bind(Utc::now())
+        .fetch_one(&pool)
+        .await?)
+    }
+
+    /// The environments `user_id` has a grant in now, by name.
+    pub async fn environments_of(&self, user_id: &Uuid) -> Result<Vec<Granted>> {
+        let users = self.pool_for_user(user_id).await?;
+        let ids: Vec<EnvironmentId> =
+            sqlx::query_scalar("SELECT environment_id FROM user_environments WHERE user_id = $1")
+                .bind(user_id)
+                .fetch_all(&users)
+                .await?;
+        let mut by_partition: Vec<(Partition, Vec<Uuid>)> = Vec::new();
+        for id in ids {
+            let partition = self.db.partition_for_environment(&id).await?;
+            match by_partition.iter_mut().find(|(p, _)| *p == partition) {
+                Some((_, group)) => group.push(*id.as_uuid()),
+                None => by_partition.push((partition, vec![*id.as_uuid()])),
+            }
+        }
+        let mut granted = Vec::new();
+        for (partition, group) in by_partition {
+            let pool = self.db.pool(&partition).await?;
+            let rows: Vec<Granted> = sqlx::query_as(
+                "SELECT e.id, e.name, array_agg(g.role ORDER BY g.role) AS roles
+                   FROM environments e JOIN environment_grants g ON g.environment_id = e.id
+                  WHERE e.id = ANY($1) AND g.user_id = $2 AND (g.until IS NULL OR g.until > $3)
+                  GROUP BY e.id, e.name",
+            )
+            .bind(&group)
+            .bind(user_id)
+            .bind(Utc::now())
+            .fetch_all(&pool)
+            .await?;
+            granted.extend(rows);
+        }
+        granted.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(granted)
+    }
+
+    /// The environment called `named`, its id or its name, if `user_id` has a
+    /// grant there. `None` says no more than that: not whether it exists.
+    pub async fn environment_named(
+        &self,
+        user_id: &Uuid,
+        named: &str,
+    ) -> Result<Option<EnvironmentId>> {
+        if let Ok(id) = named.parse::<EnvironmentId>()
+            && self.has_grant(user_id, &id).await?
+        {
+            return Ok(Some(id));
+        }
+        Ok(self
+            .environments_of(user_id)
+            .await?
+            .into_iter()
+            .find(|e| e.name.as_deref() == Some(named))
+            .map(|e| e.id))
     }
 
     // -- Tokens routed by their shard prefix ------------------------------

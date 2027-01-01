@@ -19,7 +19,7 @@
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{AppendHeaders, IntoResponse, Redirect, Response};
 use base64::Engine;
@@ -31,12 +31,12 @@ use serde_json::json;
 use crate::App;
 use crate::config::Settings;
 use crate::error::{AppError, AppResult};
-use crate::extract::{Client, JsonBody, SESSION_COOKIE, cookie, credential};
+use crate::extract::{Client, JsonBody, Path, SESSION_COOKIE, cookie, credential};
 use crate::models::{ApiKeyCreateIn, ApiKeyCreateOut, ApiKeyListOut, ApiKeyOut, MeOut};
 use crate::oidc::s256;
 use crate::routes::access::{Api, Need};
 use crate::routes::account::set_cookie;
-use crate::store::{Carries, token_urlsafe};
+use crate::store::{ApiKeyRecord, Carries, token_urlsafe};
 
 /// Where IAM sends a login back to.
 pub const CALLBACK_PATH: &str = "/auth/callback";
@@ -257,7 +257,8 @@ async fn logout(State(app): State<Arc<App>>, headers: HeaderMap) -> AppResult<Re
         .into_response())
 }
 
-/// A key carrying the permissions asked for, each one the caller has now:
+/// A key for the environment the call is about, carrying the permissions
+/// asked for, each one the caller has now:
 /// with a key, that's what the key may do, so a key never makes one that
 /// can do more than itself.
 async fn create_api_key(
@@ -279,6 +280,7 @@ async fn create_api_key(
         .store
         .issue_api_key(
             &client.user_id,
+            &client.environment,
             &payload.label,
             &permissions,
             payload.expires_at,
@@ -296,6 +298,7 @@ async fn create_api_key(
         created_at: created.created_at,
         permissions: permissions.into_iter().collect(),
         expires_at: created.expires_at,
+        environment: client.environment.to_string(),
     }))
 }
 
@@ -333,11 +336,18 @@ fn chosen(caller: &Client, asked: &[String]) -> AppResult<iam::Permissions> {
     Ok(permissions)
 }
 
+/// The caller's keys in the environment the call is about.
+async fn keys_there(app: &App, client: &ApiKeyRecord) -> AppResult<Vec<ApiKeyRecord>> {
+    let mut keys = app.store.list_api_keys(&client.user_id).await?;
+    keys.retain(|key| key.only_in == Some(client.environment));
+    Ok(keys)
+}
+
 async fn list_api_keys(
     State(app): State<Arc<App>>,
     Client(client, _): Client,
 ) -> AppResult<Json<ApiKeyListOut>> {
-    let keys = app.store.list_api_keys(&client.user_id).await?;
+    let keys = keys_there(&app, &client).await?;
     Ok(Json(ApiKeyListOut {
         api_keys: keys
             .into_iter()
@@ -352,6 +362,7 @@ async fn list_api_keys(
                 },
                 expires_at: key.expires_at,
                 legacy: key.legacy,
+                environment: client.environment.to_string(),
             })
             .collect(),
     }))
@@ -364,10 +375,12 @@ async fn revoke_api_key(
 ) -> AppResult<StatusCode> {
     // The id of an API key is its hash — what routes to the instance holding
     // it. See schema::API_KEYS.
-    if !app
-        .store
-        .revoke_api_key_for_user(&client.user_id, &key_id)
-        .await?
+    let there = keys_there(&app, &client).await?;
+    if !there.iter().any(|key| key.id == key_id)
+        || !app
+            .store
+            .revoke_api_key_for_user(&client.user_id, &key_id)
+            .await?
     {
         return Err(AppError::not_found("API key not found"));
     }

@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -33,7 +33,7 @@ use uuid::Uuid;
 
 use crate::App;
 use crate::error::{AppError, AppResult};
-use crate::extract::Client;
+use crate::extract::{Client, Path};
 use crate::relay::{Act, Ticket};
 use crate::routes::access::Api;
 use crate::routes::hosts::online_window;
@@ -193,7 +193,7 @@ async fn rotate(
     act_on(
         &app,
         &host,
-        Ticket::new(client.user_id, host.id, &group),
+        Ticket::new(client.user_id, client.environment, host.id, &group),
         &act,
     )
     .await?;

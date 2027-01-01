@@ -18,20 +18,39 @@
 //!
 //! A missing permission is a 403 that names it
 //! ([`AppError::missing`](crate::error::AppError::missing)).
+//!
+//! And which environment a call is about (ADR-0008). A route that takes a
+//! permission is over an environment's things, so [`Api`] adds it twice: at
+//! `/environments/{environment}` and its path, for the environment named
+//! there by id or by name, and at its path alone, the old address, for the
+//! caller's first environment, until no client uses those. The ones that have
+//! no environment are on a short list, [`WITHOUT_ENVIRONMENT`]; any other
+//! route gets one without asking for it, so none is forgotten.
+//!
+//! The environment is checked before the permission, and both before the
+//! handler, which finds the environment in its [`Client`]:
+//!
+//! - one that isn't there, or that the caller has no grant in, is a 404, the
+//!   same for both;
+//! - an API key is for one environment, and a 403 in any other.
+//!
+//! A host calling with its own secret names none: it's in the one it was
+//! enrolled in.
 
 use std::sync::Arc;
 
-use axum::Router;
 use axum::extract::{Request, State};
 use axum::handler::Handler;
 use axum::http::{HeaderMap, Method};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodFilter, MethodRouter, on};
+use axum::{RequestExt, Router};
 
 use crate::App;
-use crate::error::AppResult;
-use crate::extract::{Client, credential, iam_token};
+use crate::environment::EnvironmentId;
+use crate::error::{AppError, AppResult};
+use crate::extract::{Client, EnvironmentNamed, credential, iam_token};
 
 /// What a route needs from its caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,14 +117,53 @@ pub const SIGNED_IN: &[(&str, &str)] = &[
     ("GET", "/account"),
     ("GET", "/auth/me"),
     ("POST", "/auth/logout"),
+    // The environments they have a grant in.
+    ("GET", "/environments"),
 ];
 
-/// A route and what it needs.
+/// What takes a permission and is over no environment's things, each path
+/// with everything under it.
+pub const WITHOUT_ENVIRONMENT: &[&str] = &[
+    // A person's own: the passkeys they'd confirm an admin shell with.
+    "/account",
+    // There's one board for the whole deployment until each environment has
+    // its own (WP-102).
+    "/work",
+    // Staff's, which the edge keeps off the internet by this address
+    // (ADR-0001's `staff` zone, `API_STAFF_PATHS` in lib/uz). It goes off
+    // this list once the edge hides the one under an environment as well:
+    // [`check`] refuses a staff route that isn't on it.
+    "/servers/sync",
+];
+
+/// What stands in front of a route's path to name its environment.
+const NAMED: &str = "/environments/{environment}";
+
+/// Which environment a route is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// None: it's on one of the lists.
+    Nowhere,
+    /// The caller's first: an old address, which names none.
+    First,
+    /// The one its path names.
+    Named,
+}
+
+fn without_environment(path: &str) -> bool {
+    WITHOUT_ENVIRONMENT.iter().any(|listed| {
+        path.strip_prefix(listed)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
+}
+
+/// A route, what it needs and which environment it's about.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Route {
     pub method: Method,
-    pub path: &'static str,
+    pub path: String,
     pub need: Need,
+    pub place: Place,
 }
 
 /// The API's routes, each with what it needs.
@@ -160,7 +218,9 @@ impl Api {
     }
 
     /// Add `handler` at `method path`, to be put behind the check for
-    /// `need`.
+    /// `need`, and under an environment's address too when it's over an
+    /// environment's things. There it takes a user with the permission, also
+    /// where a host may call the old address: a host names no environment.
     ///
     /// # Panics
     ///
@@ -175,8 +235,27 @@ impl Api {
             panic!("{why}");
         }
         let filter = MethodFilter::try_from(method.clone()).expect("a method axum routes");
-        self.routes
-            .push((Route { method, path, need }, on(filter, handler)));
+        let endpoint = on(filter, handler);
+        let mut place = Place::Nowhere;
+        if let Some(permission) = need.permission()
+            && !without_environment(path)
+        {
+            place = Place::First;
+            let named = Route {
+                method: method.clone(),
+                path: format!("{NAMED}{path}"),
+                need: Need::Permission(permission),
+                place: Place::Named,
+            };
+            self.routes.push((named, endpoint.clone()));
+        }
+        let route = Route {
+            method,
+            path: path.to_string(),
+            need,
+            place,
+        };
+        self.routes.push((route, endpoint));
         self
     }
 
@@ -193,11 +272,11 @@ impl Api {
             .fold(Router::new(), |router, (route, mut endpoint)| {
                 if route.need.permission().is_some() {
                     endpoint = endpoint.route_layer(middleware::from_fn_with_state(
-                        (app.clone(), route.need),
+                        (app.clone(), route.need, route.place),
                         guard,
                     ));
                 }
-                router.route(route.path, endpoint)
+                router.route(&route.path, endpoint)
             })
     }
 }
@@ -215,20 +294,29 @@ pub fn check(method: &Method, path: &str, need: Need) -> Result<(), String> {
         Need::Permission(p) | Need::PermissionOrHost(p) if iam::permission(p).is_none() => Err(
             format!("{method} {path} needs {p}, which lib/iam doesn't know"),
         ),
+        Need::Permission(p) | Need::PermissionOrHost(p)
+            if iam::staff_only(p) && !without_environment(path) =>
+        {
+            Err(format!(
+                "{method} {path} is for staff, and the edge doesn't hide its address under an \
+                 environment: put it on routes::access::WITHOUT_ENVIRONMENT"
+            ))
+        }
         _ => Ok(()),
     }
 }
 
 /// The check in front of a route that names a permission: the caller, who
-/// has to hold it. The caller goes on to the handler in the request's
-/// extensions, so it isn't looked up twice.
+/// has to have a grant in its environment and hold the permission. The
+/// caller goes on to the handler in the request's extensions, so it isn't
+/// looked up twice.
 ///
 /// A call to a route of ADR-0001's `staff` zone ([`iam::staff_only`], #185)
 /// goes in the audit log too, let through or not: who, what, from where
 /// (as the edge saw it) and how it went. The edge serves those routes only
 /// to the mesh; this is the record of what came through.
 async fn guard(
-    State((app, need)): State<(Arc<App>, Need)>,
+    State((app, need, place)): State<(Arc<App>, Need, Place)>,
     mut request: Request,
     next: Next,
 ) -> Response {
@@ -237,7 +325,14 @@ async fn guard(
         .filter(|p| iam::staff_only(p))
         .map(|permission| Audit::of(permission, &request));
     let mut who = None;
-    let response = match caller(&app, need, request.headers()).await {
+    let named = match place {
+        Place::Named => match request.extract_parts::<EnvironmentNamed>().await {
+            Ok(EnvironmentNamed(named)) => Some(named),
+            Err(err) => return err.into_response(),
+        },
+        Place::Nowhere | Place::First => None,
+    };
+    let response = match caller(&app, need, place, named.as_deref(), request.headers()).await {
         Ok(Some(client)) => {
             who = Some(Audit::who(&client));
             request.extensions_mut().insert(client);
@@ -308,9 +403,16 @@ impl Audit {
     }
 }
 
-/// The caller of a request to a route needing `need`, once it's checked;
-/// `None` for a host calling with its own secret where that's enough.
-async fn caller(app: &App, need: Need, headers: &HeaderMap) -> AppResult<Option<Client>> {
+/// The caller of a request to a route needing `need`, about the environment
+/// `named` or the one at `place`, once it's checked; `None` for a host
+/// calling with its own secret where that's enough.
+async fn caller(
+    app: &App,
+    need: Need,
+    place: Place,
+    named: Option<&str>,
+    headers: &HeaderMap,
+) -> AppResult<Option<Client>> {
     let Some(permission) = need.permission() else {
         return Ok(None);
     };
@@ -320,9 +422,35 @@ async fn caller(app: &App, need: Need, headers: &HeaderMap) -> AppResult<Option<
     {
         return Ok(None);
     }
-    let client = Client::of(app, headers).await?;
+    let mut client = Client::of(app, headers).await?;
+    if place != Place::Nowhere {
+        client.0.environment = environment(app, &client, named).await?;
+    }
     client.require(permission)?;
     Ok(Some(client))
+}
+
+/// The environment `client`'s call is about, the one `named` or else their
+/// first, if they may be in it with what they called with.
+async fn environment(
+    app: &App,
+    Client(client, _): &Client,
+    named: Option<&str>,
+) -> AppResult<EnvironmentId> {
+    let environment = match named {
+        Some(named) => app
+            .store
+            .environment_named(&client.user_id, named)
+            .await?
+            .ok_or_else(AppError::no_environment)?,
+        None => EnvironmentId::first_of(&client.user_id),
+    };
+    // Said only to someone with a grant here: to anyone else it's a 404,
+    // whatever they call with.
+    if client.only_in.is_some_and(|only| only != environment) {
+        return Err(AppError::other_environment());
+    }
+    Ok(environment)
 }
 
 #[cfg(test)]
@@ -337,16 +465,16 @@ mod tests {
     use crate::store::NewServer;
     use crate::testing::{self, Answer};
 
-    /// A route's path with each parameter filled in with something that
-    /// names nothing.
-    fn filled(path: &str) -> String {
+    const NOTHING: &str = "00000000-0000-0000-0000-000000000000";
+
+    /// A route's path about `environment`, with each other parameter filled
+    /// in with something that names nothing.
+    fn filled(path: &str, environment: &str) -> String {
         path.split('/')
-            .map(|part| {
-                if part.starts_with('{') {
-                    "00000000-0000-0000-0000-000000000000"
-                } else {
-                    part
-                }
+            .map(|part| match part {
+                "{environment}" => environment,
+                part if part.starts_with('{') => NOTHING,
+                part => part,
             })
             .collect::<Vec<_>>()
             .join("/")
@@ -378,7 +506,8 @@ mod tests {
         let api = api();
         let routes: Vec<&Route> = api.routes().collect();
         for route in &routes {
-            if let Err(why) = check(&route.method, route.path, route.need) {
+            let path = route.path.strip_prefix(NAMED).unwrap_or(&route.path);
+            if let Err(why) = check(&route.method, path, route.need) {
                 panic!("{why}");
             }
         }
@@ -411,6 +540,52 @@ mod tests {
         assert_eq!(need("GET", "/account"), Need::SignedIn);
     }
 
+    /// Everything that takes a permission has an address that names its
+    /// environment, but for what's listed, and the list names only routes
+    /// there are.
+    #[test]
+    fn every_route_names_an_environment_or_is_listed() {
+        let api = api();
+        let routes: Vec<&Route> = api.routes().collect();
+        for route in &routes {
+            let what = format!("{} {}", route.method, route.path);
+            let named = routes
+                .iter()
+                .find(|r| r.method == route.method && r.path == format!("{NAMED}{}", route.path));
+            match route.place {
+                Place::Named => assert!(route.path.starts_with(NAMED), "{what}"),
+                Place::First => {
+                    let named = named.unwrap_or_else(|| panic!("{what} names no environment"));
+                    assert_eq!(named.place, Place::Named, "{what}");
+                    let permission = route.need.permission().unwrap();
+                    assert_eq!(named.need, Need::Permission(permission), "{what}");
+                }
+                Place::Nowhere => {
+                    assert!(named.is_none(), "{what}");
+                    let listed = without_environment(&route.path);
+                    assert!(listed || route.need.permission().is_none(), "{what}");
+                }
+            }
+        }
+        for listed in WITHOUT_ENVIRONMENT {
+            assert!(
+                routes
+                    .iter()
+                    .any(|r| r.need.permission().is_some() && r.path.starts_with(listed)),
+                "{listed} is listed, but no such route is"
+            );
+        }
+        // `/work` isn't the start of every word.
+        assert!(!without_environment("/workspaces"));
+        assert!(without_environment("/work/{key}"));
+    }
+
+    #[test]
+    #[should_panic(expected = "the edge doesn't hide its address")]
+    fn a_staff_route_gets_no_address_the_edge_doesnt_hide() {
+        let _ = Api::new().post("/catalog", "catalog.sync", || async {});
+    }
+
     #[test]
     #[should_panic(expected = "isn't on the public list")]
     fn a_route_naming_no_permission_wont_build() {
@@ -441,10 +616,13 @@ mod tests {
         let app = &t.app;
         let store = &app.store;
         let new = testing::user(store, "new@example.com").await;
+        let news = new.to_string();
         let new = testing::session(store, &new).await;
         let member = testing::member(store, "member@example.com").await;
+        let members = member.to_string();
         let member = testing::session(store, &member).await;
         let staff = testing::user(store, "staff@example.com").await;
+        let staffs = staff.to_string();
         let pool = store.pool_for_user(&staff).await.unwrap();
         iam::join_group(&pool, &staff, "staff", "test")
             .await
@@ -457,13 +635,15 @@ mod tests {
             let Some(permission) = route.need.permission() else {
                 continue;
             };
-            let (method, path) = (&route.method, filled(route.path));
+            let method = &route.method;
+            // Each in their own environment, where the path names one.
+            let path = |environment: &str| filled(&route.path, environment);
             let what = format!("{method} {}", route.path);
 
-            let nobody = call(app, method, &path, None, None).await;
+            let nobody = call(app, method, &path(&news), None, None).await;
             assert_eq!(nobody.status, StatusCode::UNAUTHORIZED, "{what}");
 
-            let answer = call(app, method, &path, Some(&new), None).await;
+            let answer = call(app, method, &path(&news), Some(&new), None).await;
             assert_eq!(answer.status, StatusCode::FORBIDDEN, "{what}");
             assert_eq!(answer.body["missing"], permission, "{what}");
             let detail = answer.body["detail"].as_str().unwrap();
@@ -472,7 +652,7 @@ mod tests {
             // Work packages take a work role (ADR-0005), which neither a
             // membership nor staff carry; routes::work checks who gets in.
             let work = permission.starts_with("work.");
-            let answer = call(app, method, &path, Some(&member), None).await;
+            let answer = call(app, method, &path(&members), Some(&member), None).await;
             if permission == "catalog.sync" || work {
                 assert_eq!(answer.status, StatusCode::FORBIDDEN, "{what}");
                 assert_eq!(answer.body["missing"], permission);
@@ -484,13 +664,13 @@ mod tests {
                     answer.body
                 );
             }
-            let answer = call(app, method, &path, Some(&untouched), None).await;
+            let answer = call(app, method, &path(&staffs), Some(&untouched), None).await;
             if permission == "catalog.sync" {
                 assert_eq!(answer.status, StatusCode::FORBIDDEN, "{what}");
                 assert_eq!(answer.body["missing"], "catalog.sync");
                 assert_eq!(answer.body["passkey"], true, "{}", answer.body);
             }
-            let answer = call(app, method, &path, Some(&staff), None).await;
+            let answer = call(app, method, &path(&staffs), Some(&staff), None).await;
             if work {
                 assert_eq!(answer.status, StatusCode::FORBIDDEN, "{what}");
                 assert_eq!(answer.body["missing"], permission);
@@ -510,6 +690,254 @@ mod tests {
             let answer = call(app, &Method::GET, path, Some(&new), None).await;
             assert_eq!(answer.status, StatusCode::OK, "{path}: {}", answer.body);
         }
+    }
+
+    /// Every address that names an environment is a 404 without a grant
+    /// there, the same one as for an environment that isn't there, whatever
+    /// the caller holds elsewhere and whatever they call with.
+    #[tokio::test]
+    async fn an_environment_isnt_there_without_a_grant() {
+        let Some(t) = testing::app(|_| {}).await else {
+            return;
+        };
+        let app = &t.app;
+        let store = &app.store;
+        let ada = uuid::Uuid::new_v4();
+        store
+            .mirror(&ada, Some("ada@example.com"), Some("ada"))
+            .await
+            .unwrap();
+        testing::grant(store, &ada, "member").await;
+        let adas = EnvironmentId::first_of(&ada);
+
+        // Others: a member; one whose grant there ended; staff who just
+        // touched their passkey; and keys and tokens of theirs.
+        let bob = testing::member(store, "bob@example.com").await;
+        let late = testing::member(store, "late@example.com").await;
+        let ended = chrono::Utc::now() - chrono::Duration::minutes(1);
+        testing::let_in(store, &late, &adas, "owner", Some(ended)).await;
+        let staff = testing::member(store, "staff@example.com").await;
+        let pool = store.pool_for_user(&staff).await.unwrap();
+        iam::join_group(&pool, &staff, "staff", "test")
+            .await
+            .unwrap();
+        let everything: Vec<&str> = api()
+            .routes()
+            .filter(|r| r.place == Place::Named)
+            .filter_map(|r| r.need.permission())
+            .collect();
+        let others = [
+            ("bob", testing::session(store, &bob).await),
+            ("bob's key", testing::key(store, &bob, &everything).await),
+            ("late", testing::session(store, &late).await),
+            ("staff", testing::touched_session(store, &staff).await),
+        ];
+
+        let mut checked = 0;
+        for route in api().routes().filter(|r| r.place == Place::Named) {
+            let what = format!("{} {}", route.method, route.path);
+            for (who, key) in &others {
+                let missing = filled(&route.path, NOTHING);
+                let missing = call(app, &route.method, &missing, Some(key), None).await;
+                assert_eq!(missing.status, StatusCode::NOT_FOUND, "{what} by {who}");
+                let no = AppError::no_environment().detail;
+                assert_eq!(missing.body["detail"], no, "{what} by {who}");
+                for named in [ada.to_string(), "ada".into(), "nobody".into()] {
+                    let path = filled(&route.path, &named);
+                    let refused = call(app, &route.method, &path, Some(key), None).await;
+                    let what = format!("{what} in {named} by {who}");
+                    assert_eq!(refused.status, missing.status, "{what}");
+                    assert_eq!(refused.body, missing.body, "{what}");
+                    assert_eq!(refused.headers, missing.headers, "{what}");
+                }
+            }
+            checked += 1;
+        }
+        assert!(checked > 20, "only {checked} routes name an environment");
+
+        // Ada herself is in it, by id and by name.
+        let session = testing::session(store, &ada).await;
+        for named in [ada.to_string(), "ada".into()] {
+            let path = format!("/environments/{named}/hosts");
+            let hers = call(app, &Method::GET, &path, Some(&session), None).await;
+            assert_eq!(hers.status, StatusCode::OK, "{named}: {}", hers.body);
+        }
+        // A token of IAM's goes where its user has a grant, too.
+        let token = testing::access_token(&bob, "uzcode-console", &["hosts.list"]);
+        for (environment, status) in [(ada, StatusCode::NOT_FOUND), (bob, StatusCode::OK)] {
+            let request = Request::get(format!("/environments/{environment}/hosts"))
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(testing::request_app(app, request).await.status, status);
+        }
+    }
+
+    /// Every address that names an environment answers as the old one does,
+    /// in the caller's own.
+    #[tokio::test]
+    async fn the_old_addresses_are_your_first_environment() {
+        let Some(t) = testing::app(|_| {}).await else {
+            return;
+        };
+        let app = &t.app;
+        let ada = testing::member(&app.store, "ada@example.com").await;
+        let key = testing::session(&app.store, &ada).await;
+        for route in api().routes().filter(|r| r.place == Place::First) {
+            // Each makes something new.
+            if route.path == "/hosts/enrollments" {
+                continue;
+            }
+            let what = format!("{} {}", route.method, route.path);
+            let old = filled(&route.path, "");
+            let named = filled(&format!("{NAMED}{}", route.path), &ada.to_string());
+            let old = call(app, &route.method, &old, Some(&key), None).await;
+            let named = call(app, &route.method, &named, Some(&key), None).await;
+            assert_ne!(old.status, StatusCode::INTERNAL_SERVER_ERROR, "{what}");
+            assert_eq!(named.status, old.status, "{what}: {}", named.body);
+            assert_eq!(named.body, old.body, "{what}");
+        }
+    }
+
+    /// With a grant in someone's environment, a call about it works on what's
+    /// in there, and a call about one's own doesn't. A key is for the one it
+    /// was made in.
+    #[tokio::test]
+    async fn a_key_works_in_its_own_environment_alone() {
+        let Some(t) = testing::app(|_| {}).await else {
+            return;
+        };
+        let app = &t.app;
+        let store = &app.store;
+        let ada = testing::member(store, "ada@example.com").await;
+        let bob = testing::member(store, "bob@example.com").await;
+        testing::let_in(store, &bob, &EnvironmentId::first_of(&ada), "admin", None).await;
+        let session = testing::session(store, &bob).await;
+        let (at_adas, at_bobs) = (
+            format!("/environments/{ada}"),
+            format!("/environments/{bob}"),
+        );
+
+        let mut keys = Vec::new();
+        for at in [&at_adas, &at_bobs] {
+            let asked = json!({"label": "k", "permissions":
+                ["hosts.list", "hosts.enroll", "hosts.delete", "api_keys.manage"]});
+            let path = format!("{at}/auth/api-keys");
+            let made = call(app, &Method::POST, &path, Some(&session), Some(asked)).await;
+            assert_eq!(made.status, StatusCode::OK, "{}", made.body);
+            assert_eq!(made.body["environment"], at["/environments/".len()..]);
+            let id = made.body["id"].as_str().unwrap().to_string();
+            keys.push((made.body["api_key"].as_str().unwrap().to_string(), id));
+        }
+        let [(adas, adas_id), (bobs, bobs_id)] = &keys[..] else {
+            unreachable!()
+        };
+
+        // Each in its own, and a 403 in the other, which bob may be in.
+        for route in api().routes().filter(|r| r.place == Place::Named) {
+            let what = format!("{} {}", route.method, route.path);
+            for (key, elsewhere) in [(adas, bob), (bobs, ada)] {
+                let path = filled(&route.path, &elsewhere.to_string());
+                let refused = call(app, &route.method, &path, Some(key), None).await;
+                assert_eq!(refused.status, StatusCode::FORBIDDEN, "{what}");
+                let why = AppError::other_environment().detail;
+                assert_eq!(refused.body, json!({"detail": why}), "{what}");
+            }
+        }
+        // The old addresses are bob's first environment, so not for a key of
+        // ada's.
+        let old = call(app, &Method::GET, "/hosts", Some(adas), None).await;
+        assert_eq!(old.status, StatusCode::FORBIDDEN, "{}", old.body);
+        let old = call(app, &Method::GET, "/hosts", Some(bobs), None).await;
+        assert_eq!(old.status, StatusCode::OK, "{}", old.body);
+
+        // A host enrolled with ada's key is in ada's.
+        let path = format!("{at_adas}/hosts/enrollments");
+        let enrolled = call(app, &Method::POST, &path, Some(adas), None).await;
+        assert_eq!(enrolled.status, StatusCode::OK, "{}", enrolled.body);
+        let machine = json!({"token": enrolled.body["token"], "name": "h", "machine_id": "m"});
+        let host = call(app, &Method::POST, "/hosts/register", None, Some(machine)).await;
+        assert_eq!(host.status, StatusCode::OK, "{}", host.body);
+        let host_id = host.body["id"].as_str().unwrap();
+        for (at, total) in [(&at_adas, 1), (&at_bobs, 0)] {
+            let path = format!("{at}/hosts");
+            let listed = call(app, &Method::GET, &path, Some(&session), None).await;
+            assert_eq!(listed.body["total"], total, "{at}");
+            let path = format!("{at}/auth/api-keys");
+            let listed = call(app, &Method::GET, &path, Some(&session), None).await;
+            let listed = listed.body["api_keys"].as_array().unwrap();
+            assert_eq!(listed.len(), 1, "{at}");
+        }
+        // Its secret names no environment, not even its own.
+        let secret = host.body["secret"].as_str().unwrap();
+        for (path, status) in [
+            (path, StatusCode::UNAUTHORIZED),
+            ("/hosts/enrollments".into(), StatusCode::OK),
+        ] {
+            let request = Request::post(&path)
+                .header("authorization", format!("Bearer {secret}"))
+                .body(Body::empty())
+                .unwrap();
+            let answer = testing::request_app(app, request).await;
+            assert_eq!(answer.status, status, "{path}: {}", answer.body);
+        }
+
+        // Nor does naming the one bob is in reach what's in the other.
+        let delete = async |at: &str, what: &str| {
+            let path = format!("{at}/{what}");
+            let answer = call(app, &Method::DELETE, &path, Some(&session), None).await;
+            answer.status
+        };
+        let host = format!("hosts/{host_id}");
+        assert_eq!(delete(&at_bobs, &host).await, StatusCode::NOT_FOUND);
+        assert_eq!(delete(&at_adas, &host).await, StatusCode::NO_CONTENT);
+        let key = format!("auth/api-keys/{adas_id}");
+        assert_eq!(delete(&at_bobs, &key).await, StatusCode::NOT_FOUND);
+        assert_eq!(delete(&at_adas, &key).await, StatusCode::NO_CONTENT);
+        let key = format!("auth/api-keys/{bobs_id}");
+        assert_eq!(delete(&at_bobs, &key).await, StatusCode::NO_CONTENT);
+    }
+
+    /// Someone sees the environments they have a grant in now, and a key the
+    /// one it's for.
+    #[tokio::test]
+    async fn you_see_the_environments_youre_in() {
+        let Some(t) = testing::app(|_| {}).await else {
+            return;
+        };
+        let app = &t.app;
+        let store = &app.store;
+        let (ada, bob) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        for (id, name) in [(&ada, "ada"), (&bob, "bob")] {
+            store.mirror(id, None, Some(name)).await.unwrap();
+        }
+        let cy = testing::user(store, "cy@example.com").await;
+        let hour = |n| Some(chrono::Utc::now() + chrono::Duration::hours(n));
+        let adas = EnvironmentId::first_of(&ada);
+        testing::let_in(store, &bob, &adas, "viewer", hour(1)).await;
+        testing::let_in(store, &bob, &adas, "admin", None).await;
+        let cys = EnvironmentId::first_of(&cy);
+        testing::let_in(store, &bob, &cys, "admin", hour(-1)).await;
+
+        let list = async |key: Option<&str>| {
+            let answer = call(app, &Method::GET, "/environments", key, None).await;
+            (answer.status, answer.body["environments"].clone())
+        };
+        let hers = json!({"id": ada, "name": "ada", "roles": ["owner"]});
+        let in_adas = json!({"id": ada, "name": "ada", "roles": ["admin", "viewer"]});
+        let his = json!({"id": bob, "name": "bob", "roles": ["owner"]});
+        let nameless = json!({"id": cy, "name": null, "roles": ["owner"]});
+        for (who, sees) in [
+            (&ada, json!([hers])),
+            (&bob, json!([in_adas, his])),
+            (&cy, json!([nameless])),
+        ] {
+            let session = testing::session(store, who).await;
+            assert_eq!(list(Some(&session)).await, (StatusCode::OK, sees));
+        }
+        let key = testing::key(store, &bob, &["hosts.list"]).await;
+        assert_eq!(list(Some(&key)).await, (StatusCode::OK, json!([his])));
+        assert_eq!(list(None).await.0, StatusCode::UNAUTHORIZED);
     }
 
     /// What a user makes is theirs: another user neither sees it nor

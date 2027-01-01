@@ -22,7 +22,7 @@
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
 use chrono::{Duration, Utc};
@@ -33,7 +33,7 @@ use serde_json::{Value, json};
 use crate::App;
 use crate::environment::EnvironmentId;
 use crate::error::{AppError, AppResult};
-use crate::extract::{Client, JsonBody, MaybeClient};
+use crate::extract::{Client, JsonBody, MaybeClient, Path};
 use crate::models::{
     HeartbeatIn, HeartbeatOut, HostCountsOut, HostEnrollmentIn, HostEnrollmentOut, HostListOut,
     HostOut, HostRegisterIn, HostRegisterOut, ServerOut,
