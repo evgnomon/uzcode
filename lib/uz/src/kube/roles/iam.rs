@@ -48,6 +48,10 @@
 //!   place they may send a browser back to (default: `https://<iam_dns_zone>`,
 //!   clusterlean.com, from the [`clusterlean`](super::clusterlean) role).
 //!
+//! The pages link to the cluster's own console, `https://<console_host>`, for
+//! the privacy notice and for people's hosts; without one to your
+//! `uzcode_site` ([`crate::endpoints`]), uzcode.ai unless set.
+//!
 //! The mail account's password comes from `SMTP_PASSWORD` in the
 //! environment of a run, kept in iam/iam-smtp; without it, the role copies
 //! the console's (console/console-smtp) when IAM has none yet, so the same
@@ -180,6 +184,9 @@ pub struct Settings {
     pub dns_target: Option<String>,
     pub dns_zone: String,
     pub home: String,
+    /// The console the pages link to: `https://<console_host>`, else
+    /// `uzcode_site`.
+    pub site: String,
     /// `iam_owner`: who is made owner while nobody is.
     pub owner: Option<String>,
     /// `iam_brand`: the name the pages and mail go by.
@@ -239,6 +246,8 @@ impl Settings {
             .map(|h| h.trim().trim_end_matches('/').to_string())
             .filter(|h| !h.is_empty())
             .unwrap_or_else(|| format!("https://{dns_zone}"));
+        let site = name(var(vars, "console_host")?)
+            .map_or_else(|| vars.endpoints.site.clone(), |h| format!("https://{h}"));
         let owner = var::<String>(vars, "iam_owner")?
             .map(|o| o.trim().to_lowercase())
             .filter(|o| !o.is_empty());
@@ -264,6 +273,7 @@ impl Settings {
             dns_target,
             dns_zone,
             home,
+            site,
             smtp_host: name(var(vars, "iam_smtp_host")?)
                 .or(name(var(vars, "mail_host")?))
                 .unwrap_or_else(|| "mail.clusterlean.net".into()),
@@ -443,6 +453,7 @@ impl Settings {
             json!({"name": "UZ_IAM_PUBLIC_URL", "value": format!("https://{}", self.host())}),
             json!({"name": "UZ_IAM_BIND", "value": format!("0.0.0.0:{PORT}")}),
             json!({"name": "UZ_IAM_HOME_URL", "value": self.home}),
+            json!({"name": "UZ_IAM_SITE_URL", "value": self.site}),
             json!({"name": "UZ_IAM_OIDC_CLIENTS_DIR", "value": OIDC_CLIENTS_DIR}),
             json!({"name": "UZ_IAM_SMTP_HOST", "value": self.smtp_host}),
             json!({"name": "UZ_IAM_SMTP_PORT", "value": self.smtp_port.to_string()}),
@@ -1278,6 +1289,7 @@ mod tests {
             dns_target: None,
             dns_zone: "example.com".into(),
             home: "https://example.com".into(),
+            site: "https://uzcode.ai".into(),
             owner: None,
             brand: None,
             smtp_host: "mail.example.com".into(),
@@ -1417,6 +1429,7 @@ mod tests {
             host: Some("iam.mycompany.com".into()),
             owner: Some("ada@mycompany.com".into()),
             brand: Some("My Company".into()),
+            site: "https://uz.mycompany.com".into(),
             ..settings()
         };
         let manifest = s.manifest(None, None);
@@ -1433,6 +1446,7 @@ mod tests {
         assert_eq!(value("UZ_IAM_PUBLIC_URL"), "https://iam.mycompany.com");
         assert_eq!(value("UZ_IAM_FIRST_OWNER"), "ada@mycompany.com");
         assert_eq!(value("UZ_IAM_BRAND"), "My Company");
+        assert_eq!(value("UZ_IAM_SITE_URL"), "https://uz.mycompany.com");
     }
 
     #[test]
