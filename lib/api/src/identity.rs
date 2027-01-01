@@ -553,11 +553,13 @@ pub const UNSEEN_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 const SWEEP_BATCH: i64 = 500;
 
 /// The tables with a `user_id` that don't go with the `users` row by its
-/// foreign keys: the ones hashed on a key of their own, so on any
-/// database. Erasing an identity deletes its rows in them on every one.
+/// foreign keys: the ones hashed on a key of their own, and its grants in
+/// environments, so on any database. Erasing an identity deletes its rows
+/// in them on every one.
 /// Most only old builds wrote (accounts, mail codes and billing were the
 /// API's before IAM, #171); a test checks no table is left out.
-const HASHED_WITH_USER_ID: &[&str] = &[
+const ELSEWHERE_WITH_USER_ID: &[&str] = &[
+    crate::schema::ENVIRONMENT_GRANTS,
     crate::schema::API_KEYS,
     crate::schema::TASKS,
     crate::schema::EMAIL_DIRECTORY,
@@ -689,15 +691,17 @@ impl Store {
     }
 
     /// Delete every row about `id`, an identity IAM no longer has: its rows
-    /// in the tables hashed on their own key, on every database, then its
-    /// row in `users`, which takes what hangs off it (its keys' index,
-    /// provider keys, servers, hosts, enrolments, tasks' index, grants).
+    /// in [`ELSEWHERE_WITH_USER_ID`], on every database, then its row in
+    /// `users`, which takes what hangs off it (its keys' index, passkeys,
+    /// roles) and its first environment with all that's in it (provider
+    /// keys, servers, hosts, enrolments, tasks' index), by a trigger of
+    /// migration 0047.
     /// `users` goes last, so one stopped halfway is still found and done
     /// again. How many rows it deleted, not counting what went with them.
     pub async fn erase_identity(&self, id: &Uuid) -> Result<u64> {
         let mut rows = 0;
         for pool in self.db().every_pool().await? {
-            for table in HASHED_WITH_USER_ID {
+            for table in ELSEWHERE_WITH_USER_ID {
                 rows += sqlx::query(sqlx::AssertSqlSafe(format!(
                     "DELETE FROM {table} WHERE user_id = $1"
                 )))
@@ -724,6 +728,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::environment::EnvironmentId;
 
     fn local() -> Identity {
         let mut settings = Settings::from_env().unwrap();
@@ -777,8 +782,9 @@ mod tests {
         assert!(iam.access("not a token").await.unwrap().is_none());
     }
 
-    /// How many rows on every database are about `id`: its row in `users`
-    /// and every row with its `user_id`, in any table.
+    /// How many rows on every database are about `id`: its row in `users`,
+    /// its first environment, and every row with its `user_id`, in any
+    /// table.
     async fn rows_about(store: &Store, id: &Uuid) -> i64 {
         let mut rows = 0;
         for pool in store.db().every_pool().await.unwrap() {
@@ -799,11 +805,14 @@ mod tests {
                 .unwrap();
                 rows += n;
             }
-            let n: i64 = sqlx::query_scalar("SELECT count(*) FROM users WHERE id = $1")
-                .bind(id)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+            let n: i64 = sqlx::query_scalar(
+                "SELECT (SELECT count(*) FROM users WHERE id = $1)
+                      + (SELECT count(*) FROM environments WHERE id = $1)",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
             rows += n;
         }
         rows
@@ -816,9 +825,9 @@ mod tests {
         crate::testing::grant(store, id, "member").await;
         let key = crate::testing::key(store, id, &["hosts.list"]).await;
         crate::testing::session(store, id).await;
-        let partition = store.db().partition_for_user(id).await.unwrap();
+        let environment = EnvironmentId::first_of(id);
         store
-            .set_provider_credentials(&partition, id, "hetzner", "sealed")
+            .set_provider_credentials(&environment, "hetzner", "sealed")
             .await
             .unwrap();
         let server_id = id.simple().to_string();
@@ -831,14 +840,14 @@ mod tests {
             public_ip4: None,
             public_ip6: None,
         };
-        store.create_server(&partition, id, server).await.unwrap();
+        store.create_server(&environment, server).await.unwrap();
         store
-            .issue_host_enrollment(id, Utc::now() + chrono::Duration::hours(1), None)
+            .issue_host_enrollment(&environment, Utc::now() + chrono::Duration::hours(1), None)
             .await
             .unwrap();
         store
             .create_task(
-                id,
+                &environment,
                 "delete_server",
                 "test",
                 "requested",
@@ -928,7 +937,8 @@ mod tests {
         let swept = app.identity.sweep(store, Utc::now()).await.unwrap();
         assert_eq!(swept, Swept { there: 1, gone: 1 });
         assert_eq!(rows_about(store, &gone).await, 0);
-        assert_eq!(rows_about(store, &fresh).await, 1, "not asked about yet");
+        // Its row in `users`, its environment and its grant there.
+        assert_eq!(rows_about(store, &fresh).await, 3, "not asked about yet");
         let pool = store.pool_for_user(&there).await.unwrap();
         let seen: chrono::DateTime<Utc> =
             sqlx::query_scalar("SELECT seen_at FROM users WHERE id = $1")
@@ -969,7 +979,7 @@ mod tests {
         .fetch_all(&pool)
         .await
         .unwrap();
-        let mut ours: Vec<&str> = HASHED_WITH_USER_ID.to_vec();
+        let mut ours: Vec<&str> = ELSEWHERE_WITH_USER_ID.to_vec();
         ours.sort_unstable();
         assert_eq!(left_out, ours);
     }

@@ -23,6 +23,7 @@ use serde_json::json;
 
 use crate::App;
 use crate::config::{Mail, Smtp};
+use crate::environment::EnvironmentId;
 use crate::tasks::{self, Next, TaskContext};
 use crate::work::{Event, State, WorkPackage};
 
@@ -200,7 +201,7 @@ pub async fn queue(app: &Arc<App>, package: &WorkPackage) {
         };
         tasks::create_task(
             app,
-            &approver,
+            &EnvironmentId::first_of(&approver),
             MAIL_PARKED,
             PENDING,
             json!({"work_package": key}),
@@ -340,7 +341,10 @@ mod tests {
         let waiting = settle(app).await;
         assert_eq!(waiting.len(), 1);
         assert_eq!(waiting[0].payload["failed"], 1);
-        assert_eq!(waiting[0].user_id, approver);
+        assert_eq!(
+            waiting[0].environment_id,
+            EnvironmentId::first_of(&approver)
+        );
         outbox.lock().unwrap().down = false;
         assert_eq!(settle(app).await[0].payload["failed"], 1);
         assert_eq!(outbox.lock().unwrap().sent.len(), 1);

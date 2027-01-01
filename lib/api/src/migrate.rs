@@ -408,7 +408,16 @@ async fn before(revision: &str, tx: &mut Transaction<'_, Postgres>) -> Result<()
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use uuid::Uuid;
+
     use super::*;
+    use crate::environment::EnvironmentId;
+    use crate::store::{NewHost, hash};
+    use crate::testing;
 
     const A: Migration = Migration {
         version: "0001_a",
@@ -598,6 +607,305 @@ mod tests {
                 ("session".into(), true, vec![], false),
             ]
         );
+    }
+
+    /// What the build before environments writes for `user`: one of
+    /// everything they can own, `who` in its names. The host's secret and
+    /// an enrolment token still open come back.
+    async fn own_things(conn: &mut PgConnection, user: Uuid, who: &str) -> (String, String) {
+        let shard = db::virtual_shard_uuid(&user);
+        let secret = format!("{shard:04x}.secret-of-{who}");
+        let token = format!("{shard:04x}.token-of-{who}");
+        let task = Uuid::new_v4();
+        for sql in [
+            "INSERT INTO provider_credentials
+                 (user_id, provider, credentials_encrypted, created_at, updated_at, last_used_at)
+             VALUES ($1, 'hetzner', $2, now(), now(), now())
+             ON CONFLICT (user_id, provider) DO UPDATE SET
+                 credentials_encrypted = EXCLUDED.credentials_encrypted",
+            "INSERT INTO servers (id, user_id, provider, provider_server_id, type, name, status,
+                                  created_at, updated_at)
+             VALUES (gen_random_uuid(), $1, 'hetzner', $2, 'x1-fsn', $2, 'running', now(), now())",
+        ] {
+            sqlx::query(sql)
+                .bind(user)
+                .bind(who)
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO hosts (id, user_id, name, machine_id, secret_hash, last_seen_at,
+                                created_at)
+             VALUES (gen_random_uuid(), $1, $2, $2, $3, now(), now())",
+        )
+        .bind(user)
+        .bind(who)
+        .bind(hash(&secret))
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO host_enrollments (token_hash, user_id, expires_at, created_at)
+             VALUES ($1, $2, now() + interval '1 hour', now())",
+        )
+        .bind(hash(&token))
+        .bind(user)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        for sql in [
+            "INSERT INTO tasks (id, user_id, kind, assignee, state, resources, payload,
+                                created_at, updated_at)
+             VALUES ($1, $2, 'create_server', 'elsewhere', 'requested', '[]', '{}', now(), now())",
+            "INSERT INTO user_tasks (task_id, user_id, assignee, created_at)
+             VALUES ($1, $2, 'elsewhere', now())",
+        ] {
+            sqlx::query(sql)
+                .bind(task)
+                .bind(user)
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+        }
+        (secret, token)
+    }
+
+    async fn make_user(conn: &mut PgConnection, who: &str) -> Uuid {
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO users (id, email, username, created_at) VALUES ($1, $2, $3, now())",
+        )
+        .bind(id)
+        .bind(format!("{who}@example.com"))
+        .bind(who)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        id
+    }
+
+    /// `user` has exactly the things [`own_things`] made as `who`, through
+    /// the API, and the host they had calls home with the secret it has.
+    async fn has_their_things(app: &Arc<crate::App>, user: &Uuid, who: &str, secret: &str) {
+        let store = &app.store;
+        testing::grant(store, user, "member").await;
+        let key = testing::session(store, user).await;
+        let get = async |path: &str| {
+            let request = Request::get(path).header("x-api-key", &key);
+            let answer = testing::request_app(app, request.body(Body::empty()).unwrap()).await;
+            assert_eq!(answer.status, StatusCode::OK, "{path}: {}", answer.body);
+            answer.body
+        };
+        let hosts = get("/hosts").await;
+        assert_eq!(hosts["total"], 1);
+        assert_eq!(hosts["hosts"][0]["name"], who);
+        let servers = get("/servers").await;
+        assert_eq!(servers["servers"].as_array().unwrap().len(), 1);
+        assert_eq!(servers["servers"][0]["name"], who);
+        assert_eq!(get("/tasks").await["tasks"].as_array().unwrap().len(), 1);
+        let environment = EnvironmentId::first_of(user);
+        let provider_key = store.get_provider_credentials(&environment, "hetzner");
+        assert_eq!(provider_key.await.unwrap().as_deref(), Some(who));
+
+        let request = Request::post("/hosts/heartbeat")
+            .header("authorization", format!("Bearer {secret}"))
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"version": "after-the-move"}"#))
+            .unwrap();
+        let beat = testing::request_app(app, request).await;
+        assert!(beat.status.is_success(), "{} {}", beat.status, beat.body);
+        let hosts = get("/hosts").await;
+        assert_eq!(hosts["hosts"][0]["version"], "after-the-move");
+        let host = store.host_by_secret(secret).await.unwrap().unwrap();
+        assert_eq!(host.environment_id, environment);
+    }
+
+    /// Everyone's things end up in their own first environment, none
+    /// missing, and a host set up before the move still connects (ADR-0008).
+    #[tokio::test]
+    async fn what_people_own_moves_to_their_first_environment() {
+        let Some((url, options)) = testing::fresh_database().await else {
+            return;
+        };
+        let mut conn = PgConnection::connect_with(&options).await.unwrap();
+        let at = MIGRATIONS
+            .iter()
+            .position(|m| m.version == "0047_environments")
+            .unwrap();
+        upgrade(&mut conn, &MIGRATIONS[..at], "old").await.unwrap();
+        let ada = make_user(&mut conn, "ada").await;
+        let bob = make_user(&mut conn, "bob").await;
+        let (adas_secret, adas_token) = own_things(&mut conn, ada, "ada").await;
+        let (bobs_secret, _) = own_things(&mut conn, bob, "bob").await;
+
+        let t = testing::app_on(url, |_| {}).await;
+        let app = &t.app;
+        has_their_things(app, &ada, "ada", &adas_secret).await;
+        has_their_things(app, &bob, "bob", &bobs_secret).await;
+        let environments: Vec<(Uuid, String)> =
+            sqlx::query_as("SELECT id, name FROM environments ORDER BY name")
+                .fetch_all(&mut conn)
+                .await
+                .unwrap();
+        assert_eq!(environments, [(ada, "ada".into()), (bob, "bob".into())]);
+        let grants: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
+            "SELECT environment_id, user_id, role FROM environment_grants ORDER BY user_id",
+        )
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+        let mut owners = [(ada, ada, "owner".into()), (bob, bob, "owner".into())];
+        owners.sort();
+        assert_eq!(grants, owners);
+
+        // A token handed out before the move still takes a host in, and the
+        // same machine gets its row back.
+        let machine = |machine_id| NewHost {
+            name: "ada-2",
+            machine_id,
+            version: "1",
+            arch: "x86_64",
+            os: "Debian",
+            ip: None,
+        };
+        let (host, _) = app
+            .store
+            .register_host(&adas_token, machine("ada"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(host.environment_id, EnvironmentId::first_of(&ada));
+        let hosts: i64 = sqlx::query_scalar("SELECT count(*) FROM hosts")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(hosts, 2);
+    }
+
+    /// During a rollout the build before environments still runs, on the
+    /// new schema: who it signs up and what it writes is in the right
+    /// environment too, and it can read what the new one writes.
+    #[tokio::test]
+    async fn the_build_before_environments_writes_into_them_too() {
+        let Some((url, options)) = testing::fresh_database().await else {
+            return;
+        };
+        let t = testing::app_on(url, |_| {}).await;
+        let mut conn = PgConnection::connect_with(&options).await.unwrap();
+        let ada = make_user(&mut conn, "ada").await;
+        let (secret, token) = own_things(&mut conn, ada, "ada").await;
+        has_their_things(&t.app, &ada, "ada", &secret).await;
+
+        let machine = NewHost {
+            name: "ada-2",
+            machine_id: "ada-2",
+            version: "1",
+            arch: "x86_64",
+            os: "Debian",
+            ip: None,
+        };
+        t.app
+            .store
+            .register_host(&token, machine)
+            .await
+            .unwrap()
+            .unwrap();
+        let hosts: i64 = sqlx::query_scalar("SELECT count(*) FROM hosts WHERE user_id = $1")
+            .bind(ada)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(hosts, 2);
+
+        // Someone who picks a username later gives their environment its
+        // name then; one it has stays.
+        let bare = testing::bare_user(&t.app.store).await;
+        for username in ["eve", "mallory"] {
+            t.app
+                .store
+                .mirror(&bare, None, Some(username))
+                .await
+                .unwrap();
+        }
+        let name: Option<String> =
+            sqlx::query_scalar("SELECT name FROM environments WHERE id = $1")
+                .bind(bare)
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        assert_eq!(name.as_deref(), Some("eve"));
+
+        // It goes with its user, unless someone else owns it too.
+        sqlx::query(
+            "INSERT INTO environment_grants (environment_id, user_id, role, granted_by)
+             VALUES ($1, $2, 'owner', 'test')",
+        )
+        .bind(bare)
+        .bind(ada)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        for (user, left) in [(ada, 0), (bare, 1)] {
+            sqlx::query("DELETE FROM users WHERE id = $1")
+                .bind(user)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            let n: i64 = sqlx::query_scalar("SELECT count(*) FROM environments WHERE id = $1")
+                .bind(user)
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+            assert_eq!(n, left);
+        }
+    }
+
+    /// With people on two databases, each one's environment is where they
+    /// are, so a host's secret made before still finds its row.
+    #[tokio::test]
+    async fn environments_are_on_the_database_their_users_are_on() {
+        let (Some((url, main)), Some((_, other))) = (
+            testing::fresh_database().await,
+            testing::fresh_database().await,
+        ) else {
+            return;
+        };
+        let shard = format!(
+            "{}:{}/{}",
+            other.get_host(),
+            other.get_port(),
+            other.get_database().unwrap()
+        );
+        let t = testing::app_on(url, |settings| {
+            settings.shards.insert("b".into(), shard);
+        })
+        .await;
+        let store = &t.app.store;
+        // As the first start after the move finds it: people on both, and
+        // no map for environments yet.
+        let mut conn = PgConnection::connect_with(&main).await.unwrap();
+        let mut people = Vec::new();
+        for i in 0..8 {
+            let who = format!("user-{i}");
+            let id = Uuid::new_v4();
+            store.mirror(&id, None, Some(&who)).await.unwrap();
+            let on_main = store.db().partition_for_user(&id).await.unwrap().is_none();
+            let options = if on_main { &main } else { &other };
+            let mut there = PgConnection::connect_with(options).await.unwrap();
+            let (secret, _) = own_things(&mut there, id, &who).await;
+            people.push((id, secret, on_main));
+        }
+        assert!(people.iter().any(|p| p.2) && people.iter().any(|p| !p.2));
+        sqlx::query(r#"DELETE FROM shard_ranges WHERE "table" = 'environments'"#)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        store.db().seed_shard_ranges().await.unwrap();
+        for (id, secret, _) in &people {
+            let host = store.host_by_secret(secret).await.unwrap().unwrap();
+            assert_eq!(host.environment_id, EnvironmentId::first_of(id));
+        }
     }
 
     #[tokio::test]

@@ -13,12 +13,11 @@ use chrono::{DateTime, Timelike, Utc};
 use futures::future::try_join_all;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use uuid::Uuid;
 
 use super::providers::{known_provider, provider_error};
 use super::task_out;
 use crate::App;
-use crate::db::Partition;
+use crate::environment::EnvironmentId;
 use crate::error::{AppError, AppResult};
 use crate::extract::{Client, JsonBody};
 use crate::models::{
@@ -120,11 +119,10 @@ async fn resolve_type(app: &App, server_type: &str) -> AppResult<(Provider, Stri
 
 async fn credentials_of(
     app: &App,
-    partition: &Partition,
-    user_id: &Uuid,
+    environment: &EnvironmentId,
     provider: Provider,
 ) -> AppResult<Value> {
-    app.decrypted_credentials(partition, user_id, provider.name())
+    app.decrypted_credentials(environment, provider.name())
         .await?
         .ok_or_else(|| {
             AppError::from(anyhow::anyhow!(
@@ -141,7 +139,7 @@ async fn configured_providers(
 ) -> AppResult<Vec<Provider>> {
     Ok(app
         .store
-        .list_configured_providers(&client.partition, &client.user_id)
+        .list_configured_providers(&client.environment)
         .await?
         .iter()
         .filter_map(|name| Provider::parse(name).ok())
@@ -170,7 +168,7 @@ async fn create_server(
     }
     let name = provider.name();
     if app
-        .decrypted_credentials(&client.partition, &client.user_id, name)
+        .decrypted_credentials(&client.environment, name)
         .await?
         .is_none()
     {
@@ -182,7 +180,7 @@ async fn create_server(
     // A host's first boot installs uzcoded with a token of its own; the
     // create step tells the token which server it went on.
     let enrollment = match payload.host {
-        true => Some(super::hosts::enroll(&app, &client.user_id, cluster).await?),
+        true => Some(super::hosts::enroll(&app, &client.environment, cluster).await?),
         false => None,
     };
     let user_data = enrollment
@@ -213,7 +211,7 @@ async fn create_server(
     };
     let task = create_task(
         &app,
-        &client.user_id,
+        &client.environment,
         CREATE_SERVER,
         REQUESTED,
         json!([]),
@@ -231,10 +229,7 @@ async fn list_servers(
     State(app): State<Arc<App>>,
     Client(client, _): Client,
 ) -> AppResult<Json<ServerListOut>> {
-    let servers = app
-        .store
-        .list_servers(&client.partition, &client.user_id)
-        .await?;
+    let servers = app.store.list_servers(&client.environment).await?;
     Ok(Json(ServerListOut {
         servers: servers.into_iter().map(server_out).collect(),
     }))
@@ -288,8 +283,7 @@ async fn list_server_types(
         let app = &app;
         let client = &client;
         async move {
-            let credentials =
-                credentials_of(app, &client.partition, &client.user_id, provider).await?;
+            let credentials = credentials_of(app, &client.environment, provider).await?;
             let raw = provider
                 .list_server_types(&credentials)
                 .await
@@ -379,7 +373,7 @@ async fn get_server(
     Path(server_id): Path<String>,
 ) -> AppResult<Json<ServerOut>> {
     app.store
-        .get_server(&client.partition, &client.user_id, &server_id)
+        .get_server(&client.environment, &server_id)
         .await?
         .map(|server| Json(server_out(server)))
         .ok_or_else(|| AppError::not_found("Server not found"))
@@ -396,11 +390,11 @@ async fn delete_server(
 ) -> AppResult<(StatusCode, Json<TaskOut>)> {
     let server = app
         .store
-        .get_server(&client.partition, &client.user_id, &server_id)
+        .get_server(&client.environment, &server_id)
         .await?
         .ok_or_else(|| AppError::not_found("Server not found"))?;
     if app
-        .decrypted_credentials(&client.partition, &client.user_id, &server.provider)
+        .decrypted_credentials(&client.environment, &server.provider)
         .await?
         .is_none()
     {
@@ -411,7 +405,7 @@ async fn delete_server(
     }
 
     app.store
-        .set_server_status(&client.partition, &client.user_id, &server_id, "deleting")
+        .set_server_status(&client.environment, &server_id, "deleting")
         .await?;
     let payload = DeletePayload {
         provider: server.provider,
@@ -419,7 +413,7 @@ async fn delete_server(
     };
     let task = create_task(
         &app,
-        &client.user_id,
+        &client.environment,
         DELETE_SERVER,
         REQUESTED,
         json!([{"type": "server", "id": server_id}]),
@@ -515,8 +509,7 @@ async fn sync_servers(
         let app = &app;
         let client = &client;
         async move {
-            let credentials =
-                credentials_of(app, &client.partition, &client.user_id, provider).await?;
+            let credentials = credentials_of(app, &client.environment, provider).await?;
             let servers = provider
                 .list_servers(&credentials)
                 .await
@@ -551,8 +544,7 @@ async fn sync_servers(
             let (row, created) = app
                 .store
                 .upsert_server_by_provider_id(
-                    &client.partition,
-                    &client.user_id,
+                    &client.environment,
                     NewServer {
                         provider: &provider,
                         provider_server_id: &id,
