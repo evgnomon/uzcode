@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{FromRequest, FromRequestParts, Request};
+use axum::extract::{FromRequest, FromRequestParts, RawPathParams, Request};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use serde::de::DeserializeOwned;
@@ -196,6 +196,80 @@ pub fn api_key(headers: &HeaderMap) -> Option<String> {
         .and_then(|value| value.to_str().ok())
         .filter(|value| !value.is_empty())
         .map(str::to_string)
+}
+
+/// The name of the path parameter that names a call's environment.
+const ENVIRONMENT: &str = "environment";
+
+/// What a path names, in order, e.g. a host and its workspace, and without
+/// the environment: a handler is the same under
+/// `/environments/{environment}/` as on the old path, and finds which one
+/// it's about in its [`Client`]. So routes take this and not axum's own,
+/// which would count the environment too.
+pub struct Path<T>(pub T);
+
+/// What [`Path`] can be: as many names as the route has parameters.
+pub trait FromPath: Sized {
+    fn from_path(names: Vec<String>) -> Option<Self>;
+}
+
+impl FromPath for String {
+    fn from_path(names: Vec<String>) -> Option<Self> {
+        let [one] = <[String; 1]>::try_from(names).ok()?;
+        Some(one)
+    }
+}
+
+impl FromPath for (String, String) {
+    fn from_path(names: Vec<String>) -> Option<Self> {
+        <[String; 2]>::try_from(names).ok().map(Into::into)
+    }
+}
+
+impl<S: Send + Sync, T: FromPath> FromRequestParts<S> for Path<T> {
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, AppError> {
+        let names = path_params(parts, state)
+            .await?
+            .into_iter()
+            .filter(|(param, _)| param != ENVIRONMENT)
+            .map(|(_, name)| name)
+            .collect();
+        T::from_path(names).map(Path).ok_or_else(|| {
+            anyhow::anyhow!("a handler takes other path parameters than its route has").into()
+        })
+    }
+}
+
+/// The environment a request's path names: what's written there, its id or
+/// its name.
+pub struct EnvironmentNamed(pub String);
+
+impl<S: Send + Sync> FromRequestParts<S> for EnvironmentNamed {
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, AppError> {
+        path_params(parts, state)
+            .await?
+            .into_iter()
+            .find(|(param, _)| param == ENVIRONMENT)
+            .map(|(_, name)| EnvironmentNamed(name))
+            .ok_or_else(|| anyhow::anyhow!("a route's path names no environment").into())
+    }
+}
+
+async fn path_params<S: Send + Sync>(
+    parts: &mut Parts,
+    state: &S,
+) -> AppResult<Vec<(String, String)>> {
+    let params = RawPathParams::from_request_parts(parts, state)
+        .await
+        .map_err(|err| AppError::new(err.status(), err.body_text()))?;
+    Ok(params
+        .iter()
+        .map(|(param, name)| (param.to_string(), name.to_string()))
+        .collect())
 }
 
 /// A JSON request body. An empty body reads as `{}`, so a body whose fields

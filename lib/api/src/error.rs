@@ -67,6 +67,20 @@ impl AppError {
         }
     }
 
+    /// The 404 for an environment that isn't there, and for one the caller
+    /// has no grant in: the same, so nobody learns which it is (ADR-0008).
+    pub fn no_environment() -> Self {
+        Self::not_found("There's no such environment, or you have no access to it.")
+    }
+
+    /// The 403 for an API key made for another environment.
+    pub fn other_environment() -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "This API key isn't for this environment: a key works only in the one it was made in.",
+        )
+    }
+
     /// The 403 for a staff permission the account holds, which a session
     /// carries only after a passkey touch at IAM (#186).
     pub fn wants_touch(permission: &'static str) -> Self {

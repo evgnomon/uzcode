@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use chrono::{DateTime, Timelike, Utc};
 use futures::future::try_join_all;
@@ -19,7 +19,7 @@ use super::task_out;
 use crate::App;
 use crate::environment::EnvironmentId;
 use crate::error::{AppError, AppResult};
-use crate::extract::{Client, JsonBody};
+use crate::extract::{Client, JsonBody, Path};
 use crate::models::{
     CloudServer, CloudServerCreateIn, ProviderResourceListOut, ProviderResourceOut, ServerCreateIn,
     ServerListOut, ServerOut, ServerSyncOut, ServerTypeListOut, ServerTypeOut, TaskOut,

@@ -48,6 +48,23 @@ pub struct ApiKeyCreateOut {
     pub created_at: f64,
     pub permissions: Vec<String>,
     pub expires_at: Option<f64>,
+    /// The id of the one environment it works in.
+    pub environment: String,
+}
+
+#[derive(Serialize)]
+pub struct EnvironmentOut {
+    pub id: String,
+    /// What a path may name it by, as well as by its id; null while it has
+    /// none.
+    pub name: Option<String>,
+    /// What you are there, e.g. `owner`.
+    pub roles: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub struct EnvironmentListOut {
+    pub environments: Vec<EnvironmentOut>,
 }
 
 #[derive(Serialize)]
@@ -62,6 +79,8 @@ pub struct ApiKeyOut {
     /// Made before keys carried permissions: it was given `hosts.enroll`
     /// only, what `uz daemon register` needs.
     pub legacy: bool,
+    /// The id of the one environment it works in.
+    pub environment: String,
 }
 
 #[derive(Serialize)]

@@ -17,6 +17,7 @@ use tower::ServiceExt;
 
 use crate::config::{Mail, Settings};
 use crate::db::Db;
+use crate::environment::EnvironmentId;
 use crate::identity::Identity;
 use crate::store::Store;
 use crate::{App, crypto, migrate, routes};
@@ -249,11 +250,13 @@ pub async fn touched_session(store: &Store, user_id: &uuid::Uuid) -> String {
         .unwrap()
 }
 
-/// An API key for `user_id` carrying `permissions` only.
+/// An API key for `user_id`, for their first environment, carrying
+/// `permissions` only.
 pub async fn key(store: &Store, user_id: &uuid::Uuid, permissions: &[&str]) -> String {
+    let environment = EnvironmentId::first_of(user_id);
     let permissions = permissions.iter().map(|p| p.to_string()).collect();
     store
-        .issue_api_key(user_id, "test", &permissions, None)
+        .issue_api_key(user_id, &environment, "test", &permissions, None)
         .await
         .unwrap()
 }
@@ -307,6 +310,38 @@ impl Store {
         let pool = self.pool_for_user(user_id).await?;
         iam::extend_role(&pool, user_id, iam::MEMBER, until, granted_by).await
     }
+}
+
+/// Let `user_id` into `environment` as `role`, until `until` if given, as an
+/// invitation will; both on one database.
+pub async fn let_in(
+    store: &Store,
+    user_id: &uuid::Uuid,
+    environment: &EnvironmentId,
+    role: &str,
+    until: Option<chrono::DateTime<chrono::Utc>>,
+) {
+    let pool = store.pool_for_user(user_id).await.unwrap();
+    sqlx::query(
+        "INSERT INTO environment_grants (environment_id, user_id, role, until, granted_by)
+         VALUES ($1, $2, $3, $4, 'test')",
+    )
+    .bind(environment)
+    .bind(user_id)
+    .bind(role)
+    .bind(until)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO user_environments (user_id, environment_id) VALUES ($1, $2)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(user_id)
+    .bind(environment)
+    .execute(&pool)
+    .await
+    .unwrap();
 }
 
 /// Move the end of `user_id`'s membership to `ended`, as the iam command

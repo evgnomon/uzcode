@@ -783,6 +783,56 @@ mod tests {
         assert_eq!(hosts, 2);
     }
 
+    /// A key from before keys had an environment is for its maker's first
+    /// one, and so is one the build before makes during the rollout; a
+    /// session is for none. Everyone finds their environment.
+    #[tokio::test]
+    async fn keys_from_before_are_for_their_makers_first_environment() {
+        let Some(options) = fresh_database().await else {
+            return;
+        };
+        let mut conn = PgConnection::connect_with(&options).await.unwrap();
+        let at = MIGRATIONS
+            .iter()
+            .position(|m| m.version.ends_with("_api_key_environments"))
+            .unwrap();
+        upgrade(&mut conn, &MIGRATIONS[..at], "old").await.unwrap();
+        let ada = make_user(&mut conn, "ada").await;
+        let make = "INSERT INTO api_keys (key_hash, user_id, label, created_at, session)
+                    VALUES ($1, $2, 'x', now(), $3)";
+        for (key, session) in [("1-key", false), ("2-session", true)] {
+            let made = sqlx::query(make).bind(key).bind(ada).bind(session);
+            made.execute(&mut conn).await.unwrap();
+        }
+        upgrade(&mut conn, MIGRATIONS, "new").await.unwrap();
+        let bob = make_user(&mut conn, "bob").await;
+        for (key, session) in [("3-key", false), ("4-session", true)] {
+            let made = sqlx::query(make).bind(key).bind(bob).bind(session);
+            made.execute(&mut conn).await.unwrap();
+        }
+        let keys: Vec<(String, Option<Uuid>)> =
+            sqlx::query_as("SELECT key_hash, environment_id FROM api_keys ORDER BY key_hash")
+                .fetch_all(&mut conn)
+                .await
+                .unwrap();
+        let want = [
+            ("1-key", Some(ada)),
+            ("2-session", None),
+            ("3-key", Some(bob)),
+            ("4-session", None),
+        ];
+        assert_eq!(keys, want.map(|(key, of)| (key.to_string(), of)));
+        let mut listed: Vec<(Uuid, Uuid)> =
+            sqlx::query_as("SELECT user_id, environment_id FROM user_environments")
+                .fetch_all(&mut conn)
+                .await
+                .unwrap();
+        let mut want = [(ada, ada), (bob, bob)];
+        listed.sort();
+        want.sort();
+        assert_eq!(listed, want);
+    }
+
     /// During a rollout the build before environments still runs, on the
     /// new schema: who it signs up and what it writes is in the right
     /// environment too, and it can read what the new one writes.
