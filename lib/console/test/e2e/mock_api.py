@@ -16,6 +16,7 @@ the price Stripe would name (null: paying is off); IAM's membership page
 (lib/iam) is served here too, on that same account, and /_services stands
 for the page services are offered on.
 """
+import base64
 import datetime
 import hashlib
 import itertools
@@ -36,7 +37,10 @@ async def cors(request, handler):
     if request.method == "OPTIONS":
         resp = web.Response()
     else:
-        resp = await handler(request)
+        try:
+            resp = await handler(request)
+        except web.HTTPException as no:
+            resp = web.Response(status=no.status, text=no.text, content_type=no.content_type)
     resp.headers["Access-Control-Allow-Origin"] = ORIGIN
     resp.headers["Access-Control-Allow-Credentials"] = "true"
     resp.headers["Access-Control-Allow-Headers"] = "content-type"
@@ -93,6 +97,7 @@ packages = {}
 events = {}
 links = {}
 sessions = {}
+documents = {}
 refusals = []
 waits = {}
 
@@ -152,9 +157,79 @@ NAMING = ("Follows WP-2 and uzcode/uzcode#259 (also #12), as of uzcode/uzcode@17
           "<img src=x onerror=\"window.pwned=1\"> <a href=/x>no</a> See https://uzcode.ai/docs.")
 
 
+# A picture of 4 by 3, and one that tries to run a script.
+PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAIAAAA7ljmRAAAAEElEQVR4nGNQaHCAIwacHADLZwqBi/CadAAAAABJRU5ErkJggg==")
+SVG = b"<svg xmlns='http://www.w3.org/2000/svg' width='8' height='6'><script>window.pwned = 1</script><rect width='8' height='6' fill='red'/></svg>"
+REPORT = """# What we found
+
+Go to [the numbers](#the-numbers) or [the runs](data/runs.html). **It works.**
+
+![The chart](images/a%20chart.png)
+
+![Drawn](drawn.svg)
+
+## The numbers
+
+| Run | Time |
+| --- | ---: |
+| one | 3 s |
+
+- [x] read
+
+<script>window.pwned = 1</script>
+
+<img src=x onerror="window.pwned = 1"> <!-- a hidden word -->
+
+[Click me](javascript:window.pwned=1) ![From elsewhere](https://example.com/spy.png)
+"""
+
+
+def deliver(key, body, files):
+    """A document handed in by the package `key`."""
+    kept = documents.setdefault(key, [])
+    kept.append({"version": len(kept) + 1, "title": body.splitlines()[0].lstrip("# "), "worker": "dev-1", "created_at": AT,
+                 "body": body, "contents": files})
+    packages[key]["document"] = len(kept)
+
+
+def deliveries(key):
+    return [{k: d[k] for k in ("version", "title", "worker", "created_at")} for d in documents.get(key, [])]
+
+
+def delivery(request):
+    """The delivery a request names, or the API's no."""
+    if "work.read" not in permissions:
+        raise web.HTTPForbidden(text=json.dumps({"detail": "This needs the permission work.read.", "missing": "work.read"}), content_type="application/json")
+    kept, n = documents.get(request.match_info["key"], []), int(request.match_info["version"])
+    if not 1 <= n <= len(kept):
+        raise web.HTTPNotFound(text=json.dumps({"detail": "There's no such document."}), content_type="application/json")
+    return kept[n - 1]
+
+
+KINDS = {"png": "image/png", "svg": "image/svg+xml"}
+
+
+def kind(name):
+    return KINDS.get(name.rsplit(".")[-1], "application/octet-stream")
+
+
+async def work_document(request):
+    d, key = delivery(request), request.match_info["key"]
+    return web.json_response({**{k: v for k, v in d.items() if k != "contents"}, "key": key, "versions": deliveries(key),
+                              "files": [{"name": n, "media_type": kind(n), "size": len(c)} for n, c in d["contents"].items()]})
+
+
+async def work_document_file(request):
+    name = request.match_info["name"]
+    log.append(f"file {name}")
+    return web.Response(body=delivery(request)["contents"][name], content_type=kind(name), headers={
+        "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox", "x-content-type-options": "nosniff",
+        "content-disposition": "attachment"})
+
+
 def board():
     """The board as the tests find it: a package in each state."""
-    for kept in (packages, events, links, sessions, waits):
+    for kept in (packages, events, links, sessions, documents, waits):
         kept.clear()
     package(1, "a proposal", "proposal", 0, "Line one.\nLine two, with ünïcode.", "a-model (openrouter)")
     package(2, "first in line", "backlog", 5)
@@ -182,6 +257,9 @@ def board():
     package(6, "all done", "done", 0, NAMING)
     package(7, "also handed in", "review", 0)
     moved("WP-7", "summary", DRIVE, "Done as asked.", "review")
+    # Two deliveries of a report: one with all a text may try, and its picture.
+    deliver("WP-7", "# A first look\n\nNot much yet.", {})
+    deliver("WP-7", REPORT, {"images/a chart.png": PNG, "drawn.svg": SVG, "data/runs.html": b"<script>window.pwned = 1</script>"})
 
 
 board()
@@ -277,7 +355,7 @@ async def work_show(request):
     if key not in packages:
         return web.json_response({"detail": f"There's no work package {key}."}, status=404)
     return web.json_response({**packages[key], "events": events[key], "links": links[key],
-                              "sessions": sessions.get(key, []),
+                              "sessions": sessions.get(key, []), "documents": deliveries(key),
                               "people": {ME: "t", DRIVE: "uz-drive"}, "waits_for": waits.get(key, []),
                               "parts": parts_of(key), "blockers": blockers_of(key),
                               "in_project": next(g for g in in_projects() if key in g["packages"])})
@@ -467,6 +545,8 @@ app.router.add_get("/work", work_list)
 app.router.add_post("/work", work_propose)
 app.router.add_post("/work/limits", limit_day)
 app.router.add_get("/work/{key}", work_show)
+app.router.add_get("/work/{key}/documents/{version}", work_document)
+app.router.add_get("/work/{key}/documents/{version}/files/{name:.+}", work_document_file)
 app.router.add_post("/work/{key}/{act:approve|plan|answer|comments|accept|reopen|drop}", work_move)
 app.router.add_get("/_log", get_log)
 app.router.add_post("/_board", board_again)

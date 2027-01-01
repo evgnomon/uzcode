@@ -323,6 +323,38 @@
   }
 }
 
+/* A document a package handed in (src/pages/work-document.tsx): the
+   elements its Markdown becomes, which carry no classes of their own. */
+@layer components {
+  .document {
+    @apply text-base leading-relaxed [overflow-wrap:break-word];
+
+    :is(h1, h2, h3, h4, h5, h6) {
+      @apply mt-8 mb-3 scroll-mt-12 first:mt-0;
+    }
+    h1 { @apply text-2xl; }
+    h2 { @apply border-b pb-1 text-xl; }
+    h3 { @apply text-lg; }
+    :is(p, ul, ol, blockquote, pre, table, hr) {
+      @apply mb-4;
+    }
+    ul { @apply list-disc pl-6; }
+    ol { @apply list-decimal pl-6; }
+    li { @apply mb-1; }
+    li > :is(ul, ol) { @apply mt-1 mb-0; }
+    .contains-task-list { @apply list-none pl-1; }
+    blockquote { @apply border-l-2 pl-4 text-muted-foreground; }
+    code { @apply rounded bg-muted px-1 py-0.5 font-mono text-[0.85em]; }
+    pre { @apply overflow-x-auto rounded-lg border bg-muted/50 p-3 text-sm leading-normal; }
+    pre code { @apply bg-transparent p-0 text-[1em] [overflow-wrap:normal]; }
+    table { @apply border-collapse text-sm; }
+    :is(th, td) { @apply border px-3 py-1.5 align-top; }
+    th { @apply bg-muted/50 font-semibold; }
+    img { @apply h-auto max-w-full rounded-lg border; }
+    .sr-only { @apply sr-only; }
+  }
+}
+
 /* Where the screens are a screen tall (md and up), the page settles onto the
    nearest one when a scroll stops close to it, under the sticky top bar (h-9).
    Proximity, not mandatory: it never stops a scroll or traps you in one. */

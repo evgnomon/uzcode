@@ -8,7 +8,7 @@
 #   e2e.sh [mock|journey]   (both, by default)
 #
 # mock:    the pages against test/e2e/mock_api.py, split panes,
-#          workspace power, admin shell, the work packages board, and the
+#          workspace power, admin shell, the work packages board, their documents, and the
 #          services link, the account page and IAM's membership page without
 #          a price of their own. A second console has no services link.
 # journey: a new user's whole journey (test/e2e/journey.py) against the
@@ -125,7 +125,7 @@ mock() {
     console $((ports + 2)) "$api"
     wait_for "$api/account" "$site/" "$unlinked/"
     local test
-    for test in split_panes workspace_power admin_shell work_projects work_board membership; do
+    for test in split_panes workspace_power admin_shell work_projects work_board work_documents membership; do
         walk "$test"
     done
 }

@@ -8,6 +8,7 @@
 // Or, asked for, it has them by the result they're for, the project uz takes
 // next first, with the score that says why, in the states picked (what's done
 // or dropped only when asked for). Both show one project when it's picked.
+// A package that handed in a document links to its page (work-document.tsx).
 // A package's page (/work?wp=WP-N) starts with what it waits for and the
 // buttons that settle that; then it has its body, its parts, its approval, its log with
 // who made each move, and its links into the forge. What you can do shows
@@ -15,14 +16,15 @@
 // decision, accept or reopen a review, propose. The API decides all of it
 // and names you in the log; this only shows it.
 
-import { useEffect, useId, useMemo, useRef, useState, type CSSProperties, type DragEvent, type FormEvent, type ReactNode } from "react";
-import { ArrowDown, ArrowLeft, ArrowUp, ChevronDown, ExternalLink, Plus, X } from "lucide-react";
+import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState, type CSSProperties, type DragEvent, type FormEvent, type ReactNode } from "react";
+import { ArrowDown, ArrowLeft, ArrowUp, ChevronDown, ExternalLink, FileText, Plus, X } from "lucide-react";
 import { DropdownMenu } from "radix-ui";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ErrorNote, Notice, problem, Section } from "@/components/layout";
 import { get, post, useMe } from "@/lib/api";
+import { documentHref, documentVersion } from "@/lib/document";
 import { postsOnCtrlEnter } from "@/lib/keys";
 import { Link, navigate, useLocation } from "@/lib/router";
 import { cn } from "@/lib/utils";
@@ -76,6 +78,9 @@ import {
   type WorkProject,
   type WorkState,
 } from "@/lib/work";
+
+/** What reads Markdown comes only with a document. */
+const DocumentPage = lazy(() => import("@/pages/work-document"));
 
 /** How often a page looks again, while it's in view. */
 const REFRESH_MS = 10_000;
@@ -134,6 +139,17 @@ export function Work() {
   }, [me]);
   if (!me?.user) return null;
   const key = packageKey(query);
+  const version = key ? documentVersion(query) : null;
+  if (key && version)
+    return (
+      <Section>
+        <div className="wrap max-w-[1400px]">
+          <Suspense fallback={<p className="text-muted-foreground">Loading the document…</p>}>
+            <DocumentPage key={`${key}/${version}`} pkey={key} version={version} />
+          </Suspense>
+        </div>
+      </Section>
+    );
   return (
     <Section>
       <div className={cn("wrap", key ? "max-w-[1400px]" : "max-w-[1800px]")}>{key ? <PackagePage key={key} pkey={key} permissions={me.permissions} /> : <Board permissions={me.permissions} filter={boardFilter(query)} />}</div>
@@ -992,6 +1008,11 @@ function Column({
             <Worker wp={p} className="mt-1 block text-xs text-muted-foreground [overflow-wrap:anywhere]" />
             <Needs needs={p.needs} waits={waits[p.key]} className="mt-1 block text-xs text-muted-foreground [overflow-wrap:anywhere]" />
             <Held wp={p} className="mt-1 block text-xs text-muted-foreground [overflow-wrap:anywhere]" />
+            {p.document ? (
+              <Link href={documentHref(p.key, p.document)} draggable={false} data-testid="document" className="mt-1 inline-flex items-center gap-1 text-xs text-primary-text hover:underline">
+                <FileText className="size-3" /> Document
+              </Link>
+            ) : null}
             <div className="mt-1 flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground">
               <span className="truncate font-mono" title={p.repo ? `Priority ${p.priority}, in ${p.repo}` : `Priority ${p.priority}`}>
                 {p.repo ? `${p.repo} · ` : ""}
@@ -1207,6 +1228,7 @@ function PackageView({ wp, permissions, onChanged }: { wp: WorkDetail; permissio
       </header>
 
       <Drafted wp={wp} />
+      <Documents wp={wp} />
 
       {decision ? <Question decision={decision} repo={wp.repo} /> : null}
       {may.answer && decision ? <Answer wp={wp} decision={decision} onChanged={onChanged} /> : null}
@@ -1886,6 +1908,31 @@ function ReopenForm({ wp, onChanged, onCancel }: FormProps) {
         </Button>
       </div>
     </form>
+  );
+}
+
+/** What it handed in to read, the latest first; the ones before stay as they were. */
+function Documents({ wp }: { wp: WorkDetail }) {
+  const documents = [...(wp.documents ?? [])].reverse();
+  if (documents.length === 0) return null;
+  return (
+    <section aria-label="Documents" className="mb-4 rounded-lg border bg-card px-4 py-3">
+      <h2 className="mb-1 text-sm">{documents.length > 1 ? "Documents" : "Document"}</h2>
+      <ol className="space-y-1 text-sm">
+        {documents.map((d) => (
+          <li key={d.version} className="flex flex-wrap items-baseline gap-x-2">
+            <Link href={documentHref(wp.key, d.version)} className="inline-flex items-baseline gap-1.5 text-primary-text [overflow-wrap:anywhere] hover:underline">
+              <FileText className="size-3.5 shrink-0 self-center" />
+              {d.title}
+            </Link>
+            <span className="text-xs text-muted-foreground" title={new Date(d.created_at).toLocaleString()}>
+              {documents.length > 1 ? `${d.version} · ` : ""}
+              {when(d.created_at)}
+            </span>
+          </li>
+        ))}
+      </ol>
+    </section>
   );
 }
 

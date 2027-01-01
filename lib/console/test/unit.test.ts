@@ -26,6 +26,7 @@ import {
   type Host,
   type ServerType,
 } from "../src/lib/hosts.js";
+import { documentHref, documentVersion, filePath, bytesText, headingIds, targetOf } from "../src/lib/document.js";
 import { filter, opensPalette, score } from "../src/lib/palette.js";
 import { presetPermissions } from "../src/lib/api-keys.js";
 import { amounts, dayText, parseTime, parseTokens, typedTime, typedTokens, usedText } from "../src/lib/work-budget.js";
@@ -849,4 +850,32 @@ test("an answer cut off halfway is an error, never an empty one", async () => {
   assert.deepEqual(await answered(async () => new Response("", { status: 201 })), {});
   const no = new Response('{"detail": "No such host.", "missing": "hosts.list"}', { status: 403 });
   await assert.rejects(answered(async () => no), { message: "No such host.", status: 403, missing: "hosts.list" });
+});
+
+test("a document's links go to its own files, a place in it, or outside, and nowhere else", () => {
+  const file = (name: string) => ({ name, media_type: "image/png", size: 1 });
+  const doc = { key: "WP-3", version: 2, files: [file("images/a chart.png"), file("100%.png")] };
+  for (const url of ["images/a%20chart.png", "./images/a chart.png", "images/a%20chart.png?raw=1#x"])
+    assert.deepEqual(targetOf(url, doc), { file: doc.files[0] }, url);
+  assert.deepEqual(targetOf("100%.png", doc), { file: doc.files[1] });
+  assert.deepEqual(targetOf("#what-we-found", doc), { place: "doc-what-we-found" });
+  assert.deepEqual(targetOf("#user-content-fn-1", doc), { place: "user-content-fn-1" });
+  assert.deepEqual(targetOf("https://example.com/a", doc), { outside: "https://example.com/a" });
+  for (const url of ["javascript:alert(1)", "JavaScript:alert(1)", " javascript:alert(1)", "java\nscript:alert(1)", "data:text/html,x", "vbscript:x", "//evil.example", "/work", "../other.png", "gone.png", "", "#", "https://"])
+    assert.equal(targetOf(url, doc), null, url);
+  assert.equal(filePath(doc, "images/a chart.png"), "/work/WP-3/documents/2/files/images/a%20chart.png");
+});
+
+test("a delivery has a page of its own", () => {
+  assert.equal(documentHref("WP-3", 2), "/work?wp=WP-3&doc=2");
+  assert.equal(documentVersion(new URLSearchParams("wp=WP-3&doc=2")), 2);
+  for (const bad of ["", "doc=0", "doc=-1", "doc=2x", "doc=1e3"]) assert.equal(documentVersion(new URLSearchParams(bad)), null, bad);
+  assert.deepEqual([12, 4200, 999_600, 2_340_000].map(bytesText), ["12 B", "4 kB", "1.0 MB", "2.3 MB"]);
+});
+
+test("a document's headings have the ids links to them use", () => {
+  const heading = (text: string) => ({ type: "element", tagName: "h2", properties: {} as Record<string, unknown>, children: [{ type: "text", value: text }] });
+  const headings = [heading("What we found, in `2027`!"), heading("Next"), heading("Next")];
+  headingIds()({ type: "root", children: headings });
+  assert.deepEqual(headings.map((h) => h.properties.id), ["doc-what-we-found-in-2027", "doc-next", "doc-next-1"]);
 });

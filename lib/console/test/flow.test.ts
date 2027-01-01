@@ -193,6 +193,8 @@ test("only the shells' page may run WebAssembly and inline styles", async () => 
   for (const path of ["/", "/account", "/hosts"]) {
     const strict = await csp(path);
     assert.doesNotMatch(strict, /wasm-unsafe-eval|unsafe-inline/, path);
+    // Images come from here and the API, which has those of the documents.
+    assert.match(strict, /img-src 'self' http:\/\/api.test;/, path);
   }
 });
 
