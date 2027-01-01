@@ -844,6 +844,9 @@ pub fn head_text(answer: &Value, people: &BTreeMap<String, String>) -> String {
         who(people, &answer["created_by"]),
         when(&answer["created_at"]),
     );
+    if let Some(branch) = answer["branch"].as_str() {
+        out += &format!("on the branch {branch}\n");
+    }
     if let Some(worker) = worker(answer) {
         out += &match text(&answer["state"]) {
             "review" => format!("handed in by the uz on {worker}\n"),

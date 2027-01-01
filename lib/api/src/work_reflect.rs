@@ -637,6 +637,7 @@ mod tests {
             auto_title: false,
             body: "the body stays on the package".into(),
             repo: Some("uzcode/uzcode".into()),
+            branch: None,
             needs: Vec::new(),
             held_until: None,
             held_for: None,
