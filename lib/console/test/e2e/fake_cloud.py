@@ -10,6 +10,7 @@ with the token in it, as the script would (`booted`, by name); deleting
 the server stops it. `servers` is what there is, `events` what it was asked.
 """
 import asyncio
+import os
 import re
 
 from aiohttp import web
@@ -28,7 +29,7 @@ TYPES = [
 
 
 class FakeCloud:
-    def __init__(self, api, port=8002):
+    def __init__(self, api, port=int(os.environ.get("CLOUD_PORT", "8002"))):
         self.api, self.port = api, port
         self.servers, self.events, self.hosts, self.booted = {}, [], {}, {}
         self.runner = None

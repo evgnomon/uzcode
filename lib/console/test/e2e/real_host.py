@@ -102,7 +102,7 @@ class RealHost:
         and keeps it until cancelled; then it's removed."""
         try:
             await self.start()
-            command = f"curl -fsSL http://localhost:8001/hosts/install | sh -s {shlex.quote(token)}"
+            command = f"curl -fsSL {self.api}/hosts/install | sh -s {shlex.quote(token)}"
             said = await self.podman("exec", "-e", "UZ_UZCODED=/opt/uzcoded", self.container, "sh", "-c", command, check=False)
             self.events.append("installed: " + " / ".join(said.strip().splitlines()[-3:]))
             await asyncio.Event().wait()
@@ -118,6 +118,9 @@ class RealHost:
         os.chmod(self.tmp, 0o755)
         self.server = await asyncio.start_unix_server(self.forward, path=os.path.join(self.tmp, "api.sock"))
         os.chmod(os.path.join(self.tmp, "api.sock"), 0o777)
+        # The port its localhost has the API on, the one in the API's address.
+        with open(os.path.join(self.tmp, "api.env"), "w") as f:
+            f.write(f"API_PORT={self.api_address()[1]}\n")
         await self.podman("rm", "-f", "-v", self.container, check=False)
         await self.create("-v", f"{UZCODED}:/opt/uzcoded:ro", "-v", f"{self.tmp}:/mnt/e2e")
         await self.boot()

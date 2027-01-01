@@ -3,18 +3,18 @@
 """
 Drives headless Chromium over CDP through stopping, starting and making a
 workspace from the shells page (#84), against mock_api.py and the console
-served on :8080 (scripts/e2e.sh runs all three).
+served beside it (scripts/e2e.sh runs all three).
 """
 import asyncio
 import sys
 
-from browser import browser, check, failures, log, logged, until
+from browser import CONSOLE, browser, check, failures, log, logged, until
 
-URL = "http://localhost:8080/workspaces"
+URL = f"{CONSOLE}/workspaces"
 
 
 async def main():
-    async with browser(URL, 9334) as (cdp, http):
+    async with browser(URL) as (cdp, http):
         text = lambda: cdp.js("document.body.innerText")
         has = lambda s: (lambda: cdp.js(f"document.body.innerText.includes({s!r})"))
         click = lambda label: cdp.js(f"(() => {{ const b = document.querySelector(`[aria-label=\"{label}\"]`); b?.click(); return !!b; }})()")

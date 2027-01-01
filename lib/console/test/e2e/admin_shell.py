@@ -3,18 +3,18 @@
 """
 Drives headless Chromium over CDP through opening an admin shell on a
 bastion from the shells page (#85), against mock_api.py and the console
-served on :8080 (scripts/e2e.sh runs all three).
+served beside it (scripts/e2e.sh runs all three).
 """
 import asyncio
 import sys
 
-from browser import browser, check, failures, log, until
+from browser import CONSOLE, browser, check, failures, log, until
 
-URL = "http://localhost:8080/workspaces"
+URL = f"{CONSOLE}/workspaces"
 
 
 async def main():
-    async with browser(URL, 9335) as (cdp, http):
+    async with browser(URL) as (cdp, http):
         has = lambda s: (lambda: cdp.js(f"document.body.innerText.includes({s!r})"))
         check("the bastion is offered", await until(has("on gate, recorded"), True))
         clicked = await cdp.js("(() => { const b = document.querySelector('button[title^=\"An admin shell on gate\"]'); b?.click(); return !!b; })()")
