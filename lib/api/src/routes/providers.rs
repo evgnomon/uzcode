@@ -60,12 +60,7 @@ async fn set_credentials(
         .map_err(provider_error)?;
     let encrypted = app.cipher.encrypt_json(&credentials);
     app.store
-        .set_provider_credentials(
-            &client.partition,
-            &client.user_id,
-            provider.name(),
-            &encrypted,
-        )
+        .set_provider_credentials(&client.environment, provider.name(), &encrypted)
         .await?;
     Ok(Json(ProviderCredentialsStatusOut {
         provider: provider.name().to_string(),
@@ -81,7 +76,7 @@ async fn get_credentials_status(
     let provider = known_provider(&provider)?;
     let stored = app
         .store
-        .get_provider_credentials(&client.partition, &client.user_id, provider.name())
+        .get_provider_credentials(&client.environment, provider.name())
         .await?;
     Ok(Json(ProviderCredentialsStatusOut {
         provider: provider.name().to_string(),
@@ -96,7 +91,7 @@ async fn delete_credentials(
 ) -> AppResult<StatusCode> {
     let provider = known_provider(&provider)?;
     app.store
-        .delete_provider_credentials(&client.partition, &client.user_id, provider.name())
+        .delete_provider_credentials(&client.environment, provider.name())
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -107,7 +102,7 @@ async fn list_credentials_status(
 ) -> AppResult<Json<ProviderCredentialsListOut>> {
     let configured: HashSet<String> = app
         .store
-        .list_configured_providers(&client.partition, &client.user_id)
+        .list_configured_providers(&client.environment)
         .await?
         .into_iter()
         .collect();

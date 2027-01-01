@@ -29,7 +29,10 @@ async fn list_tasks(
     State(app): State<Arc<App>>,
     Client(client, _): Client,
 ) -> AppResult<Json<TaskListOut>> {
-    let tasks = app.store.list_user_tasks(&client.user_id).await?;
+    let tasks = app
+        .store
+        .list_environment_tasks(&client.environment)
+        .await?;
     Ok(Json(TaskListOut {
         tasks: tasks.into_iter().map(task_out).collect(),
     }))
@@ -41,10 +44,10 @@ async fn get_task(
     Path(task_id): Path<String>,
 ) -> AppResult<Json<TaskOut>> {
     // By id alone a task addresses nothing — `tasks` is partitioned on the
-    // assignee — so this goes through the caller's own `user_tasks` index,
-    // which is both what says where the row is and what proves it is theirs.
+    // assignee — so this goes through the environment's `user_tasks` index,
+    // which is both what says where the row is and what proves it is in it.
     app.store
-        .get_user_task(&client.user_id, &task_id)
+        .get_environment_task(&client.environment, &task_id)
         .await?
         .map(|task| Json(task_out(task)))
         .ok_or_else(|| AppError::not_found("Task not found"))
@@ -59,7 +62,7 @@ async fn cancel_task(
 ) -> AppResult<StatusCode> {
     let task = app
         .store
-        .get_user_task(&client.user_id, &task_id)
+        .get_environment_task(&client.environment, &task_id)
         .await?
         .ok_or_else(|| AppError::not_found("Task not found"))?;
     if !crate::tasks::cancel_create(&app, &task).await? {

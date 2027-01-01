@@ -28,6 +28,11 @@
 //! instead of a walk across every one of them. Its `user_id` is a plain
 //! column too, and `user_tasks` is its reverse index.
 //!
+//! `environments` (ADR-0008) hashes its own id and is the root of what
+//! belongs to one: provider keys, hosts, servers, grants. Every user's first
+//! environment has the user's id, so its map starts as a copy of `users`'
+//! (`Db::seed_shard_ranges`), and both are on one instance.
+//!
 //! A table **with** a foreign key lives on the instance holding the row its
 //! *first* foreign key points at — no hashing of its own, it inherits its
 //! parent's placement, so it needs no `shard_ranges` rows at all. Later
@@ -110,6 +115,13 @@ pub const STRIPE_EVENTS: &str = "stripe_events";
 pub const ROLES: &str = "roles";
 pub const GROUPS: &str = "groups";
 pub const WORK_PACKAGES: &str = "work_packages";
+pub const ENVIRONMENTS: &str = "environments";
+pub const ENVIRONMENT_GRANTS: &str = "environment_grants";
+
+const IN_ENVIRONMENT: Placement = Placement::InheritsFrom {
+    column: "environment_id",
+    parent: ENVIRONMENTS,
+};
 
 const OWNED_BY_USER: Placement = Placement::InheritsFrom {
     column: "user_id",
@@ -141,8 +153,18 @@ pub const TABLES: &[Table] = &[
         placement: OWNED_BY_USER,
     },
     Table {
+        // The root of what people work on and share.
+        name: ENVIRONMENTS,
+        placement: Placement::HashedOn("id"),
+    },
+    Table {
+        // Who may be in an environment, and as what.
+        name: ENVIRONMENT_GRANTS,
+        placement: IN_ENVIRONMENT,
+    },
+    Table {
         name: "provider_credentials",
-        placement: OWNED_BY_USER,
+        placement: IN_ENVIRONMENT,
     },
     Table {
         name: SERVER_TYPE_MAPPINGS,
@@ -167,7 +189,7 @@ pub const TABLES: &[Table] = &[
     },
     Table {
         name: "servers",
-        placement: OWNED_BY_USER,
+        placement: IN_ENVIRONMENT,
     },
     Table {
         // Partitioned on the node carrying the task: that is how tasks are
@@ -176,9 +198,9 @@ pub const TABLES: &[Table] = &[
         placement: Placement::HashedOn("assignee"),
     },
     Table {
-        // A user's own index of the tasks running on their behalf.
+        // An environment's own index of the tasks running in it.
         name: "user_tasks",
-        placement: OWNED_BY_USER,
+        placement: IN_ENVIRONMENT,
     },
     Table {
         // Email -> user id, for logging in with an email: at login there
@@ -220,14 +242,15 @@ pub const TABLES: &[Table] = &[
     },
     Table {
         // A one-time token for a host to register with. Minted with the
-        // owner's shard in front, like a web session, so it lives with them.
+        // environment's shard in front, so it lives with it.
         name: "host_enrollments",
-        placement: OWNED_BY_USER,
+        placement: IN_ENVIRONMENT,
     },
     Table {
-        // A host calling home; its secret carries the owner's shard too.
+        // A host calling home; its secret carries the environment's shard
+        // too.
         name: "hosts",
-        placement: OWNED_BY_USER,
+        placement: IN_ENVIRONMENT,
     },
     Table {
         // A named set of permissions (lib/iam).
@@ -399,7 +422,7 @@ pub async fn check_placements(pool: &PgPool) -> Result<()> {
         }
 
         // (column, parent table) of every foreign-key column, in column order.
-        let foreign_keys: Vec<(String, String)> = sqlx::query_as(
+        let mut foreign_keys: Vec<(String, String)> = sqlx::query_as(
             "SELECT a.attname::text, parent.relname::text \
              FROM pg_constraint c \
              JOIN pg_class t ON t.oid = c.conrelid \
@@ -412,6 +435,12 @@ pub async fn check_placements(pool: &PgPool) -> Result<()> {
         .bind(name)
         .fetch_all(pool)
         .await?;
+        // What moved to environments still has the `user_id` it hung on, for
+        // the build before that (migration 0048). It comes first, and says
+        // the same: a first environment is where its user is.
+        if table.placement == IN_ENVIRONMENT {
+            foreign_keys.retain(|(column, parent)| column != "user_id" || parent != USERS);
+        }
         let first_fk = foreign_keys.first().map(|(column, _)| column.as_str());
 
         match table.placement {

@@ -31,10 +31,11 @@
 //!   instances.
 //!
 //! Consequently **no user-owned row can be reached without an owning user
-//! id**: [`Db::pool`] is the only way to get a connection, it takes the
-//! partition key as its argument, and [`Db::partition_for_key`] (or its
-//! `users` shorthand [`Db::partition_for_user`]) is the only way to compute
-//! one. There is no "try every shard" path for row data — the only place
+//! id**, and no environment's without the environment's: [`Db::pool`] is the
+//! only way to get a connection, it takes the partition key as its argument,
+//! and [`Db::partition_for_key`] (or its shorthands
+//! [`Db::partition_for_user`] and [`Db::partition_for_environment`]) is the
+//! only way to compute one. There is no "try every shard" path for row data — the only place
 //! that walks every database is migration, which reads static configuration
 //! ([`configured_urls`]).
 //!
@@ -56,6 +57,7 @@ use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;
 
 use crate::config::Settings;
+use crate::environment::EnvironmentId;
 use crate::schema;
 
 /// How many virtual shards every key space is hashed into. Fixed forever:
@@ -340,6 +342,10 @@ impl Db {
     /// a table that *already holds rows* on the main database in a
     /// deployment that has other instances — those rows are physically
     /// here, and this function only writes the map, it cannot move them.
+    ///
+    /// `environments` gets a copy of `users`' map, whatever that is: each
+    /// user's first environment has the user's id and was made where the
+    /// user is (migration 0048).
     pub async fn seed_shard_ranges(&self) -> Result<()> {
         let targets = self.instance_targets();
         let mut tx = self.main.begin().await?;
@@ -358,7 +364,7 @@ impl Db {
                 .collect();
 
         for table in schema::mapped_tables() {
-            if already.contains(table) {
+            if already.contains(table) || table == schema::ENVIRONMENTS {
                 continue;
             }
             let mut table_targets = &targets[..];
@@ -404,6 +410,19 @@ impl Db {
                 .execute(&mut *tx)
                 .await?;
             }
+        }
+        if !already.contains(schema::ENVIRONMENTS) {
+            sqlx::query(
+                r#"INSERT INTO shard_ranges
+                     ("table", start_bucket, end_bucket, partition_key, host, port, database, created_at)
+                   SELECT $1, start_bucket, end_bucket, partition_key, host, port, database, $3
+                     FROM shard_ranges WHERE "table" = $2"#,
+            )
+            .bind(schema::ENVIRONMENTS)
+            .bind(schema::USERS)
+            .bind(Utc::now())
+            .execute(&mut *tx)
+            .await?;
         }
         tx.commit().await?;
         self.refresh_shard_map().await
@@ -524,6 +543,16 @@ impl Db {
     /// row itself and every table whose first foreign key leads back to it.
     pub async fn partition_for_user(&self, user_id: &Uuid) -> Result<Partition> {
         self.partition_for_bucket(schema::USERS, virtual_shard_uuid(user_id))
+            .await
+    }
+
+    /// The instance holding an environment and everything in it.
+    pub async fn partition_for_environment(
+        &self,
+        environment: &EnvironmentId,
+    ) -> Result<Partition> {
+        let bucket = virtual_shard_uuid(environment.as_uuid());
+        self.partition_for_bucket(schema::ENVIRONMENTS, bucket)
             .await
     }
 

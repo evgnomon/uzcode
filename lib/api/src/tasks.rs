@@ -26,10 +26,10 @@
 //! as (assignee, id), and the assignee travels with the task id everywhere
 //! in this module for that reason.
 //!
-//! The rows a step *mutates* are a different matter: those belong to the
-//! user, on the instance their owner hashes to. Every context therefore
-//! carries both — `assignee` for the task itself, `user_partition` for
-//! everything the handler touches on the user's behalf.
+//! The rows a step *mutates* are a different matter: those belong to an
+//! environment, on the instance its id hashes to. Every task therefore
+//! carries both — `assignee` for the task itself, its environment for
+//! everything the handler touches.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -40,17 +40,14 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::App;
-use crate::db::Partition;
+use crate::environment::EnvironmentId;
 use crate::server_tasks::{CREATE_SERVER, REQUESTED, Step};
 use crate::store::TaskRecord;
 
 pub struct TaskContext {
-    pub user_id: Uuid,
-    // The database instance the *user's* rows live on — servers, provider
-    // credentials, everything a step actually mutates. Not where the task
-    // itself is: step handlers pass this to every partitioned store call
-    // they make.
-    pub user_partition: Partition,
+    /// Where the servers, provider credentials and everything else a step
+    /// mutates are: step handlers pass this to every store call they make.
+    pub environment: EnvironmentId,
     pub resources: Value,
     pub payload: Value,
 }
@@ -66,11 +63,11 @@ pub enum Next {
 /// Create a task assigned to *this* API instance — the one handling the
 /// request is the one that picked the work up, and it is the one that will
 /// carry it to completion. That assignee is also the task's address, so the
-/// row lands on the instance this node's name hashes to, wherever the user's
-/// own rows may be.
+/// row lands on the instance this node's name hashes to, wherever the
+/// environment's own rows may be.
 pub async fn create_task(
     app: &App,
-    user_id: &Uuid,
+    environment: &EnvironmentId,
     kind: &str,
     initial_state: &str,
     resources: Value,
@@ -78,7 +75,7 @@ pub async fn create_task(
 ) -> Result<TaskRecord> {
     app.store
         .create_task(
-            user_id,
+            environment,
             kind,
             &app.settings.node_name,
             initial_state,
@@ -138,10 +135,7 @@ pub async fn advance(app: &App, assignee: &str, task_id: &Uuid) -> Result<Option
     })?;
 
     let ctx = TaskContext {
-        user_id: task.user_id,
-        // Resolved from the owner, not from where the task itself sits: the
-        // two are unrelated instances since tasks hash on assignee.
-        user_partition: app.store.db().partition_for_user(&task.user_id).await?,
+        environment: task.environment_id,
         resources: task.resources.clone(),
         payload: task.payload.clone(),
     };

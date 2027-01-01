@@ -66,6 +66,12 @@ impl TestApp {
 
 pub async fn app(change: impl FnOnce(&mut Settings)) -> Option<TestApp> {
     let (url, _) = fresh_database().await?;
+    Some(app_on(url, change).await)
+}
+
+/// The app on the database at `url`, which it brings up to date first, as
+/// it does when it starts.
+pub async fn app_on(url: String, change: impl FnOnce(&mut Settings)) -> TestApp {
     let mut settings = Settings::from_env().unwrap();
     settings.node_name = "test".into();
     settings.database_url = url;
@@ -90,7 +96,7 @@ pub async fn app(change: impl FnOnce(&mut Settings)) -> Option<TestApp> {
         relay: crate::relay::Hub::new("http://127.0.0.1:8000".into()),
         settings,
     });
-    Some(TestApp { app, db })
+    TestApp { app, db }
 }
 
 /// What came back from a request.

@@ -29,8 +29,12 @@ Errors are `{"detail": "..."}`; a request that fails validation is a 422 whose
 
 ## Providers, servers and tasks
 
-- `PUT|GET|DELETE /providers/{provider}/credentials`, `GET /providers/credentials` —
-  per-user provider credentials (`hetzner`, `upcloud`), encrypted at rest.
+Provider credentials, servers, tasks and hosts belong to an environment (ADR-0008), which is what
+people will share. For now everyone has one, made with their account and owned by them, and every
+call is about that one.
+
+- `PUT|GET|DELETE /providers/{provider}/credentials`, `GET /providers/credentials` — the
+  environment's provider credentials (`hetzner`, `upcloud`), encrypted at rest.
 - `GET /servers/types`, `POST /servers/sync`, `GET /servers/catalog` — the provider catalog,
   in our own type terminology (`{series}-{city}`, e.g. `x1-fsn`).
 - `POST /servers`, `DELETE /servers/{id}` — start a create/delete task and return it (`202`).
@@ -51,7 +55,7 @@ minutes; `uz daemon register` sets that up (see `lib/daemon/README.md`).
   hour, that `uz daemon register` hands to a host. `{ "token", "expires_at" }`
 - `POST /hosts/register` — `{ "token", "name", "machine_id", "version", "arch", "os" }`
   → `{ "id", "secret", "heartbeat_seconds" }`. Uses the token up. The same `machine_id`
-  registering again for the same user keeps its row and gets a new secret.
+  registering again in the same environment keeps its row and gets a new secret.
 - `POST /hosts/heartbeat` — `Authorization: Bearer <secret>`,
   `{ "version", "uptime_seconds", "modules": [{ "name", "status", "detail"? }] }`.
   A `401` means the host was removed, and the daemon stops calling.
@@ -62,7 +66,8 @@ minutes; `uz daemon register` sets that up (see `lib/daemon/README.md`).
   the search, so the console never needs every host at once.
 - `DELETE /hosts/{id}` — forget a host; it stops calling home.
 
-Enrollment tokens and secrets are minted with the owner's shard in front, so `host_enrollments` and `hosts` live with the user. Only their hashes are kept.
+Enrollment tokens and secrets are minted with the environment's shard in front, so `host_enrollments`
+and `hosts` live with the environment. Only their hashes are kept.
 
 ## Run
 
@@ -268,6 +273,7 @@ where uz itself drives a package there a built uz (`make -C ../uz`). A
   `WholeSpace`), checked against the live schema at startup.
 - `src/db.rs` — the shard registry: `virtual_shard`, the `shard_ranges` load/seed, and
   partition resolution.
+- `src/environment.rs` — an environment's id, which the store takes for everything in one.
 - `src/store.rs` — row storage over the shards.
 - `src/tasks.rs`, `src/server_tasks.rs` — the task engine and the server workflows.
 - `src/work_forge.rs` — drive's own forge account: let into the repositories a package names, a

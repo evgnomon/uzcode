@@ -332,6 +332,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::environment::EnvironmentId;
     use crate::routes::api;
     use crate::store::NewServer;
     use crate::testing::{self, Answer};
@@ -540,7 +541,6 @@ mod tests {
             )
             .await;
             assert_eq!(registered.status, StatusCode::OK, "{}", registered.body);
-            let partition = store.db().partition_for_user(&user).await.unwrap();
             let server = NewServer {
                 provider: "hetzner",
                 provider_server_id: provider_id,
@@ -551,7 +551,7 @@ mod tests {
                 public_ip6: None,
             };
             let (row, _) = store
-                .upsert_server_by_provider_id(&partition, &user, server)
+                .upsert_server_by_provider_id(&EnvironmentId::first_of(&user), server)
                 .await
                 .unwrap();
             let set = call(

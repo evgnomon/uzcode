@@ -80,7 +80,7 @@ fn payload<T: for<'de> Deserialize<'de>>(ctx: &TaskContext) -> Result<T> {
 async fn credentials(app: &App, ctx: &TaskContext, provider: &str) -> Result<(Provider, Value)> {
     let provider = Provider::parse(provider)?;
     let credentials = app
-        .decrypted_credentials(&ctx.user_partition, &ctx.user_id, provider.name())
+        .decrypted_credentials(&ctx.environment, provider.name())
         .await?
         .ok_or_else(|| anyhow!("No {} credentials configured", provider.name()))?;
     Ok((provider, credentials))
@@ -119,7 +119,7 @@ async fn create_requested(app: &App, ctx: &TaskContext) -> Result<Next> {
         .await?;
     if let Some(token) = &requested.enrollment {
         app.store
-            .bind_host_enrollment(&ctx.user_id, token, provider.name(), &created.id)
+            .bind_host_enrollment(&ctx.environment, token, provider.name(), &created.id)
             .await?;
     }
     let next = CreateConfirming {
@@ -151,8 +151,7 @@ async fn create_confirming(app: &App, ctx: &TaskContext) -> Result<Next> {
     // An upsert: POST /servers/sync may have found it first.
     app.store
         .upsert_server_by_provider_id(
-            &ctx.user_partition,
-            &ctx.user_id,
+            &ctx.environment,
             NewServer {
                 provider: provider.name(),
                 provider_server_id: &server.id,
@@ -166,12 +165,7 @@ async fn create_confirming(app: &App, ctx: &TaskContext) -> Result<Next> {
         .await?;
     if confirming.requested.enrollment.is_some() {
         app.store
-            .mark_server_made_as_host(
-                &ctx.user_partition,
-                &ctx.user_id,
-                provider.name(),
-                &server.id,
-            )
+            .mark_server_made_as_host(&ctx.environment, provider.name(), &server.id)
             .await?;
     }
     Ok(Next::Done)
@@ -210,16 +204,13 @@ async fn delete_confirming(app: &App, ctx: &TaskContext) -> Result<Next> {
         if resource.get("type").and_then(Value::as_str) == Some("server")
             && let Some(id) = resource.get("id").and_then(Value::as_str)
         {
-            app.store
-                .delete_server(&ctx.user_partition, &ctx.user_id, id)
-                .await?;
+            app.store.delete_server(&ctx.environment, id).await?;
         }
     }
     // A host that was this server is gone with it.
     app.store
         .delete_hosts_on_server(
-            &ctx.user_partition,
-            &ctx.user_id,
+            &ctx.environment,
             &delete.provider,
             &delete.provider_server_id,
         )

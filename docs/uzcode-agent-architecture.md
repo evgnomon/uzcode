@@ -65,11 +65,26 @@ user-owned row can be retrieved without an owning user id** — except the
 one row a user id cannot address, an `api_keys` row, which is why that
 table hashes its own key instead of inheriting a placement.
 `Db::pool(partition)` is the only way to obtain a connection,
-`Db::partition_for_key` (and its `users` shorthand
-`Db::partition_for_user`) is the only way to compute one, and every `Store`
-method that touches a table with a foreign key either resolves it from a
-user id or takes the partition as its first argument.
+`Db::partition_for_key` (and its shorthands `Db::partition_for_user` and
+`Db::partition_for_environment`) is the only way to compute one, and every
+`Store` method that touches a table with a foreign key resolves it from a
+user id or an environment's.
 There is deliberately no "search every instance" path for row data.
+
+**Provider keys, hosts, servers and their tasks belong to an environment**,
+not to a user ([ADR-0008](adr/ADR-0008-no-environment-no-action.md)). An
+environment is addressed the same way, by its id against the `environments`
+map, and `environment_grants` says who may be in it. Every user has a first
+environment, whose id is the user's own; that's why the `environments` map
+starts as a copy of the `users` map. In the code an `EnvironmentId` is a type
+of its own, so a user's id can't be passed for one. So far everyone has just
+that one environment, and every call is about it.
+
+The tables that moved still have the `user_id` they used to hang on, because
+the build before environments runs beside the new one during a rollout.
+Triggers (migration 0048) keep the two columns the same. Both go once no
+build needs `user_id`, and that has to come before anyone can have a second
+environment.
 
 Because a user and everything keyed by their id land on the *same*
 instance, the partitioned tables carry **real foreign keys**, with
@@ -108,6 +123,8 @@ reading**:
 - `Db::partition_for_key(table, key)` — hash `key` against `table`'s map.
 - `Db::partition_for_user(user_id)` — the `users` shorthand, and what every
   table with a foreign key back to `users` is addressed through.
+- `Db::partition_for_environment(environment)` — the same for
+  `environments` and every table with a foreign key back to it.
 - `Db::partition_for_table(table)` — for a table declared `WholeSpace`,
   whose map is a single range covering every bucket.
 
@@ -122,11 +139,12 @@ resource this provider has"), which no key hash could address.
 
 Which tables are which:
 
-- **Hash their own key** (no foreign key): `users`, `email_directory`,
-  `email_codes`, `api_keys`, `tasks` (on its `assignee`).
-- **Inherit a parent** (first foreign key decides): `user_api_keys`,
-  `host_enrollments`, `hosts`, `provider_credentials`, `servers`, `user_tasks` — all
-  `user_id` -> `users`.
+- **Hash their own key** (no foreign key): `users`, `environments`,
+  `email_directory`, `email_codes`, `api_keys`, `tasks` (on its `assignee`).
+- **Inherit a parent** (first foreign key decides): `user_api_keys` and
+  `admin_passkeys`, `user_id` -> `users`; `environment_grants`,
+  `host_enrollments`, `hosts`, `provider_credentials`, `servers` and
+  `user_tasks`, `environment_id` -> `environments`.
 - **Whole-space map** (one range, main database): `shard_ranges`,
   `server_type_mappings`, `location_mappings`, `provider_resources`.
 
@@ -150,10 +168,11 @@ Three lookups don't start from a user id, and each has an answer:
   the index that turns a user id back into their key hashes, so listing and
   revoking never scan.
 - **A host's enrollment token or secret**, also looked up by its own hash,
-  but only ever handed out *after* the user is known — so `host_enrollments`
-  and `hosts` stay children of `users` and the token is instead *minted* with the owner's virtual shard
-  in front (`"1a2b.<secret>"`), the prefix routing the lookup to the
-  owner's instance. The bucket is one of the `users` map, since that is the
+  but only ever handed out *after* the environment is known — so
+  `host_enrollments` and `hosts` are children of `environments` and the token
+  is instead *minted* with the environment's virtual shard in front
+  (`"1a2b.<secret>"`), the prefix routing the lookup to the environment's
+  instance. The bucket is one of the `environments` map, since that is the
   map the row's placement follows. A token with no prefix predates the
   scheme and resolves to the main database, which is the only place such a
   row can be.
@@ -200,11 +219,12 @@ deliberate operation rather than a side effect of booting.
   instance's own name, which is the simplest way to see which one answered.
 
 When adding a new table, decide *first* how it is addressed. If it holds
-one user's own rows, give it a foreign key to its parent as its first
-foreign-key column — `users` directly, or another table that already
-resolves to the owner — declare it `InheritsFrom` in `schema::TABLES`,
-give its store methods a leading `partition` argument, and pass
-`client.partition` from the route. If it has no foreign key it needs its
+what people work on, give it a foreign key to its parent as its first
+foreign-key column — `environments` directly, or another table that already
+resolves to one — declare it `InheritsFrom` in `schema::TABLES`, give its
+store methods a leading `environment: &EnvironmentId` argument, and pass
+`client.environment` from the route. What is a person's own, like a passkey,
+hangs on `users` and takes their user id instead. If it has no foreign key it needs its
 own map: declare it `HashedOn(key)`, and `Db::seed_shard_ranges` will
 create the map on the next boot; declare it `WholeSpace(why)` only if it is
 read by scans rather than by its key. A table whose rows can be reached by
@@ -238,8 +258,7 @@ the mutation is modeled as a **task**:
   The task row lives on the instance its `assignee` hashes to, which is
   *not* where the resources it mutates live: the assignee travels
   alongside the id everywhere in `tasks.rs`, while the rows a step touches
-  are reached through the owner's partition (`TaskContext` carries both,
-  as the task's `assignee` and the context's `user_partition`).
+  are reached through the task's environment (`TaskContext::environment`).
 - Think of a task as a suspended async function. `state` is its program
   counter. Each step is a small handler that does one unit of work —
   typically one provider API call, or one poll of provider state — and
