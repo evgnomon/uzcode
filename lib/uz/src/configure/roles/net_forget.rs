@@ -10,6 +10,9 @@ use crate::configure::modules::{copy, file, system};
 use crate::configure::vars::{Profile, Vars};
 
 const UNITS: &[&str] = &["uz-net-forget.service", "uz-net-forget.timer"];
+/// Said out loud, so `uz sync -t net_forget` runs them on a machine whose
+/// `sync:` list doesn't have the role.
+const TAGS: &[&str] = &["net_forget"];
 
 pub fn tasks(plan: &mut Plan, v: &Vars) {
     let files = v.role("net_forget").join("files");
@@ -21,6 +24,7 @@ pub fn tasks(plan: &mut Plan, v: &Vars) {
             "net_forget/install",
             "Install the timer that forgets servers that left",
         )
+        .tags(TAGS)
         .when(wanted, reason)
         .run(move |ctx| async move {
             let units = ctx.vars().home.join(".config/systemd/user");
@@ -36,6 +40,7 @@ pub fn tasks(plan: &mut Plan, v: &Vars) {
 
     plan.add(
         Task::new("net_forget/timer", "Enable that timer")
+            .tags(TAGS)
             .after(["net_forget/install"])
             .when(wanted, reason)
             .run(|ctx| async move {

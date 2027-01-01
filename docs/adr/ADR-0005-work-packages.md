@@ -495,6 +495,37 @@ one before.
 The price: a break can be in the primary branch for two builds before it's
 known. As built: `lib/api/src/work/watch.rs`.
 
+### Documents to read
+
+*Added 2027-01-01, for WP-145.*
+
+A report or a plan that drive wrote had no page to read it on: it ended up
+cut short in a summary, or as a file in a repository.
+
+- **A package hands in a document** (`POST /work/{key}/documents`,
+  `work.run`, only the uz on it): a text in Markdown with the images and files
+  it names, 1 MB of text and 10 MB of files at most. On uz's side it's `drive
+  document` with the file's path; uz finds what the text names itself, and
+  refuses a name that isn't beside it. The board and the package's page link to
+  it, and the console shows it as a page (`/work?wp=WP-42&doc=1`).
+- **Each delivery is kept, and never changes.** They're numbered from 1, and the
+  database refuses to change or remove one, as it does with the log. The same
+  one sent twice is one delivery. Comparing two isn't built.
+- **Who may read the package may read its document**, text, images and files,
+  and nobody else: `work.read`, asked each time. There are no links that work
+  without it.
+- **Nothing in a document runs.** A model wrote it, maybe from what it read
+  elsewhere, so it isn't trusted. The console makes the page's own elements from
+  the Markdown: HTML in it, a comment too, shows as the text it is. Links go to
+  the document's files, a place in it, or the web and mail; nothing else is
+  followed. An image comes only from what was handed in, so opening a document
+  tells no other site. The API sends every file to be kept, not opened, with a
+  sandbox around it, so an SVG or an HTML file has no session to use.
+
+They're in the API's database, next to the package (`work_package_documents`,
+`work_package_document_files`). As built: `lib/api/src/work/documents.rs`,
+`lib/uz/src/chat/drive/document.rs`, `lib/console/src/pages/work-document.tsx`.
+
 ### What a package may use
 
 *Added 2026-12-31, for WP-11 (#118).*

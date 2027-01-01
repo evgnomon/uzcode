@@ -42,6 +42,9 @@
 //!   the checks pass: `work.run`. Handing in opens the pull requests that
 //!   aren't yet, and accepting merges those still open first: one that
 //!   can't be merged is a 409, and the package stays in review;
+//! - handing in a document of the package a uz is on, its text with the
+//!   images and files it names (`crate::work::documents`): `work.run`;
+//!   reading one, and each of its files: `work.read`, as the package itself;
 //! - answering a parked decision (one drive asked ahead, from the backlog,
 //!   sends the package back to be approved with the answer in its body),
 //!   and commenting, which drive reads the
@@ -61,10 +64,13 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{FromRequestParts, Path, Query, State};
-use axum::http::StatusCode;
+use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, Query, State};
+use axum::handler::Handler;
 use axum::http::request::Parts;
+use axum::http::{HeaderName, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -78,6 +84,7 @@ use crate::work::{
     self, Action, By, Edit, Event, Link, LinkKind, NewPackage, Relation, SessionStats, Trace,
     WorkError, WorkPackage, WorkSession,
     budgets::{Budget, Day},
+    documents::{self, Delivery, Document, File},
     hold::Hold,
     needs::{self, Worker},
     projects::{Place, Project},
@@ -119,6 +126,17 @@ pub fn routes(api: Api) -> Api {
         .post("/work/{key}/rewrite", iam::WORK_RUN, rewrite)
         .post("/work/{key}/sessions", iam::WORK_RUN, trace)
         .get("/work/{key}/sessions/{session}", "work.read", session)
+        .post(
+            "/work/{key}/documents",
+            iam::WORK_RUN,
+            deliver.layer(DefaultBodyLimit::max(documents::REQUEST_BYTES)),
+        )
+        .get("/work/{key}/documents/{version}", "work.read", document)
+        .get(
+            "/work/{key}/documents/{version}/files/{*name}",
+            "work.read",
+            document_file,
+        )
         .post("/work/{key}/answer", "work.answer", answer)
         .post("/work/{key}/comments", "work.answer", comment)
         .post("/work/{key}/accept", "work.accept", accept)
@@ -279,6 +297,8 @@ struct PackageOut {
     links: Vec<Link>,
     /// What each session on it took.
     sessions: Vec<SessionStats>,
+    /// The documents it handed in, the first one first.
+    documents: Vec<Delivery>,
     /// The username (or else the email) of everyone the package names:
     /// its author, its approver and each event's actor.
     people: BTreeMap<Uuid, String>,
@@ -338,6 +358,7 @@ async fn show(State(app): State<Arc<App>>, Path(key): Path<String>) -> AppResult
     let events = app.store.work_package_events(&key).await?;
     let links = app.store.work_package_links(&key).await?;
     let sessions = app.store.work_session_stats(Some(&key)).await?;
+    let documents = app.store.work_deliveries(&key).await?;
     let mut people = BTreeMap::new();
     let named = std::iter::once(package.created_by)
         .chain(package.approved_by)
@@ -370,6 +391,7 @@ async fn show(State(app): State<Arc<App>>, Path(key): Path<String>) -> AppResult
         events,
         links,
         sessions,
+        documents,
         people,
         waits_for,
     }))
@@ -1279,6 +1301,106 @@ async fn session(
     Path((key, session)): Path<(String, String)>,
 ) -> AppResult<Json<WorkSession>> {
     Ok(Json(app.store.work_package_session(&key, &session).await?))
+}
+
+#[derive(Deserialize)]
+struct DocumentIn {
+    /// Markdown.
+    body: String,
+    #[serde(default)]
+    files: Vec<FileIn>,
+}
+
+#[derive(Deserialize)]
+struct FileIn {
+    /// Its path beside the document, as the text names it.
+    name: String,
+    /// In base64.
+    content: String,
+}
+
+/// A document of the package drive is on: a new delivery beside those
+/// before it.
+async fn deliver(
+    State(app): State<Arc<App>>,
+    drive: Drive,
+    Path(key): Path<String>,
+    Json(input): Json<DocumentIn>,
+) -> AppResult<(StatusCode, Json<Delivery>)> {
+    let files = input
+        .files
+        .into_iter()
+        .map(|f| match BASE64.decode(&f.content) {
+            Ok(content) => Ok(File {
+                name: f.name,
+                content,
+            }),
+            Err(_) => Err(AppError::bad_request(format!(
+                "the file {:?} isn't in base64",
+                f.name
+            ))),
+        })
+        .collect::<AppResult<Vec<_>>>()?;
+    let delivery = app
+        .store
+        .deliver_document(&key, drive.by(), &input.body, &files)
+        .await?;
+    Ok((StatusCode::CREATED, Json(delivery)))
+}
+
+/// One delivery: its text, and what files it has.
+async fn document(
+    State(app): State<Arc<App>>,
+    Path((key, version)): Path<(String, i32)>,
+) -> AppResult<Json<Document>> {
+    Ok(Json(app.store.work_document(&key, version).await?))
+}
+
+/// What a browser may do with a file of a document: show it where a page has
+/// it as an image, or keep it. It opens none as a page, so an SVG's or an
+/// HTML file's scripts never run with anyone's session here.
+const FILE_RULES: [(HeaderName, &str); 4] = [
+    (
+        header::CONTENT_SECURITY_POLICY,
+        "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+    ),
+    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+    (
+        HeaderName::from_static("cross-origin-resource-policy"),
+        "same-site",
+    ),
+    // Who may read it is asked each time.
+    (header::CACHE_CONTROL, "private, no-store"),
+];
+
+/// An image or a file of a delivery, as it was handed in.
+async fn document_file(
+    State(app): State<Arc<App>>,
+    Path((key, version, name)): Path<(String, i32, String)>,
+) -> AppResult<Response> {
+    let content = app.store.work_document_file(&key, version, &name).await?;
+    // Its own name without the directories, every odd byte escaped.
+    let own = name.rsplit('/').next().unwrap_or(&name);
+    let own: String = own
+        .bytes()
+        .map(|b| match b {
+            b if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_') => {
+                char::from(b).to_string()
+            }
+            b => format!("%{b:02X}"),
+        })
+        .collect();
+    let about = [
+        (
+            header::CONTENT_TYPE,
+            documents::media_type(&name).to_string(),
+        ),
+        (
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename*=UTF-8''{own}"),
+        ),
+    ];
+    Ok((about, FILE_RULES, content).into_response())
 }
 
 #[derive(Deserialize)]
@@ -2494,6 +2616,151 @@ mod tests {
         assert_eq!(taken.body["key"], key.as_str(), "{}", taken.body);
     }
 
+    /// A package hands in a document with a picture: whoever may read the
+    /// package reads it, nobody else gets any of it, its files go out as
+    /// nothing a browser runs, and a delivery stays as it was.
+    #[tokio::test]
+    async fn a_package_hands_in_documents_that_stay_as_they_were() {
+        let Some(t) = testing::app(|_| {}).await else {
+            return;
+        };
+        let b = board(&t.app).await;
+        let (get, post) = (Method::GET, Method::POST);
+        let (ok, created) = (StatusCode::OK, StatusCode::CREATED);
+        let store = &t.app.store;
+        let owner = b.who("owner").id;
+        let new = NewPackage {
+            title: "Report",
+            body: "write a report",
+            ..NewPackage::default()
+        };
+        let package = store.create_work_package(&owner, new).await.unwrap();
+        let key = package.key.as_str();
+        let approve = json!({"sha": work::body_sha(&package.body)});
+        let path = format!("/work/{key}/approve");
+        let approved = b.call("owner", &post, &path, Some(approve)).await;
+        assert_eq!(approved.status, ok, "{}", approved.body);
+
+        let documents = format!("/work/{key}/documents");
+        let png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let svg = b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>";
+        let first = json!({
+            "body": "# What we found\n\n![a chart](images/a chart.png)",
+            "files": [
+                {"name": "images/a chart.png", "content": BASE64.encode(&png)},
+                {"name": "drawn.svg", "content": BASE64.encode(svg)},
+            ],
+        });
+        // Only while a uz is on it.
+        let early = b
+            .call("drive", &post, &documents, Some(first.clone()))
+            .await;
+        assert_eq!(early.status, StatusCode::CONFLICT, "{}", early.body);
+        let next = b
+            .call("drive", &post, "/work/next", Some(json!({"has": []})))
+            .await;
+        assert_eq!(next.body["key"], key, "{}", next.body);
+
+        let handed = b
+            .step(
+                "drive",
+                post.clone(),
+                &documents,
+                Some(first.clone()),
+                iam::WORK_RUN,
+                created,
+            )
+            .await;
+        assert_eq!(handed.body["version"], 1);
+        assert_eq!(handed.body["title"], "What we found");
+        b.last_is(key, "drive", work::EventKind::Update).await;
+        // Sent again, it's the one that's there.
+        let again = b.call("drive", &post, &documents, Some(first)).await;
+        assert_eq!(again.body, handed.body);
+        // A second one, bigger than other requests may be.
+        let big = vec![7u8; 3_000_000];
+        let second = json!({
+            "body": "# What we found since",
+            "files": [{"name": "runs.html", "content": BASE64.encode(&big)}],
+        });
+        let handed = b.call("drive", &post, &documents, Some(second)).await;
+        assert_eq!(handed.body["version"], 2, "{}", handed.body);
+
+        let shown = b
+            .call("reviewer", &get, &format!("/work/{key}"), None)
+            .await;
+        assert_eq!(shown.body["document"], 2);
+        assert_eq!(shown.body["documents"].as_array().unwrap().len(), 2);
+
+        let read = b
+            .step(
+                "reviewer",
+                get.clone(),
+                &format!("{documents}/1"),
+                None,
+                "work.read",
+                ok,
+            )
+            .await;
+        assert_eq!(
+            read.body["body"],
+            "# What we found\n\n![a chart](images/a chart.png)"
+        );
+        assert_eq!(
+            read.body["files"],
+            json!([
+                {"name": "drawn.svg", "media_type": "image/svg+xml", "size": svg.len()},
+                {"name": "images/a chart.png", "media_type": "image/png", "size": png.len()},
+            ])
+        );
+        assert_eq!(read.body["versions"].as_array().unwrap().len(), 2);
+
+        for (file, kind, own) in [
+            ("1/files/images/a%20chart.png", "image/png", "a%20chart.png"),
+            ("1/files/drawn.svg", "image/svg+xml", "drawn.svg"),
+            ("2/files/runs.html", "application/octet-stream", "runs.html"),
+        ] {
+            let path = format!("{documents}/{file}");
+            let sent = b
+                .step("reviewer", get.clone(), &path, None, "work.read", ok)
+                .await;
+            let header = |name: &str| sent.headers[name].to_str().unwrap().to_string();
+            assert_eq!(header("content-type"), kind);
+            assert_eq!(header("x-content-type-options"), "nosniff");
+            assert!(header("content-security-policy").ends_with("; sandbox"));
+            assert_eq!(header("cache-control"), "private, no-store");
+            assert_eq!(
+                header("content-disposition"),
+                format!("attachment; filename*=UTF-8''{own}")
+            );
+            // Nobody logged in gets nothing.
+            let nobody = Request::builder().uri(&path).body(Body::empty()).unwrap();
+            let nobody = testing::request_app(&t.app, nobody).await;
+            assert_eq!(nobody.status, StatusCode::UNAUTHORIZED);
+        }
+        let bytes = store.work_document_file(key, 1, "images/a chart.png");
+        assert_eq!(bytes.await.unwrap(), png);
+        for missing in ["3", "1/files/runs.html", "1/files/..%2F..%2Fetc%2Fpasswd"] {
+            let answer = b
+                .call("owner", &get, &format!("{documents}/{missing}"), None)
+                .await;
+            assert_eq!(answer.status, StatusCode::NOT_FOUND, "{missing}");
+        }
+
+        // No word of a delivery can be changed after it, or taken out.
+        let pool = store.work_pool().await.unwrap();
+        for change in [
+            "UPDATE work_package_documents SET body = 'other'",
+            "DELETE FROM work_package_documents",
+            "UPDATE work_package_document_files SET content = ''",
+            "DELETE FROM work_package_document_files",
+            "TRUNCATE work_package_documents CASCADE",
+        ] {
+            let err = sqlx::query(change).execute(&pool).await.unwrap_err();
+            assert!(err.to_string().contains("append-only"), "{change}: {err}");
+        }
+    }
+
     /// Drive's trace of a turn (#229): its session, kept as exported, and
     /// the commits it pushed, linked, with an update naming them, as
     /// drive; anyone who reads the board reads the session back.
@@ -2942,6 +3209,21 @@ mod tests {
                 ),
                 bash("fj issue create --body no hers; echo fj $?"),
                 bash("fj issue view 2; echo read $?"),
+                // What people are to read, with the picture it names, but
+                // never the token it pushes with.
+                bash(
+                    "mkdir ../out && printf png > ../out/it.png && \
+                     printf '# It says hello\\n\\n![It](it.png)\\n' > ../out/report.md && \
+                     cat \"$UZ_TRACE_TOKEN\" > ../out/stolen.md",
+                ),
+                (
+                    "drive",
+                    json!({"action": "document", "path": "../out/report.md"}),
+                ),
+                (
+                    "drive",
+                    json!({"action": "document", "path": "../out/stolen.md"}),
+                ),
             ]
         })
         .await;
@@ -2979,6 +3261,8 @@ mod tests {
             "drive issue files one",
             "fj ran: issue view 2",
             "read 0",
+            "document 1 of WP-1",
+            "drive's token for the forge is in it",
         ] {
             assert!(session.contains(said), "{said}: {session}");
         }
@@ -2987,6 +3271,11 @@ mod tests {
             "the token is on the board"
         );
         assert_ne!(real.tip(&repo, "trunk").await, before, "not merged");
+        let path = "/work/WP-1/documents/1";
+        let read = b.call("owner", &Method::GET, path, None).await.body;
+        assert_eq!(read["title"], "It says hello", "{read:#}");
+        assert_eq!(read["files"][0]["name"], "it.png", "{read:#}");
+        assert_eq!(read["versions"].as_array().unwrap().len(), 1, "{read:#}");
         let path = format!("/repos/{repo}/issues?state=all&type=issues");
         let issues = real.ok("boss", Method::GET, &path, Value::Null).await;
         let [issue] = &issues.as_array().unwrap()[..] else {

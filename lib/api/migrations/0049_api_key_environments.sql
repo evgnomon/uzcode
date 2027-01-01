@@ -9,7 +9,7 @@
 -- A key made so far is for its maker's first environment, the only one they
 -- could have. A browser's session is for none: it goes wherever its user has
 -- a grant. The build before this one writes no `environment_id`, so the
--- trigger of migration 0047 fills it in for the keys it makes.
+-- trigger of migration 0048 fills it in for the keys it makes.
 --
 -- `user_environments` lists the environments someone has a grant in, as
 -- `user_api_keys` lists their keys: it lives with the user, while a grant
@@ -28,7 +28,7 @@ CREATE TABLE user_environments (
 );
 INSERT INTO user_environments (user_id, environment_id) SELECT id, id FROM users;
 
--- As in 0047, and listed.
+-- As in 0048, and listed.
 CREATE OR REPLACE FUNCTION first_environment() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     INSERT INTO environments (id, name) VALUES (NEW.id, NEW.username)

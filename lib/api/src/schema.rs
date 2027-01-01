@@ -316,6 +316,22 @@ pub const TABLES: &[Table] = &[
         },
     },
     Table {
+        // The documents a package handed in, each delivery kept.
+        name: "work_package_documents",
+        placement: Placement::InheritsFrom {
+            column: "package_id",
+            parent: WORK_PACKAGES,
+        },
+    },
+    Table {
+        // And the images and files they name.
+        name: "work_package_document_files",
+        placement: Placement::InheritsFrom {
+            column: "package_id",
+            parent: "work_package_documents",
+        },
+    },
+    Table {
         // What each turn on a package used, by day.
         name: "work_usage",
         placement: Placement::InheritsFrom {
@@ -425,7 +441,7 @@ pub async fn check_placements(pool: &PgPool) -> Result<()> {
         .fetch_all(pool)
         .await?;
         // What moved to environments still has the `user_id` it hung on, for
-        // the build before that (migration 0047). It comes first, and says
+        // the build before that (migration 0048). It comes first, and says
         // the same: a first environment is where its user is.
         if table.placement == IN_ENVIRONMENT {
             foreign_keys.retain(|(column, parent)| column != "user_id" || parent != USERS);

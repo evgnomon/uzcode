@@ -731,7 +731,7 @@ mod tests {
         let mut conn = PgConnection::connect_with(&options).await.unwrap();
         let at = MIGRATIONS
             .iter()
-            .position(|m| m.version == "0047_environments")
+            .position(|m| m.version == "0048_environments")
             .unwrap();
         upgrade(&mut conn, &MIGRATIONS[..at], "old").await.unwrap();
         let ada = make_user(&mut conn, "ada").await;

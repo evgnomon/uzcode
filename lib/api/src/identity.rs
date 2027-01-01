@@ -695,7 +695,7 @@ impl Store {
     /// `users`, which takes what hangs off it (its keys' index, passkeys,
     /// roles) and its first environment with all that's in it (provider
     /// keys, servers, hosts, enrolments, tasks' index), by a trigger of
-    /// migration 0047.
+    /// migration 0048.
     /// `users` goes last, so one stopped halfway is still found and done
     /// again. How many rows it deleted, not counting what went with them.
     pub async fn erase_identity(&self, id: &Uuid) -> Result<u64> {

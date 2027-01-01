@@ -1200,6 +1200,18 @@ pub fn show_text(answer: &Value) -> String {
             out += &format!("  {key}  {:<11}  {title}\n", text(&p["state"]));
         }
     }
+    let documents = answer["documents"].as_array().cloned().unwrap_or_default();
+    if !documents.is_empty() {
+        out += "\ndocuments, to read on its page:\n";
+        for d in &documents {
+            out += &format!(
+                "  {}  {}  {}\n",
+                d["version"],
+                when(&d["created_at"]),
+                text(&d["title"])
+            );
+        }
+    }
     let links = answer["links"].as_array().cloned().unwrap_or_default();
     if !links.is_empty() {
         out += "\nlinks:\n";
@@ -1639,6 +1651,18 @@ mod tests {
             out.contains("2026-12-25 12:00 UTC  uz-drive  decision in_progress -> parked\n      Which way?\n      1. left\n"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn show_lists_what_it_handed_in_to_read() {
+        let mut p = package();
+        assert!(!show_text(&p).contains("documents"));
+        p["documents"] = json!([
+            {"version": 1, "title": "What we found", "created_at": "2026-12-25T10:00:00Z"},
+        ]);
+        let out = show_text(&p);
+        let listed = "documents, to read on its page:\n  1  2026-12-25 10:00 UTC  What we found\n";
+        assert!(out.contains(listed), "{out}");
     }
 
     #[test]

@@ -19,8 +19,9 @@ split panes, stop and start it, open the admin shell on the bastion
 (which the real host records in its session logs), and close the
 workspace. Once the fake host's cluster is up, they see its node
 groups, their cost and what the autoscaler did, and rotate a node. As a
-work owner, they propose a package on the board, approve it and drop it,
-each move under their name. In
+work owner, they propose a package on the board, approve it, read the
+document it hands in, with its picture, and drop it,
+each move under their name; without that role they get nothing of the document. In
 the trial every page has a bar with the days left; once it's over, an
 open hosts page says it needs hosts.list, the locked pages send them to
 the account to upgrade, and their host still calls home. No page may
@@ -70,6 +71,8 @@ HOST = os.environ.get("E2E_HOST", "fake")
 APP = App(os.environ.get("E2E_APP_SECRET", ""))
 APP_SECRET_FILE = os.environ.get("E2E_APP_SECRET_FILE", "")
 CTRL, SHIFT = 2, 8
+# A picture of one dot, in base64.
+DOT = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNQaHAAAAGkAOGt06eBAAAAAElFTkSuQmCC"
 TAG = os.urandom(3).hex()
 if SITE:
     USER, EMAIL, PASSWORD = os.environ["E2E_USER"], os.environ["E2E_EMAIL"], os.environ["E2E_PASSWORD"]
@@ -93,9 +96,10 @@ def iam(*args):
     subprocess.run([IAM, *args], check=True, stdout=subprocess.DEVNULL)
 
 
-def api(method, path, key):
-    """`method path` on the API with `key`: the status and the JSON answer."""
-    request = urllib.request.Request(API + path, method=method, headers={"x-api-key": key, "content-type": "application/json"}, data=b"{}" if method == "POST" else None)
+def api(method, path, key, body=None):
+    """`method path` on the API with `key`, POSTing `body`: the status and the JSON answer."""
+    data = json.dumps(body or {}).encode() if method == "POST" else None
+    request = urllib.request.Request(API + path, method=method, headers={"x-api-key": key, "content-type": "application/json"}, data=data)
     try:
         with urllib.request.urlopen(request, timeout=10) as answer:
             return answer.status, json.loads(answer.read() or b"{}")
@@ -646,7 +650,37 @@ async def main():
                   and await soon(has(f"Approved by {USER}")), await cdp.js("document.body.innerText.slice(0, 600)"))
             check("the log says it was on the console", await soon(has(f"{USER} approved it on the console")))
             check("the page says why it's its turn", await soon(has("(score 0: priority 0, 0 days waited)")), await cdp.js("document.body.innerText.slice(0, 400)"))
-            check("drop asks why", await button("Drop…"))
+
+            # Drive hands in a document on it (WP-145): a page with its picture,
+            # for whoever may read the package and nobody else.
+            drive = await cdp.js(f"fetch('{API}/work/drive-key', {{method: 'POST', credentials: 'include'}}).then(r => r.json()).then(k => k.api_key)")
+            check("drive gets its key", bool(drive))
+            status, taken = await asyncio.to_thread(api, "POST", "/work/next", drive, {"has": []})
+            check("and takes the package", status == 200 and taken.get("key") == key, f"{status} {taken}")
+            status, handed = await asyncio.to_thread(api, "POST", f"/work/{key}/documents", drive, {
+                "body": "# What the journey found\n\nAll **well**.\n\n![The picture](images/a%20dot.png)\n\n<script>window.pwned = 1</script>",
+                "files": [{"name": "images/a dot.png", "content": DOT}]})
+            check("it hands in a document with a picture", status == 201 and handed.get("version") == 1, f"{status} {handed}")
+            await goto("/work")
+            check("the board links to it", await soon(lambda: click(f"[data-package={key}] [data-testid=document]")))
+            check("it's a page to read", await soon(lambda: cdp.js("document.querySelector('.document h1')?.innerText === 'What the journey found'")),
+                  await cdp.js("document.body.innerText.slice(0, 600)"))
+            check("its picture shows", await soon(lambda: cdp.js("(i => !!i && i.complete && i.naturalWidth === 1)(document.querySelector('.document img'))")))
+            check("a script in it is only text", await cdp.js("window.pwned === undefined && document.querySelector('.document').innerText.includes('<script>')"))
+            at_document = await cdp.js("location.pathname + location.search")
+            picture = f"{API}/work/{key}/documents/1/files/images/a%20dot.png"
+            fetched = lambda with_cookie: cdp.js(f"fetch({picture!r}, {{credentials: '{"include" if with_cookie else "omit"}'}}).then(r => r.status)")
+            check("nobody logged in gets a 401 for its picture", await fetched(False) == 401)
+            iam("revoke", EMAIL, "role", "work-owner")
+            await cdp("Page.navigate", url=CONSOLE + at_document)
+            check("without work.read the document is refused", await soon(lambda: cdp.js("!!document.querySelector('[data-missing=\"work.read\"]') && !document.querySelector('.document')")),
+                  await cdp.js("document.body.innerText.slice(0, 400)"))
+            check("and its picture is a 403", await fetched(True) == 403)
+            iam("grant", EMAIL, "role", "work-owner")
+            await cdp("Page.navigate", url=f"{CONSOLE}/work?wp={key}")
+            check("its page lists the document", await soon(lambda: cdp.js("document.querySelector('section[aria-label=Documents] a')?.innerText.trim() === 'What the journey found'")))
+
+            check("drop asks why", await soon(lambda: button("Drop…")))
             await fill('form[aria-label="Drop"] input', "only a test")
             await soon(lambda: button(f"Drop {key}", "document.querySelector('form[aria-label=Drop]')"))
             check("and drops it, the log saying who", await soon(lambda: cdp.js("document.querySelector('[data-package]')?.dataset.state === 'dropped'"))

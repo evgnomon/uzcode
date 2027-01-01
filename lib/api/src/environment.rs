@@ -9,7 +9,7 @@
 //!
 //! A call names its environment in its path, by id or by name, and gets a 404
 //! without a grant there (`routes::access`). The old paths, which name none,
-//! are about the caller's first one, whose id is their own (migration 0047):
+//! are about the caller's first one, whose id is their own (migration 0048):
 //! [`EnvironmentId::first_of`]. It's the only one anyone can have until those
 //! paths are gone.
 
