@@ -434,6 +434,8 @@ async def main():
                 tokens = 'form[aria-label="Your provider token"]'
                 check("it asks for their provider token", await soon(exists(tokens)))
                 await no_uz("the provider token form")
+                check("it says we can decrypt the token, with the privacy notice a click away",
+                      await cdp.js(f"(f => f.innerText.includes('we can decrypt it') && !!f.querySelector('a[href=\"/privacy\"]'))(document.querySelector('{tokens}'))"))
                 await fill(f"{tokens} input[type=password]", CLOUD_TOKEN)
                 await button("Use this token", f"document.querySelector('{tokens}')")
                 # Staff powers come only after a passkey touch at IAM (#186):
