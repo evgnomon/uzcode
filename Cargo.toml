@@ -87,6 +87,19 @@ lto = false
 codegen-units = 16
 incremental = true
 
+# What plain `cargo build`, `cargo test` and clippy use. The debug info is
+# fast's: line tables for our own crates, for backtraces, and none for
+# dependencies. With cargo's default, each of uz's ~40 binaries takes some
+# 400 MB and one full build and test doesn't fit a workspace's disk
+# (uzcode/uzcode#277). Stepping through the code in a debugger?
+# CARGO_PROFILE_DEV_DEBUG=full brings our own crates' variables back.
+[profile.dev]
+debug = "line-tables-only"
+split-debuginfo = "unpacked"
+
+[profile.dev.package."*"]
+debug = false
+
 # Quickest to rebuild while working on the code; make picks it unless RELEASE=1.
 # Our own crates build incrementally with line tables for backtraces, and
 # dependencies skip debug info entirely, which keeps compiling and linking short.

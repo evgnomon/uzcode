@@ -117,6 +117,9 @@ pub const SANDBOX_REQUIRED: &str = "required";
 
 /// The home volume's size when nothing says another.
 pub const DEFAULT_SIZE: &str = "20Gi";
+/// And that of one that drives, which builds all of uzcode: a full build and
+/// test of it beside the toolchain, with room for the next (#277).
+pub const DRIVE_SIZE: &str = "40Gi";
 /// The uid of a workspace's user when there's no laptop's to copy.
 pub const DEFAULT_UID: u32 = 1000;
 

@@ -44,8 +44,8 @@ enum Command {
         /// on registry_host, else uzcode_image, the released one].
         #[arg(long)]
         image: Option<String>,
-        /// The home volume's size, when it is made [default:
-        /// workspace_size, else 20Gi].
+        /// The home volume's size, when it is made [default: 40Gi with
+        /// --drive, else workspace_size, else 20Gi].
         #[arg(long)]
         size: Option<String>,
         /// The home volume's storage class, when it is made [default:
@@ -242,9 +242,7 @@ async fn run(cli: Cli) -> Result<()> {
                 user: ws::local_user(&vars.home, user)?,
                 pull_secret: pull_from.is_some(),
                 image,
-                size: size
-                    .or(var(&vars, "workspace_size")?)
-                    .unwrap_or_else(|| "20Gi".into()),
+                size: ws::home_size(size, drive.is_some(), var(&vars, "workspace_size")?),
                 class: class.or(var(&vars, "workspace_storage_class")?),
                 cpu,
                 memory,
