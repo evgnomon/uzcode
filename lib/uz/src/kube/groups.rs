@@ -55,6 +55,10 @@ pub const BASTION_CHECKIN_GROUP: &str = "system:bootstrappers:uzcode:bastion";
 /// hands it to the console.
 pub const STATUS: &str = "node-groups-status";
 pub const STATUS_KEY: &str = "status.json";
+/// The key in [`STATUS`] where the autoscaler keeps its cluster's addresses,
+/// as JSON: each one's server, and since when it left. `uz net forget`
+/// reads it (`uz_daemon::forget`, which has the same names).
+pub const ADDRESSES_KEY: &str = "addresses.json";
 
 /// The data key of `group`'s bundle in [`BASTION_KEYS`].
 pub fn bastion_key(group: &str) -> String {

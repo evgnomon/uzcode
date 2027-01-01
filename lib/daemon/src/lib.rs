@@ -21,6 +21,7 @@ pub mod config;
 pub mod daemon;
 pub mod firewall;
 pub mod flags;
+pub mod forget;
 pub mod install;
 pub mod inventory;
 pub mod iptables;

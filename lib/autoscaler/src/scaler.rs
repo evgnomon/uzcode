@@ -5,6 +5,7 @@
 //! ([`Scaler::observe`]), asks [`decide`] what to do, and does it, saying
 //! each decision as an Event on the groups' ConfigMap and in the metrics.
 
+use crate::addresses;
 use crate::decide::{
     self, Action, DEAD_ANNOTATION, Death, NEEDS_ANNOTATION, OUT_OF_SERVICE, OUT_OF_SERVICE_VALUE,
     ServerRef, World,
@@ -236,7 +237,50 @@ impl Scaler {
         self.leading()?;
         self.egress(&world, &moved).await;
         self.publish(&world, &unplaced).await;
+        self.book(&world).await;
         Ok(())
+    }
+
+    /// Keeps the book of the cluster's addresses ([`addresses`]), read anew
+    /// each round and written when it changed. One that doesn't read is left
+    /// as it is: started over, every address that left would be lost.
+    async fn book(&mut self, world: &World) {
+        let api: Api<ConfigMap> = Api::namespaced(self.client.clone(), NAMESPACE);
+        let kept = match api.get_opt(STATUS).await {
+            Ok(Some(config)) => config.data.unwrap_or_default(),
+            // `publish` said what's missing.
+            Ok(None) | Err(_) => return,
+        };
+        let text = kept.get(groups::ADDRESSES_KEY).map_or("{}", String::as_str);
+        let failed = match serde_json::from_str::<addresses::Book>(text) {
+            Ok(book) => {
+                let next = addresses::next(&book, world);
+                if next == book {
+                    return;
+                }
+                let text = serde_json::to_string(&next).unwrap_or_default();
+                let patch = json!({"data": {groups::ADDRESSES_KEY: text}});
+                api.patch(STATUS, &PatchParams::default(), &Patch::Merge(&patch))
+                    .await
+                    .err()
+                    .map(|e| format!("writing the cluster's addresses: {e}"))
+            }
+            Err(e) => Some(format!(
+                "{NAMESPACE}/{STATUS}'s {} doesn't read, so it's left as it is: {e}",
+                groups::ADDRESSES_KEY
+            )),
+        };
+        if let Some(failed) = failed {
+            let key = "addresses".to_string();
+            let said = self
+                .said
+                .get(&key)
+                .is_some_and(|(_, at)| at.elapsed() < REPEAT_AFTER);
+            if !said {
+                log(&failed);
+                self.said.insert(key, (String::new(), Instant::now()));
+            }
+        }
     }
 
     /// Says how each group is doing in the status ConfigMap, for the

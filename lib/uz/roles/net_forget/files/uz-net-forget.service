@@ -1,0 +1,12 @@
+# License-Identifier: HGL
+# Copyright (C) The uzcode Authors (see AUTHORS)
+
+[Unit]
+Description=Forget the servers that left your clusters
+Documentation=https://git.clusterlean.com/uzcode/uzcode
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/env uz net forget --quiet
+TimeoutStartSec=5min

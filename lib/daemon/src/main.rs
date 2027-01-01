@@ -14,7 +14,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use uz_daemon::{app, apply, bail, config, err, error, flags, inventory, keys, net};
+use uz_daemon::{app, apply, bail, config, err, error, flags, forget, inventory, keys, net};
 
 use config::{Config, Descriptor, Interface, Peer, Service};
 use error::{Context, Result};
@@ -61,11 +61,7 @@ fn run(args: &[String]) -> Result<()> {
         "up" => with_config(rest, REQUIRE_ROOT, app::up),
         "down" => with_config(rest, REQUIRE_ROOT, app::down),
         "reload" => with_config(rest, REQUIRE_ROOT, app::reload),
-        "status" => with_config(rest, NO_ROOT_REQUIRED, |cfg| {
-            let (out, res) = app::status(cfg);
-            print!("{out}");
-            res
-        }),
+        "status" => status(rest),
         "validate" => with_config(rest, NO_ROOT_REQUIRED, |cfg| {
             if cfg.mesh_enabled() {
                 println!(
@@ -85,6 +81,7 @@ fn run(args: &[String]) -> Result<()> {
         "import" => import_peer(rest),
         "forward" => forward(rest),
         "unforward" => unforward(rest),
+        "forget" => forget_addresses(rest),
         "apply" => apply::run(rest),
         "pubkey" => pubkey(),
         "genkey" => genkey(rest),
@@ -142,13 +139,22 @@ Setup (run on the host itself, for a mesh you drive by hand instead):
                                        this here"; with :PEER:PEER_PORT, "forward
                                        PORT to that peer's PEER_PORT"
   uz net mesh unforward NAME          remove a forward/service declaration
+  uz net mesh forget ADDRESS...       take addresses out of what goes through
+                                       the tunnel, in a config `uz net mesh
+                                       apply` delivered (`uz net forget` finds
+                                       them and runs this)
 
 Apply:
   uz net mesh up       [-config PATH] bring up the tunnel, and DNAT rules for any
                                        forward declarations in this host's config
   uz net mesh down     [-config PATH] tear down the tunnel and any DNAT rules
   uz net mesh reload   [-config PATH] reapply the config to a running tunnel
-  uz net mesh status   [-config PATH] show WireGuard and DNAT state
+  uz net mesh status   [-config PATH] show WireGuard and DNAT state, and
+                                       whose each address is that goes through
+                                       the tunnel: one of no cluster's is a
+                                       leftover (`uz net forget`). Run it as
+                                       yourself; it goes through sudo for the
+                                       rest
   uz net mesh validate [-config PATH] check the config file without applying it
 
 Low-level:
@@ -191,6 +197,60 @@ fn with_config(
 
     let cfg = Config::load(&fs.get_str("config"))?;
     f(&cfg)
+}
+
+/// The tunnel as it is, then whose the addresses are that go through it.
+/// The first takes root, the second your kubeconfig, so for you it runs
+/// the first through sudo.
+fn status(args: &[String]) -> Result<()> {
+    let mut fs = FlagSet::new("status");
+    fs.string("config", config::DEFAULT_PATH)
+        .bool("tunnel", false);
+    fs.parse(args)?;
+    let path = fs.get_str("config");
+
+    // SAFETY: geteuid is always safe to call and cannot fail.
+    if unsafe { libc::geteuid() } == 0 || Path::new(&path).metadata().is_ok() {
+        let cfg = Config::load(&path)?;
+        let (out, res) = app::status(&cfg);
+        print!("{out}");
+        res?;
+        if !fs.get_bool("tunnel") {
+            print!("{}", forget::status(&cfg, &forget::Known::gather()));
+        }
+        return Ok(());
+    }
+    let exe = std::env::current_exe().ctx("find uz-net-mesh")?;
+    let tunnel = [
+        exe.to_string_lossy().into_owned(),
+        "status".into(),
+        "-tunnel".into(),
+        "-config".into(),
+        path.clone(),
+    ];
+    print!("{}", forget::as_root(&tunnel)?);
+    let cfg = forget::config_as_root(&path)?;
+    print!("{}", forget::status(&cfg, &forget::Known::gather()));
+    Ok(())
+}
+
+/// Takes addresses out of a delivered config: [`forget::forget_routes`].
+fn forget_addresses(args: &[String]) -> Result<()> {
+    let mut fs = FlagSet::new("forget");
+    fs.string("config", config::DEFAULT_PATH);
+    fs.parse(args)?;
+    if fs.nargs() == 0 {
+        bail!("usage: uz net mesh forget ADDRESS...");
+    }
+    let gone = (0..fs.nargs())
+        .map(|i| fs.arg(i))
+        .map(|a| a.parse().map_err(|_| err!("{a:?} is not an address")))
+        .collect::<Result<_>>()?;
+    require_root()?;
+    for ip in forget::forget_routes(&fs.get_str("config"), &gone)? {
+        println!("{ip} no longer goes through the tunnel");
+    }
+    Ok(())
 }
 
 fn require_root() -> Result<()> {
