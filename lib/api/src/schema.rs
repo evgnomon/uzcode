@@ -301,6 +301,11 @@ pub const TABLES: &[Table] = &[
         placement: Placement::WholeSpace("one row, read together with the board"),
     },
     Table {
+        // The builds the board keeps an eye on.
+        name: "work_watches",
+        placement: Placement::WholeSpace("a few rows, read together with the board"),
+    },
+    Table {
         // The uz that ask for work, and what each has.
         name: "work_workers",
         placement: Placement::WholeSpace("a few rows, read together with the board"),

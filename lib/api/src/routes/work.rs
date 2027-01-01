@@ -16,6 +16,10 @@
 //!   each part's that goes with it) and dropping: `work.approve`; the priority, what an approved package
 //!   needs, the time a package waits for, its budget, and what a day may use
 //!   (`crate::work::budgets`): `work.plan`;
+//! - which builds of a primary branch the board watches, and what the
+//!   package it makes of a failed one says (`crate::work::watch`):
+//!   `work.read`; having it watch one, which approves those packages ahead,
+//!   or leave it alone: `work.approve`;
 //! - taking the next package the caller has all the needs of
 //!   (`crate::work::needs`), handing it back when it turns out to lack one
 //!   or can only go on after a set time (`crate::work::hold`), parking (one in progress, or a coming one
@@ -73,6 +77,7 @@ use crate::work::{
     hold::Hold,
     needs::{self, Worker},
     projects::{Place, Project},
+    watch::{self, Watch},
 };
 use crate::{work_forge, work_mail, work_reflect};
 
@@ -84,6 +89,9 @@ pub fn routes(api: Api) -> Api {
         .post("/work/proposals", iam::WORK_RUN, suggest)
         .post("/work/limits", "work.plan", limit_day)
         .get("/work/stats", "work.read", stats)
+        .get("/work/watches", "work.read", watches)
+        .post("/work/watches", "work.approve", watch_build)
+        .post("/work/watches/stop", "work.approve", unwatch_build)
         .get("/work/forge", iam::WORK_RUN, forge)
         .get("/work/{key}", "work.read", show)
         .patch("/work/{key}", "work.propose", edit)
@@ -758,6 +766,66 @@ async fn limit_day(
         .set_work_day_limit(&client.user_id, input.limit.into(), input.zone.as_deref())
         .await?;
     Ok(Json(day))
+}
+
+/// The watched builds, and what a yes to another one is to.
+#[derive(Serialize)]
+struct WatchesOut {
+    watches: Vec<Watch>,
+    body: &'static str,
+}
+
+async fn watches(State(app): State<Arc<App>>) -> AppResult<Json<WatchesOut>> {
+    Ok(Json(WatchesOut {
+        watches: app.store.watched_builds().await?,
+        body: watch::BODY,
+    }))
+}
+
+#[derive(Deserialize)]
+struct WatchIn {
+    /// `owner/name` on the forge.
+    repo: String,
+    /// The workflow's file, `build.yaml`.
+    workflow: String,
+}
+
+#[derive(Deserialize)]
+struct WatchedIn {
+    #[serde(flatten)]
+    build: WatchIn,
+    /// What a uz has to have to mend it.
+    #[serde(default)]
+    needs: Vec<String>,
+    /// The sha256 of the body the caller was shown.
+    sha: String,
+}
+
+/// A yes to mending a build whenever it fails.
+async fn watch_build(
+    State(app): State<Arc<App>>,
+    Client(client, _): Client,
+    Json(input): Json<WatchedIn>,
+) -> AppResult<Json<WatchesOut>> {
+    let WatchIn { repo, workflow } = &input.build;
+    app.store
+        .watch_builds(&client.user_id, repo, workflow, &input.needs, &input.sha)
+        .await?;
+    tracing::info!(by = %client.user_id, "Watching {workflow} of {repo}");
+    watches(State(app)).await
+}
+
+/// The yes taken back.
+async fn unwatch_build(
+    State(app): State<Arc<App>>,
+    Client(client, _): Client,
+    Json(WatchIn { repo, workflow }): Json<WatchIn>,
+) -> AppResult<Json<WatchesOut>> {
+    if !app.store.unwatch_builds(&repo, &workflow).await? {
+        return Err(WorkError::NotFound(format!("{workflow} of {repo}")).into());
+    }
+    tracing::info!(by = %client.user_id, "No longer watching {workflow} of {repo}");
+    watches(State(app)).await
 }
 
 /// What the uz that asks for work has; one from before this sends nothing,
@@ -1829,6 +1897,47 @@ mod tests {
             .await;
         assert_eq!(answer.body["state"], "dropped");
         b.last_is(&other, "owner", K::Transition).await;
+    }
+
+    /// Having a build watched approves what the board makes of it, so it
+    /// takes the permission for that, and drive can't.
+    #[tokio::test]
+    async fn only_an_approver_has_a_build_watched() {
+        let Some(t) = testing::app(|_| {}).await else {
+            return;
+        };
+        let b = board(&t.app).await;
+        let (get, post) = (Method::GET, Method::POST);
+        let none = b.call("drive", &get, "/work/watches", None).await;
+        assert_eq!(none.status, StatusCode::OK, "{}", none.body);
+        assert_eq!(none.body["watches"], json!([]));
+        let sha = work::body_sha(none.body["body"].as_str().unwrap());
+        let one = json!({"repo": "o/r", "workflow": "build.yaml", "sha": sha,
+                         "needs": ["tool:cargo"]});
+        for (path, body) in [("/work/watches", &one), ("/work/watches/stop", &one)] {
+            let no = b.call("drive", &post, path, Some(body.clone())).await;
+            assert_eq!(no.status, StatusCode::FORBIDDEN, "{}", no.body);
+            assert_eq!(no.body["missing"], "work.approve");
+        }
+        let seen = b
+            .call("owner", &post, "/work/watches", Some(one.clone()))
+            .await;
+        assert_eq!(seen.status, StatusCode::OK, "{}", seen.body);
+        assert_eq!(seen.body["watches"][0]["workflow"], "build.yaml");
+        assert_eq!(
+            seen.body["watches"][0]["approved_by"],
+            b.who("owner").id.to_string()
+        );
+        let mut other = one.clone();
+        other["workflow"] = json!("../build.yaml");
+        let bad = b.call("owner", &post, "/work/watches", Some(other)).await;
+        assert_eq!(bad.status, StatusCode::BAD_REQUEST, "{}", bad.body);
+        let stop = async || {
+            b.call("owner", &post, "/work/watches/stop", Some(one.clone()))
+                .await
+        };
+        assert_eq!(stop().await.body["watches"], json!([]));
+        assert_eq!(stop().await.status, StatusCode::NOT_FOUND);
     }
 
     /// A person sets the budget and the day's limit, drive says what it used
