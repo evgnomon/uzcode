@@ -329,6 +329,8 @@ mod tests {
             .unwrap();
         queue(app, &answered).await;
         assert!(settle(app).await.is_empty());
+        // It was asked ahead, so the answer takes a new approval.
+        approve(store, &key, &approver).await;
         outbox.lock().unwrap().down = true;
         let parked = store
             .advance_work_package(&key, &drive, &park)
@@ -360,6 +362,7 @@ mod tests {
             .advance_work_package(&key, &approver, &answer)
             .await
             .unwrap();
+        approve(store, &key, &approver).await;
         outbox.lock().unwrap().down = true;
         let parked = store
             .advance_work_package(&key, &drive, &park)
