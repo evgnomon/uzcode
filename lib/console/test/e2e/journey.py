@@ -301,6 +301,22 @@ async def main():
         check("out of IAM too, and back home", await soon(lambda: on_console("/")), await cdp.js("location.href"))
         await log_in()
 
+        # A call names its environment (ADR-0008): yours, by id or by name,
+        # says what the old address does, and one you've no grant in is the
+        # same 404 as one that isn't there. E2E_OTHERS names some that are.
+        async def call(path):
+            return await cdp.js(f"""fetch({json.dumps(API)} + {json.dumps(path)}, {{credentials: "include"}})
+                .then(async (r) => ({{status: r.status, body: await r.json()}}))""")
+        yours = (await call("/environments"))["body"].get("environments") or []
+        check("you have an environment, and own it", len(yours) == 1 and yours[0]["roles"] == ["owner"], str(yours))
+        hosts = await call("/hosts?limit=1")
+        for named in filter(None, [yours[0]["id"], yours[0]["name"]]):
+            there = await call(f"/environments/{named}/hosts?limit=1")
+            check(f"the hosts in {named} are yours", there["status"] == 200 and there["body"]["total"] == hosts["body"]["total"], str(there))
+        missing = [await call(f"/environments/{named}/hosts") for named in
+                   ["00000000-0000-0000-0000-000000000000", "nobody-has-this", *os.environ.get("E2E_OTHERS", "").split()]]
+        check(f"{len(missing)} you've no grant in aren't there", all(m == missing[0] and m["status"] == 404 for m in missing), str(missing))
+
         if not SITE:
             # An API key for registering hosts (#166): it enrolls a host, and
             # does nothing else.
