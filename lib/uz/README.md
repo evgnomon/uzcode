@@ -1042,8 +1042,12 @@ its time comes.
 
 The pod is made new on each start, so it runs with `--ephemeral`
 (`UZ_EPHEMERAL`): there uz removes files without asking, since the pod can be
-made again. Force pushes, other hosts and clusters, and dropping data still
-wait for your yes on the board.
+made again. Force pushes, deleting branches, other hosts and clusters, and
+dropping data still wait for your yes on the board, and `main` only takes pull
+requests. On your own machine, deleting anything outside uz's own checkouts
+and the temp dir waits for you too, so what you have under `~/src` is safe.
+Curious whether that holds? `lib/uz/scripts/guard-test.py` has a real uz try
+some seventy commands each way, in a container with no network.
 
 Your containers are safe with a uz that works alone, too. It builds, runs
 and removes its own by name as usual, but anything that would take everyone's
