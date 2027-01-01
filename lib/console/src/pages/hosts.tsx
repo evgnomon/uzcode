@@ -798,7 +798,15 @@ function NewHost({
       >
         <p className="max-w-[70ch] text-muted-foreground">
           The server is made in your own cloud account, and your provider bills you for it directly; uzcode bills nothing for
-          it. Your token is kept encrypted, and you can take it back any time.
+          it. You can take your token back any time.
+        </p>
+        <p className="max-w-[70ch] text-muted-foreground">
+          We keep your token encrypted, but we can decrypt it: that's how we make and close servers for you. Whoever has it can
+          do what it can, like making, resetting and deleting servers.{" "}
+          <a href="/privacy" target="_blank" rel="noreferrer" className="underline underline-offset-2">
+            What we keep, and why
+          </a>
+          .
         </p>
         {error ? <ErrorNote>{error}</ErrorNote> : null}
         <div className="grid gap-3 sm:grid-cols-[10rem_minmax(0,1fr)]">

@@ -13,9 +13,10 @@
 //! - proposing and editing, linking, and putting a package in a project or
 //!   under another (`crate::work::projects`): `work.propose`;
 //! - approving (with the sha256 of the body the approver was shown, and of
-//!   each part's that goes with it) and dropping: `work.approve`; the priority, what an approved package
-//!   needs, the time a package waits for, its budget, and what a day may use
-//!   (`crate::work::budgets`): `work.plan`;
+//!   each part's that goes with it; the log says where from, a package
+//!   with no text is refused) and dropping: `work.approve`; the priority,
+//!   what an approved package needs, the time a package waits for, its
+//!   budget, and what a day may use (`crate::work::budgets`): `work.plan`;
 //! - which builds of a primary branch the board watches, and what the
 //!   package it makes of a failed one says (`crate::work::watch`):
 //!   `work.read`; having it watch one, which approves those packages ahead,
@@ -41,7 +42,9 @@
 //!   the checks pass: `work.run`. Handing in opens the pull requests that
 //!   aren't yet, and accepting merges those still open first: one that
 //!   can't be merged is a 409, and the package stays in review;
-//! - answering a parked decision, and commenting, which drive reads the
+//! - answering a parked decision (one drive asked ahead, from the backlog,
+//!   sends the package back to be approved with the answer in its body),
+//!   and commenting, which drive reads the
 //!   same way the next time it takes the package: `work.answer`;
 //!   accepting or reopening a review, which a comment on one does too:
 //!   `work.accept`;
@@ -136,6 +139,7 @@ impl Drive {
         By {
             id: &self.id,
             worker: self.worker.as_deref(),
+            via: None,
         }
     }
 }
@@ -646,7 +650,11 @@ async fn approve(
         sha: input.sha,
         parts: input.parts.clone(),
     };
-    let package = advance(&app, &client, &key, action).await?;
+    let by = By {
+        via: Some(client.via()),
+        ..By::from(&client.0.user_id)
+    };
+    let package = advance_by(&app, by, &key, action).await?;
     for part in input.parts.keys() {
         work_reflect::queue(&app, &client.0.user_id, part).await;
     }
@@ -2029,7 +2037,8 @@ mod tests {
 
     /// Drive's runway and review (#228): it proposes under its own name,
     /// can't approve or edit what it proposed, and parks a coming package
-    /// from the backlog with its question, which an answer sends back.
+    /// from the backlog with its question, whose answer waits for a person's
+    /// approval too.
     #[tokio::test]
     async fn drive_proposes_and_asks_ahead_but_approves_nothing() {
         use work::EventKind as K;
@@ -2076,7 +2085,8 @@ mod tests {
         let answer = b.call("owner", &post, &path("/approve"), Some(sha)).await;
         assert_eq!(answer.body["state"], "backlog", "{}", answer.body);
 
-        // The runway asks ahead: parked from the backlog, answered back.
+        // The runway asks ahead: parked from the backlog, answered back to
+        // a proposal with the answer in its body.
         let question = json!({"question": "which database?", "options": ["pg", "sqlite"]});
         let answer = b.call("drive", &post, &path("/park"), Some(question)).await;
         assert_eq!(answer.status, ok, "{}", answer.body);
@@ -2093,9 +2103,78 @@ mod tests {
                 Some(json!({"answer": "pg"})),
             )
             .await;
+        assert_eq!(answer.body["state"], "proposal", "{}", answer.body);
+        let none = b.call("drive", &post, "/work/next", None).await;
+        assert_eq!(none.status, StatusCode::NO_CONTENT, "{}", none.body);
+        let sha = json!({"sha": work::body_sha(answer.body["body"].as_str().unwrap())});
+        let answer = b.call("owner", &post, &path("/approve"), Some(sha)).await;
         assert_eq!(answer.body["state"], "backlog", "{}", answer.body);
         let taken = b.call("drive", &post, "/work/next", None).await;
         assert_eq!(taken.body["key"], key.as_str());
+    }
+
+    /// The log says where each approval was made, by the credential it came
+    /// with, a part's too; a package with no text is refused, saying why.
+    #[tokio::test]
+    async fn an_approval_says_where_it_was_made() {
+        let Some(t) = testing::app(|_| {}).await else {
+            return;
+        };
+        let b = board(&t.app).await;
+        let post = Method::POST;
+        let owner = b.who("owner").id;
+        let key = testing::key(&t.app.store, &owner, &["work.approve"]).await;
+        let token = testing::access_token(&owner, "uz-work", &["work.approve"]);
+        let sha = work::body_sha("do it");
+        for (header, value, via) in [
+            (
+                "cookie",
+                format!("uz_session={}", b.who("owner").key),
+                "console",
+            ),
+            ("x-api-key", key, "api-key"),
+            ("authorization", format!("Bearer {token}"), "uz-work"),
+        ] {
+            let whole = json!({"title": "The whole", "body": "do it"});
+            let whole = b.call("reviewer", &post, "/work", Some(whole)).await.body;
+            let whole = whole["key"].as_str().unwrap();
+            let part = json!({"title": "A part", "body": "do it", "part_of": whole});
+            let part = b.call("reviewer", &post, "/work", Some(part)).await.body;
+            let part = part["key"].as_str().unwrap();
+            let approval = json!({"sha": sha, "parts": {part: sha}});
+            let request = Request::post(format!("/work/{whole}/approve"))
+                .header(header, value)
+                .header("content-type", "application/json")
+                .body(Body::from(approval.to_string()))
+                .unwrap();
+            let answer = testing::request_app(&t.app, request).await;
+            assert_eq!(answer.status, StatusCode::OK, "{via}: {}", answer.body);
+            for key in [whole, part] {
+                let shown = b
+                    .call("reviewer", &Method::GET, &format!("/work/{key}"), None)
+                    .await;
+                let events = shown.body["events"].as_array().unwrap();
+                assert_eq!(events[0]["via"], Value::Null, "{}", shown.body);
+                assert_eq!(events.last().unwrap()["via"], via, "{}", shown.body);
+            }
+        }
+
+        let empty = json!({"title": "Only a title"});
+        let empty = b.call("reviewer", &post, "/work", Some(empty)).await.body;
+        let empty = empty["key"].as_str().unwrap();
+        let sha = json!({"sha": work::body_sha("")});
+        let answer = b
+            .call("owner", &post, &format!("/work/{empty}/approve"), Some(sha))
+            .await;
+        assert_eq!(answer.status, StatusCode::CONFLICT, "{}", answer.body);
+        assert!(
+            answer.body["detail"]
+                .as_str()
+                .unwrap()
+                .contains("has no text"),
+            "{}",
+            answer.body
+        );
     }
 
     /// Two uz as drive at a time: each takes a package of its own, which

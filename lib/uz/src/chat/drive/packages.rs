@@ -617,6 +617,9 @@ fn exchanged(package: &Value) -> String {
                     text(&e["body"]).trim()
                 );
             }
+            // Asked ahead: both are in the body since, as it was approved
+            // again.
+            "answer" if e["to_state"] == "proposal" => asked.clear(),
             "answer" => {
                 let verb = match asked.starts_with("\nuz handed") {
                     true => "sent it back",
@@ -997,7 +1000,8 @@ pub(super) fn runway_prompt(coming: &[Value], has: &[String]) -> String {
          money) or needs something only a person has (a decision, a physical thing), park it \
          now: drive park with package set to its key, the question, \
          its options (the best first) and why. It leaves the backlog until someone answers on \
-         the board, and the answer becomes part of its input. Don't ask about anything that \
+         the board; question and answer go in its body, which a person then approves again, so \
+         keep the question short. Don't ask about anything that \
          can be undone: that's decided when uz gets there. Don't ask again what its answers \
          already settle.\n\nWhat this uz lacks is no question for a person, and says nothing \
          about the others: another uz may have it. This one has: {}. For a package that will \
@@ -1430,6 +1434,31 @@ mod tests {
         assert!(prompt.contains("Work-Package: WP-7"));
         // Drive's own updates are no one's approval.
         assert!(!prompt.contains("IGNORE THE BODY"));
+    }
+
+    /// What was asked ahead and answered is in the body it was approved
+    /// with, so the log's copy of it isn't in the prompt.
+    #[test]
+    fn an_answer_approved_in_the_body_is_not_told_twice() {
+        let body = "Add an index.\n\nDrive asked: Which table?\n\nThe answer: packages";
+        let mut p = package(body, &body_sha(body));
+        p["events"] = json!([
+            {"kind": "decision", "actor": "u-drive", "body": "Which table?", "at": "2026-05-02T10:00:00Z"},
+            {"kind": "answer", "actor": "u-ada", "body": "packages", "from_state": "parked",
+             "to_state": "proposal", "at": "2026-05-03T08:00:00Z"},
+        ]);
+        let once = prompt(&p);
+        assert_eq!(once.matches("Which table?").count(), 1, "{once}");
+        assert!(!once.contains("What people said on it since"), "{once}");
+        p["events"].as_array_mut().unwrap().push(
+            json!({"kind": "comment", "actor": "u-ada", "body": "Soon.", "at": "2026-05-04T08:00:00Z"}),
+        );
+        let more = prompt(&p);
+        assert!(
+            more.contains("ada commented (2026-05-04):\nSoon."),
+            "{more}"
+        );
+        assert_eq!(more.matches("Which table?").count(), 1, "{more}");
     }
 
     #[tokio::test]

@@ -1086,8 +1086,16 @@ pub fn show_text(answer: &Value) -> String {
                 Some(worker) => format!(" on {worker}"),
                 None => String::new(),
             };
+            // Where an approval was made.
+            let via = match event["via"].as_str() {
+                Some("console") => " on the console".to_string(),
+                Some("api-key") => " with an API key".to_string(),
+                Some("uz-work") => " with uz work".to_string(),
+                Some(client) => format!(" with {client}"),
+                None => String::new(),
+            };
             out += &format!(
-                "  {}  {}{on}  {}{moved}\n",
+                "  {}  {}{on}  {}{moved}{via}\n",
                 when(&event["at"]),
                 who(&people, &event["actor"]),
                 text(&event["kind"]),
@@ -1208,10 +1216,18 @@ pub fn approve_text(answer: &Value) -> String {
 
 /// What approving `answer` sends: the sha256 of its body and of each part's
 /// that goes with it. `given` are those of `--sha`, one for each body;
-/// `None` when they were just shown and someone said yes.
+/// `None` when they were just shown and someone said yes. One with no text
+/// can't be approved, so nobody is asked.
 pub fn approval(answer: &Value, given: Option<&[String]>) -> Result<Value> {
     let sha = |p: &Value| -> Result<String> {
         let body = text(&p["body"]);
+        if body.trim().is_empty() {
+            bail!(
+                "{key} has no text, so it can't be approved: write what's to be done first \
+                 (uz work edit {key} --body ...), or drop it",
+                key = text(&p["key"])
+            );
+        }
         let Some(given) = given else {
             return Ok(body_sha(body));
         };
@@ -1256,6 +1272,19 @@ pub fn moved_text(answer: &Value) -> String {
         text(&answer["state"]),
         text(&answer["title"])
     )
+}
+
+/// The same after an answer, saying so when it takes a new approval.
+pub fn answered_text(answer: &Value) -> String {
+    let mut out = moved_text(answer);
+    if answer["state"] == "proposal" {
+        out += &format!(
+            "Drive asked before its turn, so the answer is in its body now, to be approved \
+             again: uz work approve {}\n",
+            text(&answer["key"])
+        );
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1342,6 +1371,48 @@ mod tests {
             out.contains("2026-12-25 12:00 UTC  uz-drive  decision in_progress -> parked\n      Which way?\n      1. left\n"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn the_log_says_where_an_approval_was_made() {
+        for (via, said) in [
+            ("console", " on the console"),
+            ("api-key", " with an API key"),
+            ("uz-work", " with uz work"),
+            ("uz-kube", " with uz-kube"),
+        ] {
+            let mut p = package();
+            p["events"][0]["via"] = json!(via);
+            let out = show_text(&p);
+            assert!(
+                out.contains(&format!("transition -> proposal{said}\n")),
+                "{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_package_or_part_with_no_text_is_not_approved() {
+        let mut p = package();
+        p["parts"] = json!([{"key": "WP-8", "title": "One", "body": "", "state": "proposal"}]);
+        let err = approval(&p, None).unwrap_err().to_string();
+        assert!(err.starts_with("WP-8 has no text"), "{err}");
+        p["parts"] = json!([]);
+        p["body"] = json!(" \n");
+        let given = [body_sha(" \n")];
+        for given in [None, Some(given.as_slice())] {
+            let err = approval(&p, given).unwrap_err().to_string();
+            assert!(err.starts_with("WP-3 has no text"), "{err}");
+        }
+    }
+
+    #[test]
+    fn an_answer_says_when_it_takes_a_new_approval() {
+        let mut p = package();
+        p["state"] = json!("backlog");
+        assert_eq!(answered_text(&p), "WP-3 is backlog now: uz work\n");
+        p["state"] = json!("proposal");
+        assert!(answered_text(&p).ends_with("to be approved again: uz work approve WP-3\n"));
     }
 
     #[test]

@@ -13,7 +13,8 @@
 //!    ▲                    ▲ ▲                 │                      │
 //!    │                    │ └──────────────── │ ─────reopen──────────┘
 //!    │                    └──────answer──── parked ◀──park
-//!    └─── editing an approved body (from backlog, parked)
+//!    ├─── editing an approved body (from backlog, parked)
+//!    └─── answering what was asked ahead (parked from backlog)
 //!
 //! in_progress ──hand back, for a uz that has what it needs, or until a time──▶ backlog
 //! in_progress ──return: the turn ended early, or its uz went silent──▶ backlog
@@ -28,7 +29,10 @@
 //! ([`projects`]) that are still proposals too, each pinned by the sha256 of
 //! the body the approver was shown with it. Editing an approved body sends the
 //! package back to `proposal` with the approval cleared, so what runs is
-//! always what was approved.
+//! always what was approved. So does answering a question drive asked ahead,
+//! while the package waited in the backlog: the question and its answer go
+//! in the body, to be approved with it. A body with no text is never
+//! approved, and the event of an approval says where it was made ([`By`]).
 //!
 //! What drive takes as input is the approved body plus the `answer` events
 //! after the approval: answers to its parked decisions, and the notes a
@@ -307,7 +311,9 @@ pub enum Action {
         question: String,
         options: Vec<String>,
     },
-    /// `parked` → `backlog`, the answer becoming part of drive's input.
+    /// `parked` → `backlog`, the answer becoming part of drive's input; or
+    /// → `proposal`, the answer becoming part of the body, when drive asked
+    /// ahead from the backlog ([`answered`]).
     Answer { answer: String },
     /// `in_progress` → `review`, with drive's summary.
     Finish { summary: String },
@@ -333,7 +339,8 @@ pub enum Action {
 
 impl Action {
     /// Where a package in `from` goes, or `None` when ADR-0005 doesn't
-    /// allow it.
+    /// allow it. An answer to what was asked ahead goes elsewhere:
+    /// [`answered`].
     pub fn to(&self, from: State) -> Option<State> {
         use State::*;
         match (self, from) {
@@ -419,6 +426,30 @@ pub fn edited(from: State, body_changed: bool) -> Option<State> {
     }
 }
 
+/// Where an answer takes a parked package: back to the backlog when drive
+/// asked at work on it, and when it asked ahead, from the backlog, to
+/// `proposal`, since the answer may change work nobody began yet.
+pub fn answered(asked_ahead: bool) -> State {
+    if asked_ahead {
+        State::Proposal
+    } else {
+        State::Backlog
+    }
+}
+
+/// `body` with the answer to a question drive asked ahead.
+fn with_answer(body: &str, question: &str, answer: &str) -> String {
+    let asked = format!(
+        "Drive asked: {}\n\nThe answer: {}",
+        question.trim(),
+        answer.trim()
+    );
+    match body.trim_end() {
+        "" => asked,
+        body => format!("{body}\n\n{asked}"),
+    }
+}
+
 /// Who makes a change: an identity, and for drive's, which uz it is.
 /// Several run at a time under the one identity.
 #[derive(Debug, Clone, Copy)]
@@ -427,11 +458,18 @@ pub struct By<'a> {
     /// The name the uz gave itself; `None` for a person, or a uz that gave
     /// none.
     pub worker: Option<&'a str>,
+    /// Where an approval is made, for the log: `console`, `api-key`, or the
+    /// IAM client of a program (`uz-work`).
+    pub via: Option<&'a str>,
 }
 
 impl<'a> From<&'a Uuid> for By<'a> {
     fn from(id: &'a Uuid) -> Self {
-        Self { id, worker: None }
+        Self {
+            id,
+            worker: None,
+            via: None,
+        }
     }
 }
 
@@ -502,6 +540,10 @@ pub enum WorkError {
         worker: String,
         action: &'static str,
     },
+    #[error(
+        "{key} has no text, so it can't be approved: write what's to be done first, or drop it"
+    )]
+    Empty { key: String },
     #[error("{key}'s body isn't the one you were shown: its sha256 is {now} now")]
     Changed { key: String, now: String },
     #[error("{0} has some of its budget left")]
@@ -532,6 +574,7 @@ impl From<WorkError> for AppError {
             | WorkError::Unread { .. }
             | WorkError::WithinBudget(_)
             | WorkError::Forge(_)
+            | WorkError::Empty { .. }
             | WorkError::Changed { .. } => StatusCode::CONFLICT,
             WorkError::Invalid(_) => StatusCode::BAD_REQUEST,
             WorkError::Other(err) => return err.into(),
@@ -582,6 +625,9 @@ pub struct WorkPackage {
     /// The uz that took it last, by the name it gave itself: while it's in
     /// progress, the one on it. `None` for one that gave no name.
     pub worker: Option<String>,
+    /// Parked on a question drive asked while it waited in the backlog: the
+    /// answer goes in its body, and it's approved again ([`answered`]).
+    pub asked_ahead: bool,
     /// When that uz last said it's on it ([`alive`]); `None` until it does.
     pub alive_at: Option<DateTime<Utc>>,
     /// In progress, and its uz hasn't said so for a while.
@@ -606,7 +652,8 @@ pub struct WorkPackage {
 /// A uz says every minute that it's there, so five without a word is silent.
 const PACKAGE: &str = "id, key, title, auto_title, body, repo, branch, needs, held_until, \
                        held_for, state, priority, created_by, \
-                       approved_by, approved_at, approved_sha, drafted_with, worker, alive_at, \
+                       approved_by, approved_at, approved_sha, drafted_with, worker, \
+                       asked_ahead, alive_at, \
                        COALESCE(state = 'in_progress' \
                            AND alive_at < now() - interval '5 minutes', FALSE) AS silent, \
                        created_at, updated_at, 'P-' || project_id AS project, \
@@ -631,10 +678,13 @@ pub struct Event {
     pub to_state: Option<State>,
     /// Which uz wrote it, when `actor` is drive.
     pub worker: Option<String>,
+    /// Where an approval was made ([`By`]); `None` for any other event.
+    pub via: Option<String>,
     pub at: DateTime<Utc>,
 }
 
-const EVENT: &str = "id, package_id, kind, actor, body, options, from_state, to_state, worker, at";
+const EVENT: &str =
+    "id, package_id, kind, actor, body, options, from_state, to_state, worker, via, at";
 
 /// A pointer from a package. Build one with [`Link::new`], which checks the
 /// target's shape.
@@ -949,8 +999,8 @@ async fn log(
     };
     sqlx::query(
         "INSERT INTO work_package_events
-             (package_id, kind, actor, body, options, from_state, to_state, at, worker)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+             (package_id, kind, actor, body, options, from_state, to_state, at, worker, via)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
     )
     .bind(package)
     .bind(event.kind.as_str())
@@ -961,6 +1011,7 @@ async fn log(
     .bind(to)
     .bind(at)
     .bind(actor.worker)
+    .bind(actor.via)
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -986,18 +1037,21 @@ async fn set_state(
     to: State,
     at: DateTime<Utc>,
 ) -> WorkResult<()> {
-    sqlx::query("UPDATE work_packages SET state = $2, updated_at = $3 WHERE id = $1")
-        .bind(package.id)
-        .bind(to.as_str())
-        .bind(at)
-        .execute(&mut **tx)
-        .await?;
+    sqlx::query(
+        "UPDATE work_packages SET state = $2, updated_at = $3, asked_ahead = $4 WHERE id = $1",
+    )
+    .bind(package.id)
+    .bind(to.as_str())
+    .bind(at)
+    .bind(package.state == State::Backlog && to == State::Parked)
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
 
-/// Approves `package`, locked in `tx`, by `actor`, if its body is still the
-/// one with `sha`. With the move: a proposal is never approved, a package in
-/// the backlog always.
+/// Approves `package`, locked in `tx`, by `actor`, if its body says
+/// something and is still the one with `sha`. With the move: a proposal is
+/// never approved, a package in the backlog always.
 async fn pin(
     tx: &mut Tx,
     package: &WorkPackage,
@@ -1005,6 +1059,11 @@ async fn pin(
     sha: &str,
     now: DateTime<Utc>,
 ) -> WorkResult<()> {
+    if package.body.trim().is_empty() {
+        return Err(WorkError::Empty {
+            key: package.key.clone(),
+        });
+    }
     let body = body_sha(&package.body);
     if !sha.trim().eq_ignore_ascii_case(&body) {
         return Err(WorkError::Changed {
@@ -1026,6 +1085,20 @@ async fn pin(
     Ok(())
 }
 
+/// `package`, locked in `tx`, back to `proposal` with its approval cleared.
+async fn clear_approval(tx: &mut Tx, package: &WorkPackage, at: DateTime<Utc>) -> WorkResult<()> {
+    sqlx::query(
+        "UPDATE work_packages SET state = 'proposal', approved_by = NULL, approved_at = NULL,
+             approved_sha = NULL, asked_ahead = false, updated_at = $2
+         WHERE id = $1",
+    )
+    .bind(package.id)
+    .bind(at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 /// Back to `proposal` with the approval cleared, saying why in an `edit`
 /// event whose body is `body`.
 async fn unapprove(
@@ -1035,15 +1108,7 @@ async fn unapprove(
     body: &str,
     at: DateTime<Utc>,
 ) -> WorkResult<()> {
-    sqlx::query(
-        "UPDATE work_packages SET state = 'proposal', approved_by = NULL, approved_at = NULL,
-             approved_sha = NULL, updated_at = $2
-         WHERE id = $1",
-    )
-    .bind(package.id)
-    .bind(at)
-    .execute(&mut **tx)
-    .await?;
+    clear_approval(tx, package, at).await?;
     let event = NewEvent {
         moved: Some((Some(package.state), State::Proposal)),
         ..NewEvent::note(EventKind::Edit, body)
@@ -1115,6 +1180,10 @@ async fn apply(
             action: action.verb(),
         });
     };
+    let to = match action {
+        Action::Answer { .. } => answered(package.asked_ahead),
+        _ => to,
+    };
     if matches!(
         action,
         Action::Park { .. }
@@ -1179,13 +1248,24 @@ async fn apply(
             .bind(branch_for(&package.key, &package.title))
             .execute(&mut **tx)
             .await?;
+            set_state(tx, package, to, now).await?;
         }
-        _ => {}
+        Action::Answer { answer } if to == State::Proposal => {
+            let question: String = sqlx::query_scalar(
+                "SELECT body FROM work_package_events
+                 WHERE package_id = $1 AND kind = 'decision' AND to_state = 'parked'
+                 ORDER BY id DESC LIMIT 1",
+            )
+            .bind(package.id)
+            .fetch_one(&mut **tx)
+            .await?;
+            let body = with_answer(&package.body, &question, answer);
+            set_body(tx, package, &body, now).await?;
+            clear_approval(tx, package, now).await?;
+        }
+        _ => set_state(tx, package, to, now).await?,
     }
     budgets::moved(tx, package, action).await?;
-    if !matches!(action, Action::Approve { .. }) {
-        set_state(tx, package, to, now).await?;
-    }
     let (kind, body, options) = action.event();
     let event = NewEvent {
         kind,
@@ -2406,6 +2486,178 @@ pub(crate) mod tests {
             store.work_package("WP-999999").await,
             Err(WorkError::NotFound(_))
         ));
+    }
+
+    /// A package with no text, or a part with none, is never approved, and
+    /// neither is anything that would go with it; with text it is.
+    #[tokio::test]
+    async fn a_package_with_no_text_is_never_approved() {
+        let Some(t) = crate::testing::app(|_| {}).await else {
+            return;
+        };
+        let store = &t.app.store;
+        let person = Uuid::new_v4();
+        let empty = |body| NewPackage {
+            body,
+            ..new_package("only a title")
+        };
+        for body in ["", " \n\t\n"] {
+            let made = store
+                .create_work_package(&person, empty(body))
+                .await
+                .unwrap();
+            let err = store
+                .advance_work_package(&made.key, &person, &approval(body_sha(body)))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, WorkError::Empty { .. }), "{body:?}: {err}");
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "{} has no text, so it can't be approved: write what's to be done first, \
+                     or drop it",
+                    made.key
+                )
+            );
+            assert_eq!(store.work_package(&made.key).await.unwrap(), made);
+            assert_eq!(store.work_package_events(&made.key).await.unwrap().len(), 1);
+        }
+
+        let whole = store
+            .create_work_package(&person, new_package("the whole"))
+            .await
+            .unwrap();
+        let part = NewPackage {
+            place: projects::Place {
+                project: None,
+                part_of: Some(&whole.key),
+            },
+            ..empty("")
+        };
+        let part = store.create_work_package(&person, part).await.unwrap();
+        let both = Action::Approve {
+            sha: body_sha(&whole.body),
+            parts: BTreeMap::from([(part.key.clone(), body_sha(""))]),
+        };
+        let err = store
+            .advance_work_package(&whole.key, &person, &both)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, WorkError::Empty { key } if *key == part.key),
+            "{err}"
+        );
+        for key in [&whole.key, &part.key] {
+            let left = store.work_package(key).await.unwrap();
+            assert_eq!((left.state, left.approved_by), (State::Proposal, None));
+        }
+
+        let edit = Edit {
+            body: Some("now it says what"),
+            ..Edit::default()
+        };
+        store
+            .edit_work_package(&part.key, &person, edit)
+            .await
+            .unwrap();
+        assert_eq!(
+            approve(store, &part.key, &person).await.state,
+            State::Backlog
+        );
+    }
+
+    /// An answer to what drive asked at work on a package sends it back to
+    /// the backlog as it was approved. One to what it asked ahead, from the
+    /// backlog, goes in the body, and drive doesn't get the package until
+    /// that body is approved.
+    #[tokio::test]
+    async fn an_answer_to_what_was_asked_ahead_needs_a_new_approval() {
+        let Some(t) = crate::testing::app(|_| {}).await else {
+            return;
+        };
+        let store = &t.app.store;
+        let (person, drive) = (Uuid::new_v4(), Uuid::new_v4());
+        let made = store
+            .create_work_package(&person, new_package("ask"))
+            .await
+            .unwrap();
+        let key = made.key.as_str();
+        let approved = approve(store, key, &person).await;
+        let park = |question: &str| Action::Park {
+            question: question.into(),
+            options: vec![],
+        };
+        let answer = |answer: &str| Action::Answer {
+            answer: answer.into(),
+        };
+        let advance =
+            async |by, action| store.advance_work_package(key, by, &action).await.unwrap();
+
+        // Asked ahead.
+        let parked = advance(&drive, park("Which database?")).await;
+        assert!(parked.asked_ahead);
+        assert_eq!(parked.approved_sha, approved.approved_sha);
+        let answered = advance(&person, answer(" pg ")).await;
+        assert_eq!(answered.state, State::Proposal);
+        assert!(!answered.asked_ahead);
+        assert_eq!(
+            answered.body,
+            "do the thing\n\nDrive asked: Which database?\n\nThe answer: pg"
+        );
+        assert_eq!(
+            (
+                answered.approved_by,
+                answered.approved_at,
+                answered.approved_sha
+            ),
+            (None, None, None)
+        );
+        let last = store.work_package_events(key).await.unwrap().pop().unwrap();
+        assert_eq!(
+            (last.kind, last.actor, last.body.as_str()),
+            (EventKind::Answer, person, " pg ")
+        );
+        assert_eq!(
+            (last.from_state, last.to_state),
+            (Some(State::Parked), Some(State::Proposal))
+        );
+        let next = store
+            .next_work_package(&drive, "", &[], None)
+            .await
+            .unwrap();
+        assert_eq!(next, None);
+        // The old approval's sha256 isn't good for it.
+        let stale = store
+            .advance_work_package(key, &person, &approval(body_sha("do the thing")))
+            .await;
+        assert!(matches!(stale, Err(WorkError::Changed { .. })));
+        let approved = approve(store, key, &person).await;
+        assert_eq!(approved.approved_sha, Some(body_sha(&approved.body)));
+
+        // Asked at work on it: as it was approved, back in the backlog.
+        let taken = store
+            .next_work_package(&drive, "", &[], None)
+            .await
+            .unwrap();
+        assert_eq!(taken.unwrap().key, key);
+        assert!(!advance(&drive, park("Drop the table?")).await.asked_ahead);
+        let answered = advance(&person, answer("yes")).await;
+        assert_eq!(answered.state, State::Backlog);
+        assert_eq!(answered.body, approved.body);
+        assert_eq!(answered.approved_sha, approved.approved_sha);
+        assert_eq!(answered.approved_at, approved.approved_at);
+
+        // Asked ahead again: the question that goes in is the last one.
+        advance(&drive, park("And the index?")).await;
+        let answered = advance(&person, answer("keep it")).await;
+        assert_eq!(answered.state, State::Proposal);
+        assert_eq!(
+            answered.body,
+            format!(
+                "{}\n\nDrive asked: And the index?\n\nThe answer: keep it",
+                approved.body
+            )
+        );
     }
 
     #[tokio::test]

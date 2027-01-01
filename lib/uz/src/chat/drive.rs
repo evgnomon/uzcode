@@ -59,7 +59,8 @@
 //!   (uzcode/uzcode#228). A runway turn goes first when two or more
 //!   approved packages are new to it: the questions they will need are
 //!   parked on them now, from the backlog, so the answers are in by the
-//!   time uz gets there. When a package comes back for a third turn (sent
+//!   time uz gets there; each goes in the package's body, for a person to
+//!   approve again. When a package comes back for a third turn (sent
 //!   back from review, answered and taken again, or its turns ended
 //!   early), a triage turn after it proposes smaller packages to replace it. Once nothing approved is left, a review turn checks
 //!   what the run handed in and proposes what's missing. uz proposes under
@@ -1986,7 +1987,7 @@ async fn package_tool(key: &str, parking: bool, args: &Value) -> Result<String> 
         } else {
             format!(
                 "{key} is parked with the question; it waits for an answer on the board, and \
-                 uz takes it once it has one."
+                 uz takes it once someone approved it with that answer."
             )
         });
     }

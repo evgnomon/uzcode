@@ -434,6 +434,8 @@ async def main():
                 tokens = 'form[aria-label="Your provider token"]'
                 check("it asks for their provider token", await soon(exists(tokens)))
                 await no_uz("the provider token form")
+                check("it says we can decrypt the token, with the privacy notice a click away",
+                      await cdp.js(f"(f => f.innerText.includes('we can decrypt it') && !!f.querySelector('a[href=\"/privacy\"]'))(document.querySelector('{tokens}'))"))
                 await fill(f"{tokens} input[type=password]", CLOUD_TOKEN)
                 await button("Use this token", f"document.querySelector('{tokens}')")
                 # Staff powers come only after a passkey touch at IAM (#186):
@@ -619,12 +621,14 @@ async def main():
                   await cdp.js("document.body.innerText.slice(0, 400)"))
             check("proposed under their name", await soon(has(f"{USER} proposed it")))
             check("for its result", await soon(has("For The journey ends well (nothing in it is approved yet)")), await cdp.js("document.body.innerText.slice(0, 400)"))
-            await soon(lambda: cdp.js("[...document.querySelectorAll('button')].some(b => b.innerText.trim() === 'Approve' && !b.disabled)"))
             key = await cdp.js("document.querySelector('[data-package]').dataset.package")
-            await button("Approve")
-            check("Approve asks again, then approves the body as it reads", await soon(lambda: button(f"Approve {key} as it reads")))
+            await soon(lambda: button("Approve…"))
+            check("Approve shows the whole body and its sha256", await soon(lambda: cdp.js(
+                "((d) => !!d && d.innerText.includes('Walk the board.') && /^[0-9a-f]{64}$/.test(d.querySelector('[data-testid=sha]')?.innerText ?? ''))(document.querySelector('dialog[open]'))")))
+            check("then approves the body as it reads", await soon(lambda: button(f"Approve {key} as it reads")))
             check("it's in the backlog, approved by them", await soon(lambda: cdp.js("document.querySelector('[data-package]')?.dataset.state === 'backlog'"))
                   and await soon(has(f"Approved by {USER}")), await cdp.js("document.body.innerText.slice(0, 600)"))
+            check("the log says it was on the console", await soon(has(f"{USER} approved it on the console")))
             check("the page says why it's its turn", await soon(has("(score 0: priority 0, 0 days waited)")), await cdp.js("document.body.innerText.slice(0, 400)"))
             check("drop asks why", await button("Drop…"))
             await fill('form[aria-label="Drop"] input', "only a test")
