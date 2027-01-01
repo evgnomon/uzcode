@@ -177,7 +177,7 @@ impl Login {
         serde_json::from_str(&text).ok()
     }
 
-    fn keep(&self, kept: &Kept) -> Result<()> {
+    pub(crate) fn keep(&self, kept: &Kept) -> Result<()> {
         use std::io::Write;
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
         if self.keyring {
