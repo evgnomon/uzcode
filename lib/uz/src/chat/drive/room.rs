@@ -7,7 +7,7 @@
 //! `target`: the four uz driving on one machine had 870 GB of it after two
 //! days, some ten times what one build needs. A workspace's disk is 40 GB
 //! (#277). So before its turn on a package, a uz there with less free than a
-//! full build takes removes the build output of its own checkouts. Nothing
+//! build may add removes the build output of its own checkouts. Nothing
 //! else goes, and never during a turn.
 
 use std::ffi::CString;
@@ -17,9 +17,11 @@ use std::path::{Path, PathBuf};
 use super::note;
 use crate::fs::human;
 
-/// What a full build, test and lint of uzcode takes, with a tenth of a
-/// workspace's disk free after it.
-const NEEDED: u64 = 20 << 30;
+/// What has to be free for a turn to keep what was built before: a change of
+/// a dependency in `Cargo.lock` builds 11 GB anew beside the 20 a full
+/// build, test and lint of uzcode takes, and a tenth of the disk stays free.
+/// From an empty `target` the 20 fit as well.
+const NEEDED: u64 = 15 << 30;
 
 /// Makes room under `root`, where drive's checkouts are as `owner/name`.
 pub(super) fn make(root: &Path) {
@@ -91,8 +93,8 @@ mod tests {
     #[test]
     fn a_build_fits_or_the_old_output_goes() {
         let gb = 1 << 30;
-        assert!(enough(25 * gb, 40 * gb));
-        assert!(!enough(15 * gb, 40 * gb));
+        assert!(enough(16 * gb, 40 * gb));
+        assert!(!enough(12 * gb, 40 * gb));
         // A disk that never has that much free isn't emptied every time.
         assert!(enough(6 * gb, 10 * gb));
         assert!(!enough(4 * gb, 10 * gb));
