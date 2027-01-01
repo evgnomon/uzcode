@@ -252,6 +252,16 @@ pub async fn key(store: &Store, user_id: &uuid::Uuid, permissions: &[&str]) -> S
         .unwrap()
 }
 
+/// An access token the tests' IAM made out to `client` for `user_id`,
+/// carrying `permissions`.
+pub fn access_token(user_id: &uuid::Uuid, client: &str, permissions: &[&str]) -> String {
+    crate::oidc::Keys::new(crate::identity::LOCAL_SECRET).sign(&serde_json::json!({
+        "iss": "http://iam.test", "sub": user_id.to_string(), "aud": client,
+        "token_use": "access", "permissions": permissions,
+        "exp": chrono::Utc::now().timestamp() + 600,
+    }))
+}
+
 /// A new account holding role `member`, as a paying user does
 /// (ADR-0003); its user id.
 pub async fn member(store: &Store, email: &str) -> uuid::Uuid {

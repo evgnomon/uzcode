@@ -551,7 +551,8 @@ proposal ──approve──▶ backlog ──next──▶ in_progress ──�
    │                    │ └────────────────│───reopen──────┘
    │                    │                  ▼
    │                    └──────answer──── parked
-   └─── editing an approved body (from backlog, parked)
+   ├─── editing an approved body (from backlog, parked)
+   └─── answering what was asked ahead (parked from backlog)
 
 backlog ──park (the runway asks ahead)──▶ parked
 in_progress ──hand back (this uz lacks a need, or it waits for a time)──▶ backlog
@@ -561,15 +562,23 @@ dropped: from any state before done
 
 - **`proposal`**: a draft. Anyone with `work.propose` writes and edits it.
 - **`backlog`**: approved. The approval pins the body by its sha256,
-  with who approved it and when, and its parts with it.
+  with who approved it and when, and its parts with it. A package with no
+  text, or a part with none, can't be approved. The console asks in a
+  dialog with the whole text and its sha256, which a double-click doesn't
+  get through, and the log says where each approval was made: on the
+  console, with `uz work`, or with an API key, by the credential it came
+  with.
 - **`in_progress`**: drive took it (`next`: from the project with the
   highest score, its first backlog package with nothing blocking it and no
   time still to wait for), and is on it now. When its turn ends early it's
   in `backlog` again, with the reason.
 - **`parked`**: drive needs an answer, on its turn or asked ahead from
   `backlog` by the runway (#228). The question and its options are
-  on the package. An answer sends it back to `backlog`, the answer becoming
-  part of its input.
+  on the package. An answer to what drive asked on its turn sends it back
+  to `backlog`, the answer becoming part of its input. An answer to what was
+  asked ahead goes in the body, after its question, and sends the package
+  back to `proposal`: nobody began the work yet, the answer may change it,
+  and what runs is what someone approved.
 - **`review`**: drive finished, with a summary, its pull requests, its
   commits and its session linked.
 - **`done`**: someone accepted it, which merged the pull requests still open. `review` can go back to `backlog`
@@ -597,7 +606,7 @@ Permissions in IAM (ADR-0003's `area.action`), first cut:
 | `work.approve` | `proposal` → `backlog`, pinning the body, and the same for its parts; `dropped`; having a build watched, which approves ahead the packages that mend it |
 | `work.plan` | priority and order in the backlog, the needs of an approved package, a package's budget, the time one waits for, and the limit for a day |
 | `work.run` | drive's own identity: `backlog` → `in_progress` by priority, `parked` (from `in_progress`, or from `backlog` ahead of its turn), `review`, appending updates, giving the package in progress a better title, proposing under its own name (#228), putting waiting proposals in plain words and packages in projects, adding a need and handing back the package it's on for it, holding one until a set time, saying it's still on a package, having its work merged on its approval, giving it back when its turn ends early, saying what its turn used and parking what's past its budget |
-| `work.answer` | answer a parked decision (`parked` → `backlog`), and comment on any package that isn't closed |
+| `work.answer` | answer a parked decision (`parked` → `backlog`, or `proposal` with the answer in the body when it was asked ahead), and comment on any package that isn't closed |
 | `work.accept` | `review` → `done`, or back to `backlog` with notes, which a comment by someone who also holds `work.answer` does too |
 
 The roles that carry them (#220) keep `work.run` apart from the people's
@@ -727,7 +736,8 @@ it went out or the package was answered.
 
 | Risk | Mitigation |
 |---|---|
-| An approver approves text they didn't read | `uz work approve` and the console show the body and send its sha; the API refuses if the body changed since |
+| An approver approves text they didn't read | `uz work approve` and the console show the body and send its sha; the API refuses if the body changed since, or has no text |
+| An answer changes the work after its approval | What drive asks before it begins is answered in the body, which is approved again |
 | Injected text in an issue reaches the prompt through a draft | Drafts are written by a tool-less model call and land in `proposal`; a person approves the result |
 | Drive's identity gets more than `work.run` | Its role holds `work.read` and `work.run` only; ADR-0004's no climbing; a test that the agent role can't approve, answer or accept (#220) |
 | A parked package is unparked by a Forgejo reply out of habit | `answered` stops reading comments (#227); only `/answer` with `work.answer` unparks |

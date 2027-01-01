@@ -286,6 +286,7 @@ mod tests {
         By {
             id,
             worker: Some(worker),
+            via: None,
         }
     }
 

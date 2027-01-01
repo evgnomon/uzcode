@@ -146,10 +146,11 @@ async def main():
         check("a blocked package's page starts with its blockers", await until(first, "Waits for") == "Waits for")
         blocker = "document.querySelector('[data-blocker=WP-1]')"
         check("with what the blocker asks", await until(said("[data-blocker=WP-1] [data-testid=body]"), BODY) == BODY)
-        ready = f"[...{blocker}.querySelectorAll('button')].some(b => b.innerText.trim() === 'Approve' && !b.disabled)"
+        check("the blocker has its button there", await until(lambda: button("Approve…", blocker), True))
+        dialog = "(document.querySelector('dialog[open][data-move=approve]') ?? document.createElement('p'))"
+        ready = f"[...{dialog}.querySelectorAll('button')].some(b => b.innerText.startsWith('Approve WP-') && !b.disabled)"
         await until(lambda: cdp.js(ready), True)
-        check("the blocker has its button there", await button("Approve", blocker))
-        check("which approves it", await button("Approve WP-1 as it reads", blocker))
+        check("which asks, then approves it", await button("Approve WP-1 as it reads", dialog))
         check("the blocker, by the body shown", await logged(http, f"approve WP-1 {sha}"), str(await log(http)))
         check("without leaving the page", await until(exists("article[data-package=WP-2] [data-blocker=WP-1][data-state=backlog]"), True))
         check("an approved one says drive takes it", await until(has("It's approved: drive takes it when it's its turn."), True))
@@ -162,12 +163,25 @@ async def main():
         await goto("/work?wp=WP-8")
         approval = "document.querySelector('article > section[aria-label=Body]')"
         check("the part is there to read before approving", await until(lambda: cdp.js(f"{approval}?.innerText.includes('Line two, with ünïcode.')"), True))
-        ready = f"[...{approval}.querySelectorAll('button')].some(b => b.innerText.trim() === 'Approve' && !b.disabled)"
+        await button("Approve…", approval)
         await until(lambda: cdp.js(ready), True)
-        await button("Approve", approval)
-        check("one yes is for both", await button("Approve WP-8 and its part as they read", approval))
+        shown = await cdp.js(f"{dialog}.innerText")
+        check("the dialog has both in full, each with its sha256",
+              all(s in shown for s in ("All of it.", BODY, sha, hashlib.sha256(b"All of it.").hexdigest())), shown)
+        check("one yes is for both", await button("Approve WP-8 and its part as they read", dialog))
         check("the part's sha256 goes along", await logged(http, f"with WP-1 {sha}"), str(await log(http)))
         check("both are approved", await until(exists("[data-package=WP-8][data-state=backlog] [data-blocker=WP-1][data-state=backlog]"), True))
+
+        # A part with no text holds the whole back, and the page says which.
+        await at_mock("_board")
+        await at_mock("_group", {"part_of": {"WP-1": "WP-8"}})
+        await at_mock("_fields", {"WP-1": {"body": ""}})
+        async with http.post(f"{API}/work", json={"title": "The whole", "body": "All of it.", "repo": None}):
+            pass
+        await goto("/work?wp=WP-8")
+        why = "WP-1, a part of it, has no text, so it can't be approved"
+        check("a part with no text can't be approved with its whole", await until(lambda: cdp.js(f"{approval}?.innerText.includes({json.dumps(why)})"), True))
+        check("so there's no button", not await button("Approve…", approval))
 
         # A proposal is 120 words at most.
         await goto("/work")

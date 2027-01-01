@@ -833,6 +833,11 @@ uz work answer WP-3 --option 2
 uz work accept WP-3
 ```
 
+Nothing runs by accident: a package with no text can't be approved, and when
+drive asks something before a package's turn, your answer goes in its body
+and the package comes back for your yes. The log says who approved what, and
+whether it was on the console or from here.
+
 Keep the brief to 120 words, which is all the board takes: what you want and
 what you miss, what a yes changes and risks, and a few bullets of proof anyone
 can check. uz writes its own proposals that way too, and works out the rest, so

@@ -147,6 +147,9 @@ pub struct ApiKeyRecord {
     /// want of a touch (set with what it may do, [`crate::extract::Client`]):
     /// a 403 for one of them says a touch opens it.
     pub wants_touch: iam::Permissions,
+    /// An IAM access token's: the client it was made out to, such as
+    /// `uz-work`. `None` for a session or a key of ours.
+    pub client: Option<String>,
 }
 
 /// What a credential carries of its user's permissions (ADR-0003).
@@ -218,6 +221,7 @@ impl ApiKeyRow {
             legacy: self.legacy,
             touched_at: if self.session { self.touched_at } else { None },
             wants_touch: iam::Permissions::new(),
+            client: None,
         }
     }
 }
@@ -684,6 +688,7 @@ impl Store {
             legacy: false,
             touched_at: None,
             wants_touch: iam::Permissions::new(),
+            client: None,
         }))
     }
 

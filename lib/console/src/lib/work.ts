@@ -62,6 +62,9 @@ export type WorkPackage = Budgeted & {
   /** The uz that took it last, by the name it gave itself (`uz --drive`
    * on a machine or in a workspace); null for one that gave none. */
   worker?: string | null;
+  /** Parked on a question drive asked while it waited in the backlog: the
+   * answer goes in its body, and it's approved again. */
+  asked_ahead?: boolean;
   /** In progress: when that uz last said it's on it, which it does every
    * minute; null until it does. */
   alive_at?: string | null;
@@ -106,6 +109,9 @@ export type WorkEvent = {
   to_state: WorkState | null;
   /** Which uz wrote it, when `actor` is drive. */
   worker?: string | null;
+  /** Where an approval was made: `console`, `api-key` or a program's IAM
+   * client (`uz-work`). Null for any other event. */
+  via?: string | null;
   at: string;
 };
 
@@ -148,6 +154,14 @@ export const words = (text: string) => text.split(/\s+/).filter(Boolean).length;
 
 /** The parts of a package that are still proposals: approving it approves them too. */
 export const proposedParts = (wp: Pick<WorkDetail, "parts">) => (wp.parts ?? []).filter((p) => p.state === "proposal");
+
+/** Why a package can't be approved: it, or a part that goes with it, has no text. Null when it can. */
+export function unapprovable(wp: Pick<WorkDetail, "key" | "body" | "parts">): string | null {
+  const empty = [wp, ...proposedParts(wp)].find((p) => !p.body.trim());
+  if (!empty) return null;
+  const which = empty === wp ? wp.key : `${empty.key}, a part of it,`;
+  return `${which} has no text, so it can't be approved: nothing says what drive is to do. Give it a text with uz work edit ${empty.key}, or drop it.`;
+}
 
 /** A package in its project, as deep as it's a part of others there. */
 export type ProjectRow = { wp: WorkPackage; depth: number };
@@ -335,13 +349,15 @@ export type MoveAct = "approve" | "answer" | "reopen" | "accept" | "drop" | "ord
 /**
  * The columns a person may move a package in `state` to, by the permissions
  * they hold, and what each move does. In progress, parked and review are
- * drive's alone, so nothing goes there.
+ * drive's alone, so nothing goes there. Answering takes a package back to
+ * the backlog, or, when drive asked before its turn (`askedAhead`), back to
+ * be approved again.
  */
-export function movesTo(state: WorkState, permissions: readonly string[] | undefined): Partial<Record<WorkState, MoveAct>> {
+export function movesTo(state: WorkState, permissions: readonly string[] | undefined, askedAhead = false): Partial<Record<WorkState, MoveAct>> {
   const may = moves(state, permissions);
   const to: Partial<Record<WorkState, MoveAct>> = {};
   if (may.approve) to.backlog = "approve";
-  if (may.answer) to.backlog = "answer";
+  if (may.answer) to[askedAhead ? "proposal" : "backlog"] = "answer";
   if (may.plan && state === "backlog") to.backlog = "order";
   if (may.accept) {
     to.backlog = "reopen";
@@ -459,13 +475,21 @@ export function linkText(link: WorkLink): string {
   return `${repo}@${sha.slice(0, 10)}`;
 }
 
+/** Where an approval was made, as the log says it. */
+function viaText(via: string | null | undefined): string {
+  if (!via) return "";
+  if (via === "console") return " on the console";
+  if (via === "api-key") return " with an API key";
+  return ` with ${via === "uz-work" ? "uz work" : via}`;
+}
+
 /** What a line of the log says happened, before its body. */
 export function eventText(e: WorkEvent): string {
   const moved = e.to_state ? STATE_TEXT[e.to_state].label.toLowerCase() : "";
   switch (e.kind) {
     case "transition":
       if (!e.from_state) return "proposed it";
-      if (e.to_state === "backlog" && e.from_state === "proposal") return "approved it";
+      if (e.to_state === "backlog" && e.from_state === "proposal") return `approved it${viaText(e.via)}`;
       if (e.to_state === "in_progress" && e.from_state === "backlog") return "started it";
       if (e.to_state === "backlog" && e.from_state === "in_progress") return "handed it back";
       if (e.to_state === "done") return "accepted it";
@@ -474,6 +498,7 @@ export function eventText(e: WorkEvent): string {
     case "decision":
       return "parked it, asking";
     case "answer":
+      if (e.to_state === "proposal") return "answered, back to be approved with the answer in it";
       return e.from_state === "review" ? "reopened it" : "answered";
     case "comment":
       return "commented";
