@@ -1,23 +1,25 @@
 # License-Identifier: HGL
 # Copyright (C) The uzcode Authors (see AUTHORS)
 
-# Builds, tests and packs every push with make, set up the same way as the
+# Builds, tests and packs master with make, set up the same way as the
 # release workflow (scripts/ci_dist_setup.sh), so what would break a release
-# breaks here first. The vendored builds (CPython, vim, alacritty) aren't
+# breaks here first. It doesn't run on other branches: it takes 40 minutes,
+# and a pull request's merge would wait for it. Their tests run where the
+# work is done, before the push. The vendored builds (CPython, vim, alacritty) aren't
 # released, so they're left out here too.
 #
 # Runs on core's `uzcode` pool (`uz ci up uzcode`): a throwaway pod in the
 # uzcode-build image (lib/base/build.Containerfile, the toolchains baked
 # in), x86_64 only for now, with the pool's compile cache (sccache on the
 # cluster's RustFS) shared with the release. The pool runs two jobs at once,
-# so a tag's release doesn't wait for its commit's build. A newer push to
-# the same branch cancels the build it replaces.
+# so a tag's release doesn't wait for its commit's build. A newer push
+# cancels the build it replaces.
 name: Build
 on:
   workflow_dispatch:
   push:
     branches:
-      - '**'
+      - master
 
 defaults:
   run:
