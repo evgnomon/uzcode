@@ -21,6 +21,7 @@ pub mod git;
 pub mod gnome;
 pub mod local_bin;
 pub mod mise;
+pub mod net_forget;
 pub mod pam_sudo;
 pub mod pkg;
 pub mod rust;
@@ -108,6 +109,7 @@ pub fn plan(v: &Vars) -> Plan {
     fonts::tasks(&mut plan, v);
     mise::tasks(&mut plan, v);
     bash_history_backup::tasks(&mut plan, v);
+    net_forget::tasks(&mut plan, v);
     wslview::tasks(&mut plan, v);
     windows::tasks(&mut plan, v);
     wsl_sudo::tasks(&mut plan, v);
@@ -149,6 +151,8 @@ mod tests {
             "extrepo/templates/etc/extrepo/config.yaml.j2",
             "git/files/.gitconfig",
             "git/files/.gitignore_global",
+            "net_forget/files/uz-net-forget.service",
+            "net_forget/files/uz-net-forget.timer",
             "pam_sudo/templates/Debian/sudo.j2",
             "pam_sudo/templates/Ubuntu/sudo.j2",
             "sysctl/files/99-disable-ipv6.conf",

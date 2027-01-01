@@ -809,7 +809,7 @@ switching scripts over to the `uz` commands is a good idea.
 | `uz db resources configmap` | `uz-db-resources-configmap` | `confmap` |
 | `uz db resources schema` | `uz-db-resources-schema` | `k8s_ddl` |
 | `uz db resources pods` | `uz-db-resources-pods` | `mkpod` |
-| `uz net mesh` | `uz-net-mesh` | |
+| `uz net mesh`, `firewall`, `forget` | `uz-net-mesh`, `uz-net-firewall`, `uz-net-forget` | |
 | `uz net ipsec`, `dig` | `uz-net-ipsec`, `uz-net-dig` | `ipmesh`, `diga` |
 | `uz daemon install`, `reload` | `uz-daemon-ctl install`, `reload` | |
 | `uz vm` | `uz-vm-local`, arguments and all; with `--provider`, built in (see below) | `vm` |
@@ -1161,6 +1161,24 @@ uz vm firewall uc5 --provider upcloud --json   # the provider's own objects
 Each firewall shows what it applies to (servers, tags, label selectors), its
 rules and what happens to traffic no rule matches. It works on Hetzner Cloud
 firewalls and UpCloud's per-server rules.
+
+Addresses get reused. The autoscaler replaces a server, the provider gives
+its address to someone else, or to the next server you rent, and an old ssh
+entry or mesh route here would still treat it as the one you had.
+`uz net forget` clears that up:
+
+```sh
+uz net forget --dry-run     # what it would forget, and what it leaves to you
+uz net forget               # forget it
+uz sync -t net_forget       # do that every hour (or list net_forget under sync:)
+```
+
+It doesn't guess: your cluster keeps a book of its servers' addresses and
+when each left, and only those count. What uz wrote itself goes (ssh entries,
+mesh routes, a node's part in the inventory). Anything you wrote or changed
+stays, and is listed so you can decide. Your ssh settings are copied to
+`~/.local/state/uzcode/ssh-copies` first. Host keys in `known_hosts` are
+ssh's, so they're listed too, with the command that takes each one out.
 
 Volumes have a way of outliving what they were made for: a test cluster
 deleted before its claims, a server removed with a volume on it. Each one

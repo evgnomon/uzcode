@@ -657,6 +657,8 @@ uz net mesh forward NAME PROTO PORT
 uz net mesh forward NAME PROTO [BIND:]PORT:PEER:PEER_PORT
                                      declare a service, or a forward rule to a peer
 uz net mesh unforward NAME          remove a service/forward declaration
+uz net mesh forget ADDRESS...       take addresses out of a delivered config
+                                     (`uz net forget` finds them for you)
 ```
 
 Apply (act on the config already on disk):
@@ -665,7 +667,8 @@ Apply (act on the config already on disk):
 sudo uz net mesh up     bring up the tunnel, and DNAT rules for any forward rules
 sudo uz net mesh down   tear down the tunnel and any DNAT rules
 sudo uz net mesh reload reapply the config to a running tunnel
-sudo uz net mesh status show the tunnel and forwarding state
+uz net mesh status      show the tunnel and forwarding state, and whose each
+                        address is that goes through the tunnel
 sudo uz net mesh validate check the config file without applying it
 ```
 
@@ -712,6 +715,7 @@ kept as annotated references instead.
 - `src/inventory/` reads and extends the mesh topology (address allocation, host_vars, the vault).
   `src/inventory/yamledit.rs` adds a host to `hosts.yml` as text, so the file's comments survive.
 - `src/config.rs` loads/validates/mutates `config.toml` and the peer descriptor format.
+- `src/forget.rs` is `uz net forget`: what uz wrote here for servers that left their cluster.
 - `src/wg.rs` manages the WireGuard interface.
 - `src/iptables.rs` manages DNAT/forwarding rules for hosts with forward-rule services.
 - `src/keys.rs` manages this host's persistent WireGuard keypair.

@@ -199,13 +199,14 @@ impl Bundle {
 
 fn config_header(name: &str) -> String {
     format!(
-        "# Written by `uz net mesh apply` for {name}.\n\
+        "{delivered}{name}.\n\
          #\n\
          # Derived from the mesh topology in the inventory, not written by hand:\n\
          # the address below was allocated by `uz net mesh add`, and every [[peer]]\n\
          # is another member of the {GROUP} group. There is no private_key here by\n\
          # design - it lives root-only in {dir}/private.key.\n\n",
         dir = crate::keys::DIR,
+        delivered = crate::forget::DELIVERED,
     )
 }
 

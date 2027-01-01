@@ -1310,8 +1310,10 @@ fn ssh_config_paths(host: &str) -> Vec<PathBuf> {
 
 /// Writes the VM's ssh_config entry, like `vm` does; failures are non-fatal.
 fn register_host(cfg: &VmConfig, host: &str, ip: &str) {
+    // The first line says it's uz's to take away again (`uz net forget`).
     let entry = format!(
-        "Host {host}\n    HostName {ip}\n    User {}\n    Port 22\n    IdentityFile {}\n",
+        "# Written by uz vm\nHost {host}\n    HostName {ip}\n    User {}\n    Port 22\n    \
+         IdentityFile {}\n",
         cfg.username, cfg.identity_file
     );
     for path in ssh_config_paths(host) {

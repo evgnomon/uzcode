@@ -195,6 +195,11 @@ pub static NET: Group = Group {
             &["uz-net-firewall"],
         ),
         exec(
+            "forget",
+            "forget the servers that left your clusters",
+            &["uz-net-forget"],
+        ),
+        exec(
             "dig",
             "print only the A records of a DNS lookup",
             &["uz-net-dig"],

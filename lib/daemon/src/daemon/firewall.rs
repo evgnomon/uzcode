@@ -22,7 +22,8 @@
 //! whose node left is let go too: the module remembers which delivered
 //! peers it has seen as nodes ([`crate::firewall::STATE_PATH`]), and one
 //! of those that's no node any more drops out. One never seen is a node
-//! on its way in, and stays.
+//! on its way in, and stays for a day ([`kube::PEER_WAIT_SECS`]): one that
+//! hasn't come by then was replaced before this host saw it.
 //!
 //! Every port anyone may reach - the edge's sites, mail and DNS, git over
 //! SSH and whatever else the cluster publishes through a `LoadBalancer`
@@ -109,6 +110,9 @@ pub struct Firewall {
     /// The delivered peers seen as nodes ([`kube::seen_peers`]), kept in
     /// [`fw::STATE_PATH`]; `None` until read from there.
     seen: Option<Vec<String>>,
+    /// The delivered peers that are no nodes yet, and since when they're
+    /// waited for ([`kube::waiting_peers`]), kept there too.
+    waiting: BTreeMap<String, u64>,
     /// The ports the cluster publishes ([`kube::published_ports`]) when
     /// last read, which the limits cover (#29); kept while k3s doesn't
     /// answer.
@@ -131,6 +135,8 @@ pub struct Firewall {
 struct State {
     #[serde(default)]
     nodes_seen: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    waiting_since: BTreeMap<String, u64>,
 }
 
 impl State {
@@ -154,7 +160,8 @@ impl State {
             fw::STATE_PATH,
             format!(
                 "# The uzcode daemon's firewall: the peers `uz kube` delivered that it\n\
-                 # has seen as nodes. One that's no node any more is let go.\n\n{body}"
+                 # has seen as nodes. One that's no node any more is let go, as is\n\
+                 # one waited for since longer than a day.\n\n{body}"
             )
             .as_bytes(),
             0o600,
@@ -318,13 +325,24 @@ impl Firewall {
         }
         let seen = match self.seen.take() {
             Some(seen) => seen,
-            None => State::load().nodes_seen,
+            None => {
+                let state = State::load();
+                self.waiting = state.waiting_since;
+                state.nodes_seen
+            }
         };
         let Some(now) = crate::daemon::kube::live_members(kube) else {
             self.seen = Some(seen);
             return Ok(());
         };
-        let fresh = kube::seen_peers(&seen, &kube.peers, &now);
+        let mut fresh = kube::seen_peers(&seen, &kube.peers, &now);
+        // One that never came counts as one that left: let go from now on.
+        let clock = crate::daemon::kube::now();
+        let mut waiting = kube::waiting_peers(&self.waiting, &kube.peers, &fresh, &now, clock);
+        for peer in kube::overdue_peers(&waiting, clock) {
+            waiting.remove(&peer);
+            fresh.push(peer);
+        }
         let let_go = kube.gone_peers(&now, &fresh);
         let before_gone = self
             .members
@@ -338,12 +356,14 @@ impl Firewall {
                 join(&newly)
             );
         }
-        if fresh != seen {
+        if fresh != seen || waiting != self.waiting {
             State {
                 nodes_seen: fresh.clone(),
+                waiting_since: waiting.clone(),
             }
             .save()?;
         }
+        self.waiting = waiting;
         self.seen = Some(fresh);
         let before = self
             .members

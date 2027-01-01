@@ -781,7 +781,7 @@ fn keep_callhome(node: &str) -> Result<Option<String>> {
     Ok(state.map(|s| s.secret))
 }
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_secs())
