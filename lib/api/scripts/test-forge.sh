@@ -23,7 +23,7 @@ account() {
 }
 
 token() {
-    forgejo admin user generate-access-token --username "$1" --token-name test \
+    forgejo admin user generate-access-token --username "$1" --token-name "test-$2" \
         --scopes "$2" --raw | tail -n 1
 }
 
@@ -58,9 +58,9 @@ start)
     quota POST '' '{"name": "none", "rules": [{"name": "none", "limit": 0, "subjects": ["size:all"]}]}'
     quota PUT /none/users/uz-drive '{}'
     mkdir -p "$(dirname "$file")"
-    (umask 077 && printf '{"url": "http://127.0.0.1:%s", "boss": "%s", "ann": "%s", "merge": "%s", "drive": "%s"}\n' \
+    (umask 077 && printf '{"url": "http://127.0.0.1:%s", "boss": "%s", "ann": "%s", "merge": "%s", "drive": "%s", "issue": "%s"}\n' \
         "$port" "$boss" "$(token ann all)" "$(token uz-work write:repository)" \
-        "$(token uz-drive write:repository)" >"$file")
+        "$(token uz-drive write:repository)" "$(token uz-drive write:issue)" >"$file")
     ;;
 stop)
     podman rm -f -v "$name" >/dev/null

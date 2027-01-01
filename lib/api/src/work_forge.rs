@@ -13,6 +13,10 @@
 //!   protection rule whose push and merge lists hold everyone who may write
 //!   there now, and not drive. A rule that is there already keeps all it
 //!   says. Whether it holds is asked of the forge as drive, not assumed.
+//! - **Issues** ([`file_issue`], [`say_on_issue`]). What the uz on a package
+//!   writes on one is written here, as `uz-drive` and with a link to the
+//!   package, in the repositories the package names and nowhere else. So
+//!   it's never under the login of whoever's machine uz runs on.
 //! - **Handing in** ([`hand_in`]). Each of those repositories where the
 //!   package's branch (`wp-7-pages-load-fast`) has commits the primary one
 //!   hasn't gets a pull request by `uz-drive`, linked to the package with the
@@ -27,9 +31,10 @@
 //! - **Letting go** ([`release`]). Once no open package is there with a
 //!   repository, the account is taken out of it.
 //!
-//! Two tokens do it, neither of them ever in a repository: `uz-drive`'s,
-//! which the uz on a package gets for as long as it's on it, and `uz-work`'s
-//! for repositories, which never leaves the API.
+//! Three tokens do it, none of them ever in a repository: `uz-drive`'s for
+//! repositories, which the uz on a package gets for as long as it's on it,
+//! its one for issues, and `uz-work`'s for repositories. Those two never
+//! leave the API.
 
 use std::time::Duration;
 
@@ -520,7 +525,7 @@ fn refused(err: anyhow::Error) -> WorkError {
 
 fn number(pull: &Value) -> WorkResult<u64> {
     let n = pull["number"].as_u64();
-    Ok(n.context("the forge gave a pull request no number")?)
+    Ok(n.context("the forge gave it no number")?)
 }
 
 /// `name` as one part of a path.
@@ -734,6 +739,111 @@ fn plain(err: WorkError) -> WorkError {
         WorkError::Other(err) => refused(err),
         err => err,
     }
+}
+
+/// What drive wrote on an issue, and where.
+#[derive(Debug, Serialize)]
+pub struct Written {
+    /// `owner/name#N`.
+    pub issue: String,
+    /// Its page on the forge.
+    pub url: String,
+    pub login: &'static str,
+}
+
+/// The forge signed in to as drive, for issues only.
+fn issues(app: &App) -> WorkResult<Forge<'_>> {
+    let token = app.settings.forgejo_issue_token.as_deref();
+    token.and_then(|t| Forge::with(app, t)).ok_or_else(|| {
+        WorkError::Forge(format!(
+            "this board can't write on issues as {DRIVE} yet: the console's kube role makes the \
+             token for it on a cluster with forgejo_host (uz kube sync -t console)"
+        ))
+    })
+}
+
+/// What drive writes on an issue: its words, then whose they are and the
+/// package they're for.
+fn signed(body: &str, key: &str, console: &str) -> String {
+    format!(
+        "{}\n\n---\nWritten by uz, for [**{key}**]({console}/work?wp={key}).\n",
+        body.trim()
+    )
+    .trim_start()
+    .to_string()
+}
+
+/// Files an issue as drive in `repo` (the package's own without one), which
+/// `package` has to name like one drive pushes to.
+pub async fn file_issue(
+    app: &App,
+    package: &WorkPackage,
+    repo: Option<&str>,
+    title: &str,
+    body: &str,
+) -> WorkResult<Written> {
+    let drive = issues(app)?;
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    if title.is_empty() {
+        return Err(WorkError::Invalid("an issue needs a title".into()));
+    }
+    let repo = grant(app, package, repo).await?.repo;
+    let new = json!({
+        "title": title,
+        "body": signed(body, &package.key, &app.settings.console_url),
+    });
+    let path = format!("/repos/{repo}/issues");
+    let made = drive.call(Method::POST, &path, Some(&new)).await;
+    let made = made.map_err(refused)?;
+    Ok(Written {
+        issue: format!("{repo}#{}", number(&made)?),
+        url: text(&made["html_url"]).to_string(),
+        login: DRIVE,
+    })
+}
+
+/// Says `body` as drive on `issue` (`owner/name#N`), in a repository
+/// `package` names, and closes it when `close`.
+pub async fn say_on_issue(
+    app: &App,
+    package: &WorkPackage,
+    issue: &str,
+    body: &str,
+    close: bool,
+) -> WorkResult<Written> {
+    let drive = issues(app)?;
+    let (repo, n) = issue
+        .trim()
+        .split_once('#')
+        .and_then(|(repo, n)| Some((repo, n.parse::<u64>().ok()?)))
+        .ok_or_else(|| WorkError::Invalid(format!("an issue is owner/name#N, not {issue:?}")))?;
+    if body.trim().is_empty() {
+        return Err(WorkError::Invalid("a comment needs its words".into()));
+    }
+    let repo = grant(app, package, Some(repo)).await?.repo;
+    let at = format!("/repos/{repo}/issues/{n}");
+    let seen = drive.call(Method::GET, &at, None).await;
+    let seen =
+        found(seen)?.ok_or_else(|| WorkError::Forge(format!("there's no issue {n} in {repo}")))?;
+    if close && !seen["pull_request"].is_null() {
+        return Err(WorkError::Invalid(format!(
+            "{repo}#{n} is a pull request, which isn't closed this way"
+        )));
+    }
+    let said = json!({"body": signed(body, &package.key, &app.settings.console_url)});
+    let path = format!("{at}/comments");
+    let made = drive.call(Method::POST, &path, Some(&said)).await;
+    let made = made.map_err(refused)?;
+    if close {
+        let closed = json!({"state": "closed"});
+        let done = drive.call(Method::PATCH, &at, Some(&closed)).await;
+        done.map_err(refused)?;
+    }
+    Ok(Written {
+        issue: format!("{repo}#{n}"),
+        url: text(&made["html_url"]).to_string(),
+        login: DRIVE,
+    })
 }
 
 /// The repositories drive was let into for `package`.
@@ -1201,6 +1311,7 @@ pub(crate) mod tests {
                 s.forgejo_url = Some(self.url.clone());
                 s.forgejo_drive_token = Some(self.token("drive").into());
                 s.forgejo_merge_token = Some(self.token("merge").into());
+                s.forgejo_issue_token = Some(self.token("issue").into());
             })
             .await
         }
@@ -1403,6 +1514,79 @@ pub(crate) mod tests {
             let (status, _) = real.call("drive", Method::GET, &see, Value::Null).await;
             assert_eq!(status, StatusCode::NOT_FOUND, "still in after the end");
         }
+    }
+
+    /// What drive writes on issues is its own account's, names the package,
+    /// and goes only where the package says.
+    #[tokio::test]
+    async fn an_issue_is_by_drive_and_names_its_package() {
+        let Some(real) = Real::find() else { return };
+        let Some(board) = Board::new(&real).await else {
+            return;
+        };
+        let org = org(&real).await;
+        let repo = real.repo(&org, "site", "main").await;
+        let other = real.repo(&org, "beside", "main").await;
+        let package = board.taken(&repo, "Say hello.").await;
+        let app = &board.app;
+        let link = format!("{}/work?wp={}", app.settings.console_url, package.key);
+
+        let made = file_issue(app, &package, None, "It's\nbroken", "Look: here.").await;
+        let made = made.unwrap();
+        assert_eq!(made.issue, format!("{repo}#1"));
+        let at = format!("/repos/{repo}/issues/1");
+        let seen = real.ok("boss", Method::GET, &at, Value::Null).await;
+        assert_eq!(seen["user"]["login"], DRIVE);
+        assert_eq!(seen["title"], "It's broken");
+        assert_eq!(made.url, text(&seen["html_url"]));
+        let body = text(&seen["body"]);
+        assert!(
+            body.starts_with("Look: here.") && body.contains(&link),
+            "{body}"
+        );
+
+        // Someone else's, too.
+        let hers = json!({"title": "hers"});
+        let path = format!("/repos/{repo}/issues");
+        real.ok("ann", Method::POST, &path, hers).await;
+        let hers = format!("{repo}#2");
+        let said = say_on_issue(app, &package, &hers, "Done.", false).await;
+        assert_eq!(said.unwrap().issue, hers);
+        let at = format!("/repos/{repo}/issues/2");
+        let seen = real.ok("boss", Method::GET, &at, Value::Null).await;
+        assert_eq!(
+            (text(&seen["state"]), &seen["comments"]),
+            ("open", &json!(1))
+        );
+        say_on_issue(app, &package, &hers, "Closed.", true)
+            .await
+            .unwrap();
+        let seen = real.ok("boss", Method::GET, &at, Value::Null).await;
+        assert_eq!(
+            (text(&seen["state"]), text(&seen["user"]["login"])),
+            ("closed", "ann")
+        );
+        let comments = format!("{at}/comments");
+        let seen = real.ok("boss", Method::GET, &comments, Value::Null).await;
+        for (said, words) in seen.as_array().unwrap().iter().zip(["Done.", "Closed."]) {
+            assert_eq!(said["user"]["login"], DRIVE);
+            let body = text(&said["body"]);
+            assert!(body.starts_with(words) && body.contains(&link), "{body}");
+        }
+
+        // Nowhere the package doesn't name, and it says so.
+        let there = file_issue(app, &package, Some(&other), "Hi", "").await;
+        let why = there.unwrap_err().to_string();
+        assert!(why.contains("doesn't name"), "{why}");
+        let gone = say_on_issue(app, &package, &format!("{repo}#9"), "Hi", false).await;
+        let why = gone.unwrap_err().to_string();
+        assert!(why.contains("no issue 9"), "{why}");
+
+        // The token is for issues alone.
+        let file = format!("/repos/{repo}/contents/x");
+        let new = json!({"content": "aGk=", "message": "hi", "branch": "x"});
+        let (status, _) = real.call("issue", Method::POST, &file, new).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
     }
 
     #[test]

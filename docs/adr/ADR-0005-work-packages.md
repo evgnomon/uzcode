@@ -222,12 +222,20 @@ nobody was shown. Now a package arrives as a pull request:
   before the package is `done`. One that conflicts, was closed,
   or has moved since it was handed in is a 409 that says so, and the package
   stays in `review`. Dropping a package closes its pull request.
-- **Two tokens**, in the Secret `console/forgejo-drive`. `uz-drive`'s goes to
+- **What drive writes on issues is `uz-drive`'s too** (`POST
+  /work/{key}/issues` and `/issues/comment`, `work.run`, only by the uz on the
+  package), since 2027-01-01. The API writes it, in the repositories the
+  package names, and adds the link to the package, so neither is left to the
+  model. On the uz's side `fj`, which is signed in as the machine's user, only
+  reads while uz works alone. What the API doesn't offer, drive can't do on
+  the forge: it says so, rather than use a person's login. *Before this an
+  issue uz filed had the name of whoever's machine it ran on.*
+- **Three tokens**, in the Secret `console/forgejo-drive`. `uz-drive`'s goes to
   the uz on a package while it's on it, which keeps it in a file only its
   user reads, outside every repository, until the turn is over; a commit with
   it in is refused, and it's taken out of the session that goes on the
-  board. The other one is `uz-work`'s for repositories, which lets drive in
-  and merges, and stays in the API.
+  board. Its other one (`issue`) is for issues only and stays in the API, like
+  `uz-work`'s for repositories (`merge`), which lets drive in and merges.
 - A board without the account gets no packages worked on: uz says so and
   waits, rather than push as someone else.
 - **Seen live** on 2026-12-31, with WP-4 in uzcode/uzcode itself: `uz-drive`
