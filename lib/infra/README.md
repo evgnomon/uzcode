@@ -688,7 +688,8 @@ the cluster with kubectl reaches their workspace that way. Add the entry
 connects to it like to any other machine.
 
 Make it bigger with `uz ws up --cpu 4 --memory 8Gi --size 50Gi` (the size
-only counts when the volume is made). `workspace_size`,
+only counts when the volume is made). One that drives gets 40 GB unless you
+say otherwise, so a full build of uzcode fits. `workspace_size`,
 `workspace_storage_class` and `workspace_image` under `kube.<context>` set
 the defaults.
 

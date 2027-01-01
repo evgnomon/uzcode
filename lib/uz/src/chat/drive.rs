@@ -157,6 +157,7 @@ mod has;
 mod live;
 mod many;
 mod packages;
+mod room;
 mod seat;
 mod trace;
 
@@ -1021,6 +1022,11 @@ impl Drive {
                 // Kept now: a turn that takes uz down with it is reviewed too.
                 self.todo.again.push(key.clone());
                 self.keep_todo(seat());
+            }
+            // The disk of a workspace holds a few builds, not all of them.
+            if ephemeral() {
+                let root = checkouts.root.clone();
+                let _ = tokio::task::spawn_blocking(move || room::make(&root)).await;
             }
             self.package = Some((key.clone(), title));
             set_package(Some(key.clone()));

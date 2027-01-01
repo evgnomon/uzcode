@@ -52,6 +52,18 @@ pub use workspace_spec::{
     Spec, User, ZONE, claim, edge_ports, manifests, namespace, object, start_patch,
 };
 
+/// The home volume's size: the one `asked` for, else with `drive` what a
+/// full build of uzcode needs, else the config's or the default.
+pub fn home_size(asked: Option<String>, drive: bool, config: Option<String>) -> String {
+    let usual = match drive {
+        true => Some(workspace_spec::DRIVE_SIZE.to_string()),
+        false => config,
+    };
+    asked
+        .or(usual)
+        .unwrap_or_else(|| workspace_spec::DEFAULT_SIZE.to_string())
+}
+
 /// The kubectl arguments that run `command` in workspace `name` on
 /// `context`, with this side's stdin on its stdin.
 pub fn exec_args(context: &str, name: &str, command: &[&str]) -> Vec<String> {
@@ -751,6 +763,18 @@ mod tests {
         assert_eq!(main["volumeMounts"][2]["mountPath"], "/etc/uzcode-drive");
         // A volume of the pod: that's how vault-sync knows to restart it.
         assert_eq!(pod["volumes"][2]["secret"]["secretName"], "drive");
+    }
+
+    #[test]
+    fn one_that_drives_gets_room_for_a_full_build() {
+        let size = |asked: Option<&str>, drive, config: Option<&str>| {
+            home_size(asked.map(Into::into), drive, config.map(Into::into))
+        };
+        assert_eq!(size(None, false, None), "20Gi");
+        assert_eq!(size(None, false, Some("10Gi")), "10Gi");
+        // The config's is for the workspaces people work in.
+        assert_eq!(size(None, true, Some("10Gi")), "40Gi");
+        assert_eq!(size(Some("60Gi"), true, None), "60Gi");
     }
 
     #[test]

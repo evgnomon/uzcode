@@ -745,7 +745,7 @@ fn committed(package: &Value) -> Vec<&str> {
 pub(super) struct Checkouts {
     /// `https://git.example.com`.
     pub forge: String,
-    root: PathBuf,
+    pub root: PathBuf,
 }
 
 impl Checkouts {
