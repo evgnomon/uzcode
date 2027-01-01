@@ -9,8 +9,8 @@
 import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { ArrowRight, ExternalLink, Lock, LogOut, Monitor, Moon, Search, Sun } from "lucide-react";
 import { Kbd } from "@/components/kbd";
-import { REPO_URL } from "@/content";
 import { useMe } from "@/lib/api";
+import { hostOf, links } from "@/lib/links";
 import { forWho, hrefFor, isLink, isLocked, useKeys } from "@/lib/keys";
 import { filter, opensPalette } from "@/lib/palette";
 import { navigate, useLocation } from "@/lib/router";
@@ -74,14 +74,15 @@ function useCommands(onLogout: () => void): Command[] {
     current: t.theme === theme,
     run: () => setTheme(t.theme),
   }));
+  const { repo } = links();
   const rest: Command[] = [
     {
       id: "source",
-      label: "Source on git.clusterlean.com",
+      label: `Source on ${hostOf(repo)}`,
       keywords: "code repository git",
       kind: "Link",
       icon: ExternalLink,
-      run: () => window.open(REPO_URL, "_blank", "noopener"),
+      run: () => window.open(repo, "_blank", "noopener"),
     },
   ];
   if (me?.user) rest.push({ id: "logout", label: "Log out", keywords: "sign out exit", kind: "Account", icon: LogOut, run: onLogout });

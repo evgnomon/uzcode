@@ -40,6 +40,10 @@ pub struct Settings {
     // would silently strand tasks.
     pub node_name: String,
 
+    // What `/version` says: the image's own (see the Containerfile), from the
+    // commit it was built at; `dev` for one that wasn't.
+    pub version: String,
+
     // Address the HTTP server listens on.
     pub bind: String,
 
@@ -94,6 +98,10 @@ pub struct Settings {
     // stays here. Unless both are set, drive has no way to the forge.
     pub forgejo_drive_token: Option<String>,
     pub forgejo_merge_token: Option<String>,
+    // `uz-drive`'s other token, for issues only: what drive files and says
+    // on one goes through the API, so it stays here too. Unset, drive
+    // writes on no issue.
+    pub forgejo_issue_token: Option<String>,
 
     // -- Mail --------------------------------------------------------------
     // The account a parked work package is mailed from to the person who
@@ -234,6 +242,7 @@ impl Settings {
             forgejo_token: non_empty("FORGEJO_TOKEN").map(|t| t.trim().to_string()),
             forgejo_drive_token: non_empty("FORGEJO_DRIVE_TOKEN").map(|t| t.trim().to_string()),
             forgejo_merge_token: non_empty("FORGEJO_MERGE_TOKEN").map(|t| t.trim().to_string()),
+            forgejo_issue_token: non_empty("FORGEJO_ISSUE_TOKEN").map(|t| t.trim().to_string()),
             mail: match (
                 non_empty("SMTP_HOST"),
                 non_empty("SMTP_USER"),
@@ -259,6 +268,7 @@ impl Settings {
                 None => endpoints::Repo::default(),
             },
             node_name,
+            version: non_empty("VERSION").unwrap_or_else(|| "dev".to_string()),
             bind: non_empty("BIND").unwrap_or_else(|| "0.0.0.0:8000".to_string()),
             internal_url: non_empty("INTERNAL_URL").map(|u| u.trim_end_matches('/').to_string()),
             cors_origins: parse_json(

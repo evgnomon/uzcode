@@ -10,7 +10,8 @@
 # mock:    the pages against test/e2e/mock_api.py, split panes,
 #          workspace power, admin shell, the work packages board, and the
 #          services link, the account page and IAM's membership page without
-#          a price of their own. A second console has no services link.
+#          a price of their own. A second console has no links set, and a
+#          third has a forge, a repository and a privacy notice of its own.
 # journey: a new user's whole journey (test/e2e/journey.py) against the
 #          real API and IAM built from this checkout, on a Postgres of their
 #          own in podman, with IAM's mail going to its log;
@@ -118,14 +119,15 @@ wait_for() {
 }
 
 mock() {
-    local api="http://localhost:$ports" site="http://localhost:$((ports + 1))" unlinked="http://localhost:$((ports + 2))"
-    local -x API="$api" CONSOLE="$site" UNLINKED="$unlinked"
+    local api="http://localhost:$ports" site="http://localhost:$((ports + 1))" unlinked="http://localhost:$((ports + 2))" owned="http://localhost:$((ports + 7))"
+    local -x API="$api" CONSOLE="$site" UNLINKED="$unlinked" OWNED="$owned"
     start env PORT="$ports" python3 test/e2e/mock_api.py
     console $((ports + 1)) "$api" SERVICES_URL="$api/_services"
     console $((ports + 2)) "$api"
-    wait_for "$api/account" "$site/" "$unlinked/"
+    console $((ports + 7)) "$api" FORGE_URL=https://git.acme.example REPO_URL=https://code.acme.example/it/uz PRIVACY_URL="$api/_services"
+    wait_for "$api/account" "$site/" "$unlinked/" "$owned/"
     local test
-    for test in split_panes workspace_power admin_shell work_projects work_board membership; do
+    for test in own_links split_panes workspace_power admin_shell work_projects work_board membership; do
         walk "$test"
     done
 }

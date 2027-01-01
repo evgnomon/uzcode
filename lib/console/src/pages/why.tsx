@@ -7,7 +7,8 @@
 import { CodeXml } from "lucide-react";
 import { Card, CardContent } from "@/components/ui/card";
 import { Section } from "@/components/layout";
-import { AGI, REPO_URL } from "@/content";
+import { AGI } from "@/content";
+import { links } from "@/lib/links";
 
 /** Now, next, who owns it, and the principles. */
 function WhyAgi() {
@@ -77,7 +78,7 @@ export function Why() {
             ))}
           </div>
           <a
-            href={REPO_URL}
+            href={links().repo}
             className="mb-10 inline-flex items-center gap-2 border border-primary-text bg-primary/10 px-3 py-1.5 text-sm font-semibold text-primary-text transition-colors hover:bg-primary hover:text-primary-foreground"
           >
             <CodeXml className="size-4" strokeWidth={1.75} />

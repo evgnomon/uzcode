@@ -84,6 +84,18 @@ test("pages are prerendered when they can be, and know where the API is", async 
   assert.equal(await (await get("/healthz")).text(), "ok");
 });
 
+test("anyone may see which version it runs, and nothing else", async () => {
+  const live = createApp({ ...cfg, version: "0.4.15-63-gc03ec057" }, client, fakeApi);
+  calls.length = 0;
+  const said = await live.request("/version");
+  assert.equal(said.status, 200);
+  assert.equal(said.headers.get("cache-control"), "no-store");
+  // As it is, to the letter: scripts/live.sh compares it.
+  assert.equal(await said.text(), '{"version":"0.4.15-63-gc03ec057"}');
+  assert.equal(calls.length, 0, "nobody is asked who it is");
+  assert.equal(load({}).version, "dev", "one that wasn't built at a commit doesn't claim one");
+});
+
 test("/pricing goes to where services are offered, when this console has such a link", async () => {
   const services = "https://services.example/uzcode/";
   const linked = createApp({ ...cfg, servicesUrl: services }, client, fakeApi);
@@ -98,6 +110,15 @@ test("/pricing goes to where services are offered, when this console has such a 
   assert.equal(without.status, 404);
   assert.match(await without.text(), /not found, prerendered/);
   assert.doesNotMatch(await (await get("/")).text(), /uz-services/);
+});
+
+test("/privacy is our notice, or goes to the owner's", async () => {
+  assert.equal((await get("/privacy")).status, 200);
+  const theirs = "https://acme.example/privacy";
+  const own = createApp({ ...cfg, links: { ...cfg.links, privacy: theirs } }, client, fakeApi);
+  const gone = await own.request("/privacy");
+  assert.equal(gone.status, 302);
+  assert.equal(gone.headers.get("location"), theirs);
 });
 
 test("the account is for the logged in, the login for the others", async () => {

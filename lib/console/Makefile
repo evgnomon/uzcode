@@ -2,9 +2,9 @@
 # Copyright (C) The uzcode Authors (see AUTHORS)
 
 IMAGE ?= localhost/uzcode-console
-# The cluster's registry, else the one its `registry` Ingress answers on.
+# The cluster's registry, else the one its `registry` HTTPRoute answers on.
 # CONTAINER_REGISTRY: where `make push` sends the image. Falls back to the
-# registry Ingress's host, or the legacy REGISTRY variable.
+# registry HTTPRoute's host, or the legacy REGISTRY variable.
 REGISTRY ?= $(CONTAINER_REGISTRY)
 # The latest push: the commit origin/master is at.
 TAG ?= $(shell ./scripts/k8s.sh tag)
@@ -12,7 +12,7 @@ PORT ?= 8080
 # The API the pages call; `make -C lib/api run` starts one here.
 API_URL ?= http://localhost:8000
 
-.PHONY: all build test e2e e2e-site e2e-daily serve dev image push deploy rollout clean
+.PHONY: all build test e2e e2e-site e2e-daily serve dev image push deploy registry rollout clean
 
 all: build
 
@@ -64,9 +64,14 @@ push: image
 E2E ?= e2e
 
 # Runs the browser tests, and only when they pass builds, pushes and rolls
-# out the latest push, then checks the site answers.
-deploy: $(E2E)
+# out the latest push, then checks the site answers. The registry is looked
+# up first: the tests build too, for nothing when there's nowhere to push.
+deploy: registry $(E2E)
 	./scripts/deploy.sh $(REGISTRY)
+
+# Says why when there's no registry to push to.
+registry:
+	@../../scripts/registry-host.sh $(REGISTRY) >/dev/null
 
 # Only rolls the console out at the latest push; `make push` it first.
 rollout:

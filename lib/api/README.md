@@ -128,6 +128,9 @@ The console (uzcode.ai) and its accounts:
   (`uz-drive`), and `uz-work`'s token for repositories, both `write:repository`: a package's work
   arrives as a pull request, merged on the package's approval once its checks pass. The console's kube role sets
   both. Unset, drive has nothing to push with and takes no packages.
+- `UZCODE_AGENT_FORGEJO_ISSUE_TOKEN` — `uz-drive`'s token for issues (`write:issue` only), which
+  stays in the API: `POST /work/{key}/issues` files one and `/issues/comment` says something on one,
+  for the uz on that package, with a link to it. The same role sets it. Unset, drive writes on no issue.
 - `UZCODE_AGENT_IAM_CLI_CLIENTS` (default `uz-work,uz-kube`) — the public clients of programs on
   people's own machines whose access tokens count too: `uz work`'s and `uz kube login`'s. The
   second asks `POST /kube/login`, which only carries it to the cluster's token signer.
@@ -186,7 +189,7 @@ than what was chosen for it.
 
 Every route names the permission it needs, next to its handler (`Api` in
 `src/routes/access.rs`), and is checked before the handler runs. A route naming none has to
-be on one of two short lists there, or the router won't build: `PUBLIC` (the health check,
+be on one of two short lists there, or the router won't build: `PUBLIC` (the health check, the version,
 logging in at IAM and back, the keys the clusters check admin shells' tokens with, and what a host calls with its own secret, so hosts keep running whatever their
 owner holds) and `SIGNED_IN` (what any account may do: see it, log out). A test walks the route table to keep it that way. Permissions are always over your own
 things: `hosts.delete` deletes your hosts. `POST /servers/sync` writes the catalog everyone
@@ -217,7 +220,9 @@ account, move its end at IAM: `uz-iam iam grant EMAIL role member --until 2000-0
 ## Ship it
 
 `make deploy` builds the image at the latest push (origin/master), pushes it to the cluster's
-registry and rolls `console/api` out at it, then checks `https://api.<host>/health`.
+registry and rolls `console/api` out at it, then waits until
+`https://api.<host>/version` says that one is live. Anyone may ask it: `{"version":"0.4.15-63-gc03ec057"}`,
+the release and the commit, and nothing else.
 `make push` and `make rollout` do one half each. The `console` role of `uz kube sync` runs it;
 `make deploy` at the top of the checkout ships the API, then the console.
 
@@ -266,7 +271,8 @@ where uz itself drives a package there a built uz (`make -C ../uz`). A
 - `src/store.rs` — row storage over the shards.
 - `src/tasks.rs`, `src/server_tasks.rs` — the task engine and the server workflows.
 - `src/work_forge.rs` — drive's own forge account: let into the repositories a package names, a
-  pull request for its work, merged on its approval, or when it's accepted if it still waits.
+  pull request for its work, merged on its approval, or when it's accepted if it still waits; and
+  what drive writes on issues there.
 - `src/work.rs`, `src/routes/work.rs`, `src/work_reflect.rs` — work packages (ADR-0005): the
   store and its state machine, the `/work` routes, and the labels on linked Forgejo issues. Several
   uz may run as drive at a time, each naming itself in the `X-Uz-Worker` header.

@@ -22,4 +22,4 @@ Rules for working on the console (uzcode.ai).
   make deploy
   ```
 
-* `make deploy` ends with `https://<host> is up on <sha>`; say which sha went out. If it fails, read `kubectl -n console logs deploy/console` and fix it, rather than leaving the site on a broken build.
+* `make deploy` ends with `https://<host> is up on <version>`, which it read from `https://<host>/version`; say which version went out. If it fails, read `kubectl -n console logs deploy/console` and fix it, rather than leaving the site on a broken build.

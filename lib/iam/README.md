@@ -72,6 +72,19 @@ people need time to get there, `UZ_IAM_APP_REQUIRED=0` makes it optional for a
 while: who sets one up logs in with it from then on, and the others log in with
 a mailed code. Take it out once everyone has theirs.
 
+## Making it yours
+
+Running your own? These point its pages and mails at you (`uz kube sync` sets
+them from your cluster's names, so there's usually nothing to do):
+
+- `UZ_IAM_PUBLIC_URL`: where IAM itself is, which its mails link to.
+- `UZ_IAM_SITE_URL`: your console, default `https://uzcode.ai`. The sign-up
+  page's privacy notice is `/privacy` there, which goes on to your own notice
+  once the console has its address (`PRIVACY_URL`, see
+  [its README](../console/README.md)).
+- `UZ_IAM_HOME_URL`: your company's site, where the logo goes.
+- `UZ_IAM_BRAND`: the name the mails go by.
+
 ## Trying it
 
 ```bash
