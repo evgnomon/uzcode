@@ -3,6 +3,8 @@
 
 export interface Config {
   port: number;
+  /** What /version says: the image's own, from the commit it was built at. */
+  version: string;
   /** Where the console is reached, e.g. https://uzcode.ai. */
   publicUrl: string;
   /** Where browsers reach the API, e.g. https://api.uzcode.ai; the pages call it straight. */
@@ -32,6 +34,7 @@ export function load(env: NodeJS.ProcessEnv = process.env): Config {
   const apiUrl = trim(env.API_URL || "http://localhost:8000");
   return {
     port: Number(env.PORT ?? 8080),
+    version: env.VERSION || "dev",
     publicUrl: trim(env.PUBLIC_URL ?? "http://localhost:8080"),
     apiUrl,
     apiInternalUrl: trim(env.API_INTERNAL_URL || apiUrl),

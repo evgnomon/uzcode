@@ -186,7 +186,7 @@ than what was chosen for it.
 
 Every route names the permission it needs, next to its handler (`Api` in
 `src/routes/access.rs`), and is checked before the handler runs. A route naming none has to
-be on one of two short lists there, or the router won't build: `PUBLIC` (the health check,
+be on one of two short lists there, or the router won't build: `PUBLIC` (the health check, the version,
 logging in at IAM and back, the keys the clusters check admin shells' tokens with, and what a host calls with its own secret, so hosts keep running whatever their
 owner holds) and `SIGNED_IN` (what any account may do: see it, log out). A test walks the route table to keep it that way. Permissions are always over your own
 things: `hosts.delete` deletes your hosts. `POST /servers/sync` writes the catalog everyone
@@ -217,7 +217,9 @@ account, move its end at IAM: `uz-iam iam grant EMAIL role member --until 2000-0
 ## Ship it
 
 `make deploy` builds the image at the latest push (origin/master), pushes it to the cluster's
-registry and rolls `console/api` out at it, then checks `https://api.<host>/health`.
+registry and rolls `console/api` out at it, then waits until
+`https://api.<host>/version` says that one is live. Anyone may ask it: `{"version":"0.4.15-63-gc03ec057"}`,
+the release and the commit, and nothing else.
 `make push` and `make rollout` do one half each. The `console` role of `uz kube sync` runs it;
 `make deploy` at the top of the checkout ships the API, then the console.
 

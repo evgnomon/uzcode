@@ -4,7 +4,8 @@
 #
 # Ships the console: builds the image at the latest push (origin/master, not
 # the working tree), pushes it to the cluster's registry, rolls
-# console/console out at it and checks the site answers.
+# console/console out at it and checks https://<host>/version says it's the one
+# that is live.
 #
 #   deploy.sh [registry host]
 #
@@ -39,15 +40,7 @@ echo "deploying $tag to https://$host (live now: ${live##*:})"
 ./scripts/push.sh "$image" "$tag" "$registry"
 ./scripts/k8s.sh deploy "$registry"
 
-# Quiet while it tries: a 502 or two while the ingress moves to the new pods
-# is normal. Only giving up is worth saying.
-for _ in $(seq 30); do
-    if curl -fs -o /dev/null "https://$host/healthz"; then
-        echo "https://$host is up on $tag"
-        exit 0
-    fi
-    sleep 2
-done
-curl -fsS -o /dev/null "https://$host/healthz" || true
-echo "https://$host/healthz doesn't answer; see kubectl -n console logs deploy/console" >&2
-exit 1
+../../scripts/live.sh wait "https://$host" "$(../../scripts/live.sh version "$tag")" || {
+    echo "see kubectl -n console logs deploy/console" >&2
+    exit 1
+}

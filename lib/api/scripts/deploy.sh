@@ -4,7 +4,8 @@
 #
 # Ships the API: builds the image at the latest push (origin/master, not the
 # working tree), pushes it to the cluster's registry as <sha> and latest,
-# rolls console/api out at it and checks https://api.<host>/health answers.
+# rolls console/api out at it and checks https://api.<host>/version says it's
+# the one that is live.
 #
 #   deploy.sh [push | rollout] [registry host]
 #
@@ -24,6 +25,7 @@ registry=${1:-${CONTAINER_REGISTRY:-${REGISTRY:-$(kubectl -n registry get ingres
 
 git fetch --quiet origin
 tag=$(git rev-parse --short '@{u}')
+version=$(./scripts/live.sh version "$tag")
 
 push() {
   # What gets built is the upstream, so say when it isn't what's here.
@@ -36,7 +38,7 @@ push() {
   # The workspace's manifests and the crates; the API's Containerfile builds
   # only the API from them.
   git archive "$tag" -- Cargo.toml Cargo.lock rust-toolchain.toml lib | tar -x -C "$src"
-  podman build --network=host --build-arg PROFILE=release -t "$image:$tag" -f "$src/lib/api/Containerfile" "$src"
+  podman build --network=host --build-arg PROFILE=release --build-arg VERSION="$version" -t "$image:$tag" -f "$src/lib/api/Containerfile" "$src"
 
   secret() {
     kubectl -n registry get secret registry-auth -o "jsonpath={.data.$1}" | base64 -d
@@ -54,18 +56,10 @@ rollout() {
   echo "rolling the API out at $tag on https://$host (live now: ${live##*:})"
   kubectl -n console set image statefulset/api "api=$registry/uzcode-api:$tag"
   kubectl -n console rollout status statefulset/api --timeout=10m
-  # Quiet while it tries: a 502 or two while the ingress moves to the new
-  # pods is normal. Only giving up is worth saying.
-  for _ in $(seq 30); do
-    if curl -fs -o /dev/null "https://$host/health"; then
-      echo "https://$host is up on $tag"
-      return
-    fi
-    sleep 2
-  done
-  curl -fsS -o /dev/null "https://$host/health" || true
-  echo "https://$host/health doesn't answer; see kubectl -n console logs statefulset/api" >&2
-  exit 1
+  ./scripts/live.sh wait "https://$host" "$version" || {
+    echo "see kubectl -n console logs statefulset/api" >&2
+    exit 1
+  }
 }
 
 case $step in

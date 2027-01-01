@@ -40,6 +40,10 @@ pub struct Settings {
     // would silently strand tasks.
     pub node_name: String,
 
+    // What `/version` says: the image's own (see the Containerfile), from the
+    // commit it was built at; `dev` for one that wasn't.
+    pub version: String,
+
     // Address the HTTP server listens on.
     pub bind: String,
 
@@ -259,6 +263,7 @@ impl Settings {
                 None => endpoints::Repo::default(),
             },
             node_name,
+            version: non_empty("VERSION").unwrap_or_else(|| "dev".to_string()),
             bind: non_empty("BIND").unwrap_or_else(|| "0.0.0.0:8000".to_string()),
             internal_url: non_empty("INTERNAL_URL").map(|u| u.trim_end_matches('/').to_string()),
             cors_origins: parse_json(

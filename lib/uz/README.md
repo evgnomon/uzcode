@@ -872,6 +872,12 @@ uz work accept WP-3                     # done; merges what still waited for you
 uz work reopen WP-3 'and a test for it' # another turn on the same branch
 ```
 
+And when a summary says it's live, uz went and looked. It asks the server
+which version it runs (`https://api.example.com/version`, answering
+`{"version": "0.4.15-63-gc03ec057"}`), checks that the package's work is in
+that one, and puts the version in the summary. Give your own servers such a
+page and you get the same.
+
 Your `main` (or `master`, or whatever you call it) takes nothing from drive
 in any other way, and the forge itself sees to that: the account gets into a
 repository only once a package names it, isn't on the list of who may push to

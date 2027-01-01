@@ -31,7 +31,8 @@ image)
   src=$(mktemp -d)
   trap 'rm -rf "$src"' EXIT
   git archive "$tag" -- . | tar -x -C "$src"
-  podman build --network=host -t "$image:$tag" -f "$src/Containerfile" "$src"
+  podman build --network=host --build-arg VERSION="$(../../scripts/live.sh version "$tag")" \
+    -t "$image:$tag" -f "$src/Containerfile" "$src"
   ;;
 deploy)
   tag=$(rev)
