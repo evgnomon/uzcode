@@ -28,9 +28,6 @@ use crate::store::Store;
 /// package goes back to the backlog. The board calls it silent before that
 /// (`PACKAGE`).
 const RETURNED_AFTER: Duration = Duration::from_secs(15 * 60);
-/// The same for a uz that never said it's there: one from before it could.
-/// No turn takes that long.
-const UNHEARD_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 /// How often the board looks for packages to take back.
 const LOOK_EVERY: Duration = Duration::from_secs(60);
 
@@ -40,20 +37,14 @@ fn lost(package: &WorkPackage, now: DateTime<Utc>) -> Option<String> {
     if package.state != State::InProgress {
         return None;
     }
-    let (last, most, how) = match package.alive_at {
-        Some(at) => (at, RETURNED_AFTER, "was last heard of"),
-        None => (
-            package.updated_at,
-            UNHEARD_FOR,
-            "took it, and never said it's on it, the last sign of it",
-        ),
-    };
-    if now - last < chrono::Duration::from_std(most).ok()? {
+    // Taking it is the first sign; one taken before that counted has none.
+    let last = package.alive_at.unwrap_or(package.updated_at);
+    if now - last < chrono::Duration::from_std(RETURNED_AFTER).ok()? {
         return None;
     }
     let on = package.worker.as_deref().unwrap_or("a uz with no name");
     Some(format!(
-        "{on} went silent: it {how} at {} UTC. It crashed, or its machine is off or out of \
+        "{on} went silent: it was last heard of at {} UTC. It crashed, or its machine is off or out of \
          reach. What it hadn't pushed is in its checkout there.",
         last.format("%Y-%m-%d %H:%M")
     ))
@@ -310,6 +301,7 @@ mod tests {
         let state = async || store.work_package(key).await.unwrap();
 
         take(dev).await;
+        assert!(state().await.alive_at.is_some(), "taking it is a sign");
         // Another uz can't speak for it.
         assert!(matches!(
             store.work_package_alive(key, other).await,
@@ -349,17 +341,21 @@ mod tests {
         heard(store, key, Some("20 minutes")).await;
         assert_eq!(look().await, 1);
         take(other).await;
-        assert_eq!(state().await.alive_at, None, "the last uz's doesn't count");
+        assert_eq!(look().await, 0, "the last uz's silence doesn't count");
         assert!(matches!(
             store.work_package_alive(key, dev).await,
             Err(WorkError::Elsewhere { .. })
         ));
 
-        // One from before it could say so has a day.
-        assert_eq!(look().await, 0);
-        let tomorrow = Utc::now() + chrono::Duration::hours(25);
-        let returned = store.return_silent_work_packages(tomorrow).await.unwrap();
-        assert_eq!(returned, [(key.to_string(), drive)]);
-        assert!(last(store, key).await.body.contains("never said"));
+        // One that took it and never said a word more has no longer, and
+        // neither has one taken before that was a sign.
+        for at in [Some("0"), None] {
+            heard(store, key, at).await;
+            assert_eq!(look().await, 0);
+            let later = Utc::now() + chrono::Duration::minutes(16);
+            let returned = store.return_silent_work_packages(later).await.unwrap();
+            assert_eq!(returned, [(key.to_string(), drive)]);
+            take(other).await;
+        }
     }
 }

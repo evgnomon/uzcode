@@ -1436,6 +1436,8 @@ pub fn decide(world: &World) -> Vec<Action> {
             });
         let why = match (fixed, miss) {
             (Some((g, _)), _) => format!("it goes on {g}, which has a fixed size"),
+            // The least telling miss, so it's every group's.
+            (None, Some((_, m @ scaleup::Miss::Selector))) => m.text("every group"),
             (None, Some((g, m))) => m.text(g),
             (None, None) => "no group follows the load".into(),
         };
@@ -2961,6 +2963,54 @@ mod tests {
             ]}]}}},
         })];
         assert_eq!(kinds(&decide(&w)), ["create ci hetzner:fsn1"]);
+    }
+
+    /// A workspace's node died while another of the group ran in the other
+    /// location: the group has its `min`, and still needs one where the
+    /// workspace's volume is.
+    #[test]
+    fn a_workspace_on_gvisor_gets_a_node_where_its_volume_is() {
+        let mut w = busy(0);
+        let mut ws = w.groups["ci"].clone();
+        ws.zone = Some("workspace".into());
+        (ws.min, ws.max) = (Some(1), Some(3));
+        w.groups.insert("workspace".into(), ws);
+        w.nodes
+            .push(node("workspace-1", "workspace", "fsn1", true, 999));
+        w.servers
+            .get_mut("hetzner")
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .push(server("workspace-1", "fsn1", "running"));
+        let mut pod = ci_job("ws-drive-1");
+        pod["spec"] = json!({
+            "nodeSelector": {
+                "node-restriction.kubernetes.io/zone": "workspace",
+                "uzcode.ai/gvisor-workspace": "true",
+            },
+            "tolerations": [{"key": "uzcode.ai/zone", "value": "workspace", "effect": "NoExecute"}],
+            "containers": [{"resources": {}}],
+            "volumes": [{"name": "home", "persistentVolumeClaim": {"claimName": "data"}}],
+        });
+        w.pods = vec![pod];
+        w.pvcs = vec![
+            json!({"metadata": {"namespace": "ci", "name": "data"}, "spec": {"volumeName": "pvc-9"}}),
+        ];
+        w.pvs = vec![json!({
+            "metadata": {"name": "pvc-9"},
+            "spec": {"nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [
+                {"key": "csi.hetzner.cloud/location", "operator": "In", "values": ["nbg1"]}
+            ]}]}}},
+        })];
+        assert_eq!(kinds(&decide(&w)), ["create workspace hetzner:nbg1"]);
+        // A label no node gets is every group's miss, not the first one's.
+        w.pods[0]["spec"]["nodeSelector"]["example.com/gpu"] = json!("true");
+        let actions = decide(&w);
+        let Action::Report { message, .. } = &actions[0] else {
+            panic!("{:?}", kinds(&actions))
+        };
+        assert!(message.contains("rule every group out"), "{message}");
     }
 
     #[test]

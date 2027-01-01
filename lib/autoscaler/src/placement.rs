@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use uz::kube::groups::{Group, Role, ZONE_LABEL};
 use uz::kube::join;
-use uz::kube::roles::{controllers, hcloud_csi};
+use uz::kube::roles::{controllers, hcloud_csi, sandbox};
 
 /// A node's labels.
 pub type Labels = BTreeMap<String, String>;
@@ -257,6 +257,15 @@ pub fn labels_at(group_name: &str, group: &Group, provider: &str, location: &str
     // nodes and in its volumes' node affinity.
     if provider == UPCLOUD {
         labels.insert(UPCLOUD_TOPOLOGY_KEY.into(), location.into());
+    }
+    // Each node's uzcoded puts gVisor on it, and says so for the pods that
+    // select it: the workspaces and the edge.
+    for key in [
+        sandbox::LABEL,
+        sandbox::HOSTNET_LABEL,
+        sandbox::WORKSPACE_LABEL,
+    ] {
+        labels.insert(key.into(), "true".into());
     }
     // The kubelet's own, which charts select on.
     let arm = provider == hcloud_csi::PROVIDER

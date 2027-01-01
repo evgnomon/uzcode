@@ -14,9 +14,9 @@
 //!   there now, and not drive. A rule that is there already keeps all it
 //!   says. Whether it holds is asked of the forge as drive, not assumed.
 //! - **Handing in** ([`hand_in`]). Each of those repositories where the
-//!   package's branch (`wp-7`) has commits the primary one hasn't gets a
-//!   pull request by `uz-drive`, linked to the package with the commit it
-//!   stood at.
+//!   package's branch (`wp-7-pages-load-fast`) has commits the primary one
+//!   hasn't gets a pull request by `uz-drive`, linked to the package with the
+//!   commit it stood at.
 //! - **Merging** ([`merge_approved`]) is part of what a person approved: the
 //!   uz on the package asks, the API opens the pull requests, waits for no
 //!   one but their checks, and merges them as `uz-work`. So drive can put
@@ -77,9 +77,11 @@ const WORKFLOWS: [&str; 3] = [
     ".github/workflows",
 ];
 
-/// The branch drive's work on `key` is on.
-pub fn branch(key: &str) -> String {
-    key.to_lowercase()
+/// The branch drive's work on `package` is on, in every repository: named
+/// as a uz first took it ([`crate::work::branch_for`]).
+pub fn branch(package: &WorkPackage) -> String {
+    let named = package.branch.clone();
+    named.unwrap_or_else(|| package.key.to_lowercase())
 }
 
 /// What the uz on a package needs to push its work to one repository.
@@ -607,7 +609,7 @@ pub async fn grant(app: &App, package: &WorkPackage, repo: Option<&str>) -> Work
             "{asked} is {repo} on the forge now, which {key} doesn't name"
         )));
     }
-    if is(&base, &branch(key)) {
+    if is(&base, &branch(package)) {
         return Err(WorkError::Forge(format!(
             "the primary branch of {repo} is {base}, the one drive's work on {key} goes to"
         )));
@@ -631,7 +633,7 @@ pub async fn grant(app: &App, package: &WorkPackage, repo: Option<&str>) -> Work
         token: accounts.token.to_string(),
         repo,
         base,
-        branch: branch(key),
+        branch: branch(package),
     })
 }
 
@@ -679,7 +681,7 @@ pub async fn hand_in(app: &App, package: &WorkPackage, links: &[Link]) -> WorkRe
         return Ok(Vec::new());
     };
     let key = &package.key;
-    let head = branch(key);
+    let head = branch(package);
     let mut out = Vec::new();
     for repo in repos(app, package).await? {
         let base = text(&accounts.repo(&repo).await?["default_branch"]).to_string();
@@ -730,7 +732,7 @@ async fn pulls(
     package: &WorkPackage,
     links: &[Link],
 ) -> WorkResult<Vec<(String, u64, Value)>> {
-    let head = branch(&package.key);
+    let head = branch(package);
     let let_in = repos(app, package).await?;
     let mut out = Vec::new();
     for link in links.iter().filter(|l| l.kind == LinkKind::Pr) {
@@ -810,7 +812,7 @@ async fn bring_in(
     let back = match checked {
         true => format!(
             "Bring the primary branch into {}, see to it there, push, and ask again",
-            branch(key)
+            branch(package)
         ),
         false => format!("Send {key} back with a word on it, and uz sees to it"),
     };
@@ -934,7 +936,7 @@ async fn let_go(app: &App, package: &WorkPackage) -> anyhow::Result<()> {
     }
     if package.state == State::Done {
         // Merged, all of it: the branch has done its work.
-        let head = branch(&package.key);
+        let head = branch(package);
         for repo in repos(app, package).await? {
             let base = text(&accounts.repo(&repo).await?["default_branch"]).to_string();
             if ahead(&accounts, &repo, &base, &head).await? == Some(0) {
@@ -1265,6 +1267,8 @@ pub(crate) mod tests {
             let (went, said) = git(&dir, &["push", "origin", &format!("HEAD:{base}")]);
             assert!(!went, "{said}");
             let branch = granted.branch.as_str();
+            let named = format!("{}-say-hello", package.key.to_lowercase());
+            assert_eq!(branch, named);
             done(git(
                 &dir,
                 &["push", "-q", "origin", &format!("HEAD:refs/heads/{branch}")],

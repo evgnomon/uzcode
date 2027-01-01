@@ -42,7 +42,7 @@
 //!   that failed it rests before the next, longer each time in a row, so a
 //!   model that doesn't answer isn't tried on every package there is.
 //! - It works as itself. Each package's work goes on a branch of its own
-//!   (`wp-7`), in checkouts that are drive's, pushed as drive's forge
+//!   (`wp-7-pages-load-fast`), in checkouts that are drive's, pushed as drive's forge
 //!   account, which the board has let into the repositories the package
 //!   names (`/forge`) and which can't write to their primary branch. The
 //!   token is in the commands' reach only while the turn runs (see
@@ -1414,7 +1414,7 @@ pub(super) async fn refuses(command: &str) -> Option<String> {
     // No question: the answer is the same for everyone.
     if refusal.kind == Kind::Main {
         let branch = current_package().map_or("the package's own branch".into(), |key| {
-            format!("git push origin HEAD:refs/heads/{}", packages::branch(&key))
+            format!("git push origin HEAD:refs/heads/{}", trace::goes_to(&key))
         });
         return Some(format!(
             "refused in code: {}. The primary branch takes nothing from drive directly. Push the \
@@ -1753,7 +1753,7 @@ async fn with_work(runner: &packages::Runner, key: &str, args: &Value) -> Result
     }
     let package = runner.show(key).await?;
     let left = trace::left(key, &checkouts_of(&package, seat()));
-    let branch = packages::branch(key);
+    let branch = trace::goes_to(key);
     if !left.unpushed.is_empty() {
         bail!(
             "{key} isn't handed back yet: these commits are only on this machine, where \
@@ -1881,14 +1881,14 @@ async fn merge() -> Result<String> {
         bail!(
             "nothing is merged yet: these commits aren't pushed: {}. git push origin {} first",
             left.unpushed.join("; "),
-            packages::branch(&key)
+            trace::goes_to(&key)
         );
     }
     let merged = runner.merge(&key).await?;
     if merged.is_empty() {
         return Ok(format!(
             "nothing to merge: the primary branch has all that's pushed on {}",
-            packages::branch(&key)
+            trace::goes_to(&key)
         ));
     }
     let merged = merged.join(", ");
