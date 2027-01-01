@@ -691,42 +691,10 @@ fn learn_controllers(settings: &mut Settings, controllers: &[String], own: &str)
     *settings != before
 }
 
-/// Whether a new cluster is founded without hardening: `--no-harden`,
-/// else `UZ_NO_HARDEN`, else `no_harden` under `uz:` in the user config
-/// (`~/.config/uzcode/config.yaml`). `0`, `false`, `no`, `off` or empty
-/// turn it off.
+/// Whether a new cluster is founded without hardening: `--no-harden`, or
+/// one of the other ways a flag is given ([`uz_daemon::flags::on`]).
 fn no_harden(flags: &[(&str, &str)]) -> bool {
-    if flag(flags, "--no-harden").is_some() {
-        return true;
-    }
-    if let Ok(value) = std::env::var("UZ_NO_HARDEN") {
-        return truthy(&value);
-    }
-    let Ok(dir) = inventory::find() else {
-        return false;
-    };
-    let Some(file) = dir.parent().map(|d| d.join("config.yaml")) else {
-        return false;
-    };
-    let Some(config) = fs::read_to_string(file)
-        .ok()
-        .and_then(|body| serde_yaml::from_str::<Value>(&body).ok())
-    else {
-        return false;
-    };
-    match &config["uz"]["no_harden"] {
-        Value::Bool(b) => *b,
-        Value::String(s) => truthy(s),
-        Value::Number(n) => n.as_f64() != Some(0.0),
-        _ => false,
-    }
-}
-
-fn truthy(value: &str) -> bool {
-    !matches!(
-        value.trim().to_ascii_lowercase().as_str(),
-        "" | "0" | "false" | "no" | "off"
-    )
+    flag(flags, "--no-harden").is_some() || uz_daemon::flags::on(&[], "--no-harden")
 }
 
 /// Make `names` workers of the cluster `ctrl_name` is a controller of.

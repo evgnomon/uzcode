@@ -26,7 +26,7 @@ from pathlib import Path
 
 from aiohttp import WSMsgType, web
 
-ORIGIN = os.environ.get("CONSOLE", "http://localhost:8080")
+ORIGINS = [os.environ.get(name, default) for name, default in (("CONSOLE", "http://localhost:8080"), ("UNLINKED", ""), ("OWNED", ""))]
 PORT = int(os.environ.get("PORT", "8000"))
 tickets = itertools.count(1)
 log = []
@@ -41,7 +41,8 @@ async def cors(request, handler):
             resp = await handler(request)
         except web.HTTPException as no:
             resp = web.Response(status=no.status, text=no.text, content_type=no.content_type)
-    resp.headers["Access-Control-Allow-Origin"] = ORIGIN
+    origin = request.headers.get("Origin")
+    resp.headers["Access-Control-Allow-Origin"] = origin if origin in ORIGINS else ORIGINS[0]
     resp.headers["Access-Control-Allow-Credentials"] = "true"
     resp.headers["Access-Control-Allow-Headers"] = "content-type"
     resp.headers["Access-Control-Allow-Methods"] = "GET, POST, DELETE"
@@ -78,7 +79,13 @@ async def membership_price(_):
 
 def iam_page(name):
     async def send(_):
-        return web.FileResponse(IAM_PAGES / name)
+        if name != "index.html":
+            return web.FileResponse(IAM_PAGES / name)
+        # As lib/iam's routes/pages.rs fills it in.
+        page = (IAM_PAGES / name).read_text()
+        for mark, ours in (("site", "https://uzcode.ai"), ("site_name", "uzcode.ai"), ("software", "https://clusterlean.com/uzcode/")):
+            page = page.replace("{{%s}}" % mark, ours)
+        return web.Response(text=page, content_type="text/html")
     return send
 
 

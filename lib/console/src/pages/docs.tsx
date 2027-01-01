@@ -6,7 +6,8 @@
 
 import { Card, CardContent } from "@/components/ui/card";
 import { PageHead, Section } from "@/components/layout";
-import { FEATURES, INSIDE, REPO_URL, TOOLS } from "@/content";
+import { FEATURES, INSIDE, TOOLS } from "@/content";
+import { hostOf, links } from "@/lib/links";
 
 /** The uz commands the agent reaches for, in a terminal frame. */
 function Toolbox() {
@@ -29,6 +30,7 @@ function Toolbox() {
 }
 
 export function Docs() {
+  const { repo } = links();
   return (
     <>
       <PageHead title="Under the hood.">
@@ -63,8 +65,8 @@ export function Docs() {
           </div>
           <p className="mt-8 max-w-[60ch] text-base text-muted-foreground">
             uzcode is freely distributed. The full docs are with the code,{" "}
-            <a href={`${REPO_URL}/src/branch/master/docs`} className="text-primary-text hover:underline">
-              on git.clusterlean.com
+            <a href={`${repo}/src/branch/master/docs`} className="text-primary-text hover:underline">
+              {`on ${hostOf(repo)}`}
             </a>
             .
           </p>

@@ -22,6 +22,10 @@ name = "uz-net-firewall"
 path = "src/bin/uz-net-firewall.rs"
 
 [[bin]]
+name = "uz-net-forget"
+path = "src/bin/uz-net-forget.rs"
+
+[[bin]]
 name = "uz-kube"
 path = "src/bin/uz-kube.rs"
 

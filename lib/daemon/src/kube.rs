@@ -29,6 +29,7 @@
 //! between nodes rides the tunnel. Without the mesh, pod traffic is
 //! encrypted by flannel's own WireGuard backend instead.
 
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
@@ -1503,8 +1504,13 @@ impl Settings {
         let keep = |list: &mut Vec<String>| list.retain(|p| !gone.contains(p));
         keep(&mut s.peers);
         keep(&mut s.untrusted);
+        // An address that went from one node to another has the role of the
+        // node it's on now, not the one delivered for the node before it.
+        s.untrusted
+            .retain(|p| !m.peers.contains(p) || m.untrusted.contains(p));
         if let Some(controllers) = s.controllers.as_mut() {
             keep(controllers);
+            controllers.retain(|p| !m.peers.contains(p) || m.controllers.contains(p));
         }
         let add = |list: &mut Vec<String>, items: &[String]| {
             for item in items {
@@ -1548,6 +1554,42 @@ pub fn seen_peers(seen: &[String], delivered: &[String], m: &Members) -> Vec<Str
         .iter()
         .filter(|p| seen.contains(p) || m.peers.contains(p))
         .cloned()
+        .collect()
+}
+
+/// How long a delivered peer that is no node yet is waited for: a day, as
+/// a join token lasts an hour.
+pub const PEER_WAIT_SECS: u64 = 24 * 3600;
+
+/// The delivered peers that never were nodes, and since when this host has
+/// waited for each (`waiting` from before, `now` for a new one). None while
+/// the cluster says nothing about the other nodes: that's no reason to
+/// think a peer isn't coming, so nobody's wait starts or ends then.
+pub fn waiting_peers(
+    waiting: &BTreeMap<String, u64>,
+    delivered: &[String],
+    seen: &[String],
+    m: &Members,
+    now: u64,
+) -> BTreeMap<String, u64> {
+    if m.no_nodes() {
+        return waiting.clone();
+    }
+    delivered
+        .iter()
+        .filter(|p| !seen.contains(p) && !m.peers.contains(p))
+        .map(|p| (p.clone(), waiting.get(p).copied().unwrap_or(now).min(now)))
+        .collect()
+}
+
+/// Which of `waiting` ([`waiting_peers`]) never came within
+/// [`PEER_WAIT_SECS`]: a server replaced before this host saw it. Its
+/// address may be someone else's by now, so it's let go like one that left.
+pub fn overdue_peers(waiting: &BTreeMap<String, u64>, now: u64) -> Vec<String> {
+    waiting
+        .iter()
+        .filter(|(_, since)| now.saturating_sub(**since) >= PEER_WAIT_SECS)
+        .map(|(p, _)| p.clone())
         .collect()
 }
 
@@ -2480,6 +2522,58 @@ mod tests {
             delivered.with_members(&Members::default(), &seen),
             delivered
         );
+    }
+
+    #[test]
+    fn a_delivered_peer_that_never_came_is_let_go_after_a_day() {
+        let peers = ["10.0.0.2".to_string(), "10.0.0.5".to_string()];
+        let m = Members {
+            peers: vec!["10.0.0.2".into()],
+            ..Members::default()
+        };
+        let seen = seen_peers(&[], &peers, &m);
+        let waiting = waiting_peers(&BTreeMap::new(), &peers, &seen, &m, 1000);
+        assert_eq!(waiting, [("10.0.0.5".to_string(), 1000)].into());
+        // Asked again, the wait goes on from where it started.
+        let later = 1000 + PEER_WAIT_SECS;
+        let waiting = waiting_peers(&waiting, &peers, &seen, &m, later);
+        assert!(overdue_peers(&waiting, later - 1).is_empty());
+        assert_eq!(overdue_peers(&waiting, later), ["10.0.0.5"]);
+        // A cluster that says nothing starts no wait and ends none.
+        let quiet = Members::default();
+        assert_eq!(
+            waiting_peers(&waiting, &peers, &seen, &quiet, later),
+            waiting
+        );
+        assert!(waiting_peers(&BTreeMap::new(), &peers, &seen, &quiet, later).is_empty());
+        // It came after all: nobody waits for it any more.
+        let came = Members {
+            peers: peers.to_vec(),
+            ..Members::default()
+        };
+        assert!(waiting_peers(&waiting, &peers, &seen, &came, later).is_empty());
+    }
+
+    #[test]
+    fn a_reused_address_has_the_role_of_the_node_on_it_now() {
+        // 10.0.0.2 was a controller, and is a worker's now; 10.0.0.3 was a
+        // CI node's, and is a controller's now.
+        let delivered = Settings {
+            enabled: true,
+            peers: vec!["10.0.0.2".into(), "10.0.0.3".into()],
+            controllers: Some(vec!["10.0.0.2".into()]),
+            untrusted: vec!["10.0.0.3".into()],
+            ..Settings::default()
+        };
+        let m = Members {
+            peers: delivered.peers.clone(),
+            controllers: vec!["10.0.0.3".into()],
+            ..Members::default()
+        };
+        let s = delivered.with_members(&m, &delivered.peers);
+        assert_eq!(s.peers, delivered.peers);
+        assert_eq!(s.controllers.unwrap(), ["10.0.0.3"]);
+        assert!(s.untrusted.is_empty());
     }
 
     #[test]

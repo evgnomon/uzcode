@@ -31,12 +31,12 @@ import { filter, opensPalette, score } from "../src/lib/palette.js";
 import { presetPermissions } from "../src/lib/api-keys.js";
 import { amounts, dayText, parseTime, parseTokens, typedTime, typedTokens, usedText } from "../src/lib/work-budget.js";
 import { counted, percent, shortModel, spell, tokens, took } from "../src/lib/work-stats.js";
+import { OURS } from "../src/lib/links.js";
 import { staffUrl } from "../src/lib/staff.js";
 import {
   columns,
   droppedAt,
   eventText,
-  FORGE,
   lastOf,
   linkHref,
   linkLabel,
@@ -201,11 +201,50 @@ test("the link to services is an http(s) address, or there's none", (t) => {
 
 test("a page carries the API's address, and the services' when there is one", () => {
   const page = "<html><head><title>x</title></head></html>";
-  const html = withSettings(page, { apiUrl: 'https://api.uzcode.ai/"x', servicesUrl: null });
+  const html = withSettings(page, { apiUrl: 'https://api.uzcode.ai/"x', servicesUrl: null, links: OURS });
   assert.match(html, /<head>\s*<meta name="uz-api" content="https:\/\/api.uzcode.ai\/&quot;x" \/>/);
   assert.doesNotMatch(html, /uz-services/);
-  const linked = withSettings(page, { apiUrl: "https://api.uzcode.ai", servicesUrl: "https://services.example/?a=$&b" });
+  const linked = withSettings(page, { apiUrl: "https://api.uzcode.ai", servicesUrl: "https://services.example/?a=$&b", links: OURS });
   assert.match(linked, /<meta name="uz-services" content="https:\/\/services.example\/\?a=\$&amp;b" \/>/);
+});
+
+test("the links out are ours, until whoever runs the console sets their own", (t) => {
+  const own = (env: Record<string, string>) => load({ PUBLIC_URL: "https://uz.acme.example", ...env }).links;
+  assert.deepEqual(own({}), OURS);
+  assert.deepEqual(own({ FORGE_URL: "", REPO_URL: " ", PRIVACY_URL: "" }), OURS);
+  assert.deepEqual(own({ FORGE_URL: "https://git.acme.example/", REPO_URL: "https://code.acme.example/it/uz/", PRIVACY_URL: "https://acme.example/privacy/" }), {
+    forge: "https://git.acme.example",
+    repo: "https://code.acme.example/it/uz",
+    privacy: "https://acme.example/privacy/",
+  });
+  // The forge goes with the repository, one under a path too.
+  assert.equal(own({ REPO_URL: "https://acme.example/git/it/uz" }).forge, "https://acme.example/git");
+  assert.equal(own({ FORGE_URL: "https://git.acme.example" }).repo, OURS.repo);
+  // This console's own page isn't somewhere else: /privacy would go round in circles.
+  assert.equal(own({ PRIVACY_URL: "https://uz.acme.example/privacy/" }).privacy, OURS.privacy);
+  const said = t.mock.method(console, "error", () => {});
+  assert.deepEqual(own({ FORGE_URL: "git.acme.example", REPO_URL: "https://acme.example/uz", PRIVACY_URL: "javascript:alert(1)" }), OURS);
+  assert.equal(said.mock.callCount(), 3, "and it says it left them out");
+});
+
+test("a page rendered ahead of time has the owner's links", () => {
+  const page =
+    '<html><head><title>x</title></head><a href="/privacy">Privacy</a><a href="https://git.clusterlean.com/uzcode/uzcode">Source on git.clusterlean.com</a>' +
+    '<a href="https://git.clusterlean.com/uzcode/uzcode/src/branch/master/docs">on git.clusterlean.com</a><p>/privacy</p></html>';
+  const ours = withSettings(page, { apiUrl: "http://a", servicesUrl: null, links: OURS });
+  assert.equal(ours, page.replace("<head>", '<head>\n    <meta name="uz-api" content="http://a" />'), "with nothing set it's as it was");
+  // A name with ours in it is replaced once.
+  const links = { forge: "https://my.git.clusterlean.com.example", repo: "https://my.git.clusterlean.com.example/it/uz", privacy: "https://acme.example/?a=$&b" };
+  const html = withSettings(page, { apiUrl: "http://a", servicesUrl: null, links });
+  for (const part of [
+    '<meta name="uz-forge" content="https://my.git.clusterlean.com.example" />',
+    '<meta name="uz-repo" content="https://my.git.clusterlean.com.example/it/uz" />',
+    '<meta name="uz-privacy" content="https://acme.example/?a=$&amp;b" />',
+    '<a href="https://acme.example/?a=$&amp;b">Privacy</a>',
+    '<a href="https://my.git.clusterlean.com.example/it/uz">Source on my.git.clusterlean.com.example</a>',
+    '<a href="https://my.git.clusterlean.com.example/it/uz/src/branch/master/docs">on my.git.clusterlean.com.example</a><p>/privacy</p>',
+  ])
+    assert.ok(html.includes(part), `${part}: ${html}`);
 });
 
 test("a page of hosts is asked for with only what differs from the defaults", () => {
@@ -606,6 +645,7 @@ test("a card dropped in a gap lands between the cards beside it", () => {
 });
 
 test("what a package's text names becomes a link, and the rest stays text", () => {
+  const FORGE = OURS.forge;
   const forge = `${FORGE}/uzcode/uzcode`;
   const links = (text: string, repo = "uzcode/uzcode") => {
     const pieces = textPieces(text, repo);
@@ -740,6 +780,9 @@ test("a package's links go to the forge, its log says who did what", async () =>
   assert.equal(linkHref({ kind: "pr", target: "uzcode/uzcode#7", relation: null }), "https://git.clusterlean.com/uzcode/uzcode/pulls/7");
   const commit = { kind: "commit", target: "uzcode/uzcode@17e48a25aabbccdd", relation: null } as const;
   assert.equal(linkHref(commit), "https://git.clusterlean.com/uzcode/uzcode/commit/17e48a25aabbccdd");
+  const own = "https://git.acme.example";
+  assert.equal(linkHref(commit, own), `${own}/uzcode/uzcode/commit/17e48a25aabbccdd`);
+  assert.deepEqual(textPieces("#7 and WP-3", "it/uz", own), [{ text: "#7", href: `${own}/it/uz/issues/7` }, " and ", { text: "WP-3", href: "/work?wp=WP-3" }]);
   assert.equal(linkText(commit), "uzcode/uzcode@17e48a25aa");
   assert.equal(linkHref({ kind: "package", target: "WP-4", relation: "blocks" }), "/work?wp=WP-4");
   assert.equal(linkLabel({ kind: "package", target: "WP-4", relation: "blocks" }), "Blocks");

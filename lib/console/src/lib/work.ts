@@ -9,6 +9,7 @@
 
 import type { Delivery } from "./document.js";
 import { ago } from "./hosts.js";
+import { links } from "./links.js";
 import type { Budgeted, WorkDay } from "./work-budget.js";
 import type { SessionStats } from "./work-stats.js";
 
@@ -204,9 +205,6 @@ export function parseNeeds(text: string): string[] | null {
   return needs.every((n) => /^(kube|secret|tool|arch|os|hw):[a-z0-9._+-]{1,64}$/.test(n)) ? needs : null;
 }
 
-/** Where the work is: the forge the links point into. */
-export const FORGE = "https://git.clusterlean.com";
-
 /** The board's page, and one package's. */
 export const workHref = (key?: string) => (key ? `/work?wp=${encodeURIComponent(key)}` : "/work");
 
@@ -384,18 +382,18 @@ export function lastOf(events: WorkEvent[], kind: EventKind): WorkEvent | null {
   return null;
 }
 
-/** Where a link goes on the forge or here; null for a session, which lives on the machine it ran on. */
-export function linkHref(link: WorkLink): string | null {
+/** Where a link goes on `forge`, where the work is, or here; null for a session, which lives on the machine it ran on. */
+export function linkHref(link: WorkLink, forge = links().forge): string | null {
   const t = link.target;
   switch (link.kind) {
     case "forgejo_issue":
     case "pr": {
       const [repo, n] = t.split("#", 2);
-      return repo && n ? `${FORGE}/${repo}/${link.kind === "pr" ? "pulls" : "issues"}/${n}` : null;
+      return repo && n ? `${forge}/${repo}/${link.kind === "pr" ? "pulls" : "issues"}/${n}` : null;
     }
     case "commit": {
       const [repo, sha] = t.split("@", 2);
-      return repo && sha ? `${FORGE}/${repo}/commit/${sha}` : null;
+      return repo && sha ? `${forge}/${repo}/commit/${sha}` : null;
     }
     case "package":
       return workHref(t);
@@ -443,7 +441,7 @@ function trimUrl(url: string): string {
  * pieces' text put together is `text`, whatever is in it: it's only ever
  * shown as text, never read as HTML or markdown.
  */
-export function textPieces(text: string, repo: string | null): TextPiece[] {
+export function textPieces(text: string, repo: string | null, forge = links().forge): TextPiece[] {
   const out: TextPiece[] = [];
   let at = 0;
   for (const m of text.matchAll(NAMED)) {
@@ -453,11 +451,11 @@ export function textPieces(text: string, repo: string | null): TextPiece[] {
     if (g.url) {
       named = trimUrl(named);
       href = URL.canParse(named) ? named : null;
-    } else if (g.issue) href = linkHref({ kind: "forgejo_issue", target: named, relation: null });
-    else if (g.sha) href = linkHref({ kind: "commit", target: named, relation: null });
+    } else if (g.issue) href = linkHref({ kind: "forgejo_issue", target: named, relation: null }, forge);
+    else if (g.sha) href = linkHref({ kind: "commit", target: named, relation: null }, forge);
     // Any case is matched, for a URL's or a sha's sake; a key is WP-N.
-    else if (g.key) href = named.startsWith("WP-") ? linkHref({ kind: "package", target: named, relation: null }) : null;
-    else if (g.own && repo && isRepo(repo)) href = linkHref({ kind: "forgejo_issue", target: `${repo}${named}`, relation: null });
+    else if (g.key) href = named.startsWith("WP-") ? linkHref({ kind: "package", target: named, relation: null }, forge) : null;
+    else if (g.own && repo && isRepo(repo)) href = linkHref({ kind: "forgejo_issue", target: `${repo}${named}`, relation: null }, forge);
     if (!href) continue;
     if (m.index > at) out.push(text.slice(at, m.index));
     out.push({ text: named, href });

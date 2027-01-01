@@ -8,6 +8,8 @@
 
 use std::collections::HashMap;
 
+use serde_yaml::Value;
+
 use crate::error::{Error, Result};
 
 /// Whether a command line asks for help: `-h`, `--help` or `-help`
@@ -157,6 +159,43 @@ impl FlagSet {
     pub fn arg(&self, i: usize) -> String {
         self.args.get(i).cloned().unwrap_or_default()
     }
+}
+
+/// Whether `flag` (`--dry-run`) is on: on the command line, else
+/// `UZ_DRY_RUN`, else `dry_run` under `uz:` in the user config
+/// (`~/.config/uzcode/config.yaml`). `0`, `false`, `no`, `off` or empty
+/// turn it off. What `uz::flag::on` is to the `uz` crate.
+pub fn on(args: &[String], flag: &str) -> bool {
+    if args.iter().any(|a| a == flag) {
+        return true;
+    }
+    let name = flag.trim_start_matches('-').replace('-', "_");
+    if let Ok(value) = std::env::var(format!("UZ_{}", name.to_uppercase())) {
+        return truthy(&value);
+    }
+    let Ok(dir) = crate::inventory::find() else {
+        return false;
+    };
+    let Some(config) = dir
+        .parent()
+        .and_then(|d| std::fs::read_to_string(d.join("config.yaml")).ok())
+        .and_then(|body| serde_yaml::from_str::<Value>(&body).ok())
+    else {
+        return false;
+    };
+    match &config["uz"][name.as_str()] {
+        Value::Bool(b) => *b,
+        Value::String(s) => truthy(s),
+        Value::Number(n) => n.as_f64() != Some(0.0),
+        _ => false,
+    }
+}
+
+fn truthy(value: &str) -> bool {
+    !matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "" | "0" | "false" | "no" | "off"
+    )
 }
 
 #[cfg(test)]

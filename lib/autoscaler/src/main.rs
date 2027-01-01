@@ -15,6 +15,7 @@
 //! `UZ_NO_VOLUME_SWEEP=1`) keeps it from deleting leftover volumes, for a
 //! cluster that shares its provider account with another one.
 
+mod addresses;
 mod api;
 mod bastion;
 mod decide;

@@ -24,8 +24,9 @@ import {
   TurnSketch,
   WorkSketch,
 } from "@/components/sketches";
-import { FAQS, REPO_URL, STORY } from "@/content";
+import { FAQS, STORY } from "@/content";
 import { useMe } from "@/lib/api";
+import { links } from "@/lib/links";
 import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
 
@@ -138,7 +139,7 @@ function Hero() {
               <Link href={me?.user ? "/account" : "/signup"}>{me?.user ? "Go to your account" : hero.start}</Link>
             </Button>
             <Button asChild variant="ghost" className="h-[2.7em] rounded-none px-[1.375em] text-[length:inherit] font-normal tracking-[-0.02em]">
-              <a href={REPO_URL}>{hero.inside}</a>
+              <a href={links().repo}>{hero.inside}</a>
             </Button>
           </div>
         </div>

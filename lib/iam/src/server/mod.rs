@@ -78,12 +78,12 @@ const HELP: &str = "  serve             migrate the database, then serve IAM
                     it again brings what's here up to date";
 
 const SETTINGS: &str = "Settings come from UZ_IAM_* variables (and .env): DATABASE_URL, PUBLIC_URL,
-SECRET_KEY, BIND, COOKIE_DOMAIN, OIDC_CLIENTS_DIR, BRAND, HOME_URL, SMTP_HOST,
-_PORT, _USER, _PASSWORD, _FROM, CAPTCHA_MAX_NUMBER (how hard sign up's bot
-check is), APP_REQUIRED (0: an account may go without an authenticator app),
-FIRST_OWNER (the email made owner while nobody is, the person a
-new IAM is for), and STRIPE_SECRET_KEY, _PRICE_ID and
-_WEBHOOK_SECRET, which switch paying on (Stripe's webhook goes to
+SECRET_KEY, BIND, COOKIE_DOMAIN, OIDC_CLIENTS_DIR, BRAND, HOME_URL, SITE_URL
+(the console the pages link to), SMTP_HOST, _PORT, _USER, _PASSWORD, _FROM,
+CAPTCHA_MAX_NUMBER (how hard sign up's bot check is), APP_REQUIRED (0: an
+account may go without an authenticator app), FIRST_OWNER (the email made
+owner while nobody is, the person a new IAM is for), and STRIPE_SECRET_KEY,
+_PRICE_ID and _WEBHOOK_SECRET, which switch paying on (Stripe's webhook goes to
 <PUBLIC_URL>/stripe/webhook).";
 
 fn usage() -> String {

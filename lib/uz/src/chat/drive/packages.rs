@@ -897,6 +897,10 @@ pub(super) fn prompt(
          an outside party, money) or needs something only a person has: drive park with the \
          question and its options, finish what you can without it, and end your turn; the \
          package waits for an answer on the board.\n\n\
+         What you make in a cluster only to look or to try (a pod, a namespace) gets {key}'s \
+         number in its name, like {scratch}-test. uz sees by that it's yours, and lets you \
+         delete it with a plain `kubectl delete` and the names written out. Clean those up \
+         yourself; they're never a question.\n\n\
          This uz has: {}. The board gave you this package because it names no need beyond \
          that, but it may take more than it says. When something fails, first find out \
          whether it's missing here: a script that hides that kubectl isn't installed says \
@@ -962,6 +966,7 @@ pub(super) fn prompt(
         answers(package),
         handed_back(package) + &ended_early(package),
         has.join(", "),
+        scratch = key.to_lowercase().replace('-', ""),
         branch = branch(package),
         login = trace::LOGIN,
     )
@@ -1088,6 +1093,16 @@ pub(super) fn runway_prompt(coming: &[Value], has: &[String]) -> String {
         has.join(", "),
         entries(coming, 3000, 30_000)
     )
+}
+
+/// When uz first took a package, by the board's clock.
+pub(super) fn first_taken(package: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
+    let events = package["events"].as_array()?;
+    events
+        .iter()
+        .filter(|e| e["kind"] == "transition" && e["to_state"] == "in_progress")
+        .filter_map(|e| e["at"].as_str()?.parse().ok())
+        .min()
 }
 
 /// How many turns uz has taken on a package: each time it went to

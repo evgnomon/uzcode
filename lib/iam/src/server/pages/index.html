@@ -29,7 +29,7 @@ Copyright (C) The uzcode Authors (see AUTHORS)
   <main class="wrap">
     <section id="login" class="card" hidden>
       <h1>Log in</h1>
-      <p class="sub">Your Clusterlean account, for uzcode.ai, the service we run.</p>
+      <p class="sub">Your Clusterlean account, for {{site_name}}, the service we run.</p>
       <form data-post="/auth/email/login">
         <label>Email <input name="email" type="email" autocomplete="email" required></label>
         <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
@@ -41,8 +41,8 @@ Copyright (C) The uzcode Authors (see AUTHORS)
     <section id="signup" class="card" hidden>
       <h1>Make an account</h1>
       <p class="sub">
-        One Clusterlean account, for uzcode.ai, the service we run. The software, uzcode, is
-        <a href="https://clusterlean.com/uzcode/">free to run yourself</a>, with or without an account.
+        One Clusterlean account, for {{site_name}}, the service we run. The software, uzcode, is
+        <a href="{{software}}">free to run yourself</a>, with or without an account.
       </p>
       <p class="sub">
         We mail you a code, and then you set up an authenticator app: a free app on your phone that shows a
@@ -55,7 +55,7 @@ Copyright (C) The uzcode Authors (see AUTHORS)
         <button class="button">Sign up</button>
         <p class="sub checking" data-field="checking" hidden>Checking you're not a bot…</p>
       </form>
-      <p class="links">What we keep about you, why and for how long: <a href="https://uzcode.ai/privacy">the privacy notice</a>.</p>
+      <p class="links">What we keep about you, why and for how long: <a href="{{site}}/privacy">the privacy notice</a>.</p>
       <p class="links">Have an account? <a data-keep href="/login">Log in</a></p>
     </section>
 
@@ -170,9 +170,9 @@ Copyright (C) The uzcode Authors (see AUTHORS)
       <h2>What you may do</h2>
       <ul data-field="permissions"></ul>
       <p data-field="nothing" hidden>
-        Nothing yet. A new account starts with no access at all. A membership opens uzcode.ai, the service we
+        Nothing yet. A new account starts with no access at all. A membership opens {{site_name}}, the service we
         run, with a free trial first; or ask us for what you need. The software, uzcode, is
-        <a href="https://clusterlean.com/uzcode/">free to run yourself</a>, without a membership.
+        <a href="{{software}}">free to run yourself</a>, without a membership.
       </p>
       <h2>Where you're logged in</h2>
       <ul data-field="sessions"></ul>
@@ -202,9 +202,9 @@ Copyright (C) The uzcode Authors (see AUTHORS)
         Bookkeeping Act requires, and a line in our audit log that the account was deleted, and when.
       </p>
       <p>
-        On uzcode.ai, your provider keys, hosts, servers and API keys go with it. Servers it made for you
+        On {{site_name}}, your provider keys, hosts, servers and API keys go with it. Servers it made for you
         at your cloud provider are yours and keep running there, billed to you: close the ones you don't
-        need at <a href="https://uzcode.ai/hosts">uzcode.ai</a> first, or at your provider after.
+        need at <a href="{{site}}/hosts">{{site_name}}</a> first, or at your provider after.
       </p>
       <p>Want a copy first? <a href="/account/export" download>Download your data</a>.</p>
       <form id="delete-form">
@@ -225,12 +225,12 @@ Copyright (C) The uzcode Authors (see AUTHORS)
       <h1>Membership</h1>
       <p class="price" data-field="price" hidden><strong data-field="amount"></strong> <span data-field="per"></span></p>
       <p class="sub">
-        A membership pays for uzcode.ai, the service we run, for one person: your hosts, groups and workspaces
+        A membership pays for {{site_name}}, the service we run, for one person: your hosts, groups and workspaces
         there, and the API. Cancel any time; it runs to the end of the month you paid for. Your systems keep
         running either way.
       </p>
       <p class="sub">
-        The software, uzcode, is <a href="https://clusterlean.com/uzcode/">free to run yourself</a>, with
+        The software, uzcode, is <a href="{{software}}">free to run yourself</a>, with
         every feature and without a membership.
       </p>
       <p class="state" data-field="state"></p>
