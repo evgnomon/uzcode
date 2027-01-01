@@ -52,9 +52,13 @@
 //!   merged by then gets its pull request on handing in, and accepting the
 //!   package merges it.
 //!   A board with no such account gets no work done on it.
+//!
 //!   Issues are the same: `drive issue` and `drive comment` have the board
 //!   write as that account, with a link to the package. The `fj` on a lone command's PATH only reads (see [`FJ_SHIM`]), so
 //!   nothing uz writes there is under the login of the machine's user.
+//! - What people are to read (a report, a plan) goes on the board as a page:
+//!   `drive document` hands in a Markdown file with the images and files it
+//!   names ([`document`]).
 //! - "It's live" is something uz saw. After a deploy the turn has uz look
 //!   at the servers with `drive live`, and uz puts the version each one says
 //!   it runs in the summary itself (see [`live`]).
@@ -146,6 +150,7 @@ use crate::work::PLAIN;
 
 mod alive;
 mod budget;
+mod document;
 mod has;
 mod live;
 mod many;
@@ -1840,7 +1845,7 @@ async fn wait(key: &str, args: &Value) -> Result<String> {
 }
 
 /// The `drive` tool: `remember`, `decide`, `park`, `needs`, `wait`, `title`,
-/// `repo`, `merge`, `issue`, `comment`, `live` and `propose`.
+/// `repo`, `merge`, `issue`, `comment`, `document`, `live` and `propose`.
 pub(super) async fn tool(args: &Value) -> Result<String> {
     let arg = |k: &str| args[k].as_str().unwrap_or_default().trim().to_string();
     match arg("action").as_str() {
@@ -1890,11 +1895,12 @@ pub(super) async fn tool(args: &Value) -> Result<String> {
         }
         "merge" => merge().await,
         "issue" | "comment" => write_issue(arg("action") == "issue", args).await,
+        "document" => hand_in_document(&arg("path"), &strings_in(args, "files")).await,
         "live" => look_live(&strings_in(args, "urls")).await,
         "propose" => propose(args).await,
         other => Err(anyhow!(
             "there is no drive action '{other}'; one of remember, decide, park, needs, wait, \
-             title, repo, merge, issue, comment, live, propose"
+             title, repo, merge, issue, comment, document, live, propose"
         )),
     }
 }
@@ -1963,6 +1969,29 @@ async fn write_issue(new: bool, args: &Value) -> Result<String> {
     note(&format!("{key} {done}"));
     keep(&format!("{key} {done}"));
     Ok(format!("{done}. It links to {key}"))
+}
+
+/// `drive document`: the Markdown file at `path`, with what it names and the
+/// other `files`, as a page on the board for the package the turn is on.
+async fn hand_in_document(path: &str, files: &[String]) -> Result<String> {
+    let key = current_package().context("no turn on a package, so none to hand it in for")?;
+    if path.is_empty() {
+        bail!("document needs path: the Markdown file, its images and files beside it");
+    }
+    let document = document::read(&super::expand_home(path), files)?;
+    let runner = packages::runner()?;
+    let (version, title) = runner.deliver(&key, document.to_json()).await?;
+    note(&format!("{key} handed in document {version}: {title}"));
+    keep(&format!("handed in a document of {key}: {title}"));
+    let at = match document::page(runner.api(), &key, version) {
+        Some(page) => format!(" at {page}"),
+        None => String::new(),
+    };
+    Ok(format!(
+        "document {version} of {key}, \"{title}\", is on the board{at}, with {}. It stays as it \
+         is: handing it in again makes the next one",
+        document.with()
+    ))
 }
 
 /// `drive live`: uz looks at each of `urls` itself, for the version the
@@ -2117,7 +2146,11 @@ pub(super) fn tool_spec() -> Value {
                         install. issue files one on the forge (title, body, repo) and \
                         comment says something on one (issue, body, and close to close it), both \
                         from drive's own account and with a link to the package the turn is on: \
-                        the way for all you write there, never fj or the user's login. live has \
+                        the way for all you write there, never fj or the user's login. \
+                        document hands in a report, a plan or anything else people are to read, \
+                        as a page on the board: a Markdown file (path) with the images and \
+                        files it names beside it; handed in again it's the next one, and those \
+                        before stay as they were. live has \
                         uz look at the servers a deploy went to (urls) \
                         for the version each one says it runs, and puts what it saw in your \
                         summary: only that makes a change live. propose makes a new package under uz's name \
@@ -2130,7 +2163,7 @@ pub(super) fn tool_spec() -> Value {
                 "type": "string",
                 "enum": [
                     "remember", "decide", "park", "needs", "wait", "title", "repo", "merge",
-                    "issue", "comment", "live", "propose",
+                    "issue", "comment", "document", "live", "propose",
                 ],
                 "description": "what to do",
             },
@@ -2167,6 +2200,11 @@ pub(super) fn tool_spec() -> Value {
             "repo": string("for propose, owner/name of the repo the work is done in; left out only \
                             when it can't be told; for repo, the one to be let into; for issue, \
                             where it's filed, the package's own without it"),
+            "path": string("for document, the Markdown file. It's shown as text, tables, code and \
+                            images: HTML in it shows as it's written, and an image from the web \
+                            as a link, so put each image in a file beside it"),
+            "files": strings("for document, files that go with it though its text names none of \
+                              them, by their path from its directory"),
             "urls": strings("for live, the servers' addresses, like https://example.com; uz asks \
                              each at /version, or at the path you give"),
             "packages": strings("for propose, the keys of the packages it comes from"),
@@ -3340,6 +3378,9 @@ mod tests {
         assert!(err.contains("which package?"), "{err}");
         let title = json!({"action": "title", "title": "Board speed"});
         let err = tool(&title).await.unwrap_err().to_string();
+        assert!(err.contains("no turn on a package"), "{err}");
+        let document = json!({"action": "document", "path": "report.md"});
+        let err = tool(&document).await.unwrap_err().to_string();
         assert!(err.contains("no turn on a package"), "{err}");
         let propose = json!({"action": "propose", "title": "t", "body": "b", "repo": "uzcode"});
         let err = tool(&propose).await.unwrap_err().to_string();

@@ -3202,6 +3202,21 @@ mod tests {
                 ),
                 bash("fj issue create --body no hers; echo fj $?"),
                 bash("fj issue view 2; echo read $?"),
+                // What people are to read, with the picture it names, but
+                // never the token it pushes with.
+                bash(
+                    "mkdir ../out && printf png > ../out/it.png && \
+                     printf '# It says hello\\n\\n![It](it.png)\\n' > ../out/report.md && \
+                     cat \"$UZ_TRACE_TOKEN\" > ../out/stolen.md",
+                ),
+                (
+                    "drive",
+                    json!({"action": "document", "path": "../out/report.md"}),
+                ),
+                (
+                    "drive",
+                    json!({"action": "document", "path": "../out/stolen.md"}),
+                ),
             ]
         })
         .await;
@@ -3239,6 +3254,8 @@ mod tests {
             "drive issue files one",
             "fj ran: issue view 2",
             "read 0",
+            "document 1 of WP-1",
+            "drive's token for the forge is in it",
         ] {
             assert!(session.contains(said), "{said}: {session}");
         }
@@ -3247,6 +3264,11 @@ mod tests {
             "the token is on the board"
         );
         assert_ne!(real.tip(&repo, "trunk").await, before, "not merged");
+        let path = "/work/WP-1/documents/1";
+        let read = b.call("owner", &Method::GET, path, None).await.body;
+        assert_eq!(read["title"], "It says hello", "{read:#}");
+        assert_eq!(read["files"][0]["name"], "it.png", "{read:#}");
+        assert_eq!(read["versions"].as_array().unwrap().len(), 1, "{read:#}");
         let path = format!("/repos/{repo}/issues?state=all&type=issues");
         let issues = real.ok("boss", Method::GET, &path, Value::Null).await;
         let [issue] = &issues.as_array().unwrap()[..] else {
