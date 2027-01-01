@@ -71,7 +71,8 @@
 //!   alone: `ask_user` doesn't wait. What can be undone, the model decides
 //!   itself and writes in the package's log; what can't parks the package.
 //!   Nothing a command runs waits on a terminal either: no editor, no
-//!   password prompt, gpg never asks for a PIN (see [`quiet_env`]). The
+//!   password prompt, gpg never asks for a PIN (see [`quiet_env`]), and
+//!   `uz work` opens no browser: it reads the board as drive. The
 //!   secrets the commands need come from the desktop keyring; the ones it
 //!   lacks (`uz secret keyring check`) go in the "what next" question while
 //!   the user is there.
@@ -2337,7 +2338,19 @@ fn write_program(file: &Path, text: &str) -> std::io::Result<()> {
 /// next.
 pub(super) fn quiet_env(env: &mut Vec<(OsString, OsString)>) {
     quiet_env_in(env, alone(), shim_dir().as_deref(), |k| std::env::var_os(k));
+    let board = on().then(packages::runner).and_then(Result::ok);
+    board_env(env, board.map(packages::Runner::api));
     trace::env(env);
+}
+
+/// Tells `uz work` in a command which board drive is on, so it reads there
+/// with drive's own access and needs no login of the user's. Where the board
+/// is, never the key.
+fn board_env(env: &mut Vec<(OsString, OsString)>, api: Option<&str>) {
+    env.retain(|(k, _)| k != crate::work::DRIVE_BOARD_VAR);
+    if let Some(api) = api {
+        env.push((crate::work::DRIVE_BOARD_VAR.into(), api.into()));
+    }
 }
 
 fn quiet_env_in(
@@ -3203,6 +3216,20 @@ mod tests {
         assert_eq!(get(&env, "GIT_TERMINAL_PROMPT"), None);
         assert_eq!(get(&env, "PATH"), Some(path));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_command_knows_which_board_drive_is_on() {
+        let mut env = vec![("HOME".into(), "/home/ada".into())];
+        let start = env.clone();
+        for api in ["https://api.old.example", "https://api.example.com"] {
+            board_env(&mut env, Some(api));
+            assert_eq!(env.len(), 2, "{env:?}");
+            assert_eq!(env[1].0, crate::work::DRIVE_BOARD_VAR);
+            assert_eq!(env[1].1, api);
+        }
+        board_env(&mut env, None);
+        assert_eq!(env, start);
     }
 
     #[test]

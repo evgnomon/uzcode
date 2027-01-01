@@ -850,7 +850,10 @@ Each step is a call to the API with your own login at IAM (the browser
 opens the first time; the token is kept and refreshed), so the package's
 log names you and IAM's `work.*` permissions decide what you may do.
 Nobody at the terminal? `uz work approve WP-3 --sha <sha256>` approves only
-if the body is still the one you read. The API is `--api` (`UZ_API`,
+if the body is still the one you read. And once your login has run out, a
+script stops right there and says so, instead of waiting for a browser nobody
+sees: `uz work login` in a terminal, and it goes on. Drive doesn't need you for
+looking things up: it reads the board with its own access. The API is `--api` (`UZ_API`,
 `api:`), else `api.<console_host>` of your cluster; IAM is `--iam-host`,
 else its `iam_host`.
 
