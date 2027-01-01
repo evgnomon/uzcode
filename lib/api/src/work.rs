@@ -1046,8 +1046,8 @@ async fn set_state(
 }
 
 /// Approves `package`, locked in `tx`, by `actor`, if its body says
-/// something and is still the one with `sha`. With the move: a proposal is never approved, a package in
-/// the backlog always.
+/// something and is still the one with `sha`. With the move: a proposal is
+/// never approved, a package in the backlog always.
 async fn pin(
     tx: &mut Tx,
     package: &WorkPackage,

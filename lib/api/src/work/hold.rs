@@ -343,7 +343,10 @@ mod tests {
             .advance_work_package(&asked, &person, &answer)
             .await
             .unwrap();
+        // Asked ahead, it's to be approved again, and still waits then.
+        assert_eq!(answered.state, State::Proposal);
         assert_eq!(answered.held_for.as_deref(), Some(WHAT));
+        approve(store, &asked, &person).await;
         assert_eq!(next(store, uz).await, None);
 
         // A person lets it go.
