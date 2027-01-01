@@ -53,6 +53,11 @@ struct Cli {
     /// Take a machine off the list: it's out within 15 minutes.
     #[arg(long, value_name = "MACHINE")]
     remove: Option<String>,
+
+    /// Print what the cluster has to know of this machine, as JSON, for
+    /// `uz kube connect`.
+    #[arg(long, hide = true, conflicts_with_all = ["machines", "remove"])]
+    enrollment: bool,
 }
 
 const EXAMPLES: &str = "\
@@ -89,6 +94,10 @@ async fn run(cli: Cli) -> Result<()> {
     }
     let mut place = place(cli.api, cli.iam_host, cli.context)?;
     place.cluster = cli.cluster.unwrap_or_default();
+    if cli.enrollment {
+        println!("{}", place.enrollment()?);
+        return Ok(());
+    }
     if let Some(name) = cli.remove {
         login::remove_machine(&context()?, &name).await?;
         if name == login::machine_name()? {

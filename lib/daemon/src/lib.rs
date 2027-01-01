@@ -27,6 +27,7 @@ pub mod iptables;
 pub mod keys;
 pub mod kube;
 pub mod kube_groups;
+pub mod kube_login;
 pub mod net;
 pub mod node_groups;
 pub mod publish;

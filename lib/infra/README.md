@@ -536,6 +536,7 @@ gives kubectl a token good for 15 minutes instead:
 uz kube login                                # once per machine: adds it, logs you in, tries it
 uz kube context add core-login --from core   # a context that logs in this way
 uz kube context add core --replace           # or in the old one's place; its certificate goes
+uz kube connect HOST                         # by itself: adds this machine, writes such a context
 uz kube login --machines                     # who may log in
 uz kube login --remove old-laptop            # out within 15 minutes
 ```
