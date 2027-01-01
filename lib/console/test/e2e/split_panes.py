@@ -2,20 +2,20 @@
 # Copyright (C) The uzcode Authors (see AUTHORS)
 """
 Drives headless Chromium over CDP through splitting a console shell (#2),
-against mock_api.py and the console served on :8080 (scripts/e2e.sh runs
+against mock_api.py and the console served beside it (scripts/e2e.sh runs
 all three). Needs aiohttp and Playwright's headless Chromium, or CHROME.
 """
 import asyncio
 import sys
 
-from browser import browser, check, failures, log, until
+from browser import CONSOLE, browser, check, failures, log, until
 
-URL = "http://localhost:8080/workspaces?host=h-1&ws=dev"
+URL = f"{CONSOLE}/workspaces?host=h-1&ws=dev"
 CTRL, SHIFT = 2, 8
 
 
 async def main():
-    async with browser(URL, 9333) as (cdp, http):
+    async with browser(URL) as (cdp, http):
         panes = lambda: cdp.js("document.querySelectorAll('.pane').length")
         check("one pane at first", await until(panes, 1) == 1)
         await asyncio.sleep(3)

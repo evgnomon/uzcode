@@ -2,7 +2,7 @@
 # Copyright (C) The uzcode Authors (see AUTHORS)
 """
 Drives headless Chromium over CDP through the work packages board (#223),
-against mock_api.py and the console served on :8080 (scripts/e2e.sh runs
+against mock_api.py and the console served beside it (scripts/e2e.sh runs
 all three): the columns in priority order, a reorder, approving a
 proposal in a dialog with the whole body and its sha256, which a
 double-click doesn't get through and one with no text doesn't get, answering
@@ -20,16 +20,16 @@ import hashlib
 import json
 import sys
 
-from browser import browser, check, failures, log, logged, until
+from browser import API, CONSOLE, browser, check, failures, log, logged, until
 
 # The columns, which most of this drives; /work alone has them by result.
 COLUMNS = "/work?view=state"
-URL = f"http://localhost:8080{COLUMNS}"
+URL = CONSOLE + COLUMNS
 BODY = "Line one.\nLine two, with ünïcode."
 
 
 async def main():
-    async with browser(URL, 9336) as (cdp, http):
+    async with browser(URL) as (cdp, http):
         has = lambda s: (lambda: cdp.js(f"document.body.innerText.includes({json.dumps(s)})"))
         exists = lambda sel: (lambda: cdp.js(f"!!document.querySelector({json.dumps(sel)})"))
         click = lambda sel: cdp.js(f"(() => {{ const b = document.querySelector({json.dumps(sel)}); b?.click(); return !!b; }})()")
@@ -55,11 +55,11 @@ async def main():
             await cdp.key("Enter", "Enter", mods=2)
 
         async def goto(path):
-            await cdp("Page.navigate", url=f"http://localhost:8080{path}")
+            await cdp("Page.navigate", url=CONSOLE + path)
             await asyncio.sleep(0.3)
 
         async def at_mock(route, body=None):
-            async with http.post(f"http://localhost:8000/{route}", json=body) as r:
+            async with http.post(f"{API}/{route}", json=body) as r:
                 check(f"the mock takes {route}", r.status == 204)
 
         # The board: a column per state, the backlog first to go first.
@@ -219,7 +219,7 @@ async def main():
         check("and it links to no repository", not await cdp.js("!!document.querySelector('[data-package=WP-9] header a')"))
 
         # Who may only read sees no buttons.
-        async with http.post("http://localhost:8000/_permissions", json=["work.read"]) as r:
+        async with http.post(f"{API}/_permissions", json=["work.read"]) as r:
             check("the account may only read now", r.status == 204)
         await goto("/work?wp=WP-8")
         check("the package still shows", await until(exists("[data-package=WP-8]"), True))
@@ -230,7 +230,7 @@ async def main():
         check("no dragging", not await cdp.js("!!document.querySelector('[data-package][draggable=true]')"))
         check("no reordering and no moving", not await cdp.js("!!document.querySelector('[aria-label^=\"Move \"]')"))
         check("no proposing", not await cdp.js("[...document.querySelectorAll('button')].some(b => b.innerText.includes('Propose'))"))
-        async with http.post("http://localhost:8000/_permissions", json=[]):
+        async with http.post(f"{API}/_permissions", json=[]):
             pass
         await goto("/")
         await until(exists('nav[aria-label=Site] a[href="/account"]'), True)
@@ -349,7 +349,7 @@ async def main():
         named = lambda: cdp.js("[...document.querySelectorAll('[data-testid=body] a')].map(a => [a.innerText, a.href, a.target])")
         forge = "https://git.clusterlean.com/uzcode/uzcode"
         want = [
-            ["WP-2", "http://localhost:8080/work?wp=WP-2", ""],
+            ["WP-2", f"{CONSOLE}/work?wp=WP-2", ""],
             ["uzcode/uzcode#259", f"{forge}/issues/259", "_blank"],
             ["#12", f"{forge}/issues/12", "_blank"],
             ["uzcode/uzcode@17e48a25aabb", f"{forge}/commit/17e48a25aabb", "_blank"],

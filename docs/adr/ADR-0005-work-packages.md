@@ -459,6 +459,34 @@ any result.
 - **A blocked package's page starts with what it waits for**, each with its
   text and the buttons that settle it.
 
+### A broken primary branch goes first
+
+*Added 2027-01-01.*
+
+Each merge waited for a build of 40 minutes, two at a time, so finished work
+queued. Without that wait a merge can break the primary branch, and with a
+merge every few minutes no build of it would ever end, as each cancelled the
+one before.
+
+- **The board builds the primary branch** of a repository it's asked to watch
+  (`uz work watch uzcode/uzcode build.yaml`, `work_watches`): the newest
+  commit, whenever none is being built. So however many merges there are, one
+  slot does, and each build covers what came in meanwhile. A commit whose
+  build didn't go well is built once more.
+- **Nothing stops when one fails.** The board makes a package to mend it, which
+  goes before every other (priority 1000), even the one a uz was on. The rest
+  work and merge on. There's one such package at a time.
+- **It's approved ahead.** At night nobody is there to say yes, so a person who
+  holds `work.approve` says it once, to the text those packages have; the
+  watch pins it, with who and when. The board fills in the address of the
+  failed build and two commits, nothing anyone wrote on the forge. It covers
+  getting that build green, by a fix or a revert, and no more; the log of each
+  package says whose yes it was. `uz work watch --stop` takes it back, and
+  dropping a package is a no until the build was green again.
+
+The price: a break can be in the primary branch for two builds before it's
+known. As built: `lib/api/src/work/watch.rs`.
+
 ### What a package may use
 
 *Added 2026-12-31, for WP-11 (#118).*
@@ -575,7 +603,7 @@ Permissions in IAM (ADR-0003's `area.action`), first cut:
 |---|---|
 | `work.read` | see packages, their log and links |
 | `work.propose` | create and edit proposals, link packages, and put them in a project or under another; drafts from issues land here under the proposer's name |
-| `work.approve` | `proposal` → `backlog`, pinning the body, and the same for its parts; `dropped` |
+| `work.approve` | `proposal` → `backlog`, pinning the body, and the same for its parts; `dropped`; having a build watched, which approves ahead the packages that mend it |
 | `work.plan` | priority and order in the backlog, the needs of an approved package, a package's budget, the time one waits for, and the limit for a day |
 | `work.run` | drive's own identity: `backlog` → `in_progress` by priority, `parked` (from `in_progress`, or from `backlog` ahead of its turn), `review`, appending updates, giving the package in progress a better title, proposing under its own name (#228), putting waiting proposals in plain words and packages in projects, adding a need and handing back the package it's on for it, holding one until a set time, saying it's still on a package, having its work merged on its approval, giving it back when its turn ends early, saying what its turn used and parking what's past its budget |
 | `work.answer` | answer a parked decision (`parked` → `backlog`, or `proposal` with the answer in the body when it was asked ahead), and comment on any package that isn't closed |

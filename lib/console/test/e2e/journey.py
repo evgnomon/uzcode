@@ -156,7 +156,7 @@ async def main():
     if SITE:
         await asyncio.to_thread(MAILBOX.empty)
     await asyncio.to_thread(own_iam)
-    async with browser(f"{CONSOLE}/signup" if SIGNUP else f"{CONSOLE}/login", 9340, cookie=False) as (cdp, _):
+    async with browser(f"{CONSOLE}/signup" if SIGNUP else f"{CONSOLE}/login", cookie=False) as (cdp, _):
         page = lambda: cdp.js("location.pathname")
         has = lambda s: (lambda: cdp.js(f"document.body.innerText.includes({s!r})"))
         exists = lambda sel: (lambda: cdp.js(f"!!document.querySelector({sel!r})"))

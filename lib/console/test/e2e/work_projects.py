@@ -2,7 +2,7 @@
 # Copyright (C) The uzcode Authors (see AUTHORS)
 """
 Drives headless Chromium over CDP through the work packages by the result
-they're for, against mock_api.py and the console served on :8080
+they're for, against mock_api.py and the console scripts/e2e.sh serves
 (scripts/e2e.sh runs all three): a project with why it's next, a part under
 its whole, a blocked package's page that starts with its blockers, a blocker
 approved from there, a package approved with its part in one go, and a
@@ -13,14 +13,14 @@ import hashlib
 import json
 import sys
 
-from browser import browser, check, failures, log, logged, until
+from browser import API, CONSOLE, browser, check, failures, log, logged, until
 
-URL = "http://localhost:8080/work"
+URL = f"{CONSOLE}/work"
 BODY = "Line one.\nLine two, with ünïcode."
 
 
 async def main():
-    async with browser(URL, 9337) as (cdp, http):
+    async with browser(URL) as (cdp, http):
         has = lambda s: (lambda: cdp.js(f"document.body.innerText.includes({json.dumps(s)})"))
         exists = lambda sel: (lambda: cdp.js(f"!!document.querySelector({json.dumps(sel)})"))
         said = lambda sel: (lambda: cdp.js(f"document.querySelector({json.dumps(sel)})?.innerText ?? null"))
@@ -36,11 +36,11 @@ async def main():
         sha = hashlib.sha256(BODY.encode()).hexdigest()
 
         async def goto(path):
-            await cdp("Page.navigate", url=f"http://localhost:8080{path}")
+            await cdp("Page.navigate", url=CONSOLE + path)
             await asyncio.sleep(0.3)
 
         async def at_mock(route, body=None):
-            async with http.post(f"http://localhost:8000/{route}", json=body) as r:
+            async with http.post(f"{API}/{route}", json=body) as r:
                 check(f"the mock takes {route}", r.status == 204)
 
         await at_mock("_permissions", ["work.read", "work.propose", "work.approve", "work.plan", "work.answer", "work.accept"])
@@ -79,7 +79,7 @@ async def main():
         # Approving a package approves its parts, each as it reads.
         await at_mock("_board")
         await at_mock("_group", {"part_of": {"WP-1": "WP-8"}})
-        async with http.post("http://localhost:8000/work", json={"title": "The whole", "body": "All of it.", "repo": None}):
+        async with http.post(f"{API}/work", json={"title": "The whole", "body": "All of it.", "repo": None}):
             pass
         await goto("/work?wp=WP-8")
         approval = "document.querySelector('article > section[aria-label=Body]')"
@@ -97,7 +97,7 @@ async def main():
         await at_mock("_board")
         await at_mock("_group", {"part_of": {"WP-1": "WP-8"}})
         await at_mock("_fields", {"WP-1": {"body": ""}})
-        async with http.post("http://localhost:8000/work", json={"title": "The whole", "body": "All of it.", "repo": None}):
+        async with http.post(f"{API}/work", json={"title": "The whole", "body": "All of it.", "repo": None}):
             pass
         await goto("/work?wp=WP-8")
         why = "WP-1, a part of it, has no text, so it can't be approved"

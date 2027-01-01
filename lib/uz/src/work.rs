@@ -69,6 +69,33 @@ pub fn body_sha(body: &str) -> String {
         .collect()
 }
 
+/// The builds the board watches, a line each.
+pub fn watches_text(seen: &Value) -> String {
+    let watches = seen["watches"].as_array().into_iter().flatten();
+    let lines: Vec<String> = watches
+        .map(|w| {
+            let needs: Vec<&str> = w["needs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            let mut line = format!("{} of {}", text(&w["workflow"]), text(&w["repo"]));
+            if !needs.is_empty() {
+                line.push_str(&format!(", needs {}", needs.join(", ")));
+            }
+            if let Some(key) = w["package"].as_str() {
+                line.push_str(&format!(", last mended by {key}"));
+            }
+            line + "\n"
+        })
+        .collect();
+    match lines.is_empty() {
+        true => "no build is watched\n".into(),
+        false => lines.concat(),
+    }
+}
+
 /// The kinds of capability a package can need, as the API has them.
 pub const CAPABILITY_KINDS: [&str; 6] = ["kube", "secret", "tool", "arch", "os", "hw"];
 
@@ -1284,6 +1311,22 @@ mod tests {
             ],
             "people": {"u-ada": "ada", "u-bob": "bob", "u-drive": "uz-drive"},
         })
+    }
+
+    #[test]
+    fn says_which_builds_are_watched() {
+        assert_eq!(
+            watches_text(&json!({"watches": []})),
+            "no build is watched\n"
+        );
+        let seen = json!({"watches": [
+            {"repo": "o/r", "workflow": "build.yaml", "needs": ["tool:cargo"], "package": "WP-7"},
+            {"repo": "o/s", "workflow": "ci.yml", "needs": [], "package": null},
+        ]});
+        assert_eq!(
+            watches_text(&seen),
+            "build.yaml of o/r, needs tool:cargo, last mended by WP-7\nci.yml of o/s\n"
+        );
     }
 
     #[test]

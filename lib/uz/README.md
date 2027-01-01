@@ -892,6 +892,17 @@ words, `score 9: priority 4, 3 days waited, +2 as it's started`. And when a
 package waits for another one, its page starts with that one and the button
 that gets it going.
 
+Worried that all that merging breaks master while you sleep? Have the board
+watch its build:
+
+```sh
+uz work watch uzcode/uzcode build.yaml --needs tool:cargo
+```
+
+It builds the newest master whenever no build runs, and when one fails, mending
+it is the next thing a uz does, before anything else. The others keep working.
+You say yes once, to the text it shows you, and `--stop` takes that back.
+
 A board full of long, technical proposals? `uz work rewrite` has a model put
 them in plain words and sort them by result, and `--dry-run` shows you first.
 It touches nothing you've approved, and the log keeps what each one said

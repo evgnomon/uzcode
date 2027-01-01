@@ -143,6 +143,14 @@ fn find_runner() -> Result<Runner> {
     Ok(Runner::new(api, key, &seat.name, &seat.machine))
 }
 
+/// How long a call to `path` may take. Forgejo can take over a minute to open
+/// a pull request in a big repository, which handing in does, or to merge
+/// one, and a package may have work in a few.
+fn patience(path: &str) -> Duration {
+    let forge = path.ends_with("/merge") || path.ends_with("/review");
+    Duration::from_secs(if forge { 900 } else { 30 })
+}
+
 impl Runner {
     pub(super) fn new(api: String, key: String, worker: &str, machine: &str) -> Runner {
         // With the model lists cached, this is the first client uz makes, so
@@ -165,12 +173,7 @@ impl Runner {
             .header("x-api-key", &self.key)
             // Which uz is calling: they're all uz-drive to the API.
             .header("x-uz-worker", &self.worker)
-            // Forgejo takes over a minute to merge into a big repository,
-            // and a package may have work in a few.
-            .timeout(Duration::from_secs(match path.ends_with("/merge") {
-                true => 900,
-                false => 30,
-            }));
+            .timeout(patience(path));
         if let Some(body) = body {
             request = request.json(&body);
         }
@@ -1171,6 +1174,14 @@ mod tests {
             root: "/work".into(),
         };
         super::prompt(package, &checkouts, false, &["tool:git".into()])
+    }
+
+    #[test]
+    fn what_waits_on_the_forge_gets_the_time_it_takes() {
+        for path in ["/work/WP-4/review", "/work/WP-4/merge"] {
+            assert!(patience(path) > Duration::from_secs(300), "{path}");
+        }
+        assert_eq!(patience("/work/WP-4/alive"), Duration::from_secs(30));
     }
 
     #[test]

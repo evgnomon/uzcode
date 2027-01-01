@@ -1,7 +1,7 @@
 # License-Identifier: HGL
 # Copyright (C) The uzcode Authors (see AUTHORS)
 """
-A stand-in for lib/api on :8000, for the browser tests: an account, a
+A stand-in for lib/api on :8000 (PORT), for the browser tests: an account, a
 cluster with one workspace that can be stopped, started and joined by new
 ones, tickets, a fake shell on each socket that echoes and ends on
 `exit`, and a work package board with one package in each state that
@@ -20,11 +20,13 @@ import datetime
 import hashlib
 import itertools
 import json
+import os
 from pathlib import Path
 
 from aiohttp import WSMsgType, web
 
-ORIGIN = "http://localhost:8080"
+ORIGIN = os.environ.get("CONSOLE", "http://localhost:8080")
+PORT = int(os.environ.get("PORT", "8000"))
 tickets = itertools.count(1)
 log = []
 
@@ -479,4 +481,4 @@ app.router.add_get("/membership", iam_page("index.html"))
 app.router.add_get("/billing/price", membership_price)
 for name in ("app.js", "app.css", "logo.jpeg"):
     app.router.add_get(f"/{name}", iam_page(name))
-web.run_app(app, host="localhost", port=8000, print=None)
+web.run_app(app, host="localhost", port=PORT, print=None)

@@ -210,6 +210,7 @@ async fn serve(settings: Settings) -> Result<()> {
     let sweeper = tokio::spawn(sweep_tasks_forever(app.clone()));
     let retention = tokio::spawn(apply_retention_forever(app.clone()));
     let silent = tokio::spawn(work::alive::watch_forever(app.clone()));
+    let builds = tokio::spawn(work::watch::look_forever(app.clone()));
     let listener = tokio::net::TcpListener::bind(&app.settings.bind)
         .await
         .with_context(|| format!("binding {}", app.settings.bind))?;
@@ -221,6 +222,7 @@ async fn serve(settings: Settings) -> Result<()> {
     sweeper.abort();
     retention.abort();
     silent.abort();
+    builds.abort();
     db.close().await;
     Ok(())
 }
