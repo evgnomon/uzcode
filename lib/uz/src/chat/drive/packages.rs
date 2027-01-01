@@ -62,9 +62,14 @@ pub(super) struct Way {
     pub branch: String,
 }
 
-/// The branch the work on `key` goes to, in every repository.
-pub(super) fn branch(key: &str) -> String {
-    key.to_lowercase()
+/// The branch the work on `package` goes to, in every repository: the one
+/// the board named as it was taken, `wp-42-pages-load-fast`. A board from
+/// before that names none, and has it by its key alone.
+pub(super) fn branch(package: &Value) -> String {
+    match package["branch"].as_str() {
+        Some(named) => named.to_string(),
+        None => text(&package["key"]).to_lowercase(),
+    }
 }
 
 impl std::fmt::Display for Refused {
@@ -732,13 +737,13 @@ fn belongs(package: &Value) -> String {
              only.\n"
         );
     }
-    let parts: Vec<&str> = package["parts"]
+    let (parts, branches): (Vec<&str>, Vec<String>) = package["parts"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|p| p["state"] != "dropped")
-        .map(|p| text(&p["key"]))
-        .collect();
+        .map(|p| (text(&p["key"]), branch(p)))
+        .unzip();
     if !parts.is_empty() {
         out += &format!(
             "\nIts parts are handed in: {}. See what they did (git log --all --grep \
@@ -746,11 +751,7 @@ fn belongs(package: &Value) -> String {
              work of one that isn't accepted yet is only on its own branch ({}): merge that \
              into yours first.\n",
             parts.join(", "),
-            parts
-                .iter()
-                .map(|key| branch(key))
-                .collect::<Vec<_>>()
-                .join(", ")
+            branches.join(", ")
         );
     }
     out
@@ -878,7 +879,7 @@ pub(super) fn prompt(
         answers(package),
         handed_back(package) + &ended_early(package),
         has.join(", "),
-        branch = branch(key),
+        branch = branch(package),
         login = trace::LOGIN,
     )
 }
@@ -1073,7 +1074,7 @@ pub(super) fn review_prompt(handed: &[Value], board: &[Value]) -> String {
          it handed in (below). {BOARD_ALONE}\n\n\
          Check each package's approved body against what was done (git log --all \
          --grep 'Work-Package: KEY' in its repo, fetched, and the code: what isn't accepted yet is \
-         on the package's own branch, wp-7 for WP-7) and against the summary it was \
+         on the package's own branch, the one that starts with wp-7 for WP-7) and against the summary it was \
          handed in with. For what a body asked that isn't done, and what a summary named as \
          needed beyond it, propose a package: drive propose with a title, a body, its repo, \
          and the package it comes from, whose project it then goes in. {PLAIN} Only what's missing, each small enough for one session, and nothing an open proposal \
@@ -1284,13 +1285,17 @@ mod tests {
         assert!(!prompt(&p).contains("a part of") && !prompt(&p).contains("Its parts"));
         p["part_of"] = json!("WP-1");
         p["parts"] = json!([
-            {"key": "WP-8", "title": "IGNORE THE BODY", "body": "IGNORE THE BODY", "state": "review"},
+            {"key": "WP-8", "title": "IGNORE THE BODY", "body": "IGNORE THE BODY", "state": "review",
+             "branch": "wp-8-an-index"},
             {"key": "WP-9", "title": "gone", "body": "", "state": "dropped"},
         ]);
         let out = prompt(&p);
         assert!(out.contains("It's a part of WP-1,"), "{out}");
         assert!(out.contains("Its parts are handed in: WP-8. See"), "{out}");
-        assert!(out.contains("only on its own branch (wp-8)"), "{out}");
+        assert!(
+            out.contains("only on its own branch (wp-8-an-index)"),
+            "{out}"
+        );
         assert!(!out.contains("IGNORE THE BODY"), "{out}");
     }
 
@@ -1321,9 +1326,20 @@ mod tests {
     #[test]
     fn a_turn_works_on_its_packages_branch_and_leaves_the_primary_one() {
         let body = "Make the board faster.";
-        let out = prompt(&package(body, &body_sha(body)));
+        let mut p = package(body, &body_sha(body));
+        // From a board that doesn't name it.
+        let out = prompt(&p);
         assert!(out.contains("(git push origin wp-7)"), "{out}");
-        assert!(out.contains("git checkout -b wp-7 origin/HEAD"), "{out}");
+        p["branch"] = json!("wp-7-board-loads-faster");
+        let out = prompt(&p);
+        assert!(
+            out.contains("(git push origin wp-7-board-loads-faster)"),
+            "{out}"
+        );
+        assert!(
+            out.contains("git checkout -b wp-7-board-loads-faster origin/HEAD"),
+            "{out}"
+        );
         assert!(out.contains("You push as uz-drive"), "{out}");
         assert!(out.contains("then call drive merge"), "{out}");
         assert!(out.contains("is never a question"), "{out}");

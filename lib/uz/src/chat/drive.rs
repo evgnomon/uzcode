@@ -42,7 +42,7 @@
 //!   that failed it rests before the next, longer each time in a row, so a
 //!   model that doesn't answer isn't tried on every package there is.
 //! - It works as itself. Each package's work goes on a branch of its own
-//!   (`wp-7`), in checkouts that are drive's, pushed as drive's forge
+//!   (`wp-7-pages-load-fast`), in checkouts that are drive's, pushed as drive's forge
 //!   account, which the board has let into the repositories the package
 //!   names (`/forge`) and which can't write to their primary branch. The
 //!   token is in the commands' reach only while the turn runs (see
@@ -92,14 +92,15 @@
 //!   a day that reached its limit, uz takes nothing new until the next one.
 //! - It doesn't leave what can't be undone to the model. While it runs
 //!   alone, the bash tool refuses, in code, force pushes, pushes to `main`,
-//!   `rm` outside the work tree, `kubectl delete`/`helm uninstall` and
-//!   dropping data (see [`guard`](super::guard)), and parks the package with
-//!   the command as the question. A yes there lets the next turn on it take
-//!   that kind of step, but for a push to `main`: that's no question, and
-//!   nobody's yes lets it through. In a throwaway machine (`--ephemeral`,
-//!   which the pod of `uz ws up NAME --drive` sets) removing files is no
-//!   question either: the pod is made again. Force pushes, other hosts and
-//!   clusters, and dropping data still are.
+//!   `rm` outside the work tree, `kubectl delete`/`helm uninstall`,
+//!   dropping data and wiping the machine's containers (see
+//!   [`guard`](super::guard)), and parks the package with the command as the
+//!   question. A yes there lets the next turn on it take that kind of step,
+//!   but for a push to `main`: that's no question, and nobody's yes lets it
+//!   through. In a throwaway machine (`--ephemeral`, which the pod of `uz ws
+//!   up NAME --drive` sets) removing files is no question either: the pod is
+//!   made again. Force pushes, other hosts and clusters, dropping data and
+//!   wiping the containers still are.
 //!
 //! With `--silent` (`UZ_SILENT`, `silent:` under `uz:`) uz only loops over
 //! the board: no "what next" turn, and a turn on the board prints nothing
@@ -1412,7 +1413,7 @@ pub(super) async fn refuses(command: &str) -> Option<String> {
     // No question: the answer is the same for everyone.
     if refusal.kind == Kind::Main {
         let branch = current_package().map_or("the package's own branch".into(), |key| {
-            format!("git push origin HEAD:refs/heads/{}", packages::branch(&key))
+            format!("git push origin HEAD:refs/heads/{}", trace::goes_to(&key))
         });
         return Some(format!(
             "refused in code: {}. The primary branch takes nothing from drive directly. Push the \
@@ -1751,7 +1752,7 @@ async fn with_work(runner: &packages::Runner, key: &str, args: &Value) -> Result
     }
     let package = runner.show(key).await?;
     let left = trace::left(key, &checkouts_of(&package, seat()));
-    let branch = packages::branch(key);
+    let branch = trace::goes_to(key);
     if !left.unpushed.is_empty() {
         bail!(
             "{key} isn't handed back yet: these commits are only on this machine, where \
@@ -1879,14 +1880,14 @@ async fn merge() -> Result<String> {
         bail!(
             "nothing is merged yet: these commits aren't pushed: {}. git push origin {} first",
             left.unpushed.join("; "),
-            packages::branch(&key)
+            trace::goes_to(&key)
         );
     }
     let merged = runner.merge(&key).await?;
     if merged.is_empty() {
         return Ok(format!(
             "nothing to merge: the primary branch has all that's pushed on {}",
-            packages::branch(&key)
+            trace::goes_to(&key)
         ));
     }
     let merged = merged.join(", ");
@@ -2021,7 +2022,9 @@ pub(super) fn tool_spec() -> Value {
                         the primary branch, once its checks pass: the package's approval is the \
                         yes to it, so never park to ask for a merge, a push, a deploy or an \
                         install. propose makes a new package under uz's name \
-                        (title, body, repo, and the packages and issues it comes from), which \
+                        (title, body, repo, and the packages and issues it comes from): first \
+                        make sure that what it says is still true and that no open package \
+                        covers it. It \
                         waits as a proposal until a person approves it: uz never approves.",
         "parameters": {"type": "object", "properties": {
             "action": {

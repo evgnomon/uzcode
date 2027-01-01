@@ -83,8 +83,8 @@ pub struct Worker {
     pub machine: String,
     pub has: Vec<String>,
     pub seen_at: DateTime<Utc>,
-    /// It asked in the last ten minutes, or it's on a package it can be
-    /// that long on.
+    /// It asked for work, or said it's on its package, in the last ten
+    /// minutes.
     pub running: bool,
 }
 
@@ -177,16 +177,14 @@ impl Store {
     }
 
     /// The uz seen in the last week, by name. One in the middle of a
-    /// package doesn't ask for work, so it counts as running for a day.
+    /// package doesn't ask for work, but says every minute that it's there
+    /// ([`super::alive`]).
     pub async fn work_workers(&self) -> WorkResult<Vec<Worker>> {
         let pool = self.work_pool().await?;
         Ok(sqlx::query_as(
             "SELECT name, machine, has, seen_at,
-                    seen_at > $1 - interval '10 minutes'
-                    OR (seen_at > $1 - interval '1 day' AND EXISTS (
-                        SELECT 1 FROM work_packages p
-                        WHERE p.state = 'in_progress' AND p.worker = w.name)) AS running
-             FROM work_workers w WHERE seen_at > $1 - interval '7 days' ORDER BY name",
+                    seen_at > $1 - interval '10 minutes' AS running
+             FROM work_workers WHERE seen_at > $1 - interval '7 days' ORDER BY name",
         )
         .bind(Utc::now())
         .fetch_all(&pool)
@@ -403,6 +401,18 @@ mod tests {
         let workers = store.work_workers().await.unwrap();
         assert_eq!(workers.len(), 1, "{workers:?}");
         assert!(workers[0].running && workers[0].has.contains(&"kube:core".to_string()));
+        // On a package and not a word for an hour: it isn't there any more.
+        let pool = store.work_pool().await.unwrap();
+        let seen = async |ago: &str| {
+            sqlx::query("UPDATE work_workers SET seen_at = now() - $1::text::interval")
+                .bind(ago)
+                .execute(&pool)
+                .await
+                .unwrap();
+            store.work_workers().await.unwrap()
+        };
+        assert!(!seen("1 hour").await[0].running);
+        let workers = seen("0").await;
         let board = store.work_packages(None).await.unwrap();
         let waits = waiting(&board, &workers);
         assert_eq!(

@@ -192,8 +192,13 @@ nobody was shown. Now a package arrives as a pull request:
   guard refuses such a push with no question on the board, as no yes lets
   it through, in a workspace too; and its `pre-push` hook lets only the
   package's branch go to the forge, only as `uz-drive`.
-- **Each package has its branch**, `wp-42`, in each repository it touches,
-  in checkouts that are drive's own (`~/.local/state/uzcode/drive-N/src`),
+- **Each package has a new branch, named after what it is**:
+  `wp-42-pages-load-fast`, its key and its title, in each repository it
+  touches. The API names it as a uz first takes the package
+  (`work_packages.branch`), and it keeps that name whatever it's titled
+  later. *Until 2027-01-01 it was the key alone, so a list of branches said
+  nothing; what was begun by then keeps its `wp-42`.* The work is done in
+  checkouts that are drive's own (`~/.local/state/uzcode/drive-N/src`),
   the first uz on a machine included: the user's checkouts, git config and
   logins stay as they are. The commits are still by whoever git says there,
   with the trailers: a sign-off is a person's.
@@ -300,8 +305,8 @@ summary that couldn't be handed in was lost with the uz that held it.
   was away, the API waits those fifteen minutes before it takes anything
   back, since nobody could report meanwhile. A uz that was only out of reach
   says it's there again, and has its package back, if nobody did anything
-  with it since. A uz from before this never says anything: its package has a
-  day.
+  with it since. Taking a package is the first sign of life, so one whose uz
+  never says a word after that goes back just the same.
 - **A finished summary is kept on disk** until the board has it, so it's
   handed in after a restart too. When the package moved on meanwhile, it goes
   in the log. When the board refuses its words, the package is handed in
@@ -440,9 +445,11 @@ any result.
   (`lib/api/src/work/projects.rs`), for `next` and for the board, which says
   it in words; the package's log keeps why it was taken.
 - **A proposal is 120 words at most**, which the API holds everyone to:
-  what's wrong today, what's true after, what must not happen, and how it
-  shows. Whoever approves it should be able to judge it at a glance; how
-  it's made is for the turn that does it.
+  what we want and what we miss, what a yes changes and risks, and a proof in
+  a few bullets. Each fact comes with why the approver has to know it, and
+  something is left to them only when nobody else can decide or do it.
+  Whoever approves it should be able to judge it at a glance; how it's made
+  is for the turn that does it (`PLAIN` in `lib/uz/src/work.rs`).
 - **Drive may rewrite what nobody approved** (`POST /work/{key}/rewrite`,
   `work.run`): the title and body of a proposal, and where it belongs. Of an
   approved package it sets only the project. The words before stay in the

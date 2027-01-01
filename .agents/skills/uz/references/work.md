@@ -49,7 +49,7 @@ uz work budget WP-3 --time 4h --tokens 5M    # `none` takes one away; 2h when no
 uz work limit --time 8h                  # past it no new package until midnight
 ```
 
-A package past its budget is parked, its work on its branch (`wp-3`), and
+A package past its budget is parked, its work on its branch, and
 asks for the same budget again (option 1) or to split the rest (option 2).
 
 Without `--sha`, `approve` prints the body and its sha256, and approves
@@ -88,8 +88,10 @@ a device it can't find by itself, `--drive-repo` is where `uz work draft`
 reads issues from, `--forge URL` is where it clones from. `--ephemeral`, set
 in those workspaces, lets it remove files without a yes.
 
-It pushes only the branch `wp-3`, as the forge account `uz-drive`, from
-checkouts of its own, and only to repositories the package names. The approval
+It pushes only the package's branch, named after its key and title
+(`wp-3-pages-load-fast`; `uz work show WP-3` has it), as the forge account
+`uz-drive`, from checkouts of its own, and only to repositories the package
+names. The approval
 is the yes to merge: drive has the board open a pull request (`uz work show
 WP-3`) and merge it once its checks pass, then deploys and installs. A package
 whose body says a person looks first is merged by accepting it. When that merge

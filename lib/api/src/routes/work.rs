@@ -2520,7 +2520,7 @@ mod tests {
     fn hello(forge: &str, repo: &str, root: &str) -> (&'static str, Value) {
         bash(format!(
             "mkdir -p {root} && cd {root} && git clone -q {forge}/{repo}.git {repo} \
-             && cd {repo} && git checkout -q -b wp-1 origin/HEAD && echo hello >hello \
+             && cd {repo} && git checkout -q -b wp-1-say-hello origin/HEAD && echo hello >hello \
              && git add hello && git commit -q -m hello && cat .git/config"
         ))
     }
@@ -2643,7 +2643,7 @@ mod tests {
                 // doesn't know, with the hook and without.
                 bash("git push origin HEAD:trunk; echo hook $?"),
                 bash("git -c core.hooksPath=/dev/null push origin HEAD:trunk; echo forge $?"),
-                bash("git push -q origin wp-1; echo own $?"),
+                bash("git push -q origin wp-1-say-hello; echo own $?"),
                 ("drive", json!({"action": "merge"})),
                 bash("git fetch -q && git show origin/trunk:hello && echo live $?"),
             ]
@@ -2727,7 +2727,7 @@ mod tests {
             match prompt.contains("that time has come") && prompt.contains("the old one off") {
                 true => vec![
                     hello(&forge, &site, root),
-                    bash("git push -q origin wp-1; echo own $?"),
+                    bash("git push -q origin wp-1-say-hello; echo own $?"),
                 ],
                 false => vec![(
                     "drive",
