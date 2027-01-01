@@ -341,7 +341,10 @@ mod tests {
         assert_eq!(actions(&p, "Allow", objects), ["s3:PutObject"]);
         let denied = actions(&p, "Deny", objects);
         assert!(denied.contains(&"s3:GetObject*".to_string()), "{denied:?}");
-        assert!(denied.contains(&"s3:DeleteObject*".to_string()), "{denied:?}");
+        assert!(
+            denied.contains(&"s3:DeleteObject*".to_string()),
+            "{denied:?}"
+        );
         let bucket = actions(&p, "Deny", "arn:aws:s3:::core-etcd");
         assert!(bucket.contains(&"s3:PutLifecycleConfiguration".to_string()));
         assert!(!p.to_string().contains("\"*\""), "{p}");

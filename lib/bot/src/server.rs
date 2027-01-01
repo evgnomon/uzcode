@@ -568,9 +568,8 @@ impl UzcodeServer {
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for UzcodeServer {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(
-            Implementation::new("uzcode agent", env!("UZCODE_VERSION")),
-        )
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("uzcode agent", env!("UZCODE_VERSION")))
     }
 }
 

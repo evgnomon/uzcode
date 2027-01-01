@@ -1087,6 +1087,10 @@ uz work wait WP-3 --over                             # it may go now
 A package that isn't approved yet, or waits for your answer, still does when
 its time comes.
 
+They build a lot, so each has a disk of 40 GB (`--size` for another): room
+for a full build and test of uzcode, its toolchain and then some. And when old
+builds pile up, uz clears them away itself before it starts the next package.
+
 The pod is made new on each start, so it runs with `--ephemeral`
 (`UZ_EPHEMERAL`): there uz removes files without asking, since the pod can be
 made again. Force pushes, deleting branches, other hosts and clusters, and
