@@ -61,7 +61,7 @@ On 2027-01-01 (WP-82), after WP-51 changed clusterlean.com's records:
 | From | To | What happened |
 |---|---|---|
 | A clusterlean.com mailbox, at Microsoft 365 | `dmarc@clusterlean.net` | Arrived, from `52.101.72.89`. SPF passed, DMARC passed on SPF alone, DKIM failed: no signature of clusterlean.com's was found |
-| `no-reply@clusterlean.net`, on our own server | The same clusterlean.com mailbox | Microsoft 365 took it: our server's delivery notice says `delivered` |
+| `no-reply@clusterlean.net`, on our own server | The same clusterlean.com mailbox | Arrived, in the inbox, as the mailbox's owner saw. Our server's delivery notice says `delivered` |
 
 So clusterlean.com's mail has only SPF to vouch for it. Microsoft 365's DKIM
 keys (`selector1._domainkey`, `selector2._domainkey`) aren't in the zone. Mail
