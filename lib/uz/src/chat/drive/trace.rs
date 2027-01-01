@@ -164,6 +164,16 @@ pub(super) fn hide(text: &str) -> String {
     }
 }
 
+/// Whether the token is in `content`.
+pub(super) fn gives_away(content: &[u8]) -> bool {
+    let token = TOKEN.lock().unwrap_or_else(|e| e.into_inner());
+    token.as_ref().is_some_and(|token| {
+        content
+            .windows(token.len().max(1))
+            .any(|at| at == token.as_bytes())
+    })
+}
+
 fn trailers_now() -> Option<String> {
     let trailers = TRAILERS.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
     // The model may have changed since the turn began.

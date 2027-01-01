@@ -286,6 +286,8 @@ where uz itself drives a package there a built uz (`make -C ../uz`). A
   `src/work/projects.rs`: the packages for one result, a package's parts, and the score that says
   which project goes first. `src/work/needs.rs`: what a package needs, what each uz has, and who waits for what.
   `src/work/hold.rs`: a package that waits until a set time.
+  `src/work/documents.rs`: the reports and plans a package hands in, each delivery kept as it was
+  (`POST /work/{key}/documents`, `GET /work/{key}/documents/{version}` and its `/files/{name}`).
   `src/work/alive.rs`: the uz on a package saying it still is, and taking back the packages of those gone silent.
   `src/work/budgets.rs`: what a package may use before it's parked, what its turns used, and the
   limit for a day.

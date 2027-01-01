@@ -117,6 +117,8 @@ export function createApp(config: Config, clientDir: string, fetchApi: Fetch = f
     secureHeaders({
       contentSecurityPolicy: {
         defaultSrc: ["'self'"],
+        // The images of the documents packages hand in are the API's.
+        imgSrc: ["'self'", api],
         connectSrc: ["'self'", api, api.replace(/^http/, "ws")],
         formAction: ["'self'"],
         frameAncestors: ["'none'"],

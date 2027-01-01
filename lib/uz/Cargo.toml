@@ -250,6 +250,9 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 iana-time-zone = "0.1"
 mail-send = { version = "0.6", default-features = false, features = ["builder", "tls12"] }
 mime_guess = "2"
+# What a document handed in with a package names (drive/document.rs).
+percent-encoding = "2"
+pulldown-cmark = { version = "0.13", default-features = false }
 axum = { workspace = true, default-features = false, features = ["http1", "tokio", "ws", "query"] }
 # `uz --remote` and `uz --tui`: mutual TLS on graviola, with self-signed
 # P-256 certificates made in Rust (rcgen without its C crypto, signed by p256),

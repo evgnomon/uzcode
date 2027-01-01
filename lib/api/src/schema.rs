@@ -311,6 +311,22 @@ pub const TABLES: &[Table] = &[
         },
     },
     Table {
+        // The documents a package handed in, each delivery kept.
+        name: "work_package_documents",
+        placement: Placement::InheritsFrom {
+            column: "package_id",
+            parent: WORK_PACKAGES,
+        },
+    },
+    Table {
+        // And the images and files they name.
+        name: "work_package_document_files",
+        placement: Placement::InheritsFrom {
+            column: "package_id",
+            parent: "work_package_documents",
+        },
+    },
+    Table {
         // What each turn on a package used, by day.
         name: "work_usage",
         placement: Placement::InheritsFrom {

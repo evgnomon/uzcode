@@ -892,6 +892,11 @@ uz work accept WP-3                     # done; merges what still waited for you
 uz work reopen WP-3 'and a test for it' # another turn on the same branch
 ```
 
+Asked for a report or a plan? You get a page to read, pictures and tables
+and all, one click from the package's card on the board. Ask for changes and
+you get the next one; the ones before stay just as you read them. Only people
+who can read the package can open it, and nothing in it runs in your browser.
+
 And when a summary says it's live, uz went and looked. It asks the server
 which version it runs (`https://api.example.com/version`, answering
 `{"version": "0.4.15-63-gc03ec057"}`), checks that the package's work is in
