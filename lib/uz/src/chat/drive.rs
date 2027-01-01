@@ -52,6 +52,9 @@
 //!   merged by then gets its pull request on handing in, and accepting the
 //!   package merges it.
 //!   A board with no such account gets no work done on it.
+//!   Issues are the same: `drive issue` and `drive comment` have the board
+//!   write as that account, with a link to the package. The `fj` on a lone command's PATH only reads (see [`FJ_SHIM`]), so
+//!   nothing uz writes there is under the login of the machine's user.
 //! - "It's live" is something uz saw. After a deploy the turn has uz look
 //!   at the servers with `drive live`, and uz puts the version each one says
 //!   it runs in the summary itself (see [`live`]).
@@ -1424,6 +1427,10 @@ pub(super) async fn refuses(command: &str) -> Option<String> {
     if !alone() {
         return None;
     }
+    if let Some(why) = as_the_user(command) {
+        note("refused the user's own login on the forge");
+        return Some(why.into());
+    }
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
     let granted = GRANTED.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let refusal = guard::check(command, &cwd, &guard::Disk)
@@ -1832,7 +1839,7 @@ async fn wait(key: &str, args: &Value) -> Result<String> {
 }
 
 /// The `drive` tool: `remember`, `decide`, `park`, `needs`, `wait`, `title`,
-/// `repo`, `merge`, `live` and `propose`.
+/// `repo`, `merge`, `issue`, `comment`, `live` and `propose`.
 pub(super) async fn tool(args: &Value) -> Result<String> {
     let arg = |k: &str| args[k].as_str().unwrap_or_default().trim().to_string();
     match arg("action").as_str() {
@@ -1881,11 +1888,12 @@ pub(super) async fn tool(args: &Value) -> Result<String> {
             ))
         }
         "merge" => merge().await,
+        "issue" | "comment" => write_issue(arg("action") == "issue", args).await,
         "live" => look_live(&strings_in(args, "urls")).await,
         "propose" => propose(args).await,
         other => Err(anyhow!(
             "there is no drive action '{other}'; one of remember, decide, park, needs, wait, \
-             title, repo, merge, live, propose"
+             title, repo, merge, issue, comment, live, propose"
         )),
     }
 }
@@ -1921,6 +1929,39 @@ async fn merge() -> Result<String> {
          For another change, commit on top of \
          origin/HEAD, push the branch and merge again"
     ))
+}
+
+/// `drive issue` (`new`) and `drive comment`: the board writes it on the
+/// forge as drive's own account, with a link to the package the turn is on.
+async fn write_issue(new: bool, args: &Value) -> Result<String> {
+    let arg = |k: &str| args[k].as_str().unwrap_or_default().trim().to_string();
+    let key = current_package().context(
+        "no turn on a package, so nothing to write on the forge for: propose a package instead",
+    )?;
+    let runner = packages::runner()?;
+    let body = trace::hide(&arg("body"));
+    let (did, at) = if new {
+        let title = trace::hide(&arg("title"));
+        if title.is_empty() {
+            bail!("issue needs a title");
+        }
+        let repo = Some(arg("repo")).filter(|r| !r.is_empty());
+        let made = runner.file_issue(&key, repo.as_deref(), &title, &body);
+        ("filed", made.await?)
+    } else {
+        let issue = arg("issue");
+        if issue.is_empty() || body.is_empty() {
+            bail!("comment needs the issue (owner/name#N) and a body");
+        }
+        let close = args["close"] == true;
+        let said = runner.say_on_issue(&key, &issue, &body, close);
+        let did = if close { "closed" } else { "commented on" };
+        (did, said.await?)
+    };
+    let done = format!("{did} {} as {}: {}", at.issue, at.login, at.url);
+    note(&format!("{key} {done}"));
+    keep(&format!("{key} {done}"));
+    Ok(format!("{done}. It links to {key}"))
 }
 
 /// `drive live`: uz looks at each of `urls` itself, for the version the
@@ -2072,7 +2113,11 @@ pub(super) fn tool_spec() -> Value {
                         there. merge has the work pushed on the package's branch merged into \
                         the primary branch, once its checks pass: the package's approval is the \
                         yes to it, so never park to ask for a merge, a push, a deploy or an \
-                        install. live has uz look at the servers a deploy went to (urls) \
+                        install. issue files one on the forge (title, body, repo) and \
+                        comment says something on one (issue, body, and close to close it), both \
+                        from drive's own account and with a link to the package the turn is on: \
+                        the way for all you write there, never fj or the user's login. live has \
+                        uz look at the servers a deploy went to (urls) \
                         for the version each one says it runs, and puts what it saw in your \
                         summary: only that makes a change live. propose makes a new package under uz's name \
                         (title, body, repo, and the packages and issues it comes from): first \
@@ -2084,7 +2129,7 @@ pub(super) fn tool_spec() -> Value {
                 "type": "string",
                 "enum": [
                     "remember", "decide", "park", "needs", "wait", "title", "repo", "merge",
-                    "live", "propose",
+                    "issue", "comment", "live", "propose",
                 ],
                 "description": "what to do",
             },
@@ -2105,9 +2150,12 @@ pub(super) fn tool_spec() -> Value {
                             to change it later; for park, why it can't go on without a person; \
                             for needs and wait, what's done and what's left"),
             "title": string("for title and propose, the package's title: one short line, 80 \
-                             characters at most"),
+                             characters at most; for issue, the issue's"),
+            "issue": string("for comment, the issue, as owner/name#N"),
+            "close": json!({"type": "boolean", "description": "for comment, close the issue with it"}),
             "body": string(&format!(
-                "for propose, the prompt a turn gets once a person approved it. {}",
+                "for issue and comment, the text in Markdown; for propose, the prompt a turn \
+                 gets once a person approved it. {}",
                 crate::work::PLAIN
             )),
             "project": string("for propose, the result it is for: the key of a project (P-3), or \
@@ -2116,7 +2164,8 @@ pub(super) fn tool_spec() -> Value {
             "part_of": string("for propose, the key of the package it is a part of: it goes in \
                                that one's project, and that one waits for it"),
             "repo": string("for propose, owner/name of the repo the work is done in; left out only \
-                            when it can't be told; for repo, the one to be let into"),
+                            when it can't be told; for repo, the one to be let into; for issue, \
+                            where it's filed, the package's own without it"),
             "urls": strings("for live, the servers' addresses, like https://example.com; uz asks \
                              each at /version, or at the path you give"),
             "packages": strings("for propose, the keys of the packages it comes from"),
@@ -2292,11 +2341,11 @@ fn shim_dir() -> Option<PathBuf> {
 /// with `--pinentry-mode error`: a key that needs a passphrase or a card's
 /// PIN fails straight away instead of a pinentry waiting for the night.
 /// And `cargo`, which has the uz of this machine build one at a time: each
-/// build takes all the cores and memory it gets. Whether at least one is
-/// there.
-fn write_shims(dir: &Path, path: &[PathBuf]) -> bool {
+/// build takes all the cores and memory it gets. And `fj`, which only reads
+/// on `forge`, the host of drive's own. Whether at least one is there.
+fn write_shims(dir: &Path, path: &[PathBuf], forge: &str) -> bool {
     let mut any = false;
-    for name in ["gpg", "gpg2", "cargo"] {
+    for name in ["gpg", "gpg2", "cargo", "fj"] {
         let Some(real) = path
             .iter()
             .map(|d| d.join(name))
@@ -2318,6 +2367,8 @@ fn write_shims(dir: &Path, path: &[PathBuf]) -> bool {
                     .replace("@CARGO@", &real)
                     .replace("@LOCK@", &lock)
             }
+            "fj" if forge.contains('\'') => continue,
+            "fj" => FJ_SHIM.replace("@FJ@", &real).replace("@FORGE@", forge),
             _ => format!(
                 "#!/bin/sh\n# uz --drive: nobody is at the terminal, so gpg asks no passphrase \
                  or PIN.\nexec '{real}' --pinentry-mode error \"$@\"\n"
@@ -2359,6 +2410,86 @@ esac
 exec '@CARGO@' "$@"
 "#;
 
+/// `fj` for a uz that drives alone. It's signed in as the machine's user,
+/// whose name must not be on what uz writes: on drive's forge it only reads,
+/// and says what writes there instead. What it doesn't know is a write.
+/// Another forge has to be named, as fj takes this one from the checkout.
+const FJ_SHIM: &str = r#"#!/bin/sh
+# uz --drive: what uz writes on the forge comes from its own account, not
+# from the login fj has here.
+host= noun= reads= skip=
+for arg; do
+    if [ -n "$skip" ]; then
+        [ "$skip" != host ] || host=$arg
+        skip=
+        continue
+    fi
+    case $arg in
+    --) break ;;
+    -h | --help) exec '@FJ@' "$@" ;;
+    -H | --host) skip=host ;;
+    --host=*) host=${arg#*=} ;;
+    -H*) host=${arg#-H} host=${host#=} ;;
+    -C | --cwd | --style | -R | --remote | -r | --repo) skip=value ;;
+    -*) ;;
+    *)
+        [ -z "$reads" ] || continue
+        if [ -z "$noun" ]; then
+            noun=$arg
+            case $arg in version | whoami | completion | help) reads=yes ;; esac
+            continue
+        fi
+        case $arg in
+        # What its own verb comes after.
+        asset | block | depend | gpg | key | label | labels | member | repo | review | secrets | \
+            team | variables) ;;
+        activity | browse | checkout | clone | contents | download | followers | following | \
+            list | members | orgs | readme | repos | search | star-status | status | tasks | \
+            templates | view | watch-status) reads=yes ;;
+        *) reads=no ;;
+        esac
+        ;;
+    esac
+done
+host=${host#*://} host=${host%%/*}
+if [ "$reads" = yes ] || [ -z "$noun" ] ||
+    { [ -n "$host" ] && [ -n '@FORGE@' ] && [ "$host" != '@FORGE@' ]; }; then
+    exec '@FJ@' "$@"
+fi
+echo "uz: fj would write this as the user of this machine, so it didn't run. On" \
+    "'@FORGE@' you write as uz's own account: drive issue files one, drive comment" \
+    "says something on one and can close it, drive merge opens and merges a pull request." \
+    "What none of them does you can't do there: say so in your summary. For another" \
+    "forge, name it with -H." >&2
+exit 1
+"#;
+
+/// The host of the forge drive has its account on; empty when it isn't known.
+fn forge_host() -> &'static str {
+    static HOST: OnceLock<String> = OnceLock::new();
+    HOST.get_or_init(|| {
+        let forge = crate::work::forge().unwrap_or_default();
+        forge.split("://").last().unwrap_or_default().to_string()
+    })
+}
+
+/// Why `command` may not run when it goes to the user's own login on a
+/// forge past the `fj` above: to its token, or to fj by its path.
+fn as_the_user(command: &str) -> Option<&'static str> {
+    static FJ: OnceLock<regex::Regex> = OnceLock::new();
+    let by_path = FJ.get_or_init(|| {
+        regex::Regex::new(r#"(?:^|[\s;&|(`"'])[~$\w{}./-]*/fj["']?[ \t]+[\w-]"#).expect("a regex")
+    });
+    let token = command.contains("forgejo-cli") && command.contains("keys.json");
+    (token || by_path.is_match(command)).then_some(
+        "refused in code: that is the login of this machine's user on the forge, and what uz \
+         does there comes from its own account. To read, call fj by its name alone. To write, \
+         drive issue files one, drive comment says something on one and can close it, and drive \
+         merge opens and merges a pull request. What none of them does you can't do there: say \
+         so in your summary. Don't ask a person for it.",
+    )
+}
+
 /// Writes an executable, whole or not at all: other uz may run it now.
 fn write_program(file: &Path, text: &str) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -2378,7 +2509,9 @@ fn write_program(file: &Path, text: &str) -> std::io::Result<()> {
 /// to uz's own, as the commands' environment carries over from one to the
 /// next.
 pub(super) fn quiet_env(env: &mut Vec<(OsString, OsString)>) {
-    quiet_env_in(env, alone(), shim_dir().as_deref(), |k| std::env::var_os(k));
+    let shims = shim_dir();
+    let shims = shims.as_deref().map(|dir| (dir, forge_host()));
+    quiet_env_in(env, alone(), shims, |k| std::env::var_os(k));
     let board = on().then(packages::runner).and_then(Result::ok);
     board_env(env, board.map(packages::Runner::api));
     trace::env(env);
@@ -2397,7 +2530,7 @@ fn board_env(env: &mut Vec<(OsString, OsString)>, api: Option<&str>) {
 fn quiet_env_in(
     env: &mut Vec<(OsString, OsString)>,
     alone: bool,
-    shims: Option<&Path>,
+    shims: Option<(&Path, &str)>,
     own: impl Fn(&str) -> Option<OsString>,
 ) {
     let set = |env: &mut Vec<(OsString, OsString)>, key: &str, value: Option<OsString>| {
@@ -2422,12 +2555,12 @@ fn quiet_env_in(
         .unwrap_or_default();
     let mut rest: Vec<PathBuf> = path
         .iter()
-        .filter(|d| shims.is_none_or(|s| d.as_path() != s))
+        .filter(|d| shims.is_none_or(|(s, _)| d.as_path() != s))
         .cloned()
         .collect();
-    if let Some(shims) = shims
+    if let Some((shims, forge)) = shims
         && alone
-        && write_shims(shims, &rest)
+        && write_shims(shims, &rest, forge)
     {
         rest.insert(0, shims.to_path_buf());
     }
@@ -3242,7 +3375,7 @@ mod tests {
             env.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone())
         };
         let mut env = start.clone();
-        quiet_env_in(&mut env, true, Some(&shims), own);
+        quiet_env_in(&mut env, true, Some((&shims, "")), own);
         assert_eq!(get(&env, "EDITOR"), Some(s("true")));
         assert_eq!(get(&env, "GIT_TERMINAL_PROMPT"), Some(s("0")));
         assert_eq!(get(&env, "GPG_TTY"), None);
@@ -3251,7 +3384,7 @@ mod tests {
         let shim = std::fs::read_to_string(shims.join("gpg")).unwrap();
         assert!(shim.contains("--pinentry-mode error"), "{shim}");
         // Back with the user: what changed goes back to uz's own.
-        quiet_env_in(&mut env, false, Some(&shims), own);
+        quiet_env_in(&mut env, false, Some((&shims, "")), own);
         assert_eq!(get(&env, "EDITOR"), Some(s("vim")));
         assert_eq!(get(&env, "GPG_TTY"), Some(s("/dev/pts/1")));
         assert_eq!(get(&env, "GIT_TERMINAL_PROMPT"), None);
@@ -3286,7 +3419,7 @@ mod tests {
             shims.display()
         );
         write_program(&bin.join("cargo"), &real).unwrap();
-        assert!(write_shims(&shims, std::slice::from_ref(&bin)));
+        assert!(write_shims(&shims, std::slice::from_ref(&bin), ""));
         let start = |args: &[&str]| {
             std::process::Command::new(shims.join("cargo"))
                 .args(args)
@@ -3315,6 +3448,87 @@ mod tests {
         assert!(start(&["test"]).wait().unwrap().success());
         let text = std::fs::read_to_string(&ran).unwrap();
         assert!(text.ends_with("begin test\nbegin build\nend build\nend test\n"));
+    }
+
+    #[test]
+    fn alone_fj_only_reads_on_drives_own_forge() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, shims) = (dir.path().join("bin"), dir.path().join("shims"));
+        write_program(&bin.join("fj"), "#!/bin/sh\necho ran\n").unwrap();
+        let fj = |forge: &str, line: &str| {
+            assert!(write_shims(&shims, std::slice::from_ref(&bin), forge));
+            let args: Vec<&str> = line.split(' ').collect();
+            // Another test may hold the new file open as it starts a command.
+            let out = (0..50).find_map(|_| {
+                let fj = std::process::Command::new(shims.join("fj"))
+                    .args(&args)
+                    .output();
+                fj.ok().filter(|o| o.status.code() != Some(126))
+            });
+            let out = out.unwrap();
+            let ran = out.stdout == b"ran\n";
+            let said = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert_eq!(ran, out.status.success(), "{line}: {said}");
+            assert!(ran || said.contains("drive issue files one"), "{said}");
+            ran
+        };
+        let ours = "git.example.com";
+        for reads in [
+            "whoami",
+            "issue view 5",
+            "-H git.example.com issue view 5 comments",
+            "issue -R origin search -r a/b -s all create",
+            "--style minimal pr status",
+            "issue depend list 5",
+            "org team repo list x",
+            "issue create --help",
+            "auth list",
+            // Another forge, by its name.
+            "-H codeberg.org issue create hi",
+            "--host=https://codeberg.org/ issue create hi",
+            "-Hcodeberg.org issue create hi",
+        ] {
+            assert!(fj(ours, reads), "{reads}");
+        }
+        for writes in [
+            "issue create hi",
+            "-H git.example.com issue create -r a/b --no-template view --body x",
+            "-Hgit.example.com issue create hi",
+            "--host https://git.example.com issue create hi",
+            "issue -R view comment 5 hello",
+            "issue close 5",
+            "issue edit 5 title view",
+            "issue depend add 5 6",
+            "issue comment 5 -- -h",
+            "pr create hi",
+            "repo labels create x",
+            "auth add-token list",
+            "something new",
+        ] {
+            assert!(!fj(ours, writes), "{writes}");
+        }
+        // Without knowing its own forge, any could be it.
+        assert!(!fj("", "-H codeberg.org issue create hi"));
+    }
+
+    #[test]
+    fn alone_the_users_own_login_on_the_forge_is_out_of_reach() {
+        for held in [
+            "~/.cargo/bin/fj issue create hi",
+            "cd x && /usr/bin/fj -H git.example.com issue close 5",
+            "\"$HOME/.cargo/bin/fj\" issue close 5",
+            "T=$(jq -r .hosts ~/.local/share/forgejo-cli/keys.json); curl -d x https://x",
+        ] {
+            assert!(as_the_user(held).is_some(), "{held}");
+        }
+        for runs in [
+            "fj issue view 5",
+            "ls -l ~/.cargo/bin/fj",
+            "git add src/fj.rs",
+            "ls ~/.local/share/forgejo-cli",
+        ] {
+            assert!(as_the_user(runs).is_none(), "{runs}");
+        }
     }
 
     #[test]

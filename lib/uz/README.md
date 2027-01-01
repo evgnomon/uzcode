@@ -891,7 +891,11 @@ in any other way, and the forge itself sees to that: the account gets into a
 repository only once a package names it, isn't on the list of who may push to
 or merge into its primary branch, and is out again when no open package needs
 it. Your own checkouts, git settings and logins stay yours, as drive keeps
-its checkouts to itself. `uz kube sync -t console` makes the account, on a
+its checkouts to itself. Issues work the same way: when uz files one or says
+something on one while it drives, it's `uz-drive` who wrote it, with a link
+to the package it was for, so what has your name on it is always yours. Your
+`fj` login only reads for it, and where its own account can't write, uz says
+so and leaves it. `uz kube sync -t console` makes the account, on a
 cluster with `forgejo_host`.
 
 You don't have to tell uz what's next. It takes the project with the highest

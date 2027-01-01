@@ -124,7 +124,9 @@
 //! the one drive works under, `uz-drive`, which sees and writes nothing by
 //! itself: the API lets it into the repositories a package names, and
 //! merges what's accepted, with a second token of `uz-work`'s for
-//! repositories. Both are kept in console/forgejo-drive.
+//! repositories. What drive writes on issues goes through the API as well,
+//! with a token of `uz-drive`'s for issues only. All three are kept in
+//! console/forgejo-drive.
 
 use crate::configure::ctx::Ctx;
 use crate::configure::engine::{Outcome, Plan, Task};
@@ -220,9 +222,18 @@ const WORK_ACCOUNT: &str = "uz-work";
 const FORGEJO_SECRET: &str = "forgejo-work";
 /// Drive's own Forgejo account: `iam::DRIVE_USERNAME`, as the API has it.
 const DRIVE_ACCOUNT: &str = "uz-drive";
-/// The tokens drive's own Forgejo account works with: its own (`token`), and
-/// the one that lets it in and merges what's accepted (`merge`).
+/// The tokens drive's own Forgejo account works with: its own for
+/// repositories (`token`) and for issues (`issue`), and the one that lets it
+/// in and merges what's accepted (`merge`).
 const FORGEJO_DRIVE_SECRET: &str = "forgejo-drive";
+/// What's in it, and what the API knows each as.
+const DRIVE_TOKENS: [(&str, &str); 3] = [
+    ("DRIVE", "token"),
+    ("MERGE", "merge"),
+    ("ISSUE", ISSUE_TOKEN),
+];
+/// The one of `uz-drive` for issues, which came after the others.
+const ISSUE_TOKEN: &str = "issue";
 const PORT: u16 = 8080;
 const DB_PORT: u16 = 5432;
 
@@ -682,7 +693,7 @@ impl Settings {
             );
             env.push(json!({"name": "UZCODE_AGENT_FORGEJO_TOKEN",
                             "valueFrom": secret(FORGEJO_SECRET, "token", true)}));
-            for (name, key) in [("DRIVE", "token"), ("MERGE", "merge")] {
+            for (name, key) in DRIVE_TOKENS {
                 env.push(json!({"name": format!("UZCODE_AGENT_FORGEJO_{name}_TOKEN"),
                                 "valueFrom": secret(FORGEJO_DRIVE_SECRET, key, true)}));
             }
@@ -1408,16 +1419,25 @@ async fn forgejo_work(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outc
 /// Drive's own Forgejo account, made once: `uz-drive`, which sees only what
 /// it's let into (`--restricted`) and has no room for a repository or a fork
 /// of its own. The API lets it into the repositories a package names, as
-/// `uz-work`, with a token for repositories that the API alone has; both
-/// tokens are kept in console/forgejo-drive.
+/// `uz-work`, with a token for repositories that the API alone has, as it
+/// has the account's own for issues; all three are kept in
+/// console/forgejo-drive.
 async fn forgejo_drive(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Outcome> {
     let Some(host) = s.forgejo_host.as_deref() else {
         return Ok(Outcome::Ok);
     };
-    if has_secret(ctx, cluster, FORGEJO_DRIVE_SECRET).await? {
+    let made = has_secret(ctx, cluster, FORGEJO_DRIVE_SECRET).await?;
+    let issue = secret_field(cluster, NAMESPACE, FORGEJO_DRIVE_SECRET, ISSUE_TOKEN).await;
+    if made && issue.is_some() {
         return Ok(Outcome::Ok);
     }
     if ctx.check() {
+        return Ok(Outcome::Changed);
+    }
+    if made {
+        let issue = forgejo_token(ctx, cluster, DRIVE_ACCOUNT, "write:issue").await?;
+        let more = json!({"stringData": {ISSUE_TOKEN: issue}});
+        patch_secret(ctx, cluster, FORGEJO_DRIVE_SECRET, more).await?;
         return Ok(Outcome::Changed);
     }
     forgejo_account(ctx, cluster, host, WORK_ACCOUNT, "--admin").await?;
@@ -1425,7 +1445,8 @@ async fn forgejo_drive(ctx: &Ctx, cluster: &Cluster, s: &Settings) -> Result<Out
     forgejo::no_room(ctx, cluster, host, DRIVE_ACCOUNT).await?;
     let drive = forgejo_token(ctx, cluster, DRIVE_ACCOUNT, "write:repository").await?;
     let merge = forgejo_token(ctx, cluster, WORK_ACCOUNT, "write:repository").await?;
-    let tokens = json!({"token": drive, "merge": merge});
+    let issue = forgejo_token(ctx, cluster, DRIVE_ACCOUNT, "write:issue").await?;
+    let tokens = json!({"token": drive, "merge": merge, ISSUE_TOKEN: issue});
     create_secret(ctx, cluster, FORGEJO_DRIVE_SECRET, tokens).await?;
     Ok(Outcome::Changed)
 }
@@ -1453,6 +1474,18 @@ async fn create_secret(ctx: &Ctx, cluster: &Cluster, name: &str, data: Value) ->
     kubectl(ctx, cluster)
         .args(["create", "-f", "-"])
         .stdin(secret.to_string())
+        .output()
+        .await?;
+    Ok(())
+}
+
+/// Adds to the secret `name` in the console's namespace, through kubectl's
+/// stdin as well.
+async fn patch_secret(ctx: &Ctx, cluster: &Cluster, name: &str, more: Value) -> Result<()> {
+    kubectl(ctx, cluster)
+        .args(["-n", NAMESPACE, "patch", "secret", name])
+        .args(["--type", "merge", "--patch-file", "/dev/stdin"])
+        .stdin(more.to_string())
         .output()
         .await?;
     Ok(())
@@ -2805,7 +2838,7 @@ mod tests {
         assert_eq!(token["key"], "token");
         // Until it's made, the API runs without it.
         assert_eq!(token["optional"], true);
-        for (name, key) in [("DRIVE", "token"), ("MERGE", "merge")] {
+        for (name, key) in [("DRIVE", "token"), ("MERGE", "merge"), ("ISSUE", "issue")] {
             let token = &get(&format!("UZCODE_AGENT_FORGEJO_{name}_TOKEN"))["valueFrom"];
             assert_eq!(token["secretKeyRef"]["name"], FORGEJO_DRIVE_SECRET);
             assert_eq!(token["secretKeyRef"]["key"], key);

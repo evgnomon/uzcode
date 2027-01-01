@@ -98,6 +98,10 @@ pub struct Settings {
     // stays here. Unless both are set, drive has no way to the forge.
     pub forgejo_drive_token: Option<String>,
     pub forgejo_merge_token: Option<String>,
+    // `uz-drive`'s other token, for issues only: what drive files and says
+    // on one goes through the API, so it stays here too. Unset, drive
+    // writes on no issue.
+    pub forgejo_issue_token: Option<String>,
 
     // -- Mail --------------------------------------------------------------
     // The account a parked work package is mailed from to the person who
@@ -238,6 +242,7 @@ impl Settings {
             forgejo_token: non_empty("FORGEJO_TOKEN").map(|t| t.trim().to_string()),
             forgejo_drive_token: non_empty("FORGEJO_DRIVE_TOKEN").map(|t| t.trim().to_string()),
             forgejo_merge_token: non_empty("FORGEJO_MERGE_TOKEN").map(|t| t.trim().to_string()),
+            forgejo_issue_token: non_empty("FORGEJO_ISSUE_TOKEN").map(|t| t.trim().to_string()),
             mail: match (
                 non_empty("SMTP_HOST"),
                 non_empty("SMTP_USER"),
