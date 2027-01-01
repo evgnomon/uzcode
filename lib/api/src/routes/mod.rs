@@ -1,7 +1,7 @@
 // License-Identifier: HGL
 // Copyright (C) The uzcode Authors (see AUTHORS)
 
-//! The HTTP surface: the JSON API routers and the health check. `/` sends a
+//! The HTTP surface: the JSON API routers, the health check and the version. `/` sends a
 //! browser to the console; the API has no pages of its own.
 
 pub(crate) mod access;
@@ -60,7 +60,8 @@ pub fn router(app: Arc<App>) -> Router {
 pub fn api() -> Api {
     let api = Api::new()
         .get("/", Need::Public, home)
-        .get("/health", Need::Public, health);
+        .get("/health", Need::Public, health)
+        .get("/version", Need::Public, version);
     let api = account::routes(api);
     let api = auth::routes(api);
     let api = groups::routes(api);
@@ -118,6 +119,15 @@ async fn health(State(app): State<Arc<App>>) -> Json<Value> {
     Json(json!({"status": "ok", "node": app.settings.node_name}))
 }
 
+/// Which version this is, for anyone, and nothing else about the server:
+/// what a deploy checks it put live (scripts/live.sh), and `uz --drive` too.
+async fn version(State(app): State<Arc<App>>) -> impl IntoResponse {
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({"version": app.settings.version})),
+    )
+}
+
 /// Someone who opens the API in a browser wants the console.
 async fn home(State(app): State<Arc<App>>) -> Redirect {
     Redirect::to(&app.settings.console_url)
@@ -142,6 +152,18 @@ mod tests {
     use serde_json::json;
 
     use crate::testing::{self, Browser};
+
+    #[tokio::test]
+    async fn anyone_sees_the_version_and_nothing_else() {
+        let live = "0.4.15-63-gc03ec057";
+        let Some(t) = testing::app(|s| s.version = live.into()).await else {
+            return;
+        };
+        let said = Browser::new(&t.app).get("/version").await;
+        assert_eq!(said.status, StatusCode::OK);
+        assert_eq!(said.headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!(said.body, json!({"version": live}));
+    }
 
     #[tokio::test]
     async fn no_way_in_but_the_consoles() {

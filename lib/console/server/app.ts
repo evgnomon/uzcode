@@ -93,6 +93,8 @@ export function createApp(config: Config, clientDir: string, fetchApi: Fetch = f
   };
 
   app.get("/healthz", (c) => c.text("ok"));
+  // Which version this is, for anyone, and nothing else about the server.
+  app.get("/version", (c) => c.json({ version: config.version }, 200, { "cache-control": "no-store" }));
 
   // The shell's terminal (restty) runs WebAssembly and puts <style>s of
   // its own in the page, so that page, and only it, allows both. It is

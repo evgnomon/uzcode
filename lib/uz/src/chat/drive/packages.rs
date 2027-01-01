@@ -867,7 +867,10 @@ pub(super) fn prompt(
          fetch, then deploy, install and prove what the body or the repository's rules ask \
          for, from the primary branch. The approval is the yes to all of that: merging, \
          pushing, deploying and installing this package's work is never a question, not for \
-         drive park and not for your summary. When drive merge says what's in the way (a \
+         drive park and not for your summary. After a deploy, call drive live with the \
+         addresses of the servers it went to: uz asks each which version it runs and puts \
+         what it saw in your summary. Only what it saw there is live: of a server that doesn't \
+         say its version, say that nobody saw which one it runs. When drive merge says what's in the way (a \
          conflict, a check that fails or still runs), see to it and call it again. When the \
          work needs that of another approved package that isn't merged yet, merge its branch \
          into yours. Only when the body, or a person's word on the package, says that someone \
@@ -1358,6 +1361,7 @@ mod tests {
         );
         assert!(out.contains("You push as uz-drive"), "{out}");
         assert!(out.contains("then call drive merge"), "{out}");
+        assert!(out.contains("After a deploy, call drive live"), "{out}");
         assert!(out.contains("is never a question"), "{out}");
         assert!(out.contains("accepting WP-7 merges it"), "{out}");
     }
