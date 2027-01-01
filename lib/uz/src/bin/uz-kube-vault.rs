@@ -6,22 +6,20 @@
 
 use age::secrecy::{ExposeSecret, SecretString};
 use anyhow::{Context, Result, bail};
-use axum::{Router, routing::get};
 use clap::{Parser, Subcommand};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uz::kube::bucket::{self, Setup};
 use uz::kube::cluster::current_context;
 use uz::kube::remote::{kubectl, kubectl_stdin};
 use uz::kube::roles::vaultwarden::{IMAGE, NAME, NAMESPACE, SNAPSHOT};
 use uz::kube::snapshot::{self, Bucket, Keys, STALE_AFTER_SECS, age as old};
+use uz::kube::uploads::{self, Metrics, Source, kept, kept_keys, store};
 use uz::kube::vault::{
-    self, Backup, FIELDS, KEY_FIELD, METRICS_PORT, NEWEST_METRIC, READ_FIELD, SECRET, SIZE_METRIC,
-    WRITE_FIELD,
+    self, Backup, FIELDS, KEY_FIELD, METRICS_PORT, NEWEST_METRIC, PREFIX, READ_FIELD, SECRET,
+    SIZE_METRIC, SUFFIX, WRITE_FIELD,
 };
 use uz::kube::vault_items as items;
 
@@ -201,25 +199,6 @@ fn bucket_of(context: &str) -> Result<Bucket> {
             path.display()
         )
     })
-}
-
-/// The default store, where the keys are kept.
-fn store() -> Result<uz::secret::Store> {
-    uz::secret::Store::open("")
-}
-
-/// What the default store has under `<field>.<context>`.
-fn kept(field: &str, context: &str) -> Result<Option<Value>> {
-    let store = store()?;
-    if !store.exists() {
-        return Ok(None);
-    }
-    let all = store.get()?;
-    Ok(uz::secret::field(&all, &format!("{field}.{context}")).cloned())
-}
-
-fn kept_keys(field: &str, context: &str) -> Result<Option<Keys>> {
-    Ok(kept(field, context)?.as_ref().and_then(Keys::from_vault))
 }
 
 /// The private key that opens the backups, `None` when there's none yet.
@@ -594,120 +573,24 @@ async fn podman(args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// How often the agent looks for a new copy of the database, and how long
-/// it waits after a backup that failed.
-const LOOK: Duration = Duration::from_secs(10);
-const RETRY: Duration = Duration::from_secs(60);
-
-/// When the newest backup's copy was made, and its size, for `/metrics`.
-#[derive(Default)]
-struct Newest {
-    taken: AtomicU64,
-    size: AtomicU64,
-}
-
-impl Newest {
-    fn is(&self, taken: u64, size: u64) {
-        self.taken.store(taken, Ordering::Relaxed);
-        self.size.store(size, Ordering::Relaxed);
-    }
-
-    fn text(&self) -> String {
-        format!(
-            "# HELP {NEWEST_METRIC} When the newest backup of the vault outside the cluster was made\n\
-             # TYPE {NEWEST_METRIC} gauge\n{NEWEST_METRIC} {}\n\
-             # HELP {SIZE_METRIC} The size of the newest backup of the vault\n\
-             # TYPE {SIZE_METRIC} gauge\n{SIZE_METRIC} {}\n",
-            self.taken.load(Ordering::Relaxed),
-            self.size.load(Ordering::Relaxed)
-        )
-    }
-}
-
 /// Uploads each new copy of the database in the data folder `data`, with
-/// what goes along, encrypted. The bucket itself says which copies are in
-/// it, so a restart uploads nothing twice.
+/// what goes along, encrypted.
 async fn agent(data: &Path) -> Result<()> {
-    let env = |name: &str| {
-        std::env::var(name)
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .with_context(|| format!("{name} is not set"))
+    let (bucket, keys, recipient) = uploads::from_env(FIELDS.map(|(_, e)| e))?;
+    let source = Source {
+        copied: &|| vault::copied(data),
+        pack: &|| vault::pack(data),
+        prefix: PREFIX.into(),
+        suffix: SUFFIX,
     };
-    let [endpoint, region, name, access_key, secret_key, recipient] = FIELDS.map(|(_, e)| env(e));
-    let bucket = Bucket {
-        endpoint: endpoint?,
-        region: region?,
-        bucket: name?,
-        ..vault::default_bucket("")
+    let metrics = Metrics {
+        port: METRICS_PORT,
+        of: "the vault".into(),
+        newest: NEWEST_METRIC,
+        size: SIZE_METRIC,
+        labels: String::new(),
     };
-    let keys = Keys {
-        access_key: access_key?,
-        secret_key: secret_key?,
-    };
-    let recipient = recipient?;
-
-    let newest = Arc::new(Newest::default());
-    let shown = newest.clone();
-    let app = Router::new().route(
-        "/metrics",
-        get(move || {
-            let shown = shown.clone();
-            async move { shown.text() }
-        }),
-    );
-    let listener = tokio::net::TcpListener::bind(("0.0.0.0", METRICS_PORT)).await?;
-    tokio::spawn(async move { axum::serve(listener, app).await });
-
-    let work = async {
-        let mut known = false;
-        loop {
-            let wait = match turn(data, &bucket, &keys, &recipient, &newest, &mut known).await {
-                Ok(()) => LOOK,
-                Err(e) => {
-                    eprintln!("no backup: {e:#}; trying again in {}s", RETRY.as_secs());
-                    RETRY
-                }
-            };
-            tokio::time::sleep(wait).await;
-        }
-    };
-    let mut stop = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    tokio::select! {
-        () = work => {}
-        _ = stop.recv() => {}
-    }
-    Ok(())
-}
-
-async fn turn(
-    data: &Path,
-    bucket: &Bucket,
-    keys: &Keys,
-    recipient: &str,
-    newest: &Newest,
-    known: &mut bool,
-) -> Result<()> {
-    if !*known {
-        if let Some(b) = backups(bucket, keys).await?.last() {
-            newest.is(b.taken, b.size);
-        }
-        *known = true;
-    }
-    let Some(taken) = vault::copied(data)? else {
-        return Ok(());
-    };
-    if taken <= newest.taken.load(Ordering::Relaxed) {
-        return Ok(());
-    }
-    let sealed = vault::seal(&vault::pack(data)?, recipient)?;
-    let (key, size) = (vault::key(taken), sealed.len() as u64);
-    bucket::store(bucket, keys)?
-        .put(&bucket.bucket, &key, sealed)
-        .await?;
-    newest.is(taken, size);
-    println!("put {key} ({})", uz::fs::human(size));
-    Ok(())
+    uploads::run(&bucket, &keys, &recipient, &source, metrics).await
 }
 
 #[cfg(test)]
@@ -718,17 +601,5 @@ mod tests {
     #[test]
     fn the_command_line_is_sound() {
         Cli::command().debug_assert();
-    }
-
-    #[test]
-    fn metrics_say_when_the_newest_was_made() {
-        let n = Newest::default();
-        assert!(n.text().contains(&format!("\n{NEWEST_METRIC} 0\n")));
-        n.is(1_798_545_603, 42);
-        assert!(
-            n.text()
-                .contains(&format!("\n{NEWEST_METRIC} 1798545603\n"))
-        );
-        assert!(n.text().contains(&format!("\n{SIZE_METRIC} 42\n")));
     }
 }

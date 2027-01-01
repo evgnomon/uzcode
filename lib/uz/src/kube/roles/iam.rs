@@ -105,7 +105,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-pub(super) const NAMESPACE: &str = "iam";
+pub const NAMESPACE: &str = "iam";
 /// What the edge's WAF skips on IAM's site, before the Core Rule Set: the
 /// management API takes `PUT` and `DELETE` (granting and taking away),
 /// which the CRS turns down unless they are `tx.allowed_methods` (911100).
@@ -122,15 +122,15 @@ const NAME: &str = "iam";
 const PORT: u16 = 8000;
 /// Nobody, as the image runs.
 const UID: u32 = 65534;
-const DB: &str = "iam-db";
-const DB_IMAGE: &str = "ghcr.io/cloudnative-pg/postgresql:17.12-standard-trixie";
+pub const DB: &str = "iam-db";
+pub const DB_IMAGE: &str = "ghcr.io/cloudnative-pg/postgresql:17.12-standard-trixie";
 const DB_HOST: &str = "iam-db-rw";
 const DB_PORT: u16 = 5432;
-const DB_USER: &str = "iam";
+pub const DB_USER: &str = "iam";
 const DB_API: &str = "postgresql.cnpg.io/v1";
 /// The database password: the source of truth, and its copy in the form
 /// the operator reads.
-const DB_SECRET: &str = "iam-db";
+pub const DB_SECRET: &str = "iam-db";
 const DB_AUTH_SECRET: &str = "iam-db-auth";
 /// What IAM's token signing key is made from, and the keys the authenticator
 /// apps' secrets are encrypted with.

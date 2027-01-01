@@ -158,6 +158,10 @@ name = "uz-kube-snapshot"
 path = "src/bin/uz-kube-snapshot.rs"
 
 [[bin]]
+name = "uz-kube-database"
+path = "src/bin/uz-kube-database.rs"
+
+[[bin]]
 name = "uz-kube-vault"
 path = "src/bin/uz-kube-vault.rs"
 

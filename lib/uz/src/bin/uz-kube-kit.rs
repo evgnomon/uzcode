@@ -302,6 +302,14 @@ async fn outside(context: &str, dir: &Path, settings: &Settings, all: &Value) ->
         (format!("{READ_FIELD}.{context}"), IN_KIT),
         (format!("vault_backup_read.{context}"), "vault-backup-read"),
         (format!("vault_backup_key.{context}"), "vault-backup-key"),
+        (
+            format!("database_backup_read.{context}"),
+            "database-backup-read",
+        ),
+        (
+            format!("database_backup_key.{context}"),
+            "database-backup-key",
+        ),
         ("cloudflare2".to_string(), "cloudflare"),
         ("upcloud".to_string(), "upcloud"),
         ("hetzner".to_string(), "hetzner"),

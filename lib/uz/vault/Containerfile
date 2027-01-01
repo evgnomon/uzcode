@@ -1,15 +1,16 @@
 # License-Identifier: HGL
 # Copyright (C) The uzcode Authors (see AUTHORS)
 
-# The image of the `backup` container beside Vaultwarden (`uz-kube-vault
-# agent`): a static binary and the CA bundle, nothing else. Build context:
-# the directory scripts/vault-image.sh puts uz-kube-vault and this file in.
+# The image of the `backup` containers, beside Vaultwarden (`uz-kube-vault
+# agent`) and for the databases (`uz-kube-database agent`): two static
+# binaries and the CA bundle, nothing else. Build context:
+# the directory scripts/vault-image.sh puts them and this file in.
 FROM docker.io/library/debian:trixie-slim AS fetch
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 
 FROM scratch
 COPY --from=fetch /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
-COPY uz-kube-vault /uz-kube-vault
+COPY uz-kube-vault uz-kube-database /
 ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 USER 65532:65532
 ENTRYPOINT ["/uz-kube-vault"]

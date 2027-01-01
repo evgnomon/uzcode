@@ -14,6 +14,7 @@ pub mod bastion;
 pub mod bucket;
 pub mod cloudflare;
 pub mod cluster;
+pub mod database;
 pub mod etcd;
 pub mod exposure;
 pub mod groups;
@@ -29,6 +30,7 @@ pub mod restore;
 pub mod roles;
 pub mod snapshot;
 pub mod stripe;
+pub mod uploads;
 pub mod vault;
 pub mod vault_items;
 pub mod volume;
@@ -64,6 +66,14 @@ pub fn plan(cluster: &Arc<Cluster>, vars: &Vars) -> Result<Plan> {
     // The console, its API and IAM, also right behind the edge (#237).
     roles::console::tasks(&mut plan, cluster, vars, sandbox.console_class())?;
     roles::iam::tasks(&mut plan, cluster, vars, sandbox.iam_class())?;
+    // Their databases, copied out of the cluster every hour.
+    roles::databases::tasks(
+        &mut plan,
+        cluster,
+        vars,
+        sandbox.console_class(),
+        sandbox.iam_class(),
+    )?;
     roles::clusterlean::tasks(&mut plan, cluster, vars, sandbox.clusterlean_class())?;
     // The sites that are only pages, each from its ConfigMap (WP-47).
     roles::static_site::tasks(&mut plan, cluster, sandbox.class());

@@ -163,7 +163,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-pub(super) const NAMESPACE: &str = "console";
+pub const NAMESPACE: &str = "console";
 /// What the edge's WAF (Coraza, see [`envoy_gateway`](super::envoy_gateway))
 /// skips on the console's sites, before the Core Rule Set. A heartbeat's
 /// body is uzcoded's own status JSON, sent with the host's token: its
@@ -186,9 +186,9 @@ pub(super) const WAF_DIRECTIVES: &[&str] = &[
 ];
 const NAME: &str = "console";
 /// The CloudNativePG Cluster; before it, a Deployment and its Service.
-const DB: &str = "console-db";
+pub const DB: &str = "console-db";
 /// CloudNativePG's PostgreSQL, the major version the Deployment had.
-const DB_IMAGE: &str = "ghcr.io/cloudnative-pg/postgresql:17.12-standard-trixie";
+pub const DB_IMAGE: &str = "ghcr.io/cloudnative-pg/postgresql:17.12-standard-trixie";
 /// The Service the operator keeps on the primary.
 const DB_HOST: &str = "console-db-rw";
 /// The CloudNativePG API.
@@ -206,10 +206,10 @@ const DB_SOURCE: &str = "deployment";
 const UID: u32 = 1000;
 /// The API's: nobody.
 const API_UID: u32 = 65534;
-const DB_USER: &str = "console";
+pub const DB_USER: &str = "console";
 /// The Deployment's claim, kept after the move.
 const CLAIM: &str = "console-db-data";
-const DB_SECRET: &str = "console-db";
+pub const DB_SECRET: &str = "console-db";
 const SMTP_SECRET: &str = "console-smtp";
 /// The environment variable with the mail account's password.
 const SMTP_PASSWORD: &str = "SMTP_PASSWORD";

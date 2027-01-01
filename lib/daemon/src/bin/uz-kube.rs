@@ -210,6 +210,12 @@ starts it, and keeps it running.
                               vaultwarden_host), every hour to a bucket of
                               its own there, encrypted to a key the
                               cluster doesn't have. `uz kube vault -h`
+  database [list|apply|now|verify|restore]
+                              the backups of the console's and IAM's
+                              databases, every hour to a bucket of their
+                              own there, encrypted the same way. verify
+                              restores the newest here and compares every
+                              row. `uz kube database -h`
   kit [keys|apply|access|pull|open]
                               the recovery kit: what brings the cluster
                               back when it's gone, outside it and opened
@@ -300,6 +306,7 @@ fn run(args: &[String]) -> Result<()> {
         "group" => hand_over("uz-kube-group", rest),
         "snapshot" => hand_over("uz-kube-snapshot", rest),
         "vault" => hand_over("uz-kube-vault", rest),
+        "database" => hand_over("uz-kube-database", rest),
         "kit" => hand_over("uz-kube-kit", rest),
         "login" => hand_over("uz-kube-login", rest),
         "context" => hand_over("uz-kube-context", rest),

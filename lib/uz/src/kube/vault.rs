@@ -20,6 +20,8 @@
 //! post-quantum keys and `tar xz` open a backup too, without uz.
 
 use super::snapshot::{Bucket, Keys};
+pub use super::uploads::Backup;
+use super::uploads::named;
 use age::secrecy::{ExposeSecret, SecretString};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
@@ -128,40 +130,14 @@ pub fn from_secret(secret: &Value) -> Option<Keys> {
     })
 }
 
-/// A backup in the bucket.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Backup {
-    pub key: String,
-    /// When the copy of the database was made, in seconds since the epoch.
-    pub taken: u64,
-    pub size: u64,
-}
-
-/// The object's key for the backup of a copy made at `taken`.
-pub fn key(taken: u64) -> String {
-    format!("vault-{taken}.tar.gz.age")
-}
+/// A backup's key in the bucket: these around when its copy was made.
+pub const PREFIX: &str = "vault-";
+pub const SUFFIX: &str = ".tar.gz.age";
 
 /// The backups among a bucket listing's objects (`key`, `size`), oldest
 /// first.
 pub fn backups(objects: &[(String, u64)]) -> Vec<Backup> {
-    let mut found: Vec<Backup> = objects
-        .iter()
-        .filter_map(|(key, size)| {
-            let taken = key
-                .strip_prefix("vault-")?
-                .strip_suffix(".tar.gz.age")?
-                .parse()
-                .ok()?;
-            Some(Backup {
-                key: key.clone(),
-                taken,
-                size: *size,
-            })
-        })
-        .collect();
-    found.sort_by_key(|b| b.taken);
-    found
+    named(objects, PREFIX, SUFFIX)
 }
 
 /// When the copy of the database in the data folder `data` was made,
@@ -348,9 +324,9 @@ mod tests {
     #[test]
     fn the_backups_oldest_first() {
         let objects = [
-            (key(200), 5),
+            (format!("{PREFIX}200{SUFFIX}"), 5),
             ("uz-write-probe".to_string(), 0),
-            (key(100), 4),
+            (format!("{PREFIX}100{SUFFIX}"), 4),
         ];
         let found = backups(&objects);
         assert_eq!(

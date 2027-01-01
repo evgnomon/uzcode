@@ -47,7 +47,10 @@ const SCALAR: &str = "value";
 const OWNERS_STORES: [&str; 2] = ["mesh", "uzcode"];
 /// The keys of the default store that stay out of it: they open or read the
 /// copies of everything the cluster has.
-const OWNERS_KEYS: [&str; 6] = [
+const OWNERS_KEYS: [&str; 9] = [
+    crate::kube::database::KEY_FIELD,
+    crate::kube::database::READ_FIELD,
+    crate::kube::database::WRITE_FIELD,
     crate::kube::vault::KEY_FIELD,
     crate::kube::vault::READ_FIELD,
     crate::kube::vault::WRITE_FIELD,

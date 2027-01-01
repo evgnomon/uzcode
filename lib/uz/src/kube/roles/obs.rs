@@ -969,6 +969,12 @@ impl Settings {
                     &format!("time() - max({}) > 7200", crate::kube::vault::NEWEST_METRIC), "10m",
                     "the newest backup of the password vault is over 2 hours old: \
                      `uz kube vault` lists them"),
+                // The console's and IAM's databases, the same way: each one's
+                // container says when its newest was made.
+                rule("DatabaseBackupStale",
+                    &format!("time() - max by (database) ({}) > 7200", crate::kube::database::NEWEST_METRIC), "10m",
+                    "the newest backup of {{ $labels.database }} is over 2 hours old: \
+                     `uz kube database` lists them"),
                 // The recovery kit is written every day, changed or not
                 // (#156). A cluster without one never fires it.
                 rule("RecoveryKitStale",
