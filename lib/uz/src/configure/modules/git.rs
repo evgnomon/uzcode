@@ -167,9 +167,11 @@ mod tests {
         let dir = scratch("git");
         let origin = dir.join("origin");
         let c = ctx(false);
+        // Without the hooks drive gives git in its turns: they'd count these
+        // commits as the package's work, and no merge goes ahead of a push.
         let sh = |script: String| c.shell(script).output();
         sh(format!(
-            "git init -q -b main {o} && git -C {o} -c user.email=t@t -c user.name=t commit -q --allow-empty -m one",
+            "git init -q -b main {o} && env -u GIT_CONFIG_COUNT git -C {o} -c user.email=t@t -c user.name=t commit -q --allow-empty -m one",
             o = origin.display()
         ))
         .await
@@ -187,7 +189,7 @@ mod tests {
         assert_eq!(spec.run(&c).await.unwrap(), Outcome::Ok);
 
         sh(format!(
-            "git -C {o} -c user.email=t@t -c user.name=t commit -q --allow-empty -m two",
+            "env -u GIT_CONFIG_COUNT git -C {o} -c user.email=t@t -c user.name=t commit -q --allow-empty -m two",
             o = origin.display()
         ))
         .await
