@@ -348,6 +348,8 @@ mod tests {
         };
 
         let none = selected(&[], &[]);
+        assert!(!roles(&none).contains("net_forget"));
+        assert!(selected(&[], &["net_forget"]).contains("net_forget/timer"));
         assert_eq!(
             roles(&none),
             ["dotfiles", "local_bin"].map(String::from).into()
