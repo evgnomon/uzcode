@@ -7,6 +7,7 @@
 // what its text names, and how a reorder becomes priorities. No React here,
 // so the tests can read it too.
 
+import type { Delivery } from "./document.js";
 import { ago } from "./hosts.js";
 import { links } from "./links.js";
 import type { Budgeted, WorkDay } from "./work-budget.js";
@@ -76,6 +77,8 @@ export type WorkPackage = Budgeted & {
   project?: string | null;
   /** The package it's a part of, `WP-<id>`. */
   part_of?: string | null;
+  /** The latest document it handed in (lib/document.ts); null without one. */
+  document?: number | null;
   created_at: string;
   updated_at: string;
 };
@@ -126,6 +129,8 @@ export type WorkDetail = WorkPackage & {
   links: WorkLink[];
   /** What each session on it took, oldest first. */
   sessions?: SessionStats[];
+  /** The documents it handed in, the first one first. */
+  documents?: Delivery[];
   /** A name for each id the package names. */
   people: Record<string, string>;
   /** In the backlog: what it needs that no running uz has. */

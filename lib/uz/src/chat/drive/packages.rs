@@ -153,7 +153,15 @@ fn find_runner() -> Result<Runner> {
 /// one, and a package may have work in a few.
 fn patience(path: &str) -> Duration {
     let forge = path.ends_with("/merge") || path.ends_with("/review");
-    Duration::from_secs(if forge { 900 } else { 30 })
+    // A document may bring megabytes of images.
+    let big = path.ends_with("/documents");
+    Duration::from_secs(if forge {
+        900
+    } else if big {
+        180
+    } else {
+        30
+    })
 }
 
 impl Runner {
@@ -366,6 +374,18 @@ impl Runner {
         let answer = self.call(Method::POST, path, Some(body)).await?;
         serde_json::from_value(answer.unwrap_or_default())
             .context("the board didn't say what it wrote")
+    }
+
+    /// Hands in a document (`document::Document::to_json`) of the package this uz
+    /// is on; which delivery of it that is, and its title.
+    pub(super) async fn deliver(&self, key: &str, document: Value) -> Result<(i64, String)> {
+        let path = format!("/work/{}/documents", package_key(key)?);
+        let made = self.call(Method::POST, &path, Some(document)).await?;
+        let made = made.unwrap_or_default();
+        let version = made["version"]
+            .as_i64()
+            .context("the board didn't say which document it is now")?;
+        Ok((version, text(&made["title"]).to_string()))
     }
 
     /// Writes drive's word in the package's log.
@@ -913,6 +933,10 @@ pub(super) fn prompt(
          comment on or close an issue with fj or the forge's API, this is what it means here; fj \
          only reads. When the board says it can't write somewhere, say so in your summary and \
          leave it at that.\n\n\
+         When the body asks for something to read (a report, a plan, findings), write it in \
+         Markdown, with its images and files beside it, and hand it in with drive document: \
+         people read it on the board as a page. Keep it out of the repositories unless the body \
+         wants it there, and let your summary only say what it comes to.\n\n\
          Finish it all the way yourself: build, test, commit, push the branch (git push origin \
          {branch}), then call drive merge. It opens a pull request from {branch} in each \
          repository, and merges it once its checks pass. Where a repository's own rules end a \
