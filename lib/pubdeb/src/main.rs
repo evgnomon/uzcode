@@ -61,9 +61,7 @@ Stops at the first step that fails. It takes no arguments.";
 
 fn main() {
     if env::args().len() > 1 {
-        let help = env::args()
-            .skip(1)
-            .any(|arg| arg == "-h" || arg == "--help");
+        let help = env::args().skip(1).any(|arg| arg == "-h" || arg == "--help");
         if help {
             println!("{USAGE}");
             exit(0);

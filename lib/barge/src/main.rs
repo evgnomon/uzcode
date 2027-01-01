@@ -16,10 +16,7 @@ interactively: docker run -it --rm -v .:/github/workspace barge.
 It needs a terminal. Arguments are ignored.";
 
 fn main() {
-    if env::args()
-        .skip(1)
-        .any(|arg| arg == "-h" || arg == "--help")
-    {
+    if env::args().skip(1).any(|arg| arg == "-h" || arg == "--help") {
         println!("{USAGE}");
         return;
     }

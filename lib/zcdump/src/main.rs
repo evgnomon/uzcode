@@ -52,9 +52,7 @@ It takes no arguments.";
 
 fn main() {
     if env::args().len() > 1 {
-        let help = env::args()
-            .skip(1)
-            .any(|arg| arg == "-h" || arg == "--help");
+        let help = env::args().skip(1).any(|arg| arg == "-h" || arg == "--help");
         if help {
             println!("{USAGE}");
             exit(0);
@@ -80,9 +78,7 @@ fn main() {
         );
         fetch(&format!("{remote}/{user}_key.pem"), &key);
         code(
-            Command::new("uz-secret-cert-p12-bundle")
-                .arg(&user)
-                .status(),
+            Command::new("uz-secret-cert-p12-bundle").arg(&user).status(),
             "uz-secret-cert-p12-bundle",
         );
         rc = match fs::remove_file(&key) {

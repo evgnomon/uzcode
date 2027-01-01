@@ -18,10 +18,7 @@ the arguments given passed on to dig.
   uz net dig example.com +short";
 
 fn main() {
-    if env::args()
-        .skip(1)
-        .any(|arg| arg == "-h" || arg == "--help")
-    {
+    if env::args().skip(1).any(|arg| arg == "-h" || arg == "--help") {
         println!("{USAGE}");
         return;
     }
