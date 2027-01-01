@@ -30,20 +30,20 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-pids=()
 db=""
 host=""
 tmp=""
 ports=0
 read -ra host_podman <<<"${E2E_PODMAN:-sudo -n podman}"
 cleanup() {
-    if [ ${#pids[@]} -gt 0 ]; then
-        kill -KILL "${pids[@]}" || true
-        wait "${pids[@]}" || true
-    fi 2>/dev/null
+    {
+        pkill -KILL -P $$
+        wait
+    } 2>/dev/null || true
     [ -z "$db" ] || podman rm -f -t 0 "$db" >/dev/null 2>&1 || true
     [ -z "$host" ] || [ -n "${E2E_KEEP_HOST:-}" ] || "${host_podman[@]}" rm -f -t 0 -v "$host" >/dev/null 2>&1 || true
-    [ -z "$tmp" ] || rm -rf "$tmp"
+    # A browser whose test was killed just now may still be writing.
+    [ -z "$tmp" ] || rm -rf "$tmp" 2>/dev/null || { sleep 1 && rm -rf "$tmp"; } || true
 }
 trap cleanup EXIT
 
@@ -82,7 +82,6 @@ with_us() { exec setpriv --pdeathsig KILL "$@"; }
 # start COMMAND...: in the background, until this script ends.
 start() {
     with_us "$@" &
-    pids+=($!)
 }
 
 # walk TEST: one of the tests in test/e2e, its temporary files in the slot.

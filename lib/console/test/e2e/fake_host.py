@@ -206,8 +206,10 @@ class FakeHost:
             self.spaces[name] = ("stopped", self.spaces[name][1])
         elif do == "start":
             self.spaces[name] = ("starting", self.spaces[name][1])
-        await self.ws.send_str(json.dumps({"type": "done", "request": m["request"], **({"error": error} if error else {})}))
+        # The new list first, then that it's done, as uzcoded does: the page
+        # looks once it's done, and has to find what changed.
         await self.report()
+        await self.ws.send_str(json.dumps({"type": "done", "request": m["request"], **({"error": error} if error else {})}))
         if not error and do in ("make", "start"):
             # It comes up a moment later, as a pod would.
             await asyncio.sleep(1)
